@@ -1657,3 +1657,78 @@ fn quick_rule_preserves_sequence_form_rules_and_refuses_corrupt_overwrite() {
         None
     );
 }
+
+#[test]
+fn malformed_active_profile_and_staged_candidate_validation_do_not_clobber_working_config() {
+    let tmp = TempTestDir::new("active_prof_guard");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+
+    let app_cfg = AppConfig::default();
+    let mihomo_cfg = ControledMihomoConfig::default();
+    let ov_cfg = OverrideConfig::default();
+
+    // Missing active profile must return Err instead of silently routing everything DIRECT
+    let missing_cfg = ProfileConfig {
+        current: Some("missing_sub".to_string()),
+        ..Default::default()
+    };
+    assert!(factory::compile_runtime_config(
+        tmp.path(),
+        &app_cfg,
+        &mihomo_cfg,
+        &missing_cfg,
+        &ov_cfg
+    )
+    .is_err());
+
+    // Malformed or non-mapping active profile must also return Err
+    let broken_path = dirs::profile_file_path(tmp.path(), "broken_sub");
+    fs::write(&broken_path, "proxies: [unclosed\n").unwrap();
+    let broken_cfg = ProfileConfig {
+        current: Some("broken_sub".to_string()),
+        ..Default::default()
+    };
+    assert!(factory::compile_runtime_config(
+        tmp.path(),
+        &app_cfg,
+        &mihomo_cfg,
+        &broken_cfg,
+        &ov_cfg
+    )
+    .is_err());
+
+    fs::write(&broken_path, "- just-a-sequence-item\n").unwrap();
+    assert!(factory::compile_runtime_config(
+        tmp.path(),
+        &app_cfg,
+        &mihomo_cfg,
+        &broken_cfg,
+        &ov_cfg
+    )
+    .is_err());
+
+    // Staged candidate synthesis must leave existing `profiles/{id}.yaml` completely untouched
+    let good_path = dirs::profile_file_path(tmp.path(), "good_sub");
+    let original_yaml = "proxies: []\nrules:\n  - DOMAIN,good.example,DIRECT\n  - MATCH,DIRECT\n";
+    fs::write(&good_path, original_yaml).unwrap();
+    let good_cfg = ProfileConfig {
+        current: Some("good_sub".to_string()),
+        ..Default::default()
+    };
+    let staged_out = dirs::work_dir(tmp.path()).join(".staged-good_sub.yaml");
+    factory::compile_staged_profile_candidate(
+        tmp.path(),
+        &app_cfg,
+        &mihomo_cfg,
+        &good_cfg,
+        &ov_cfg,
+        (
+            "good_sub",
+            "proxies: []\nrules:\n  - DOMAIN,candidate.example,DIRECT\n  - MATCH,DIRECT\n",
+        ),
+        &staged_out,
+    )
+    .expect("staged synthesis succeeds");
+    assert!(staged_out.exists());
+    assert_eq!(fs::read_to_string(&good_path).unwrap(), original_yaml);
+}

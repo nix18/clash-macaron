@@ -109,6 +109,18 @@ pub fn build_skeleton_profile() -> Value {
     Value::Mapping(root)
 }
 
+fn parse_active_profile_yaml(raw: &str, label: &str) -> Result<Value> {
+    if raw.trim().is_empty() {
+        anyhow::bail!("订阅配置 '{}' 内容为空", label);
+    }
+    let parsed: Value =
+        serde_yaml_ng::from_str(raw).with_context(|| format!("解析订阅 YAML '{}' 失败", label))?;
+    match parsed {
+        Value::Mapping(_) => Ok(parsed),
+        _ => anyhow::bail!("订阅配置 '{}' 顶层必须是 YAML 映射对象", label),
+    }
+}
+
 fn load_base_profile(data_dir: &Path, profile_cfg: &ProfileConfig) -> Result<Value> {
     let Some(raw_id) = profile_cfg
         .current
@@ -121,17 +133,9 @@ fn load_base_profile(data_dir: &Path, profile_cfg: &ProfileConfig) -> Result<Val
 
     let current_id = dirs::validate_safe_id(raw_id)?;
     let path = dirs::profile_file_path(data_dir, current_id);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Ok(build_skeleton_profile());
-    };
-    if raw.trim().is_empty() {
-        return Ok(build_skeleton_profile());
-    }
-
-    match serde_yaml_ng::from_str::<Value>(&raw) {
-        Ok(val @ Value::Mapping(_)) => Ok(val),
-        _ => Ok(build_skeleton_profile()),
-    }
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("读取当前激活订阅文件失败: {}", path.display()))?;
+    parse_active_profile_yaml(&raw, &path.display().to_string())
 }
 
 fn collect_ordered_override_ids(
@@ -660,18 +664,14 @@ fn merge_controlled_mihomo_config(
     Ok(())
 }
 
-/// Executes the 6-stage Clash Party compatible runtime configuration synthesis pipeline
-/// and atomically writes the resulting config to `<data_dir>/work/config.yaml`.
-pub fn compile_runtime_config(
+fn synthesize_runtime_doc(
     data_dir: &Path,
+    mut doc: Value,
     app_cfg: &AppConfig,
     mihomo_cfg: &ControledMihomoConfig,
     profile_cfg: &ProfileConfig,
     override_cfg: &OverrideConfig,
-) -> Result<PathBuf> {
-    // 1. Load active profile or valid skeleton
-    let mut doc = load_base_profile(data_dir, profile_cfg)?;
-
+) -> Result<String> {
     // 2. Deep-merge global and profile-bound `.yaml` overrides in order
     let ordered_overrides = collect_ordered_override_ids(profile_cfg, override_cfg);
     apply_yaml_overrides(data_dir, &mut doc, &ordered_overrides, override_cfg)?;
@@ -685,12 +685,60 @@ pub fn compile_runtime_config(
     // 5. Merge controlled `mihomo.yaml` & normalize `log-level`
     merge_controlled_mihomo_config(&mut doc, app_cfg, mihomo_cfg)?;
 
-    // 6. Serialize and atomically write to `work/config.yaml`
-    let yaml_out = serde_yaml_ng::to_string(&doc)
-        .context("failed to serialize compiled runtime Mihomo config")?;
+    // 6. Serialize compiled Mihomo config
+    serde_yaml_ng::to_string(&doc).context("failed to serialize compiled runtime Mihomo config")
+}
+
+/// Executes the 6-stage Clash Party compatible runtime configuration synthesis pipeline
+/// and atomically writes the resulting config to `<data_dir>/work/config.yaml`.
+pub fn compile_runtime_config(
+    data_dir: &Path,
+    app_cfg: &AppConfig,
+    mihomo_cfg: &ControledMihomoConfig,
+    profile_cfg: &ProfileConfig,
+    override_cfg: &OverrideConfig,
+) -> Result<PathBuf> {
+    // 1. Load active profile (returning Err if damaged) or skeleton when no profile is selected
+    let doc = load_base_profile(data_dir, profile_cfg)?;
+    let yaml_out = synthesize_runtime_doc(
+        data_dir,
+        doc,
+        app_cfg,
+        mihomo_cfg,
+        profile_cfg,
+        override_cfg,
+    )?;
     let out_path = dirs::work_config_path(data_dir);
     dirs::atomic_write_str(&out_path, &yaml_out)?;
     Ok(out_path)
+}
+
+/// Synthesizes an unpersisted candidate YAML edit for `target_profile_id` into `staged_out_path`
+/// so `mihomo -t` can validate the candidate before `profiles/{id}.yaml` is overwritten.
+pub fn compile_staged_profile_candidate(
+    data_dir: &Path,
+    app_cfg: &AppConfig,
+    mihomo_cfg: &ControledMihomoConfig,
+    profile_cfg: &ProfileConfig,
+    override_cfg: &OverrideConfig,
+    candidate: (&str, &str),
+    staged_out_path: &Path,
+) -> Result<()> {
+    let (target_profile_id, candidate_yaml) = candidate;
+    let safe_id = dirs::validate_safe_id(target_profile_id)?;
+    let doc = parse_active_profile_yaml(candidate_yaml, safe_id)?;
+    let mut staged_profile_cfg = profile_cfg.clone();
+    staged_profile_cfg.current = Some(safe_id.to_string());
+    let yaml_out = synthesize_runtime_doc(
+        data_dir,
+        doc,
+        app_cfg,
+        mihomo_cfg,
+        &staged_profile_cfg,
+        override_cfg,
+    )?;
+    dirs::atomic_write_str(staged_out_path, &yaml_out)?;
+    Ok(())
 }
 
 /// Top-level convenience entry point: loads configs from `data_dir`, compiles `<data_dir>/work/config.yaml`,

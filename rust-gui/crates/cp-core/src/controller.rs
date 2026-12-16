@@ -1335,18 +1335,37 @@ impl ControllerState {
                             );
                         }
                         Err(err) => {
+                            self.profile_cfg.current = prev_current;
+                            let _ = dirs::save_profile_config(&self.data_dir, &self.profile_cfg);
+                            let _ = self.compile_work_config();
+                            self.sync_configs_to_snapshot();
                             self.toast(
                                 ToastLevel::Error,
-                                format!("订阅「{profile_name}」热重载失败: {err:#}"),
+                                format!("订阅「{profile_name}」校验或热重载未通过，已保持原订阅: {err:#}"),
                             );
                         }
                     }
                 } else {
-                    let _ = self.compile_work_config();
-                    self.toast(
-                        ToastLevel::Success,
-                        format!("已设为当前订阅「{profile_name}」"),
-                    );
+                    match self.compile_work_config() {
+                        Ok(_) => {
+                            self.toast(
+                                ToastLevel::Success,
+                                format!("已设为当前订阅「{profile_name}」"),
+                            );
+                        }
+                        Err(err) => {
+                            self.profile_cfg.current = prev_current;
+                            let _ = dirs::save_profile_config(&self.data_dir, &self.profile_cfg);
+                            let _ = self.compile_work_config();
+                            self.sync_configs_to_snapshot();
+                            self.toast(
+                                ToastLevel::Error,
+                                format!(
+                                    "订阅「{profile_name}」配置无效，已回退原激活订阅: {err:#}"
+                                ),
+                            );
+                        }
+                    }
                 }
             }
 
@@ -1529,35 +1548,118 @@ impl ControllerState {
             }
 
             CoreCommand::SaveProfileRawYaml { id, yaml_content } => {
+                let safe_id = match dirs::validate_safe_id(&id) {
+                    Ok(s) => s.to_string(),
+                    Err(err) => {
+                        self.toast(ToastLevel::Error, format!("非法订阅 ID: {err:#}"));
+                        return true;
+                    }
+                };
+                if let Err(err) = profile::validate_profile_yaml(&yaml_content) {
+                    self.toast(ToastLevel::Error, format!("保存订阅 YAML 失败: {err:#}"));
+                    return true;
+                }
+
+                // Stage & preflight-validate candidate BEFORE replacing the working `profiles/{id}.yaml`
+                let work_dir = dirs::work_dir(&self.data_dir);
+                let _ = fs::create_dir_all(&work_dir);
+                let staged_path = work_dir.join(format!(".staged-{safe_id}.yaml"));
+                if let Err(err) = factory::compile_staged_profile_candidate(
+                    &self.data_dir,
+                    &self.app_cfg,
+                    &self.mihomo_cfg,
+                    &self.profile_cfg,
+                    &self.override_cfg,
+                    (&safe_id, &yaml_content),
+                    &staged_path,
+                ) {
+                    let _ = fs::remove_file(&staged_path);
+                    self.toast(
+                        ToastLevel::Error,
+                        format!("合成候选订阅配置失败，未覆盖原文件: {err:#}"),
+                    );
+                    return true;
+                }
+
+                if let Some(core_bin) =
+                    crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core)
+                {
+                    let preflight = crate::manager::validate_config_with_core(
+                        &core_bin,
+                        &work_dir,
+                        &staged_path,
+                    )
+                    .await;
+                    let _ = fs::remove_file(&staged_path);
+                    if let Err(err) = preflight {
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("Mihomo 内核预检未通过，已保留原订阅文件: {err:#}"),
+                        );
+                        return true;
+                    }
+                } else {
+                    let _ = fs::remove_file(&staged_path);
+                }
+
+                let profile_path = dirs::profile_file_path(&self.data_dir, &safe_id);
+                let prev_file_content = fs::read_to_string(&profile_path).ok();
+                let prev_updated = self
+                    .profile_cfg
+                    .items
+                    .iter()
+                    .find(|p| p.id == safe_id)
+                    .and_then(|p| p.updated);
+
                 match profile::save_profile_raw_yaml(
                     &self.data_dir,
                     &mut self.profile_cfg,
-                    &id,
+                    &safe_id,
                     &yaml_content,
                 ) {
                     Ok(()) => {
+                        if self.profile_cfg.current.as_deref() == Some(safe_id.as_str())
+                            && self.process_mgr.client().is_some()
+                        {
+                            if let Err(err) = self.apply_compiled_config(false).await {
+                                // Roll back working profile file & metadata on live reload rejection
+                                match prev_file_content {
+                                    Some(prev) => {
+                                        let _ = dirs::atomic_write_str(&profile_path, &prev);
+                                    }
+                                    None => {
+                                        let _ = fs::remove_file(&profile_path);
+                                    }
+                                }
+                                if let Some(item) =
+                                    self.profile_cfg.items.iter_mut().find(|p| p.id == safe_id)
+                                {
+                                    item.updated = prev_updated;
+                                    let _ = dirs::save_profile_config(
+                                        &self.data_dir,
+                                        &self.profile_cfg,
+                                    );
+                                }
+                                let _ = self.compile_work_config();
+                                self.sync_configs_to_snapshot();
+                                self.toast(
+                                    ToastLevel::Error,
+                                    format!("内核热重载拒绝该配置，已自动恢复原订阅文件: {err:#}"),
+                                );
+                                return true;
+                            }
+                        }
+
                         {
                             let mut snap = self.snapshot.write();
-                            snap.editing_profile_id = Some(id.clone());
+                            snap.editing_profile_id = Some(safe_id);
                             snap.editing_profile_yaml = yaml_content;
                             snap.editing_profile_loading = false;
                             snap.editing_profile_revision =
                                 snap.editing_profile_revision.wrapping_add(1);
                         }
                         self.sync_configs_to_snapshot();
-
-                        if self.profile_cfg.current.as_deref() == Some(id.as_str())
-                            && self.process_mgr.client().is_some()
-                        {
-                            if let Err(err) = self.apply_compiled_config(false).await {
-                                self.toast(
-                                    ToastLevel::Warning,
-                                    format!("YAML 已保存，但热重载内核未通过: {err:#}"),
-                                );
-                                return true;
-                            }
-                        }
-                        self.toast(ToastLevel::Success, "订阅 YAML 已保存并生效");
+                        self.toast(ToastLevel::Success, "订阅 YAML 已通过校验并保存生效");
                     }
                     Err(err) => {
                         self.toast(ToastLevel::Error, format!("保存订阅 YAML 失败: {err:#}"));
