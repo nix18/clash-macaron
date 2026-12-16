@@ -237,36 +237,66 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS arm64 & x64 (Rust Native)
+    name: Build macOS arm64 & x64 (${{ matrix.runner }})
     needs: [prepare-metadata]
-    # Use macos-15-intel x64 runner pool (Universal Xcode 16 SDK cross-compiles both
-    # aarch64-apple-darwin and x86_64-apple-darwin) to avoid GitHub's macos-latest arm64 queue saturation.
-    runs-on: macos-15-intel
+    # Race across all 4 independent GitHub-hosted macOS pools (macos-26-intel, macos-15,
+    # macos-15-intel, macos-26) so single-pool capacity congestion never blocks releases.
+    # Slower pools skip once Rust-macOS-* is uploaded; publish-release strictly requires all 4 macOS packages.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - macos-26-intel
+          - macos-15
+          - macos-15-intel
+          - macos-26
+    runs-on: ${{ matrix.runner }}
     env:
       CARGO_TERM_COLOR: always
       MACOSX_DEPLOYMENT_TARGET: '11.0'
       VERSION: ${{ needs.prepare-metadata.outputs.version }}
     steps:
+      - name: Check if another macOS pool already uploaded artifacts
+        id: race-check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          EXISTING=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
+            --jq '[.artifacts[] | select(.expired == false and (.name | startswith("Rust-macOS-")))] | length' 2>/dev/null || echo "0")
+          if [ "${EXISTING}" -gt 0 ]; then
+            echo "Another macOS pool already uploaded Rust-macOS-* (${EXISTING} found); skipping duplicate build."
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "skip=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Checkout
+        if: steps.race-check.outputs.skip != 'true'
         uses: actions/checkout@v6
 
       - name: Setup Node.js
+        if: steps.race-check.outputs.skip != 'true'
         uses: actions/setup-node@v6
         with:
           node-version: 22
 
       - name: Setup Rust stable toolchain (arm64 + x64)
+        if: steps.race-check.outputs.skip != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
 
       - name: Rust build cache
+        if: steps.race-check.outputs.skip != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-gui
-          key: macos-universal-targets
+          key: macos-universal-targets-${{ matrix.runner }}
 
       - name: Build & Package signed macOS arm64 & x64 .dmg + .app.tar.gz
+        id: build-pkg
+        if: steps.race-check.outputs.skip != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -276,6 +306,13 @@ jobs:
           HOST_ARCH="$(uname -m)"
 
           for TARGET_ARCH in arm64 x64; do
+            EXISTING=$(GH_TOKEN="${GITHUB_TOKEN}" gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
+              --jq '[.artifacts[] | select(.expired == false and (.name | startswith("Rust-macOS-")))] | length' 2>/dev/null || echo "0")
+            if [ "${EXISTING}" -gt 0 ]; then
+              echo "Faster sibling macOS pool finished uploading artifacts; stopping early."
+              echo "early_stop=true" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
             if [[ "${TARGET_ARCH}" == "arm64" ]]; then
               RUST_TARGET="aarch64-apple-darwin"
               EXPECTED_MACHO="arm64"
@@ -423,9 +460,10 @@ jobs:
           '
 
       - name: Upload macOS arm64 & x64 Artifacts
+        if: steps.race-check.outputs.skip != 'true' && steps.build-pkg.outputs.early_stop != 'true'
         uses: actions/upload-artifact@v6
         with:
-          name: Rust-macOS
+          name: Rust-macOS-${{ matrix.runner }}
           path: |
             dist/clash-party-rust-macos-*.dmg
             dist/clash-party-rust-macos-*.app.tar.gz
@@ -717,11 +755,38 @@ jobs:
         with:
           node-version: 22
 
-      - name: Download All Multi-Platform Artifacts
+      - name: Download Windows Multi-Arch Artifacts
         uses: actions/download-artifact@v6
         with:
-          pattern: Rust-*
+          pattern: Rust-Windows-*
           merge-multiple: true
+          path: dist
+
+      - name: Download Linux Multi-Arch Artifacts
+        uses: actions/download-artifact@v6
+        with:
+          pattern: Rust-Linux-*
+          merge-multiple: true
+          path: dist
+
+      - name: Select Winning macOS Runner Pool Artifact
+        id: pick-macos
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          WINNING=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
+            --jq '[.artifacts[] | select(.expired == false and (.name | startswith("Rust-macOS-")))] | sort_by(.created_at) | first | .name // empty')
+          if [ -z "${WINNING}" ]; then
+            echo "ERROR: None of the 4 macOS runner pools produced a Rust-macOS-* artifact!" >&2
+            exit 1
+          fi
+          echo "Selected winning macOS artifact: ${WINNING}"
+          echo "artifact_name=${WINNING}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download macOS Multi-Arch Artifacts
+        uses: actions/download-artifact@v6
+        with:
+          name: ${{ steps.pick-macos.outputs.artifact_name }}
           path: dist
 
       - name: Verify full 18-package matrix & synthesize latest-rust.yml + Release Notes
