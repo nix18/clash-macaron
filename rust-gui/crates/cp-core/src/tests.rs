@@ -2278,3 +2278,61 @@ fn parse_live_outbound_mode_resolves_remote_configs_case_insensitively() {
         None
     );
 }
+
+#[test]
+fn pac_auto_proxy_server_and_elevated_data_dir_relaunch_args_match_upstream() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    // 1. PAC template substitution & embedded HTTP server response
+    let pac_yaml = "sysProxy:\n  enable: true\n  mode: auto\n  pacScript: |\n    function FindProxyForURL(url, host) {\n      if (shExpMatch(host, \"*.direct.local\")) return \"DIRECT\";\n      return \"PROXY 127.0.0.1:%mixed-port%\";\n    }\n";
+    let app_cfg: AppConfig = serde_yaml_ng::from_str(pac_yaml).unwrap();
+    assert!(app_cfg.sys_proxy.is_auto_mode());
+    let rendered = app_cfg.sys_proxy.render_pac_script(7899);
+    assert!(rendered.contains("127.0.0.1:7899"));
+    assert!(rendered.contains("*.direct.local"));
+
+    let pac_srv =
+        platform::start_pac_http_server("127.0.0.1", rendered.clone()).expect("bind PAC server");
+    let mut client =
+        TcpStream::connect(("127.0.0.1", pac_srv.port())).expect("connect to PAC server");
+    client
+        .write_all(b"GET /pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .unwrap();
+    let mut raw_resp = String::new();
+    client.read_to_string(&mut raw_resp).unwrap();
+    assert!(raw_resp.contains("Content-Type: application/x-ns-proxy-autoconfig"));
+    assert!(raw_resp.contains("127.0.0.1:7899"));
+    drop(pac_srv);
+
+    // 2. Elevated relaunch preserves user's resolved `--data-dir` without duplicating old flags
+    let user_dir = Path::new("/Users/alice/Library/Application Support/mihomo-party");
+    let args = platform::build_elevated_relaunch_args(
+        vec![
+            "--minimized".to_string(),
+            "--data-dir".to_string(),
+            "/stale/dir".to_string(),
+            "--replace-running".to_string(),
+            "clash://install-config?url=https%3A%2F%2Fexample.com".to_string(),
+        ],
+        user_dir,
+        false,
+    );
+    assert_eq!(
+        args,
+        vec![
+            "--minimized".to_string(),
+            "--replace-running".to_string(),
+            "--data-dir".to_string(),
+            "/Users/alice/Library/Application Support/mihomo-party".to_string(),
+        ]
+    );
+
+    let osascript = platform::build_macos_admin_osascript(
+        Path::new("/Applications/Clash Party Rust.app/Contents/MacOS/clash-party"),
+        &args,
+    );
+    assert!(osascript.contains("with administrator privileges"));
+    assert!(osascript.contains("--data-dir"));
+    assert!(osascript.contains("/Users/alice/Library/Application Support/mihomo-party"));
+}

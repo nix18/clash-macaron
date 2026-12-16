@@ -445,6 +445,8 @@ pub struct SysProxyConfig {
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
+pub const DEFAULT_PAC_SCRIPT: &str = "\nfunction FindProxyForURL(url, host) {\n  return \"PROXY 127.0.0.1:%mixed-port%; SOCKS5 127.0.0.1:%mixed-port%; DIRECT;\";\n}\n";
+
 impl SysProxyConfig {
     /// Returns the configured non-empty `sysProxy.host`, defaulting to `"127.0.0.1"` when absent or blank
     /// (matching upstream Electron `src/main/sys/sysproxy.ts`).
@@ -454,6 +456,22 @@ impl SysProxyConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("127.0.0.1")
+    }
+
+    /// Returns `true` when `sysProxy.mode` is set to `"auto"` (PAC automatic proxy configuration).
+    pub fn is_auto_mode(&self) -> bool {
+        self.mode.trim().eq_ignore_ascii_case("auto")
+    }
+
+    /// Renders the configured `pacScript` (or upstream default PAC template), substituting `%mixed-port%`.
+    pub fn render_pac_script(&self, proxy_port: u16) -> String {
+        let template = self
+            .extra
+            .get("pacScript")
+            .and_then(serde_yaml_ng::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_PAC_SCRIPT);
+        template.replace("%mixed-port%", &proxy_port.to_string())
     }
 }
 

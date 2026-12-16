@@ -20,6 +20,7 @@ struct CliOptions {
     force_silent: bool,
     check_config: bool,
     replace_running: bool,
+    data_dir: Option<PathBuf>,
     deep_link_subscription: Option<(String, String)>,
 }
 
@@ -42,6 +43,7 @@ fn print_help() {
          \x20       --portable       Force portable mode (<exe_dir>/data)\n\
          \x20       --minimized      Start silently hidden in the system tray\n\
          \x20       --silent            Alias for --minimized\n\
+         \x20       --data-dir <PATH>   Use explicit data directory (preserved across elevated restarts)\n\
          \x20       --replace-running   Wait for an exiting instance to release the data lock and take over\n\
          \x20       --check-config      Validate and compile runtime Mihomo config, print path, and exit",
         DISPLAY_VERSION, UPSTREAM_VERSION, RELEASE_REPO
@@ -128,19 +130,23 @@ fn parse_deep_link_url(raw: &str) -> Option<(String, String)> {
     Some((name, url))
 }
 
-fn parse_cli_args() -> CliOptions {
-    let mut opts = CliOptions::default();
+enum CliParseOutcome {
+    Options(CliOptions),
+    ShowVersion,
+    ShowHelp,
+}
 
-    for arg in std::env::args().skip(1) {
+fn parse_cli_args_from<I>(args: I) -> std::result::Result<CliParseOutcome, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut opts = CliOptions::default();
+    let mut iter = args.into_iter();
+
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--version" | "-V" => {
-                print_version();
-                std::process::exit(0);
-            }
-            "--help" | "-h" => {
-                print_help();
-                std::process::exit(0);
-            }
+            "--version" | "-V" => return Ok(CliParseOutcome::ShowVersion),
+            "--help" | "-h" => return Ok(CliParseOutcome::ShowHelp),
             "--portable" => {
                 opts.force_portable = true;
             }
@@ -153,12 +159,29 @@ fn parse_cli_args() -> CliOptions {
             "--replace-running" => {
                 opts.replace_running = true;
             }
+            "--data-dir" => {
+                let raw_dir = iter
+                    .next()
+                    .ok_or_else(|| "Missing path argument for '--data-dir'".to_string())?;
+                if raw_dir.trim().is_empty() {
+                    return Err("Path argument for '--data-dir' must not be empty".to_string());
+                }
+                opts.data_dir = Some(PathBuf::from(raw_dir));
+            }
+            other if other.starts_with("--data-dir=") => {
+                let raw_dir = &other["--data-dir=".len()..];
+                if raw_dir.trim().is_empty() {
+                    return Err("Path argument for '--data-dir=' must not be empty".to_string());
+                }
+                opts.data_dir = Some(PathBuf::from(raw_dir));
+            }
             other if other.starts_with("-psn_") => {
                 // Ignore macOS LaunchServices process serial number flag
             }
             other if other.starts_with('-') => {
-                eprintln!("Unknown option '{other}'. Run with --help for usage.");
-                std::process::exit(2);
+                return Err(format!(
+                    "Unknown option '{other}'. Run with --help for usage."
+                ));
             }
             other => {
                 if let Some(sub) = parse_deep_link_url(other) {
@@ -168,7 +191,35 @@ fn parse_cli_args() -> CliOptions {
         }
     }
 
-    opts
+    Ok(CliParseOutcome::Options(opts))
+}
+
+fn parse_cli_args() -> CliOptions {
+    match parse_cli_args_from(std::env::args().skip(1)) {
+        Ok(CliParseOutcome::Options(opts)) => opts,
+        Ok(CliParseOutcome::ShowVersion) => {
+            print_version();
+            std::process::exit(0);
+        }
+        Ok(CliParseOutcome::ShowHelp) => {
+            print_help();
+            std::process::exit(0);
+        }
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn resolve_effective_data_dir(cli: &CliOptions) -> (PathBuf, bool) {
+    match cli.data_dir.as_ref() {
+        Some(explicit_dir) => {
+            let is_portable = cli.force_portable || explicit_dir.join("PORTABLE").exists();
+            (explicit_dir.clone(), is_portable)
+        }
+        None => cp_core::resolve_data_dir(cli.force_portable),
+    }
 }
 
 fn init_tracing() {
@@ -346,7 +397,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     init_tracing();
 
     if cli.check_config {
-        let (data_dir, is_portable) = cp_core::resolve_data_dir(cli.force_portable);
+        let (data_dir, is_portable) = resolve_effective_data_dir(&cli);
         let compiled_path =
             cp_core::check_and_compile_runtime_config(&data_dir).with_context(|| {
                 format!(
@@ -364,7 +415,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         return Ok(());
     }
 
-    let (data_dir, _is_portable) = cp_core::resolve_data_dir(cli.force_portable);
+    let (data_dir, is_portable) = resolve_effective_data_dir(&cli);
 
     // Per-data-directory single-instance guard & deep-link / focus handoff:
     // Ensures secondary launches (including `clash://install-config?...` protocol invocations)
@@ -436,7 +487,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     let core_opts = cp_core::CoreInitOptions {
         display_version: DISPLAY_VERSION.to_string(),
         upstream_version: UPSTREAM_VERSION.to_string(),
-        force_portable: cli.force_portable,
+        force_portable: is_portable,
         startup_instant,
         data_dir_override: Some(data_dir.clone()),
         allow_external_attach: true,
@@ -691,5 +742,30 @@ mod tests {
             parse_deep_link_url("https://install-config?url=https%3A%2F%2Fexample.com").is_none()
         );
         assert!(parse_deep_link_url("clash://install-config?name=MissingUrl").is_none());
+    }
+
+    #[test]
+    fn cli_parser_preserves_explicit_data_dir_across_elevated_relaunch() {
+        let parsed = parse_cli_args_from(vec![
+            "--minimized".to_string(),
+            "--replace-running".to_string(),
+            "--data-dir".to_string(),
+            "/Users/alice/Library/Application Support/mihomo-party".to_string(),
+        ])
+        .expect("parse elevated relaunch flags");
+        let CliParseOutcome::Options(opts) = parsed else {
+            panic!("expected Options outcome");
+        };
+        assert!(opts.force_silent);
+        assert!(opts.replace_running);
+        assert_eq!(
+            opts.data_dir,
+            Some(PathBuf::from(
+                "/Users/alice/Library/Application Support/mihomo-party"
+            ))
+        );
+
+        assert!(parse_cli_args_from(vec!["--data-dir".to_string()]).is_err());
+        assert!(parse_cli_args_from(vec!["--data-dir=".to_string()]).is_err());
     }
 }

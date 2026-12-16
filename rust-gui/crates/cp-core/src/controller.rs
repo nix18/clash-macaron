@@ -1734,6 +1734,11 @@ impl ControllerState {
                         } else {
                             self.sync_configs_to_snapshot();
                             let label = if enable { "已开启" } else { "已关闭" };
+                            let mode_tag = if self.app_cfg.sys_proxy.is_auto_mode() {
+                                " [PAC]"
+                            } else {
+                                ""
+                            };
                             let host = self.app_cfg.sys_proxy.resolved_host();
                             let endpoint = if host.contains(':') && !host.starts_with('[') {
                                 format!("[{host}]:{port}")
@@ -1742,7 +1747,7 @@ impl ControllerState {
                             };
                             self.toast(
                                 ToastLevel::Success,
-                                format!("系统代理{label} ({endpoint})"),
+                                format!("系统代理{label}{mode_tag} ({endpoint})"),
                             );
                         }
                     }
@@ -1919,7 +1924,13 @@ impl ControllerState {
                     }
                     self.process_mgr.stop_managed().await;
 
-                    match tokio::task::spawn_blocking(platform::restart_as_admin).await {
+                    let dir_for_admin = self.data_dir.clone();
+                    let is_portable = self.snapshot.read().metrics.is_portable;
+                    match tokio::task::spawn_blocking(move || {
+                        platform::restart_as_admin(&dir_for_admin, is_portable)
+                    })
+                    .await
+                    {
                         Ok(Ok(())) => {
                             self.elevated_handoff_exit = true;
                             self.sync_exit_cleanup_state();

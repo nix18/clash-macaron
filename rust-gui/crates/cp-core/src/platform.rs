@@ -1,7 +1,89 @@
 use crate::dirs;
 use anyhow::{Context, Result};
 use cp_types::{AppConfig, ControledMihomoConfig, SysProxyConfig};
+use parking_lot::Mutex;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub(crate) struct ActivePacServer {
+    local_addr: SocketAddr,
+    stop_flag: Arc<AtomicBool>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ActivePacServer {
+    pub(crate) fn port(&self) -> u16 {
+        self.local_addr.port()
+    }
+
+    fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(100));
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ActivePacServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+static ACTIVE_PAC_SERVER: Mutex<Option<ActivePacServer>> = Mutex::new(None);
+
+pub(crate) fn start_pac_http_server(bind_host: &str, script: String) -> Result<ActivePacServer> {
+    let listener = (10_000u16..=10_064)
+        .find_map(|candidate_port| TcpListener::bind((bind_host, candidate_port)).ok())
+        .or_else(|| TcpListener::bind((bind_host, 0)).ok())
+        .with_context(|| format!("无法在 {bind_host} 上绑定本地 PAC 服务端口"))?;
+
+    let local_addr = listener
+        .local_addr()
+        .context("读取本地 PAC 服务监听地址失败")?;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop_flag);
+    let response_bytes = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{}",
+        script.len(),
+        script
+    )
+    .into_bytes();
+
+    let join_handle = std::thread::Builder::new()
+        .name("cp-pac-server".to_string())
+        .spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_for_thread.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else {
+                    if stop_for_thread.load(Ordering::Acquire) {
+                        break;
+                    }
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(&response_bytes);
+                let _ = stream.flush();
+            }
+        })
+        .context("启动本地 PAC HTTP 服务线程失败")?;
+
+    Ok(ActivePacServer {
+        local_addr,
+        stop_flag,
+        join_handle: Some(join_handle),
+    })
+}
 
 fn default_platform_bypass() -> Vec<&'static str> {
     if cfg!(windows) {
@@ -78,15 +160,273 @@ pub const fn effective_system_proxy_port(cfg: &ControledMihomoConfig) -> Option<
     }
 }
 
-/// Applies OS-level HTTP/HTTPS/SOCKS system proxy via `sysproxy::Sysproxy`.
+/// Configures OS-level PAC Auto-Proxy URL (`WinINet` per-connection options on Windows,
+/// `networksetup` on macOS, and `gsettings` / `kwriteconfig` on Linux).
+fn set_os_auto_proxy(enable: bool, pac_url: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::mem::size_of;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+
+        const INTERNET_OPTION_REFRESH: u32 = 37;
+        const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+        const INTERNET_OPTION_PER_CONNECTION_OPTION: u32 = 75;
+        const INTERNET_PER_CONN_FLAGS: u32 = 1;
+        const INTERNET_PER_CONN_AUTOCONFIG_URL: u32 = 4;
+        const PROXY_TYPE_DIRECT: u32 = 0x0000_0001;
+        const PROXY_TYPE_AUTO_PROXY_URL: u32 = 0x0000_0004;
+
+        #[repr(C)]
+        union PerConnValue {
+            dw_value: u32,
+            psz_value: *mut u16,
+            ft_value: [u32; 2],
+        }
+
+        #[repr(C)]
+        struct InternetPerConnOptionW {
+            dw_option: u32,
+            value: PerConnValue,
+        }
+
+        #[repr(C)]
+        struct InternetPerConnOptionListW {
+            dw_size: u32,
+            psz_connection: *mut u16,
+            dw_option_count: u32,
+            dw_option_error: u32,
+            p_options: *mut InternetPerConnOptionW,
+        }
+
+        #[link(name = "wininet")]
+        extern "system" {
+            fn InternetSetOptionW(
+                hinternet: *mut c_void,
+                dwoption: u32,
+                lpbuffer: *mut c_void,
+                dwbufferlength: u32,
+            ) -> i32;
+        }
+
+        let target_url = if enable { pac_url } else { "" };
+        let mut url_wide: Vec<u16> = std::ffi::OsStr::new(target_url)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let flags = if enable {
+            PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL
+        } else {
+            PROXY_TYPE_DIRECT
+        };
+
+        let mut options = [
+            InternetPerConnOptionW {
+                dw_option: INTERNET_PER_CONN_FLAGS,
+                value: PerConnValue { dw_value: flags },
+            },
+            InternetPerConnOptionW {
+                dw_option: INTERNET_PER_CONN_AUTOCONFIG_URL,
+                value: PerConnValue {
+                    psz_value: url_wide.as_mut_ptr(),
+                },
+            },
+        ];
+
+        let mut list = InternetPerConnOptionListW {
+            dw_size: size_of::<InternetPerConnOptionListW>() as u32,
+            psz_connection: null_mut(),
+            dw_option_count: options.len() as u32,
+            dw_option_error: 0,
+            p_options: options.as_mut_ptr(),
+        };
+
+        // SAFETY: `list`, `options`, and null-terminated `url_wide` live on the stack for the
+        // duration of the synchronous `InternetSetOptionW` calls.
+        let ok = unsafe {
+            let applied = InternetSetOptionW(
+                null_mut(),
+                INTERNET_OPTION_PER_CONNECTION_OPTION,
+                (&mut list as *mut InternetPerConnOptionListW).cast::<c_void>(),
+                size_of::<InternetPerConnOptionListW>() as u32,
+            );
+            let _ = InternetSetOptionW(null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, null_mut(), 0);
+            let _ = InternetSetOptionW(null_mut(), INTERNET_OPTION_REFRESH, null_mut(), 0);
+            applied != 0
+        };
+
+        if !ok {
+            anyhow::bail!(
+                "WinINet InternetSetOptionW 设置 PAC 自动代理失败: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/sbin/networksetup")
+            .arg("-listallnetworkservices")
+            .output()
+            .context("调用 networksetup 枚举 macOS 网络服务失败")?;
+        if !output.status.success() {
+            anyhow::bail!("networksetup -listallnetworkservices 返回非零状态");
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let services: Vec<&str> = raw
+            .lines()
+            .skip(1)
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('*'))
+            .collect();
+        if services.is_empty() {
+            anyhow::bail!("未找到任何已启用的 macOS 网络服务以配置 PAC 自动代理");
+        }
+
+        let mut applied_any = false;
+        let mut last_err = String::new();
+        for svc in services {
+            if enable {
+                let set_url = std::process::Command::new("/usr/sbin/networksetup")
+                    .args(["-setautoproxyurl", svc, pac_url])
+                    .output();
+                let set_state = std::process::Command::new("/usr/sbin/networksetup")
+                    .args(["-setautoproxystate", svc, "on"])
+                    .output();
+                match (set_url, set_state) {
+                    (Ok(u), Ok(s)) if u.status.success() && s.status.success() => {
+                        applied_any = true;
+                    }
+                    (Ok(u), Ok(s)) => {
+                        last_err = format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&u.stderr),
+                            String::from_utf8_lossy(&s.stderr)
+                        );
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        last_err = e.to_string();
+                    }
+                }
+            } else if let Ok(s) = std::process::Command::new("/usr/sbin/networksetup")
+                .args(["-setautoproxystate", svc, "off"])
+                .output()
+            {
+                if s.status.success() {
+                    applied_any = true;
+                }
+            }
+        }
+
+        if enable && !applied_any {
+            anyhow::bail!(
+                "macOS networksetup 应用 PAC 自动代理失败: {}",
+                last_err.trim()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut applied_any = false;
+
+        let gsettings_ok = if enable {
+            std::process::Command::new("gsettings")
+                .args(["set", "org.gnome.system.proxy", "autoconfig-url", pac_url])
+                .status()
+                .is_ok_and(|s| s.success())
+                && std::process::Command::new("gsettings")
+                    .args(["set", "org.gnome.system.proxy", "mode", "auto"])
+                    .status()
+                    .is_ok_and(|s| s.success())
+        } else {
+            let _ = std::process::Command::new("gsettings")
+                .args(["set", "org.gnome.system.proxy", "autoconfig-url", ""])
+                .status();
+            std::process::Command::new("gsettings")
+                .args(["set", "org.gnome.system.proxy", "mode", "none"])
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        if gsettings_ok {
+            applied_any = true;
+        }
+
+        let is_kde = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_ascii_uppercase()
+            .contains("KDE");
+        if is_kde || !applied_any {
+            for kw_bin in ["kwriteconfig6", "kwriteconfig5"] {
+                let kw_ok = if enable {
+                    std::process::Command::new(kw_bin)
+                        .args([
+                            "--file",
+                            "kioslaverc",
+                            "--group",
+                            "Proxy Settings",
+                            "--key",
+                            "ProxyConfigScript",
+                            pac_url,
+                        ])
+                        .status()
+                        .is_ok_and(|s| s.success())
+                        && std::process::Command::new(kw_bin)
+                            .args([
+                                "--file",
+                                "kioslaverc",
+                                "--group",
+                                "Proxy Settings",
+                                "--key",
+                                "ProxyType",
+                                "2",
+                            ])
+                            .status()
+                            .is_ok_and(|s| s.success())
+                } else {
+                    std::process::Command::new(kw_bin)
+                        .args([
+                            "--file",
+                            "kioslaverc",
+                            "--group",
+                            "Proxy Settings",
+                            "--key",
+                            "ProxyType",
+                            "0",
+                        ])
+                        .status()
+                        .is_ok_and(|s| s.success())
+                };
+                if kw_ok {
+                    applied_any = true;
+                    break;
+                }
+            }
+        }
+
+        if enable && !applied_any {
+            anyhow::bail!("Linux 桌面环境未能通过 gsettings 或 kwriteconfig 应用 PAC 自动代理");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (enable, pac_url);
+        anyhow::bail!("当前操作系统不支持 PAC 自动代理模式")
+    }
+}
+
+/// Applies OS-level system proxy in either Manual (`sysproxy::Sysproxy`) or PAC Automatic
+/// (`set_os_auto_proxy` + embedded `/pac` HTTP server) mode, matching Electron's `sysproxy.ts`.
 pub fn apply_system_proxy(
     enable: bool,
     proxy_port: u16,
     sys_proxy_cfg: &SysProxyConfig,
 ) -> Result<()> {
-    if !sysproxy::Sysproxy::is_support() {
-        anyhow::bail!("当前操作系统环境不支持自动配置系统代理");
-    }
     if enable && proxy_port == 0 {
         anyhow::bail!("未启用 Mixed 混合端口或 HTTP 端口，无法开启系统代理");
     }
@@ -97,16 +437,70 @@ pub fn apply_system_proxy(
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
-        let proxy = sysproxy::Sysproxy {
-            enable,
-            host: host.clone(),
-            port: effective_port,
-            bypass,
-        };
-        proxy.set_system_proxy().with_context(|| {
-            format!("调用系统代理接口失败 (enable={enable}, host={host}, port={effective_port})")
-        })?;
-        Ok(())
+        if !enable {
+            drop(ACTIVE_PAC_SERVER.lock().take());
+            let _ = set_os_auto_proxy(false, "");
+            if !sysproxy::Sysproxy::is_support() {
+                anyhow::bail!("当前操作系统环境不支持自动配置系统代理");
+            }
+            let proxy = sysproxy::Sysproxy {
+                enable: false,
+                host: host.clone(),
+                port: effective_port,
+                bypass,
+            };
+            proxy.set_system_proxy().with_context(|| {
+                format!("调用系统代理关闭接口失败 (host={host}, port={effective_port})")
+            })?;
+            return Ok(());
+        }
+
+        if sys_proxy_cfg.is_auto_mode() {
+            drop(ACTIVE_PAC_SERVER.lock().take());
+            if sysproxy::Sysproxy::is_support() {
+                let _ = (sysproxy::Sysproxy {
+                    enable: false,
+                    host: host.clone(),
+                    port: effective_port,
+                    bypass,
+                })
+                .set_system_proxy();
+            }
+
+            let script = sys_proxy_cfg.render_pac_script(effective_port);
+            let pac_server = start_pac_http_server(&host, script)?;
+            let url_host = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.clone()
+            };
+            let pac_url = format!("http://{url_host}:{}/pac", pac_server.port());
+
+            if let Err(err) = set_os_auto_proxy(true, &pac_url)
+                .with_context(|| format!("调用 PAC 自动代理接口失败 (url={pac_url})"))
+            {
+                drop(pac_server);
+                return Err(err);
+            }
+            *ACTIVE_PAC_SERVER.lock() = Some(pac_server);
+            Ok(())
+        } else {
+            if !sysproxy::Sysproxy::is_support() {
+                anyhow::bail!("当前操作系统环境不支持自动配置系统代理");
+            }
+            drop(ACTIVE_PAC_SERVER.lock().take());
+            let _ = set_os_auto_proxy(false, "");
+            let proxy = sysproxy::Sysproxy {
+                enable: true,
+                host: host.clone(),
+                port: effective_port,
+                bypass,
+            };
+            proxy.set_system_proxy().with_context(|| {
+                format!("调用系统代理接口失败 (enable=true, host={host}, port={effective_port})")
+            })?;
+            Ok(())
+        }
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -338,8 +732,64 @@ pub fn grant_linux_core_capabilities(core_bin: &Path) -> Result<()> {
     }
 }
 
-/// Relaunches the current executable with administrative privileges (`ShellExecuteW` `"runas"` on Windows).
-pub fn restart_as_admin() -> Result<()> {
+pub(crate) fn build_elevated_relaunch_args<I>(
+    existing_args: I,
+    data_dir: &Path,
+    force_portable: bool,
+) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut out = Vec::new();
+    let mut skip_next = false;
+
+    for arg in existing_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--data-dir" {
+            skip_next = true;
+            continue;
+        }
+        if arg == "--replace-running" || arg.starts_with("--data-dir=") {
+            continue;
+        }
+        let lower = arg.trim().to_ascii_lowercase();
+        if lower.starts_with("clash:") || lower.starts_with("mihomo:") {
+            continue;
+        }
+        out.push(arg);
+    }
+
+    if force_portable && !out.iter().any(|a| a == "--portable") {
+        out.push("--portable".to_string());
+    }
+    out.push("--replace-running".to_string());
+    out.push("--data-dir".to_string());
+    out.push(data_dir.to_string_lossy().into_owned());
+    out
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn build_macos_admin_osascript(exe_path: &Path, args: &[String]) -> String {
+    let single_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let mut tokens = Vec::with_capacity(args.len() + 1);
+    tokens.push(single_quote(&exe_path.to_string_lossy()));
+    for arg in args {
+        tokens.push(single_quote(arg));
+    }
+    let shell_cmd = format!("{} >/dev/null 2>&1 &", tokens.join(" "));
+    let applescript_escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        "do shell script \"{}\" with administrator privileges",
+        applescript_escaped
+    )
+}
+
+/// Relaunches the current executable with administrative privileges (`ShellExecuteW` `"runas"` on Windows,
+/// `osascript` on macOS, `pkexec` on Linux), preserving the active `data_dir` via `--data-dir`.
+pub fn restart_as_admin(data_dir: &Path, force_portable: bool) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -350,16 +800,8 @@ pub fn restart_as_admin() -> Result<()> {
         let cwd = std::env::current_dir()
             .unwrap_or_else(|_| exe_path.parent().map(Path::to_path_buf).unwrap_or_default());
 
-        let mut relaunch_args: Vec<String> = std::env::args()
-            .skip(1)
-            .filter(|a| {
-                let lower = a.trim().to_ascii_lowercase();
-                !lower.starts_with("clash:") && !lower.starts_with("mihomo:")
-            })
-            .collect();
-        if !relaunch_args.iter().any(|a| a == "--replace-running") {
-            relaunch_args.push("--replace-running".to_string());
-        }
+        let relaunch_args =
+            build_elevated_relaunch_args(std::env::args().skip(1), data_dir, force_portable);
         let joined_args: String = relaunch_args
             .iter()
             .map(|a| quote_windows_arg(a))
@@ -403,26 +845,9 @@ pub fn restart_as_admin() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         let exe_path = std::env::current_exe().context("无法定位当前可执行文件路径")?;
-        let escaped_exe = exe_path.to_string_lossy().replace('\'', "'\\''");
-        let mut relaunch_args: Vec<String> = std::env::args()
-            .skip(1)
-            .filter(|a| {
-                let lower = a.trim().to_ascii_lowercase();
-                !lower.starts_with("clash:") && !lower.starts_with("mihomo:")
-            })
-            .collect();
-        if !relaunch_args.iter().any(|a| a == "--replace-running") {
-            relaunch_args.push("--replace-running".to_string());
-        }
-        let escaped_args = relaunch_args
-            .into_iter()
-            .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let script = format!(
-            "do shell script \"'{}' {} >/dev/null 2>&1 &\" with administrator privileges",
-            escaped_exe, escaped_args
-        );
+        let relaunch_args =
+            build_elevated_relaunch_args(std::env::args().skip(1), data_dir, force_portable);
+        let script = build_macos_admin_osascript(&exe_path, &relaunch_args);
         let status = std::process::Command::new("/usr/bin/osascript")
             .args(["-e", &script])
             .status()
@@ -436,9 +861,11 @@ pub fn restart_as_admin() -> Result<()> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let exe_path = std::env::current_exe().context("无法定位当前可执行文件路径")?;
+        let relaunch_args =
+            build_elevated_relaunch_args(std::env::args().skip(1), data_dir, force_portable);
         let mut cmd = std::process::Command::new("pkexec");
         cmd.arg(&exe_path);
-        for arg in std::env::args_os().skip(1) {
+        for arg in relaunch_args {
             cmd.arg(arg);
         }
         cmd.spawn()
@@ -448,6 +875,7 @@ pub fn restart_as_admin() -> Result<()> {
 
     #[cfg(not(any(windows, unix)))]
     {
+        let _ = (data_dir, force_portable);
         anyhow::bail!("当前平台不支持自动提权重启")
     }
 }
