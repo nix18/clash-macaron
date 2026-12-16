@@ -891,8 +891,27 @@ fn deserialize_opt_profile_interval<'de, D: serde::Deserializer<'de>>(
                 Ok(None)
             } else if let Ok(mins) = trimmed.parse::<u64>() {
                 Ok(Some(ProfileInterval::Minutes(mins)))
+            } else if let Ok(f) = trimmed.parse::<f64>() {
+                if f.is_finite() && f > 0.0 {
+                    Ok(Some(ProfileInterval::Minutes((f.ceil() as u64).max(1))))
+                } else {
+                    Ok(Some(ProfileInterval::Minutes(0)))
+                }
             } else {
                 Ok(Some(ProfileInterval::Cron(s)))
+            }
+        }
+        Some(serde_yaml_ng::Value::Number(ref n)) => {
+            if let Some(u) = n.as_u64() {
+                Ok(Some(ProfileInterval::Minutes(u)))
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() && f > 0.0 {
+                    Ok(Some(ProfileInterval::Minutes((f.ceil() as u64).max(1))))
+                } else {
+                    Ok(None)
+                }
+            } else {
+                Ok(None)
             }
         }
         Some(ref v) => Ok(value_to_u64_lossy(v).map(ProfileInterval::Minutes)),
@@ -951,6 +970,15 @@ fn deserialize_profile_type<'de, D: serde::Deserializer<'de>>(
 impl ProfileItem {
     pub fn effective_sub_info(&self) -> Option<&SubscriptionUserInfo> {
         self.sub_info.as_ref().or(self.extra_info.as_ref())
+    }
+
+    /// Reads upstream Electron `autoUpdate` flag from preserved YAML fields (`false` when absent).
+    pub fn auto_update_enabled(&self) -> bool {
+        match self.unknown.get("autoUpdate") {
+            Some(serde_yaml_ng::Value::Bool(b)) => *b,
+            Some(serde_yaml_ng::Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+            _ => false,
+        }
     }
 }
 

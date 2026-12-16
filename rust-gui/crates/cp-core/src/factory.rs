@@ -128,11 +128,22 @@ fn load_base_profile(data_dir: &Path, profile_cfg: &ProfileConfig) -> Result<Val
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
+        // Match upstream Electron `getProfileStr(undefined)`: load `profiles/default.yaml` when it
+        // exists on disk, falling back to the built-in skeleton only if no default file is present.
+        let default_path = dirs::profile_file_path(data_dir, "default");
+        if default_path.exists() {
+            let raw = fs::read_to_string(&default_path)
+                .with_context(|| format!("读取默认订阅文件失败: {}", default_path.display()))?;
+            return parse_active_profile_yaml(&raw, &default_path.display().to_string());
+        }
         return Ok(build_skeleton_profile());
     };
 
     let current_id = dirs::validate_safe_id(raw_id)?;
     let path = dirs::profile_file_path(data_dir, current_id);
+    if current_id == "default" && !path.exists() {
+        return Ok(build_skeleton_profile());
+    }
     let raw = fs::read_to_string(&path)
         .with_context(|| format!("读取当前激活订阅文件失败: {}", path.display()))?;
     parse_active_profile_yaml(&raw, &path.display().to_string())

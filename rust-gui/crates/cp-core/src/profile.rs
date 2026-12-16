@@ -579,3 +579,328 @@ pub fn add_quick_rule(
 
     Ok(formatted_rule)
 }
+
+const MIN_AUTO_UPDATE_INTERVAL_MS: u64 = 60_000;
+const MAX_AUTO_UPDATE_TIMER_MS: u64 = 2_147_483_647;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CronFieldKind {
+    Numeric,
+    Month,
+    DayOfWeek,
+}
+
+/// Standard 5-field local-time Cron schedule (`minute hour day_of_month month day_of_week`),
+/// matching upstream Electron `profileUpdater.ts` (which rejects 6-field second-level expressions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiveFieldCron {
+    minutes: [bool; 60],
+    hours: [bool; 24],
+    days_of_month: [bool; 32],
+    months: [bool; 13],
+    days_of_week: [bool; 7],
+    dom_unrestricted: bool,
+    dow_unrestricted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedProfileSchedule {
+    Every { period: Duration, key: String },
+    Cron { cron: FiveFieldCron, key: String },
+}
+
+impl ResolvedProfileSchedule {
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Every { key, .. } | Self::Cron { key, .. } => key,
+        }
+    }
+}
+
+fn parse_cron_atom(
+    token: &str,
+    kind: CronFieldKind,
+    is_range_end_after_nonzero: bool,
+) -> Option<u32> {
+    if let Ok(v) = token.parse::<u32>() {
+        return Some(v);
+    }
+    let upper = token.to_ascii_uppercase();
+    match kind {
+        CronFieldKind::Numeric => None,
+        CronFieldKind::Month => match upper.as_str() {
+            "JAN" => Some(1),
+            "FEB" => Some(2),
+            "MAR" => Some(3),
+            "APR" => Some(4),
+            "MAY" => Some(5),
+            "JUN" => Some(6),
+            "JUL" => Some(7),
+            "AUG" => Some(8),
+            "SEP" => Some(9),
+            "OCT" => Some(10),
+            "NOV" => Some(11),
+            "DEC" => Some(12),
+            _ => None,
+        },
+        CronFieldKind::DayOfWeek => match upper.as_str() {
+            "SUN" => Some(if is_range_end_after_nonzero { 7 } else { 0 }),
+            "MON" => Some(1),
+            "TUE" => Some(2),
+            "WED" => Some(3),
+            "THU" => Some(4),
+            "FRI" => Some(5),
+            "SAT" => Some(6),
+            _ => None,
+        },
+    }
+}
+
+fn parse_cron_field(
+    raw: &str,
+    min: u32,
+    max: u32,
+    kind: CronFieldKind,
+    out: &mut [bool],
+) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unrestricted = trimmed == "*" || trimmed == "*/1";
+    let default_end = if kind == CronFieldKind::DayOfWeek {
+        6
+    } else {
+        max
+    };
+
+    let mut matched_any = false;
+    for part in trimmed.split(',') {
+        if part.is_empty() {
+            return None;
+        }
+        let (range_part, step_opt) = match part.split_once('/') {
+            Some((lhs, rhs)) => {
+                if rhs.is_empty() || rhs.contains('/') {
+                    return None;
+                }
+                let step = rhs.parse::<u32>().ok().filter(|&s| s > 0)?;
+                (lhs, Some(step))
+            }
+            None => (part, None),
+        };
+
+        let (start, end, step) = if range_part == "*" {
+            (min, default_end, step_opt.unwrap_or(1))
+        } else if let Some((a_str, b_str)) = range_part.split_once('-') {
+            if b_str.contains('-') {
+                return None;
+            }
+            let start_v = parse_cron_atom(a_str, kind, false)?;
+            let end_v = parse_cron_atom(b_str, kind, start_v > 0)?;
+            if start_v < min || end_v > max || start_v > end_v {
+                return None;
+            }
+            (start_v, end_v, step_opt.unwrap_or(1))
+        } else {
+            let v = parse_cron_atom(range_part, kind, false)?;
+            if v < min || v > max {
+                return None;
+            }
+            match step_opt {
+                Some(step) => (v, default_end.max(v), step),
+                None => (v, v, 1),
+            }
+        };
+
+        let mut cur = start;
+        while cur <= end {
+            let idx = if kind == CronFieldKind::DayOfWeek {
+                (cur % 7) as usize
+            } else {
+                cur as usize
+            };
+            if idx < out.len() {
+                out[idx] = true;
+                matched_any = true;
+            }
+            match cur.checked_add(step) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+    }
+
+    matched_any.then_some(unrestricted)
+}
+
+impl FiveFieldCron {
+    pub fn parse(expr: &str) -> Option<Self> {
+        let fields: Vec<&str> = expr.split_whitespace().collect();
+        if fields.len() != 5 {
+            return None;
+        }
+
+        let mut minutes = [false; 60];
+        let mut hours = [false; 24];
+        let mut days_of_month = [false; 32];
+        let mut months = [false; 13];
+        let mut days_of_week = [false; 7];
+
+        let _ = parse_cron_field(fields[0], 0, 59, CronFieldKind::Numeric, &mut minutes)?;
+        let _ = parse_cron_field(fields[1], 0, 23, CronFieldKind::Numeric, &mut hours)?;
+        let dom_unrestricted =
+            parse_cron_field(fields[2], 1, 31, CronFieldKind::Numeric, &mut days_of_month)?;
+        let _ = parse_cron_field(fields[3], 1, 12, CronFieldKind::Month, &mut months)?;
+        let dow_unrestricted =
+            parse_cron_field(fields[4], 0, 7, CronFieldKind::DayOfWeek, &mut days_of_week)?;
+
+        if !dom_unrestricted && dow_unrestricted {
+            const MAX_DAYS_PER_MONTH: [u32; 13] =
+                [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            let has_reachable_calendar_day = (1usize..=12).any(|m| {
+                months[m] && (1..=MAX_DAYS_PER_MONTH[m] as usize).any(|d| days_of_month[d])
+            });
+            if !has_reachable_calendar_day {
+                return None;
+            }
+        }
+
+        Some(Self {
+            minutes,
+            hours,
+            days_of_month,
+            months,
+            days_of_week,
+            dom_unrestricted,
+            dow_unrestricted,
+        })
+    }
+
+    fn matches_day(&self, dom: u32, dow_from_sunday: u32) -> bool {
+        let dom_ok = self
+            .days_of_month
+            .get(dom as usize)
+            .copied()
+            .unwrap_or(false);
+        let dow_ok = self
+            .days_of_week
+            .get((dow_from_sunday % 7) as usize)
+            .copied()
+            .unwrap_or(false);
+
+        match (self.dom_unrestricted, self.dow_unrestricted) {
+            (true, true) => true,
+            (true, false) => dow_ok,
+            (false, true) => dom_ok,
+            (false, false) => dom_ok || dow_ok,
+        }
+    }
+
+    /// Computes the next local fire instant strictly after `after`.
+    pub fn next_fire_after(
+        &self,
+        after: chrono::DateTime<chrono::Local>,
+    ) -> Option<chrono::DateTime<chrono::Local>> {
+        use chrono::{
+            Datelike, Duration as ChronoDuration, Local, LocalResult, NaiveDate, TimeZone, Timelike,
+        };
+
+        let mut cur = (after.naive_local() + ChronoDuration::minutes(1))
+            .with_second(0)?
+            .with_nanosecond(0)?;
+        let max_year = cur.year() + 4;
+
+        loop {
+            if cur.year() > max_year {
+                return None;
+            }
+
+            if !self.months[cur.month() as usize] {
+                let (ny, nm) = if cur.month() == 12 {
+                    (cur.year() + 1, 1)
+                } else {
+                    (cur.year(), cur.month() + 1)
+                };
+                cur = NaiveDate::from_ymd_opt(ny, nm, 1)?.and_hms_opt(0, 0, 0)?;
+                continue;
+            }
+
+            let dow = cur.weekday().num_days_from_sunday();
+            if !self.matches_day(cur.day(), dow) {
+                cur = cur.date().succ_opt()?.and_hms_opt(0, 0, 0)?;
+                continue;
+            }
+
+            if !self.hours[cur.hour() as usize] {
+                cur = cur.with_minute(0)? + ChronoDuration::hours(1);
+                continue;
+            }
+
+            if !self.minutes[cur.minute() as usize] {
+                cur += ChronoDuration::minutes(1);
+                continue;
+            }
+
+            match Local.from_local_datetime(&cur) {
+                LocalResult::Single(dt) if dt > after => return Some(dt),
+                LocalResult::Ambiguous(early, late) => {
+                    if early > after {
+                        return Some(early);
+                    }
+                    if late > after {
+                        return Some(late);
+                    }
+                }
+                _ => {}
+            }
+            cur += ChronoDuration::minutes(1);
+        }
+    }
+}
+
+/// Resolves the background auto-update schedule for a remote `ProfileItem`, matching upstream
+/// `src/main/core/profileUpdater.ts` (`autoUpdate: true` + positive minutes or 5-field cron).
+pub fn resolve_profile_update_schedule(
+    item: &ProfileItem,
+) -> Option<(String, ResolvedProfileSchedule)> {
+    if !item.profile_type.eq_ignore_ascii_case("remote") || !item.auto_update_enabled() {
+        return None;
+    }
+    let safe_id = dirs::validate_safe_id(&item.id).ok()?.to_string();
+    let url = item
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())?;
+    let interval = item.interval.as_ref()?;
+
+    match interval {
+        cp_types::ProfileInterval::Minutes(mins) => {
+            if *mins == 0 {
+                return None;
+            }
+            let delay_ms = mins
+                .saturating_mul(60_000)
+                .clamp(MIN_AUTO_UPDATE_INTERVAL_MS, MAX_AUTO_UPDATE_TIMER_MS);
+            Some((
+                safe_id,
+                ResolvedProfileSchedule::Every {
+                    period: Duration::from_millis(delay_ms),
+                    key: format!("every:{delay_ms}:{url}"),
+                },
+            ))
+        }
+        cp_types::ProfileInterval::Cron(raw_expr) => {
+            let trimmed = raw_expr.trim();
+            let cron = FiveFieldCron::parse(trimmed)?;
+            Some((
+                safe_id,
+                ResolvedProfileSchedule::Cron {
+                    cron,
+                    key: format!("cron:{trimmed}:{url}"),
+                },
+            ))
+        }
+    }
+}

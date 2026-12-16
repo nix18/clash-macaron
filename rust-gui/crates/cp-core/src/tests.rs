@@ -2119,3 +2119,142 @@ fn sys_proxy_host_resolution_and_lossless_roundtrip_match_upstream() {
     assert_eq!(reparsed.sys_proxy.host.as_deref(), Some("192.168.50.10"));
     assert_eq!(reparsed.sys_proxy.resolved_host(), "192.168.50.10");
 }
+
+#[test]
+fn compile_runtime_config_loads_existing_default_profile_when_current_is_unset() {
+    let tmp = TempTestDir::new("default-profile-fallback");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+
+    let default_profile_path = dirs::profile_file_path(tmp.path(), "default");
+    fs::write(
+        &default_profile_path,
+        "proxies: []\nrules:\n  - DOMAIN-SUFFIX,custom-default.internal,DIRECT\n  - MATCH,REJECT\n",
+    )
+    .unwrap();
+
+    let app_cfg = AppConfig::default();
+    let mihomo_cfg = ControledMihomoConfig::default();
+    let profile_cfg = ProfileConfig {
+        current: None,
+        items: Vec::new(),
+        extra: Default::default(),
+    };
+    let override_cfg = OverrideConfig::default();
+
+    let compiled_path = factory::compile_runtime_config(
+        tmp.path(),
+        &app_cfg,
+        &mihomo_cfg,
+        &profile_cfg,
+        &override_cfg,
+    )
+    .expect("compile runtime config from profiles/default.yaml");
+    let compiled_yaml = fs::read_to_string(compiled_path).unwrap();
+    assert!(
+        compiled_yaml.contains("custom-default.internal"),
+        "expected profiles/default.yaml rules to be honored when current is unset, got:\n{compiled_yaml}"
+    );
+}
+
+#[tokio::test]
+async fn five_field_cron_and_startup_auto_update_scheduler_refresh_saved_subscriptions() {
+    use crate::{controller, CoreInitOptions};
+    use chrono::{Local, TimeZone};
+    use cp_types::CoreCommand;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Validate 5-field Cron parser & next-tick calculation (and rejection of 6-field second cron)
+    assert!(profile::FiveFieldCron::parse("*/15 * * * * *").is_none());
+    assert!(profile::FiveFieldCron::parse("0 0 31 2 *").is_none());
+
+    let cron = profile::FiveFieldCron::parse("15,45 */6 * * MON-FRI").expect("valid 5-field cron");
+    let base = Local
+        .with_ymd_and_hms(2026, 5, 4, 5, 50, 0)
+        .single()
+        .unwrap(); // Monday 05:50
+    let next = cron.next_fire_after(base).expect("next cron tick");
+    assert_eq!(
+        next,
+        Local
+            .with_ymd_and_hms(2026, 5, 4, 6, 15, 0)
+            .single()
+            .unwrap()
+    );
+
+    // 2. End-to-end runtime test: saved remote profile with `autoUpdate: true` + `interval: 30`
+    //    automatically refreshes during runtime initialization (`autoUpdateProfileOnStart` default true)
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body =
+                "proxies: []\nrules:\n  - DOMAIN,auto-updated.example,DIRECT\n  - MATCH,DIRECT\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nSubscription-Userinfo: upload=10; download=20; total=1000; expire=1999999999\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let tmp = TempTestDir::new("auto-update-scheduler");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+    fs::write(
+        dirs::profile_file_path(tmp.path(), "sub_sched"),
+        "proxies: []\nrules:\n  - DOMAIN,stale.example,DIRECT\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    fs::write(
+        dirs::profile_config_path(tmp.path()),
+        format!(
+            "current: sub_sched\nitems:\n  - id: sub_sched\n    name: Scheduled Sub\n    type: remote\n    url: \"http://{addr}/sub.yaml\"\n    autoUpdate: true\n    interval: 30\n"
+        ),
+    )
+    .unwrap();
+    let mcfg = ControledMihomoConfig {
+        external_controller: Some(String::new()),
+        ..Default::default()
+    };
+    dirs::save_mihomo_config(tmp.path(), &mcfg).unwrap();
+
+    let mut handle = controller::start_core_runtime(
+        CoreInitOptions {
+            data_dir_override: Some(tmp.path().to_path_buf()),
+            force_portable: false,
+            startup_instant: std::time::Instant::now(),
+            allow_external_attach: false,
+            display_version: "2.0.5.1".into(),
+            upstream_version: "2.0.5".into(),
+        },
+        std::sync::Arc::new(|| {}),
+    )
+    .await
+    .expect("start isolated runtime with scheduled subscription");
+
+    let mut refreshed = false;
+    for _ in 0..80 {
+        if let Ok(disk_yaml) = fs::read_to_string(dirs::profile_file_path(tmp.path(), "sub_sched"))
+        {
+            if disk_yaml.contains("auto-updated.example") {
+                refreshed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        refreshed,
+        "saved remote subscription with autoUpdate: true must refresh automatically on runtime init"
+    );
+
+    let _ = handle.cmd_tx.send(CoreCommand::Shutdown);
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        handle.shutdown_done_rx.wait_for(|&done| done),
+    )
+    .await;
+    let _ = server.await;
+}

@@ -13,6 +13,7 @@ use cp_types::{
     UiSnapshot,
 };
 use parking_lot::{Mutex, RwLock};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,9 +118,13 @@ enum InternalEvent {
     SingleUpdate {
         id: String,
         result: Result<profile::FetchedSubscription>,
+        silent: bool,
     },
     BulkUpdate {
         outcomes: Vec<(String, Result<profile::FetchedSubscription>)>,
+    },
+    ScheduledTick {
+        id: String,
     },
 }
 
@@ -256,6 +261,8 @@ pub(crate) struct ControllerState {
     sys_proxy_touched_enable: bool,
     elevated_handoff_exit: bool,
     exit_cleanup: EmergencyExitCleanup,
+    profile_updaters: HashMap<String, (String, tokio::task::JoinHandle<()>)>,
+    inflight_scheduled_updates: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ControllerState {
@@ -390,6 +397,93 @@ impl ControllerState {
 
     fn toast(&self, level: ToastLevel, text: impl Into<String>) {
         push_toast_and_notify(&self.snapshot, &self.repaint_notify, level, text);
+    }
+
+    /// Synchronizes background subscription auto-update timers (`autoUpdate: true` + numeric minutes
+    /// or 5-field Cron expression) with `self.profile_cfg`, matching Electron's `profileUpdater.ts`.
+    fn reconcile_profile_auto_updaters(&mut self, trigger_startup_refresh: bool) {
+        if self.is_shutdown_requested() {
+            return;
+        }
+
+        let mut desired: HashMap<String, profile::ResolvedProfileSchedule> = HashMap::new();
+        for item in &self.profile_cfg.items {
+            if let Some((safe_id, sched)) = profile::resolve_profile_update_schedule(item) {
+                desired.insert(safe_id, sched);
+            }
+        }
+
+        self.profile_updaters
+            .retain(
+                |existing_id, (existing_key, handle)| match desired.get(existing_id) {
+                    Some(next_sched) if next_sched.key() == existing_key => true,
+                    _ => {
+                        handle.abort();
+                        false
+                    }
+                },
+            );
+
+        let auto_update_on_start = trigger_startup_refresh
+            && self
+                .app_cfg
+                .extra
+                .get("autoUpdateProfileOnStart")
+                .and_then(serde_yaml_ng::Value::as_bool)
+                .unwrap_or(true);
+
+        for (safe_id, sched) in desired {
+            if auto_update_on_start {
+                let _ = self.internal_tx.send(InternalEvent::ScheduledTick {
+                    id: safe_id.clone(),
+                });
+            }
+            if self.profile_updaters.contains_key(&safe_id) {
+                continue;
+            }
+
+            let key = sched.key().to_string();
+            let tx = self.internal_tx.clone();
+            let id_for_task = safe_id.clone();
+            let handle = tokio::spawn(async move {
+                match sched {
+                    profile::ResolvedProfileSchedule::Every { period, .. } => {
+                        let start = tokio::time::Instant::now() + period;
+                        let mut ticker = tokio::time::interval_at(start, period);
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            ticker.tick().await;
+                            if tx
+                                .send(InternalEvent::ScheduledTick {
+                                    id: id_for_task.clone(),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    profile::ResolvedProfileSchedule::Cron { cron, .. } => loop {
+                        let now = chrono::Local::now();
+                        let Some(next_fire) = cron.next_fire_after(now) else {
+                            break;
+                        };
+                        let wait_ms = (next_fire.timestamp_millis() - now.timestamp_millis())
+                            .max(1_000) as u64;
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        if tx
+                            .send(InternalEvent::ScheduledTick {
+                                id: id_for_task.clone(),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    },
+                }
+            });
+            self.profile_updaters.insert(safe_id, (key, handle));
+        }
     }
 
     fn compile_work_config(&self) -> Result<PathBuf> {
@@ -833,6 +927,7 @@ impl ControllerState {
                                     return;
                                 }
                             }
+                            self.reconcile_profile_auto_updaters(false);
                             self.sync_configs_to_snapshot();
                             let route_tag = if via_proxy {
                                 "（经本地代理重试成功）"
@@ -854,12 +949,14 @@ impl ControllerState {
                 }
             },
 
-            InternalEvent::SingleUpdate { id, result } => match result {
+            InternalEvent::SingleUpdate { id, result, silent } => match result {
                 Ok(fetched) => {
                     let safe_id = match dirs::validate_safe_id(&id) {
                         Ok(s) => s.to_string(),
                         Err(err) => {
-                            self.toast(ToastLevel::Error, format!("非法订阅 ID: {err:#}"));
+                            if !silent {
+                                self.toast(ToastLevel::Error, format!("非法订阅 ID: {err:#}"));
+                            }
                             return;
                         }
                     };
@@ -867,10 +964,18 @@ impl ControllerState {
                         .preflight_candidate_profile_yaml(&safe_id, &fetched.yaml_content)
                         .await
                     {
-                        self.toast(
-                            ToastLevel::Error,
-                            format!("更新后的订阅未通过内核校验，已保留原订阅文件: {err:#}"),
-                        );
+                        if silent {
+                            tracing::warn!(
+                                profile_id = %safe_id,
+                                error = %err,
+                                "scheduled subscription update failed staged validation; keeping existing file"
+                            );
+                        } else {
+                            self.toast(
+                                ToastLevel::Error,
+                                format!("更新后的订阅未通过内核校验，已保留原订阅文件: {err:#}"),
+                            );
+                        }
                         return;
                     }
 
@@ -888,10 +993,18 @@ impl ControllerState {
                             if let Err(err) =
                                 dirs::save_profile_config(&self.data_dir, &self.profile_cfg)
                             {
-                                self.toast(
-                                    ToastLevel::Error,
-                                    format!("保存订阅更新信息失败: {err:#}"),
-                                );
+                                if silent {
+                                    tracing::warn!(
+                                        profile_id = %safe_id,
+                                        error = %err,
+                                        "failed to persist scheduled subscription metadata"
+                                    );
+                                } else {
+                                    self.toast(
+                                        ToastLevel::Error,
+                                        format!("保存订阅更新信息失败: {err:#}"),
+                                    );
+                                }
                                 return;
                             }
                             if self.profile_cfg.current.as_deref() == Some(safe_id.as_str())
@@ -908,33 +1021,69 @@ impl ControllerState {
                                     );
                                     let _ = self.compile_work_config();
                                     self.sync_configs_to_snapshot();
-                                    self.toast(
-                                        ToastLevel::Error,
-                                        format!(
-                                            "订阅「{sub_name}」热重载失败，已自动回滚原订阅内容: {err:#}"
-                                        ),
-                                    );
+                                    if silent {
+                                        tracing::warn!(
+                                            profile_id = %safe_id,
+                                            error = %err,
+                                            "active profile failed hot-reload after scheduled update; rolled back"
+                                        );
+                                    } else {
+                                        self.toast(
+                                            ToastLevel::Error,
+                                            format!(
+                                                "订阅「{sub_name}」热重载失败，已自动回滚原订阅内容: {err:#}"
+                                            ),
+                                        );
+                                    }
                                     return;
                                 }
                             }
+                            self.reconcile_profile_auto_updaters(false);
                             self.sync_configs_to_snapshot();
-                            let route_tag = if via_proxy {
-                                "（经本地代理）"
+                            if silent {
+                                tracing::info!(
+                                    profile_id = %safe_id,
+                                    via_proxy,
+                                    "scheduled background subscription update applied"
+                                );
                             } else {
-                                ""
-                            };
-                            self.toast(
-                                ToastLevel::Success,
-                                format!("订阅「{sub_name}」更新完成{route_tag}"),
-                            );
+                                let route_tag = if via_proxy {
+                                    "（经本地代理）"
+                                } else {
+                                    ""
+                                };
+                                self.toast(
+                                    ToastLevel::Success,
+                                    format!("订阅「{sub_name}」更新完成{route_tag}"),
+                                );
+                            }
                         }
                         Err(err) => {
-                            self.toast(ToastLevel::Warning, format!("应用订阅更新失败: {err:#}"));
+                            if silent {
+                                tracing::warn!(
+                                    profile_id = %safe_id,
+                                    error = %err,
+                                    "failed to apply scheduled subscription update"
+                                );
+                            } else {
+                                self.toast(
+                                    ToastLevel::Warning,
+                                    format!("应用订阅更新失败: {err:#}"),
+                                );
+                            }
                         }
                     }
                 }
                 Err(err) => {
-                    self.toast(ToastLevel::Error, format!("更新订阅失败: {err:#}"));
+                    if silent {
+                        tracing::warn!(
+                            profile_id = %id,
+                            error = %err,
+                            "scheduled background subscription fetch failed"
+                        );
+                    } else {
+                        self.toast(ToastLevel::Error, format!("更新订阅失败: {err:#}"));
+                    }
                 }
             },
 
@@ -1035,6 +1184,7 @@ impl ControllerState {
                 }
 
                 let _ = dirs::save_profile_config(&self.data_dir, &self.profile_cfg);
+                self.reconcile_profile_auto_updaters(false);
                 self.sync_configs_to_snapshot();
 
                 if err_cnt == 0 {
@@ -1049,6 +1199,81 @@ impl ControllerState {
                     );
                 }
             }
+
+            InternalEvent::ScheduledTick { id } => {
+                if self.is_shutdown_requested() {
+                    return;
+                }
+                let is_auto_enabled = self
+                    .profile_cfg
+                    .items
+                    .iter()
+                    .find(|p| p.id == id)
+                    .is_some_and(|p| p.auto_update_enabled());
+                if !is_auto_enabled {
+                    return;
+                }
+                let global_ua = self
+                    .app_cfg
+                    .extra
+                    .get("userAgent")
+                    .and_then(serde_yaml_ng::Value::as_str);
+                let Ok(target) =
+                    profile::resolve_remote_fetch_target(&self.profile_cfg, global_ua, &id)
+                else {
+                    return;
+                };
+                if !self
+                    .inflight_scheduled_updates
+                    .lock()
+                    .insert(target.id.clone())
+                {
+                    return;
+                }
+
+                let upstream_ver = self.upstream_version.clone();
+                let display_ver = self.display_version.clone();
+                let timeout_ms = target
+                    .timeout_override_ms
+                    .unwrap_or(self.app_cfg.subscription_timeout);
+                let mixed_port = self
+                    .active_system_proxy_port()
+                    .unwrap_or(self.mihomo_cfg.mixed_port);
+                let tx = self.internal_tx.clone();
+                let inflight_set = Arc::clone(&self.inflight_scheduled_updates);
+
+                tokio::spawn(async move {
+                    struct InflightGuard {
+                        set: Arc<Mutex<HashSet<String>>>,
+                        id: String,
+                    }
+                    impl Drop for InflightGuard {
+                        fn drop(&mut self) {
+                            self.set.lock().remove(&self.id);
+                        }
+                    }
+                    let _guard = InflightGuard {
+                        set: inflight_set,
+                        id: target.id.clone(),
+                    };
+
+                    let params = profile::SubscriptionFetchParams {
+                        upstream_version: &upstream_ver,
+                        display_version: &display_ver,
+                        timeout_ms,
+                        mixed_port,
+                        auth_token: target.auth_token.as_deref(),
+                        user_agent_override: target.user_agent_override.as_deref(),
+                        prefer_proxy: target.prefer_proxy,
+                    };
+                    let result = profile::fetch_remote_subscription(&target.url, &params).await;
+                    let _ = tx.send(InternalEvent::SingleUpdate {
+                        id: target.id,
+                        result,
+                        silent: true,
+                    });
+                });
+            }
         }
     }
 
@@ -1058,6 +1283,7 @@ impl ControllerState {
                 let prev_sys_enabled = self.app_cfg.sys_proxy.enable;
                 let prev_sys_port = self.active_system_proxy_port();
                 self.reload_configs_from_disk();
+                self.reconcile_profile_auto_updaters(false);
                 self.sync_configs_to_snapshot();
 
                 if let Some(client) = self.process_mgr.client().cloned() {
@@ -1956,6 +2182,7 @@ impl ControllerState {
                     let _ = tx.send(InternalEvent::SingleUpdate {
                         id: target.id,
                         result,
+                        silent: false,
                     });
                 });
             }
@@ -2072,6 +2299,7 @@ impl ControllerState {
                             snap.editing_profile_revision.wrapping_add(1);
                     }
                 }
+                self.reconcile_profile_auto_updaters(false);
                 self.sync_configs_to_snapshot();
 
                 if was_current && self.process_mgr.client().is_some() {
@@ -2404,6 +2632,9 @@ impl ControllerState {
     }
 
     async fn execute_shutdown(&mut self) {
+        for (_, (_, handle)) in self.profile_updaters.drain() {
+            handle.abort();
+        }
         if let Some(guard) = self.streams_guard.take() {
             guard.stop();
         }
@@ -2609,10 +2840,13 @@ pub async fn start_core_runtime(
             sys_proxy_touched_enable: false,
             elevated_handoff_exit: false,
             exit_cleanup: emergency_cleanup.clone(),
+            profile_updaters: HashMap::new(),
+            inflight_scheduled_updates: Arc::new(Mutex::new(HashSet::new())),
         };
 
         tokio::spawn(async move {
             state.initial_connect_or_start().await;
+            state.reconcile_profile_auto_updaters(true);
             loop {
                 if state.is_shutdown_requested() {
                     // Drain remaining fast commands up to `CoreCommand::Shutdown`, skipping background fetch results
