@@ -2305,6 +2305,17 @@ fn pac_auto_proxy_server_and_elevated_data_dir_relaunch_args_match_upstream() {
     assert!(raw_resp.contains("127.0.0.1:7899"));
     drop(pac_srv);
 
+    // Unspecified `0.0.0.0` PAC listener must also stop promptly without hanging `join()`
+    let wildcard_pac =
+        platform::start_pac_http_server("0.0.0.0", rendered).expect("bind wildcard PAC server");
+    let stop_started = std::time::Instant::now();
+    drop(wildcard_pac);
+    assert!(
+        stop_started.elapsed() < std::time::Duration::from_secs(1),
+        "stopping 0.0.0.0 PAC server hung for {:?}",
+        stop_started.elapsed()
+    );
+
     // 2. Elevated relaunch preserves user's resolved `--data-dir` without duplicating old flags
     let user_dir = Path::new("/Users/alice/Library/Application Support/mihomo-party");
     let args = platform::build_elevated_relaunch_args(

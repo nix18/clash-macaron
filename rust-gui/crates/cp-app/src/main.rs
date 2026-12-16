@@ -215,8 +215,15 @@ fn parse_cli_args() -> CliOptions {
 fn resolve_effective_data_dir(cli: &CliOptions) -> (PathBuf, bool) {
     match cli.data_dir.as_ref() {
         Some(explicit_dir) => {
-            let is_portable = cli.force_portable || explicit_dir.join("PORTABLE").exists();
-            (explicit_dir.clone(), is_portable)
+            let abs_dir = if explicit_dir.is_relative() {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(explicit_dir))
+                    .unwrap_or_else(|_| explicit_dir.clone())
+            } else {
+                explicit_dir.clone()
+            };
+            let is_portable = cli.force_portable || abs_dir.join("PORTABLE").exists();
+            (abs_dir, is_portable)
         }
         None => cp_core::resolve_data_dir(cli.force_portable),
     }
@@ -672,20 +679,20 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         *guard = None;
     }
     let _ = shutdown_tx.send(CoreCommand::Shutdown);
-    let completed_in_time = rt.block_on(async {
+    let completed_cleanly = rt.block_on(async {
         tokio::time::timeout(
             Duration::from_secs(6),
             shutdown_done_rx.wait_for(|done| *done),
         )
         .await
-        .is_ok()
+        .is_ok_and(|res| res.is_ok())
     });
-    if !completed_in_time {
+    if !completed_cleanly {
         tracing::warn!(
-            "core runtime shutdown wait timed out; running synchronous emergency proxy cleanup"
+            "core runtime shutdown did not complete cleanly; running synchronous emergency proxy cleanup"
         );
-        emergency_cleanup.run_if_needed();
     }
+    emergency_cleanup.run_if_needed();
 
     run_res
 }
@@ -767,5 +774,17 @@ mod tests {
 
         assert!(parse_cli_args_from(vec!["--data-dir".to_string()]).is_err());
         assert!(parse_cli_args_from(vec!["--data-dir=".to_string()]).is_err());
+
+        let rel_parsed = parse_cli_args_from(vec!["--data-dir=./rel-data-test".to_string()])
+            .expect("parse relative --data-dir");
+        let CliParseOutcome::Options(rel_opts) = rel_parsed else {
+            panic!("expected Options outcome");
+        };
+        let (resolved_rel, _) = resolve_effective_data_dir(&rel_opts);
+        assert!(
+            resolved_rel.is_absolute(),
+            "relative --data-dir must be absolutized against CWD, got {}",
+            resolved_rel.display()
+        );
     }
 }

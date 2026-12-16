@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use cp_types::{AppConfig, ControledMihomoConfig, SysProxyConfig};
 use parking_lot::Mutex;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,7 +22,13 @@ impl ActivePacServer {
 
     fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(100));
+        let wake_ip = match self.local_addr.ip() {
+            IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            other => other,
+        };
+        let wake_addr = SocketAddr::new(wake_ip, self.local_addr.port());
+        let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(50));
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
         }
@@ -37,6 +43,12 @@ impl Drop for ActivePacServer {
 
 static ACTIVE_PAC_SERVER: Mutex<Option<ActivePacServer>> = Mutex::new(None);
 
+/// Drops the `ACTIVE_PAC_SERVER` mutex guard *before* running `ActivePacServer::drop()` (`handle.join()`).
+fn take_and_stop_active_pac_server() {
+    let prev = ACTIVE_PAC_SERVER.lock().take();
+    drop(prev);
+}
+
 /// Returns `true` if this GUI process currently owns an active embedded PAC HTTP server.
 pub fn has_owned_pac_server() -> bool {
     ACTIVE_PAC_SERVER.lock().is_some()
@@ -44,7 +56,7 @@ pub fn has_owned_pac_server() -> bool {
 
 /// Stops any embedded PAC HTTP listener socket owned by this GUI process without modifying OS proxy state.
 pub fn stop_owned_pac_server_only() {
-    drop(ACTIVE_PAC_SERVER.lock().take());
+    take_and_stop_active_pac_server();
 }
 
 /// Cleans up or hands off GUI-owned PAC auto-proxy settings when exiting an attached-core session.
@@ -86,6 +98,9 @@ pub(crate) fn start_pac_http_server(bind_host: &str, script: String) -> Result<A
         .find_map(|candidate_port| TcpListener::bind((bind_host, candidate_port)).ok())
         .or_else(|| TcpListener::bind((bind_host, 0)).ok())
         .with_context(|| format!("无法在 {bind_host} 上绑定本地 PAC 服务端口"))?;
+    listener
+        .set_nonblocking(true)
+        .context("设置本地 PAC 服务为非阻塞监听失败")?;
 
     let local_addr = listener
         .local_addr()
@@ -101,23 +116,33 @@ pub(crate) fn start_pac_http_server(bind_host: &str, script: String) -> Result<A
 
     let join_handle = std::thread::Builder::new()
         .name("cp-pac-server".to_string())
-        .spawn(move || {
-            for incoming in listener.incoming() {
-                if stop_for_thread.load(Ordering::Acquire) {
-                    break;
-                }
-                let Ok(mut stream) = incoming else {
+        .spawn(move || loop {
+            if stop_for_thread.load(Ordering::Acquire) {
+                break;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
                     if stop_for_thread.load(Ordering::Acquire) {
                         break;
                     }
-                    continue;
-                };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                let mut req_buf = [0u8; 2048];
-                let _ = stream.read(&mut req_buf);
-                let _ = stream.write_all(&response_bytes);
-                let _ = stream.flush();
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut req_buf = [0u8; 2048];
+                    let _ = stream.read(&mut req_buf);
+                    let _ = stream.write_all(&response_bytes);
+                    let _ = stream.flush();
+                }
+                Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(ref err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    if stop_for_thread.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
         })
         .context("启动本地 PAC HTTP 服务线程失败")?;
@@ -482,25 +507,30 @@ pub fn apply_system_proxy(
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
         if !enable {
-            drop(ACTIVE_PAC_SERVER.lock().take());
-            let _ = set_os_auto_proxy(false, "");
-            if !sysproxy::Sysproxy::is_support() {
-                anyhow::bail!("当前操作系统环境不支持自动配置系统代理");
-            }
-            let proxy = sysproxy::Sysproxy {
-                enable: false,
-                host: host.clone(),
-                port: effective_port,
-                bypass,
+            take_and_stop_active_pac_server();
+            let auto_res = set_os_auto_proxy(false, "");
+            let manual_res = if sysproxy::Sysproxy::is_support() {
+                (sysproxy::Sysproxy {
+                    enable: false,
+                    host: host.clone(),
+                    port: effective_port,
+                    bypass,
+                })
+                .set_system_proxy()
+                .map_err(anyhow::Error::from)
+            } else {
+                Err(anyhow::anyhow!("当前操作系统环境不支持自动配置系统代理"))
             };
-            proxy.set_system_proxy().with_context(|| {
-                format!("调用系统代理关闭接口失败 (host={host}, port={effective_port})")
-            })?;
+            if manual_res.is_err() && auto_res.is_err() {
+                manual_res.with_context(|| {
+                    format!("调用系统代理关闭接口失败 (host={host}, port={effective_port})")
+                })?;
+            }
             return Ok(());
         }
 
         if sys_proxy_cfg.is_auto_mode() {
-            drop(ACTIVE_PAC_SERVER.lock().take());
+            take_and_stop_active_pac_server();
             if sysproxy::Sysproxy::is_support() {
                 let _ = (sysproxy::Sysproxy {
                     enable: false,
@@ -526,13 +556,14 @@ pub fn apply_system_proxy(
                 drop(pac_server);
                 return Err(err);
             }
-            *ACTIVE_PAC_SERVER.lock() = Some(pac_server);
+            let replaced = ACTIVE_PAC_SERVER.lock().replace(pac_server);
+            drop(replaced);
             Ok(())
         } else {
             if !sysproxy::Sysproxy::is_support() {
                 anyhow::bail!("当前操作系统环境不支持自动配置系统代理");
             }
-            drop(ACTIVE_PAC_SERVER.lock().take());
+            take_and_stop_active_pac_server();
             let _ = set_os_auto_proxy(false, "");
             let proxy = sysproxy::Sysproxy {
                 enable: true,

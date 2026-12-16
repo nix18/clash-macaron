@@ -497,23 +497,31 @@ impl ControllerState {
                             }
                         }
                     }
-                    profile::ResolvedProfileSchedule::Cron { cron, .. } => loop {
-                        let now = chrono::Local::now();
-                        let Some(next_fire) = cron.next_fire_after(now) else {
-                            break;
-                        };
-                        let wait_ms = (next_fire.timestamp_millis() - now.timestamp_millis())
-                            .max(1_000) as u64;
-                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                        if tx
-                            .send(InternalEvent::ScheduledTick {
-                                id: id_for_task.clone(),
-                            })
-                            .is_err()
-                        {
-                            break;
+                    profile::ResolvedProfileSchedule::Cron { cron, .. } => {
+                        let mut cursor = chrono::Local::now();
+                        while let Some(next_fire) = cron.next_fire_after(cursor) {
+                            loop {
+                                let now = chrono::Local::now();
+                                if now >= next_fire {
+                                    cursor = now.max(next_fire);
+                                    break;
+                                }
+                                let step_ms = (next_fire.timestamp_millis()
+                                    - now.timestamp_millis())
+                                .clamp(250, 30_000)
+                                    as u64;
+                                tokio::time::sleep(Duration::from_millis(step_ms)).await;
+                            }
+                            if tx
+                                .send(InternalEvent::ScheduledTick {
+                                    id: id_for_task.clone(),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
-                    },
+                    }
                 }
             });
             self.profile_updaters.insert(safe_id, (key, handle));
@@ -1327,7 +1335,7 @@ impl ControllerState {
     async fn handle_command(&mut self, cmd: CoreCommand) -> bool {
         match cmd {
             CoreCommand::RefreshAll => {
-                let prev_sys_enabled = self.app_cfg.sys_proxy.enable;
+                let prev_sys_cfg = self.app_cfg.sys_proxy.clone();
                 let prev_sys_port = self.active_system_proxy_port();
                 self.reload_configs_from_disk();
                 self.reconcile_profile_auto_updaters(false);
@@ -1339,13 +1347,23 @@ impl ControllerState {
                         self.live_tun_enabled = None;
                         self.live_outbound_mode = None;
                         self.refresh_core_views(&client).await;
-                        if !self.process_mgr.is_attached_external() || prev_sys_enabled {
-                            let _ = self
-                                .reconcile_enabled_system_proxy(
-                                    prev_sys_port,
-                                    !prev_sys_enabled && self.app_cfg.sys_proxy.enable,
-                                )
-                                .await;
+                        let session_manages_proxy = !self.process_mgr.is_attached_external()
+                            || self.sys_proxy_touched_enable
+                            || platform::has_owned_pac_server();
+                        if session_manages_proxy {
+                            if prev_sys_cfg.enable && !self.app_cfg.sys_proxy.enable {
+                                let port = self
+                                    .active_system_proxy_port()
+                                    .or(prev_sys_port)
+                                    .unwrap_or(7890);
+                                let sys_cfg = self.app_cfg.sys_proxy.clone();
+                                let _ = self.run_system_proxy_op(false, port, sys_cfg).await;
+                            } else if self.app_cfg.sys_proxy.enable {
+                                let sys_cfg_changed = prev_sys_cfg != self.app_cfg.sys_proxy;
+                                let _ = self
+                                    .reconcile_enabled_system_proxy(prev_sys_port, sys_cfg_changed)
+                                    .await;
+                            }
                         }
                         self.toast(ToastLevel::Success, "已刷新内核运行状态与策略组列表");
                         return true;
@@ -2740,7 +2758,7 @@ impl ControllerState {
                 }
             }
         } else {
-            platform::stop_owned_pac_server_only();
+            let _ = tokio::task::spawn_blocking(platform::stop_owned_pac_server_only).await;
             self.exit_cleanup.inner.lock().cleaned_up = true;
         }
 
@@ -2768,7 +2786,16 @@ pub async fn start_core_runtime(
     repaint_notify: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<CoreHandle> {
     let (data_dir, is_portable) = match opts.data_dir_override {
-        Some(override_dir) => (override_dir, opts.force_portable),
+        Some(override_dir) => {
+            let abs_dir = if override_dir.is_relative() {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&override_dir))
+                    .unwrap_or(override_dir)
+            } else {
+                override_dir
+            };
+            (abs_dir, opts.force_portable)
+        }
         None => dirs::resolve_data_dir(opts.force_portable),
     };
     dirs::ensure_data_subdirs(&data_dir)?;
