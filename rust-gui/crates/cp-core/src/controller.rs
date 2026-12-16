@@ -239,6 +239,43 @@ impl ControllerState {
         )
     }
 
+    /// Synthesizes `candidate_yaml` into an isolated staging file and validates it via `mihomo -t`
+    /// (whenever a core binary is available) BEFORE overwriting any working `profiles/{id}.yaml`.
+    async fn preflight_candidate_profile_yaml(
+        &self,
+        safe_id: &str,
+        candidate_yaml: &str,
+    ) -> Result<()> {
+        let work_dir = dirs::work_dir(&self.data_dir);
+        let _ = fs::create_dir_all(&work_dir);
+        let staged_path = work_dir.join(format!(".staged-{safe_id}.yaml"));
+        let synth_res = factory::compile_staged_profile_candidate(
+            &self.data_dir,
+            &self.app_cfg,
+            &self.mihomo_cfg,
+            &self.profile_cfg,
+            &self.override_cfg,
+            (safe_id, candidate_yaml),
+            &staged_path,
+        );
+        if let Err(err) = synth_res {
+            let _ = fs::remove_file(&staged_path);
+            return Err(err);
+        }
+
+        if let Some(core_bin) =
+            crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core)
+        {
+            let preflight =
+                crate::manager::validate_config_with_core(&core_bin, &work_dir, &staged_path).await;
+            let _ = fs::remove_file(&staged_path);
+            preflight?;
+        } else {
+            let _ = fs::remove_file(&staged_path);
+        }
+        Ok(())
+    }
+
     fn restart_realtime_streams(&mut self, client: &MihomoClient) {
         if let Some(old) = self.streams_guard.take() {
             old.stop();
@@ -479,6 +516,17 @@ impl ControllerState {
         match event {
             InternalEvent::RemoteAdd { name, url, result } => match result {
                 Ok(fetched) => {
+                    if let Err(err) = self
+                        .preflight_candidate_profile_yaml("_remote_new", &fetched.yaml_content)
+                        .await
+                    {
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("远程订阅配置未通过内核校验，已拒绝导入: {err:#}"),
+                        );
+                        return;
+                    }
+                    let prev_current = self.profile_cfg.current.clone();
                     match profile::persist_added_remote_profile(
                         &self.data_dir,
                         &mut self.profile_cfg,
@@ -489,16 +537,28 @@ impl ControllerState {
                         Ok((item, via_proxy)) => {
                             let is_active =
                                 self.profile_cfg.current.as_deref() == Some(item.id.as_str());
-                            self.sync_configs_to_snapshot();
                             if is_active && self.process_mgr.client().is_some() {
                                 if let Err(err) = self.apply_compiled_config(false).await {
+                                    self.profile_cfg.current = prev_current;
+                                    self.profile_cfg.items.retain(|p| p.id != item.id);
+                                    let _ = fs::remove_file(dirs::profile_file_path(
+                                        &self.data_dir,
+                                        &item.id,
+                                    ));
+                                    let _ = dirs::save_profile_config(
+                                        &self.data_dir,
+                                        &self.profile_cfg,
+                                    );
+                                    let _ = self.compile_work_config();
+                                    self.sync_configs_to_snapshot();
                                     self.toast(
-                                        ToastLevel::Warning,
-                                        format!("订阅已添加，但应用到运行内核失败: {err:#}"),
+                                        ToastLevel::Error,
+                                        format!("新订阅热重载未通过，已回滚导入: {err:#}"),
                                     );
                                     return;
                                 }
                             }
+                            self.sync_configs_to_snapshot();
                             let route_tag = if via_proxy {
                                 "（经本地代理重试成功）"
                             } else {
@@ -521,10 +581,32 @@ impl ControllerState {
 
             InternalEvent::SingleUpdate { id, result } => match result {
                 Ok(fetched) => {
+                    let safe_id = match dirs::validate_safe_id(&id) {
+                        Ok(s) => s.to_string(),
+                        Err(err) => {
+                            self.toast(ToastLevel::Error, format!("非法订阅 ID: {err:#}"));
+                            return;
+                        }
+                    };
+                    if let Err(err) = self
+                        .preflight_candidate_profile_yaml(&safe_id, &fetched.yaml_content)
+                        .await
+                    {
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("更新后的订阅未通过内核校验，已保留原订阅文件: {err:#}"),
+                        );
+                        return;
+                    }
+
+                    let profile_path = dirs::profile_file_path(&self.data_dir, &safe_id);
+                    let prev_file_content = fs::read_to_string(&profile_path).ok();
+                    let prev_profile_cfg = self.profile_cfg.clone();
+
                     match profile::apply_fetched_profile_update_in_memory(
                         &self.data_dir,
                         &mut self.profile_cfg,
-                        &id,
+                        &safe_id,
                         fetched,
                     ) {
                         Ok((sub_name, via_proxy)) => {
@@ -537,12 +619,30 @@ impl ControllerState {
                                 );
                                 return;
                             }
-                            self.sync_configs_to_snapshot();
-                            if self.profile_cfg.current.as_deref() == Some(id.as_str())
+                            if self.profile_cfg.current.as_deref() == Some(safe_id.as_str())
                                 && self.process_mgr.client().is_some()
                             {
-                                let _ = self.apply_compiled_config(false).await;
+                                if let Err(err) = self.apply_compiled_config(false).await {
+                                    if let Some(prev) = prev_file_content {
+                                        let _ = dirs::atomic_write_str(&profile_path, &prev);
+                                    }
+                                    self.profile_cfg = prev_profile_cfg;
+                                    let _ = dirs::save_profile_config(
+                                        &self.data_dir,
+                                        &self.profile_cfg,
+                                    );
+                                    let _ = self.compile_work_config();
+                                    self.sync_configs_to_snapshot();
+                                    self.toast(
+                                        ToastLevel::Error,
+                                        format!(
+                                            "订阅「{sub_name}」热重载失败，已自动回滚原订阅内容: {err:#}"
+                                        ),
+                                    );
+                                    return;
+                                }
                             }
+                            self.sync_configs_to_snapshot();
                             let route_tag = if via_proxy {
                                 "（经本地代理）"
                             } else {
@@ -567,26 +667,54 @@ impl ControllerState {
                 let mut ok_cnt = 0usize;
                 let mut err_cnt = 0usize;
                 let mut current_updated = false;
+                let current_id_snapshot = self.profile_cfg.current.clone();
+                let prev_current_file = current_id_snapshot
+                    .as_deref()
+                    .and_then(|cid| dirs::validate_safe_id(cid).ok())
+                    .and_then(|cid| {
+                        fs::read_to_string(dirs::profile_file_path(&self.data_dir, cid)).ok()
+                    });
+                let prev_current_item = current_id_snapshot
+                    .as_deref()
+                    .and_then(|cid| self.profile_cfg.items.iter().find(|p| p.id == cid).cloned());
 
                 for (id, res) in outcomes {
                     match res {
                         Ok(fetched) => {
+                            let Ok(safe_id) = dirs::validate_safe_id(&id).map(str::to_string)
+                            else {
+                                err_cnt += 1;
+                                continue;
+                            };
+                            if let Err(err) = self
+                                .preflight_candidate_profile_yaml(&safe_id, &fetched.yaml_content)
+                                .await
+                            {
+                                err_cnt += 1;
+                                tracing::warn!(
+                                    profile_id = %safe_id,
+                                    error = %err,
+                                    "bulk profile update failed staged core validation; preserving existing file"
+                                );
+                                continue;
+                            }
                             match profile::apply_fetched_profile_update_in_memory(
                                 &self.data_dir,
                                 &mut self.profile_cfg,
-                                &id,
+                                &safe_id,
                                 fetched,
                             ) {
                                 Ok(_) => {
                                     ok_cnt += 1;
-                                    if self.profile_cfg.current.as_deref() == Some(id.as_str()) {
+                                    if self.profile_cfg.current.as_deref() == Some(safe_id.as_str())
+                                    {
                                         current_updated = true;
                                     }
                                 }
                                 Err(err) => {
                                     err_cnt += 1;
                                     tracing::warn!(
-                                        profile_id = %id,
+                                        profile_id = %safe_id,
                                         error = %err,
                                         "bulk profile update could not be persisted"
                                     );
@@ -604,13 +732,35 @@ impl ControllerState {
                     }
                 }
 
-                if ok_cnt > 0 {
-                    let _ = dirs::save_profile_config(&self.data_dir, &self.profile_cfg);
-                    self.sync_configs_to_snapshot();
-                }
                 if current_updated && self.process_mgr.client().is_some() {
-                    let _ = self.apply_compiled_config(false).await;
+                    if let Err(err) = self.apply_compiled_config(false).await {
+                        if let Some(ref cid) = current_id_snapshot {
+                            if let Ok(safe_cid) = dirs::validate_safe_id(cid) {
+                                let cpath = dirs::profile_file_path(&self.data_dir, safe_cid);
+                                if let Some(prev_raw) = prev_current_file {
+                                    let _ = dirs::atomic_write_str(&cpath, &prev_raw);
+                                }
+                            }
+                            if let Some(prev_item) = prev_current_item {
+                                if let Some(slot) =
+                                    self.profile_cfg.items.iter_mut().find(|p| p.id == *cid)
+                                {
+                                    *slot = prev_item;
+                                }
+                            }
+                        }
+                        let _ = self.compile_work_config();
+                        ok_cnt = ok_cnt.saturating_sub(1);
+                        err_cnt += 1;
+                        tracing::warn!(
+                            error = %err,
+                            "active profile failed live reload during bulk update; rolled back active profile"
+                        );
+                    }
                 }
+
+                let _ = dirs::save_profile_config(&self.data_dir, &self.profile_cfg);
+                self.sync_configs_to_snapshot();
 
                 if err_cnt == 0 {
                     self.toast(
@@ -1269,6 +1419,25 @@ impl ControllerState {
             }
 
             CoreCommand::ImportLocalProfile { name, source_path } => {
+                let candidate_yaml =
+                    match profile::read_and_validate_local_profile_file(&source_path) {
+                        Ok(yaml) => yaml,
+                        Err(err) => {
+                            self.toast(ToastLevel::Error, format!("导入本地配置失败: {err:#}"));
+                            return true;
+                        }
+                    };
+                if let Err(err) = self
+                    .preflight_candidate_profile_yaml("_local_new", &candidate_yaml)
+                    .await
+                {
+                    self.toast(
+                        ToastLevel::Error,
+                        format!("本地配置文件未通过内核校验，已拒绝导入: {err:#}"),
+                    );
+                    return true;
+                }
+                let prev_current = self.profile_cfg.current.clone();
                 match profile::import_local_profile(
                     &self.data_dir,
                     &mut self.profile_cfg,
@@ -1278,10 +1447,26 @@ impl ControllerState {
                     Ok(item) => {
                         let is_active =
                             self.profile_cfg.current.as_deref() == Some(item.id.as_str());
-                        self.sync_configs_to_snapshot();
                         if is_active && self.process_mgr.client().is_some() {
-                            let _ = self.apply_compiled_config(false).await;
+                            if let Err(err) = self.apply_compiled_config(false).await {
+                                self.profile_cfg.current = prev_current;
+                                self.profile_cfg.items.retain(|p| p.id != item.id);
+                                let _ = fs::remove_file(dirs::profile_file_path(
+                                    &self.data_dir,
+                                    &item.id,
+                                ));
+                                let _ =
+                                    dirs::save_profile_config(&self.data_dir, &self.profile_cfg);
+                                let _ = self.compile_work_config();
+                                self.sync_configs_to_snapshot();
+                                self.toast(
+                                    ToastLevel::Error,
+                                    format!("本地配置热重载未通过，已回滚导入: {err:#}"),
+                                );
+                                return true;
+                            }
                         }
+                        self.sync_configs_to_snapshot();
                         self.toast(
                             ToastLevel::Success,
                             format!("成功导入本地订阅「{}」", item.name),
@@ -1561,45 +1746,15 @@ impl ControllerState {
                 }
 
                 // Stage & preflight-validate candidate BEFORE replacing the working `profiles/{id}.yaml`
-                let work_dir = dirs::work_dir(&self.data_dir);
-                let _ = fs::create_dir_all(&work_dir);
-                let staged_path = work_dir.join(format!(".staged-{safe_id}.yaml"));
-                if let Err(err) = factory::compile_staged_profile_candidate(
-                    &self.data_dir,
-                    &self.app_cfg,
-                    &self.mihomo_cfg,
-                    &self.profile_cfg,
-                    &self.override_cfg,
-                    (&safe_id, &yaml_content),
-                    &staged_path,
-                ) {
-                    let _ = fs::remove_file(&staged_path);
+                if let Err(err) = self
+                    .preflight_candidate_profile_yaml(&safe_id, &yaml_content)
+                    .await
+                {
                     self.toast(
                         ToastLevel::Error,
-                        format!("合成候选订阅配置失败，未覆盖原文件: {err:#}"),
+                        format!("Mihomo 配置校验未通过，已保留原订阅文件: {err:#}"),
                     );
                     return true;
-                }
-
-                if let Some(core_bin) =
-                    crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core)
-                {
-                    let preflight = crate::manager::validate_config_with_core(
-                        &core_bin,
-                        &work_dir,
-                        &staged_path,
-                    )
-                    .await;
-                    let _ = fs::remove_file(&staged_path);
-                    if let Err(err) = preflight {
-                        self.toast(
-                            ToastLevel::Error,
-                            format!("Mihomo 内核预检未通过，已保留原订阅文件: {err:#}"),
-                        );
-                        return true;
-                    }
-                } else {
-                    let _ = fs::remove_file(&staged_path);
                 }
 
                 let profile_path = dirs::profile_file_path(&self.data_dir, &safe_id);
@@ -1672,6 +1827,17 @@ impl ControllerState {
                 payload,
                 target,
             } => {
+                let rule_id = self
+                    .profile_cfg
+                    .current
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| dirs::validate_safe_id(s).ok())
+                    .unwrap_or("default");
+                let rule_path = dirs::rule_file_path(&self.data_dir, rule_id);
+                let prev_rule_content = fs::read_to_string(&rule_path).ok();
+
                 match profile::add_quick_rule(
                     &self.data_dir,
                     self.profile_cfg.current.as_deref(),
@@ -1686,10 +1852,23 @@ impl ControllerState {
                                     ToastLevel::Success,
                                     format!("已添加快捷规则并热重载生效: {formatted}"),
                                 ),
-                                Err(err) => self.toast(
-                                    ToastLevel::Warning,
-                                    format!("规则已写入，但热重载失败: {err:#}"),
-                                ),
+                                Err(err) => {
+                                    match prev_rule_content {
+                                        Some(prev) => {
+                                            let _ = dirs::atomic_write_str(&rule_path, &prev);
+                                        }
+                                        None => {
+                                            let _ = fs::remove_file(&rule_path);
+                                        }
+                                    }
+                                    let _ = self.compile_work_config();
+                                    self.toast(
+                                        ToastLevel::Error,
+                                        format!(
+                                            "快捷规则热重载未通过，已自动回滚规则文件: {err:#}"
+                                        ),
+                                    );
+                                }
                             }
                         } else {
                             let _ = self.compile_work_config();

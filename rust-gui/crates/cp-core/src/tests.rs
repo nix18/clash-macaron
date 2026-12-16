@@ -1732,3 +1732,33 @@ fn malformed_active_profile_and_staged_candidate_validation_do_not_clobber_worki
     assert!(staged_out.exists());
     assert_eq!(fs::read_to_string(&good_path).unwrap(), original_yaml);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn timed_out_core_preflight_kills_and_reaps_validator_child() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempTestDir::new("preflight_timeout");
+    let work = dirs::work_dir(tmp.path());
+    fs::create_dir_all(&work).unwrap();
+    let cfg_path = work.join("test.yaml");
+    fs::write(&cfg_path, "proxies: []\nrules:\n  - MATCH,DIRECT\n").unwrap();
+
+    let slow_script = tmp.path().join("fake-mihomo");
+    fs::write(&slow_script, "#!/bin/sh\nsleep 10\n").unwrap();
+    let mut perms = fs::metadata(&slow_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&slow_script, perms).unwrap();
+
+    let started = std::time::Instant::now();
+    let err = manager::validate_config_with_core_timeout(
+        &slow_script,
+        &work,
+        &cfg_path,
+        std::time::Duration::from_millis(120),
+    )
+    .await
+    .expect_err("must time out and terminate hung preflight process");
+    assert!(err.to_string().contains("超时"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}

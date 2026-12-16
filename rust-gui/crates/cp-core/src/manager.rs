@@ -102,16 +102,19 @@ fn configure_hidden_command(cmd: &mut Command) {
 }
 
 /// Runs static configuration pre-flight check: `mihomo -t -d <work_dir> -f <config_path>`.
-pub async fn validate_config_with_core(
+/// Terminates and reaps the validator child process if the check exceeds `timeout_dur`.
+pub async fn validate_config_with_core_timeout(
     core_binary: &Path,
     work_dir: &Path,
     config_path: &Path,
+    timeout_dur: Duration,
 ) -> Result<()> {
     dirs::sync_bundled_geo_files_to_work_dir(work_dir);
 
     let mut cmd = Command::new(core_binary);
     configure_hidden_command(&mut cmd);
-    cmd.arg("-t")
+    cmd.kill_on_drop(true)
+        .arg("-t")
         .arg("-d")
         .arg(work_dir)
         .arg("-f")
@@ -120,19 +123,67 @@ pub async fn validate_config_with_core(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = tokio::time::timeout(Duration::from_secs(12), cmd.output())
-        .await
-        .context("执行 mihomo -t 配置静态预检超时")?
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("启动内核预检失败: {}", core_binary.display()))?;
 
-    if !output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let wait_res = tokio::time::timeout(timeout_dur, async {
+        let out_fut = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut out) = stdout_pipe {
+                let _ = out.read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let err_fut = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut err) = stderr_pipe {
+                let _ = err.read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let (stdout_bytes, stderr_bytes) = tokio::join!(out_fut, err_fut);
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((status, stdout_bytes, stderr_bytes))
+    })
+    .await;
+
+    let (status, stdout_bytes, stderr_bytes) = match wait_res {
+        Ok(Ok(triple)) => triple,
+        Ok(Err(io_err)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(io_err)
+                .with_context(|| format!("等待内核预检进程失败: {}", core_binary.display()));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            anyhow::bail!("执行 mihomo -t 配置静态预检超时");
+        }
+    };
+
+    if !status.success() {
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let combined = format!("{} {}", stdout.trim(), stderr.trim());
         anyhow::bail!("Mihomo 配置文件静态预检未通过: {}", combined.trim());
     }
 
     Ok(())
+}
+
+/// Runs static configuration pre-flight check (`12s` timeout): `mihomo -t -d <work_dir> -f <config_path>`.
+pub async fn validate_config_with_core(
+    core_binary: &Path,
+    work_dir: &Path,
+    config_path: &Path,
+) -> Result<()> {
+    validate_config_with_core_timeout(core_binary, work_dir, config_path, Duration::from_secs(12))
+        .await
 }
 
 #[cfg(unix)]

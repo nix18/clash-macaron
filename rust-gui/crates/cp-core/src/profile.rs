@@ -280,7 +280,7 @@ pub fn apply_fetched_profile_update_in_memory(
     Ok((name, fetched.used_local_proxy))
 }
 
-/// Updates an existing remote profile in-place and atomically writes the refreshed YAML.
+/// Updates an existing remote profile in-place after validating synthesized Mihomo config with any local core binary.
 pub async fn update_existing_profile(
     data_dir: &Path,
     profile_cfg: &mut ProfileConfig,
@@ -289,9 +289,47 @@ pub async fn update_existing_profile(
 ) -> Result<(String, bool)> {
     let (safe_id, url) = resolve_remote_profile_url(profile_cfg, id)?;
     let fetched = fetch_remote_subscription(&url, params).await?;
+
+    let app_cfg = dirs::load_or_init_app_config(data_dir).unwrap_or_default();
+    let mihomo_cfg = dirs::load_or_init_mihomo_config(data_dir).unwrap_or_default();
+    let override_cfg = dirs::load_or_init_override_config(data_dir).unwrap_or_default();
+    let work_dir = dirs::work_dir(data_dir);
+    let _ = fs::create_dir_all(&work_dir);
+    let staged_path = work_dir.join(format!(".staged-upd-{safe_id}.yaml"));
+    let synth_res = crate::factory::compile_staged_profile_candidate(
+        data_dir,
+        &app_cfg,
+        &mihomo_cfg,
+        profile_cfg,
+        &override_cfg,
+        (&safe_id, &fetched.yaml_content),
+        &staged_path,
+    );
+    if let Err(err) = synth_res {
+        let _ = fs::remove_file(&staged_path);
+        return Err(err);
+    }
+    if let Some(core_bin) = crate::manager::locate_core_binary(data_dir, app_cfg.core) {
+        let preflight =
+            crate::manager::validate_config_with_core(&core_bin, &work_dir, &staged_path).await;
+        let _ = fs::remove_file(&staged_path);
+        preflight?;
+    } else {
+        let _ = fs::remove_file(&staged_path);
+    }
+
     let outcome = apply_fetched_profile_update_in_memory(data_dir, profile_cfg, &safe_id, fetched)?;
     dirs::save_profile_config(data_dir, profile_cfg)?;
     Ok(outcome)
+}
+
+/// Reads and validates a local YAML subscription file without persisting it yet.
+pub fn read_and_validate_local_profile_file(source_path: &Path) -> Result<String> {
+    let raw = fs::read_to_string(source_path)
+        .with_context(|| format!("读取本地配置文件失败: {}", source_path.display()))?;
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    validate_profile_yaml(clean)?;
+    Ok(clean.to_string())
 }
 
 /// Imports a local YAML file into `profiles/{id}.yaml` and registers it in `ProfileConfig`.
