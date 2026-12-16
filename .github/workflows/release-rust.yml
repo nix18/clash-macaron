@@ -239,18 +239,16 @@ jobs:
   build-macos:
     name: Build macOS arm64 & x64 (${{ matrix.runner }})
     needs: [prepare-metadata]
-    # Race across all 4 independent GitHub-hosted macOS pools (macos-26-intel, macos-15,
-    # macos-15-intel, macos-26) so single-pool capacity congestion never blocks releases.
-    # Slower pools skip once Rust-macOS-* is uploaded; publish-release strictly requires all 4 macOS packages.
+    # Race across GitHub's two independent Intel macOS pools (macos-26-intel & macos-15-intel),
+    # each cross-compiling and ad-hoc signing both arm64 & x64 via Universal Xcode SDK.
+    # Slower leg skips once Rust-macOS-* is uploaded; publish-release strictly requires all 4 macOS packages.
     continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
         runner:
           - macos-26-intel
-          - macos-15
           - macos-15-intel
-          - macos-26
     runs-on: ${{ matrix.runner }}
     env:
       CARGO_TERM_COLOR: always
@@ -740,6 +738,12 @@ jobs:
   publish-release:
     name: Publish Multi-Platform GitHub Release
     needs: [prepare-metadata, build-windows, build-macos, build-linux]
+    if: >-
+      always() &&
+      needs.prepare-metadata.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      (needs.build-macos.result == 'success' || needs.build-macos.result == 'cancelled')
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.prepare-metadata.outputs.version }}
