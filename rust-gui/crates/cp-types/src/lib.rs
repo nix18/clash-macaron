@@ -483,7 +483,12 @@ pub struct AppConfig {
     pub enable_smart_core: bool,
     #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
     pub enable_smart_override: bool,
-    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    #[serde(
+        rename = "smartCoreUseLightGBM",
+        alias = "smartCoreUseLightGbm",
+        default = "default_true",
+        deserialize_with = "deserialize_null_true"
+    )]
     pub smart_core_use_light_gbm: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub smart_core_collect_data: bool,
@@ -1471,6 +1476,7 @@ networkInfoCardOrder:
     fn tolerates_upstream_electron_yaml_edge_cases_without_data_loss() {
         let app_yaml = r#"
 core: mihomo-specific
+smartCoreUseLightGBM: false
 language: zh-TW
 appTheme: null
 sysProxy:
@@ -1481,6 +1487,13 @@ webdavUrl: "https://dav.example.com/clash"
 "#;
         let app_cfg: AppConfig = serde_yaml_ng::from_str(app_yaml).expect("tolerant app config");
         assert_eq!(app_cfg.core, CoreVariant::MihomoSpecific);
+        assert!(!app_cfg.smart_core_use_light_gbm);
+        assert!(!app_cfg.extra.contains_key("smartCoreUseLightGBM"));
+        let dumped_app = serde_yaml_ng::to_string(&app_cfg).expect("serialize app config");
+        assert!(
+            dumped_app.contains("smartCoreUseLightGBM: false"),
+            "must serialize exact upstream smartCoreUseLightGBM casing: {dumped_app}"
+        );
         assert_eq!(app_cfg.language, AppLanguage::ZhCn);
         assert_eq!(app_cfg.app_theme, ThemeMode::System);
         assert_eq!(app_cfg.sys_proxy.mode, "manual");

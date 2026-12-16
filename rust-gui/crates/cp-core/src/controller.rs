@@ -167,13 +167,14 @@ fn configured_group_order_from_work_config(data_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-struct ControllerState {
+pub(crate) struct ControllerState {
     data_dir: PathBuf,
     display_version: String,
     upstream_version: String,
     allow_external_attach: bool,
     app_cfg: AppConfig,
     mihomo_cfg: ControledMihomoConfig,
+    live_listener_ports: Option<(u16, u16, u16)>,
     profile_cfg: ProfileConfig,
     override_cfg: OverrideConfig,
     process_mgr: CoreProcessManager,
@@ -185,11 +186,39 @@ struct ControllerState {
 }
 
 impl ControllerState {
+    pub(crate) fn resolve_active_sys_proxy_port(
+        live_ports: Option<(u16, u16, u16)>,
+        mihomo_cfg: &ControledMihomoConfig,
+    ) -> Option<u16> {
+        if let Some((live_mixed, live_http, _live_socks)) = live_ports {
+            if live_mixed > 0 {
+                return Some(live_mixed);
+            }
+            if live_http > 0 {
+                return Some(live_http);
+            }
+            return None;
+        }
+        platform::effective_system_proxy_port(mihomo_cfg)
+    }
+
+    fn active_system_proxy_port(&self) -> Option<u16> {
+        Self::resolve_active_sys_proxy_port(self.live_listener_ports, &self.mihomo_cfg)
+    }
+
     fn sync_configs_to_snapshot(&self) {
         {
             let mut snap = self.snapshot.write();
             snap.app_config = self.app_cfg.clone();
-            snap.mihomo_config = self.mihomo_cfg.clone();
+            let mut view_mihomo = self.mihomo_cfg.clone();
+            if self.process_mgr.is_attached_external() {
+                if let Some((live_mixed, live_http, live_socks)) = self.live_listener_ports {
+                    view_mihomo.mixed_port = live_mixed;
+                    view_mihomo.port = live_http;
+                    view_mihomo.socks_port = live_socks;
+                }
+            }
+            snap.mihomo_config = view_mihomo;
             snap.profiles = self.profile_cfg.clone();
             snap.overrides = self.override_cfg.clone();
         }
@@ -260,7 +289,7 @@ impl ControllerState {
 
                 if !was_attached && self.app_cfg.sys_proxy.enable {
                     let sys_cfg = self.app_cfg.sys_proxy.clone();
-                    if let Some(port) = platform::effective_system_proxy_port(&self.mihomo_cfg) {
+                    if let Some(port) = self.active_system_proxy_port() {
                         let _ = tokio::task::spawn_blocking(move || {
                             platform::apply_system_proxy(true, port, &sys_cfg)
                         })
@@ -284,6 +313,7 @@ impl ControllerState {
                 self.toast(ToastLevel::Success, mode_note);
             }
             Err(err) => {
+                self.live_listener_ports = None;
                 {
                     let mut snap = self.snapshot.write();
                     snap.core_running = false;
@@ -350,13 +380,25 @@ impl ControllerState {
                 snap.connections = conns;
             }
             if let Ok(remote_cfg) = cfg_res {
-                if let Some(mp) = remote_cfg
-                    .get("mixed-port")
-                    .and_then(serde_json::Value::as_u64)
-                    .filter(|&p| p > 0 && p <= u64::from(u16::MAX))
-                {
-                    // Reflect live runtime mode/port when attached if local config wasn't explicitly changed
-                    let _ = mp;
+                let parse_port = |key: &str| -> Option<u16> {
+                    remote_cfg
+                        .get(key)
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|p| u16::try_from(p).ok())
+                };
+                let live_mixed = parse_port("mixed-port");
+                let live_http = parse_port("port");
+                let live_socks = parse_port("socks-port");
+                if live_mixed.is_some() || live_http.is_some() || live_socks.is_some() {
+                    let mixed = live_mixed.unwrap_or(self.mihomo_cfg.mixed_port);
+                    let http = live_http.unwrap_or(self.mihomo_cfg.port);
+                    let socks = live_socks.unwrap_or(self.mihomo_cfg.socks_port);
+                    self.live_listener_ports = Some((mixed, http, socks));
+                    if self.process_mgr.is_attached_external() {
+                        snap.mihomo_config.mixed_port = mixed;
+                        snap.mihomo_config.port = http;
+                        snap.mihomo_config.socks_port = socks;
+                    }
                 }
                 if let Some(m_str) = remote_cfg.get("mode").and_then(serde_json::Value::as_str) {
                     let live_mode = match m_str.to_ascii_lowercase().as_str() {
@@ -952,7 +994,7 @@ impl ControllerState {
             }
 
             CoreCommand::ToggleSystemProxy(enable) => {
-                let resolved_port = platform::effective_system_proxy_port(&self.mihomo_cfg);
+                let resolved_port = self.active_system_proxy_port();
                 if enable && resolved_port.is_none() {
                     self.toast(
                         ToastLevel::Warning,
@@ -1625,7 +1667,7 @@ impl ControllerState {
                     return true;
                 }
 
-                let prev_sys_port = platform::effective_system_proxy_port(&self.mihomo_cfg);
+                let prev_sys_port = self.active_system_proxy_port();
                 self.mihomo_cfg.mixed_port = mixed_port;
                 self.mihomo_cfg.socks_port = socks_port;
                 self.mihomo_cfg.port = http_port;
@@ -1636,7 +1678,6 @@ impl ControllerState {
                     return true;
                 }
                 let _ = self.compile_work_config();
-                self.sync_configs_to_snapshot();
 
                 if let Some(client) = self.process_mgr.client().cloned() {
                     let patch = serde_json::json!({
@@ -1649,9 +1690,13 @@ impl ControllerState {
                         self.toast(ToastLevel::Error, format!("应用新端口到内核失败: {err:#}"));
                         return true;
                     }
+                    self.live_listener_ports = Some((mixed_port, http_port, socks_port));
+                } else {
+                    self.live_listener_ports = None;
                 }
+                self.sync_configs_to_snapshot();
 
-                let next_sys_port = platform::effective_system_proxy_port(&self.mihomo_cfg);
+                let next_sys_port = self.active_system_proxy_port();
                 if self.app_cfg.sys_proxy.enable {
                     match next_sys_port {
                         Some(new_port) => {
@@ -1784,14 +1829,14 @@ impl ControllerState {
                     guard.stop();
                 }
                 if !self.process_mgr.is_attached_external() && self.app_cfg.sys_proxy.enable {
-                    let port =
-                        platform::effective_system_proxy_port(&self.mihomo_cfg).unwrap_or(7890);
+                    let port = self.active_system_proxy_port().unwrap_or(7890);
                     let sys_cfg = self.app_cfg.sys_proxy.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         platform::apply_system_proxy(false, port, &sys_cfg)
                     })
                     .await;
                 }
+                self.live_listener_ports = None;
                 self.process_mgr.stop_managed().await;
                 {
                     let mut snap = self.snapshot.write();
@@ -1929,6 +1974,7 @@ pub async fn start_core_runtime(
             allow_external_attach: opts.allow_external_attach,
             app_cfg,
             mihomo_cfg,
+            live_listener_ports: None,
             profile_cfg,
             override_cfg,
             process_mgr: CoreProcessManager::with_allow_attach(opts.allow_external_attach),

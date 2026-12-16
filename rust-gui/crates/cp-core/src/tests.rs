@@ -1617,5 +1617,43 @@ fn quick_rule_preserves_sequence_form_rules_and_refuses_corrupt_overwrite() {
         ipc::build_http_ws_uri(&http_url, "/logs?level=info"),
         "ws://127.0.0.1:9090/logs?level=info"
     );
+    let ipv6_url = url::Url::parse("http://[::1]:9090").unwrap();
+    assert_eq!(
+        ipc::build_http_ws_uri(&ipv6_url, "/traffic"),
+        "ws://[::1]:9090/traffic"
+    );
+    assert_eq!(
+        ipc::strip_ipv6_brackets(ipv6_url.host_str().unwrap()),
+        "::1"
+    );
     let _connector = ipc::shared_ws_tls_connector();
+
+    // Verify attached core live ports override local mihomo.yaml fallback for system proxy
+    let local_cfg = ControledMihomoConfig {
+        mixed_port: 7890,
+        port: 0,
+        socks_port: 0,
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::controller::ControllerState::resolve_active_sys_proxy_port(
+            Some((7897, 7892, 7891)),
+            &local_cfg
+        ),
+        Some(7897)
+    );
+    assert_eq!(
+        crate::controller::ControllerState::resolve_active_sys_proxy_port(
+            Some((0, 7892, 7891)),
+            &local_cfg
+        ),
+        Some(7892)
+    );
+    assert_eq!(
+        crate::controller::ControllerState::resolve_active_sys_proxy_port(
+            Some((0, 0, 7891)),
+            &local_cfg
+        ),
+        None
+    );
 }

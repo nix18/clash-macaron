@@ -793,6 +793,10 @@ fn build_ws_handshake_request(ws_uri: &str, secret: Option<&str>) -> Result<Requ
     Ok(req)
 }
 
+pub(crate) fn strip_ipv6_brackets(host: &str) -> &str {
+    host.trim_matches(['[', ']'])
+}
+
 pub(crate) fn build_http_ws_uri(parsed: &url::Url, path_and_query: &str) -> String {
     let scheme = if parsed.scheme().eq_ignore_ascii_case("https") {
         "wss"
@@ -901,21 +905,21 @@ where
             let parsed = url::Url::parse(base_url).context("无效的 HTTP 控制器 URL")?;
             let is_https = parsed.scheme().eq_ignore_ascii_case("https");
             let host = parsed.host_str().unwrap_or("127.0.0.1");
+            let connect_host = strip_ipv6_brackets(host);
             let port = parsed
                 .port_or_known_default()
                 .unwrap_or(if is_https { 443 } else { 9090 });
             let ws_uri = build_http_ws_uri(&parsed, path_and_query);
             let tcp = tokio::time::timeout(
                 Duration::from_secs(4),
-                tokio::net::TcpStream::connect((host, port)),
+                tokio::net::TcpStream::connect((connect_host, port)),
             )
             .await
             .context("连接 HTTP 控制器 TCP 超时")?
             .context("连接 HTTP 控制器 TCP 失败")?;
 
             if is_https {
-                let clean_host = host.trim_matches(['[', ']']).to_string();
-                let server_name = rustls_pki_types::ServerName::try_from(clean_host)
+                let server_name = rustls_pki_types::ServerName::try_from(connect_host.to_string())
                     .map_err(|_| anyhow::anyhow!("无效的 HTTPS 控制器 TLS 主机名: '{host}'"))?;
                 let tls_stream = tokio::time::timeout(
                     Duration::from_secs(5),
