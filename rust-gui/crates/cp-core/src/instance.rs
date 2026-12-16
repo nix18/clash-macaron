@@ -18,6 +18,8 @@ use tokio::sync::{mpsc, watch};
 pub struct InstanceHandoffPayload {
     pub wake: bool,
     pub deep_link: Option<(String, String)>,
+    #[serde(default)]
+    pub replace_running: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +288,24 @@ pub fn acquire_or_handoff(
         return Ok(InstanceAcquireOutcome::Primary(guard));
     }
 
+    // Elevated replacement launch (`--replace-running`): notify the exiting un-elevated primary
+    // to shut down if still active, then wait for it to release `single-instance.lock` instead of
+    // handing off and exiting.
+    if payload.replace_running {
+        let _ = try_forward_to_primary(&metadata_path, &payload);
+        for _ in 0..200 {
+            if let Some(lock_file) = try_open_exclusive_lock(&lock_path)? {
+                let guard = build_primary_guard(data_dir, metadata_path, lock_file)?;
+                return Ok(InstanceAcquireOutcome::Primary(guard));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return Err(anyhow!(
+            "timed out waiting for previous Clash Party instance to release data directory '{}'",
+            data_dir.display()
+        ));
+    }
+
     // Another process currently holds `single-instance.lock`. Retry briefly to handle the narrow
     // startup/shutdown window where metadata is just being written or the old owner is exiting.
     for _ in 0..14 {
@@ -361,12 +381,18 @@ impl PrimaryInstanceGuard {
                                 return;
                             };
 
-                            if let Some((name, url)) = req.payload.deep_link {
-                                let _ = tx.send(CoreCommand::AddRemoteProfile { name, url });
-                            }
-                            if req.payload.wake {
-                                snap.write().show_window_requested = true;
+                            if req.payload.replace_running {
+                                let _ = tx.send(CoreCommand::Shutdown);
+                                snap.write().quit_requested = true;
                                 notify();
+                            } else {
+                                if let Some((name, url)) = req.payload.deep_link {
+                                    let _ = tx.send(CoreCommand::AddRemoteProfile { name, url });
+                                }
+                                if req.payload.wake {
+                                    snap.write().show_window_requested = true;
+                                    notify();
+                                }
                             }
 
                             let _ = write_half.write_all(b"OK\n").await;

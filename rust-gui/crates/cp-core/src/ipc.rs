@@ -781,8 +781,7 @@ pub fn parse_connection_snapshot_bytes(bytes: &[u8]) -> Result<ConnectionSnapsho
     })
 }
 
-fn build_ws_handshake_request(path_and_query: &str, secret: Option<&str>) -> Result<Request<()>> {
-    let ws_uri = format!("ws://localhost{path_and_query}");
+fn build_ws_handshake_request(ws_uri: &str, secret: Option<&str>) -> Result<Request<()>> {
     let mut req = ws_uri
         .into_client_request()
         .context("构造 WebSocket 握手请求失败")?;
@@ -794,9 +793,38 @@ fn build_ws_handshake_request(path_and_query: &str, secret: Option<&str>) -> Res
     Ok(req)
 }
 
+pub(crate) fn build_http_ws_uri(parsed: &url::Url, path_and_query: &str) -> String {
+    let scheme = if parsed.scheme().eq_ignore_ascii_case("https") {
+        "wss"
+    } else {
+        "ws"
+    };
+    let host = parsed.host_str().unwrap_or("127.0.0.1");
+    match parsed.port() {
+        Some(port) => format!("{scheme}://{host}:{port}{path_and_query}"),
+        None => format!("{scheme}://{host}{path_and_query}"),
+    }
+}
+
+#[allow(deprecated)]
+pub(crate) fn shared_ws_tls_connector() -> &'static tokio_rustls::TlsConnector {
+    static WS_TLS: std::sync::OnceLock<tokio_rustls::TlsConnector> = std::sync::OnceLock::new();
+    WS_TLS.get_or_init(|| {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring supports default TLS 1.2/1.3 protocol versions")
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        tokio_rustls::TlsConnector::from(Arc::new(client_cfg))
+    })
+}
+
 async fn consume_ws_text_messages<S, F>(
     stream: S,
-    path_and_query: &str,
+    ws_uri: &str,
     secret: Option<&str>,
     stop_rx: &mut watch::Receiver<bool>,
     mut on_text: F,
@@ -805,7 +833,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnMut(&str),
 {
-    let req = build_ws_handshake_request(path_and_query, secret)?;
+    let req = build_ws_handshake_request(ws_uri, secret)?;
     let (mut ws_stream, _) = tokio::time::timeout(
         Duration::from_secs(5),
         tokio_tungstenite::client_async(req, stream),
@@ -858,19 +886,25 @@ where
         #[cfg(windows)]
         IpcEndpoint::NamedPipe(pipe_path) => {
             let pipe = open_named_pipe_with_retry(pipe_path).await?;
-            consume_ws_text_messages(pipe, path_and_query, None, stop_rx, on_text).await
+            let ws_uri = format!("ws://localhost{path_and_query}");
+            consume_ws_text_messages(pipe, &ws_uri, None, stop_rx, on_text).await
         }
 
         #[cfg(unix)]
         IpcEndpoint::UnixSocket(sock_path) => {
             let sock = tokio::net::UnixStream::connect(sock_path).await?;
-            consume_ws_text_messages(sock, path_and_query, None, stop_rx, on_text).await
+            let ws_uri = format!("ws://localhost{path_and_query}");
+            consume_ws_text_messages(sock, &ws_uri, None, stop_rx, on_text).await
         }
 
         IpcEndpoint::Http { base_url, secret } => {
             let parsed = url::Url::parse(base_url).context("无效的 HTTP 控制器 URL")?;
+            let is_https = parsed.scheme().eq_ignore_ascii_case("https");
             let host = parsed.host_str().unwrap_or("127.0.0.1");
-            let port = parsed.port_or_known_default().unwrap_or(9090);
+            let port = parsed
+                .port_or_known_default()
+                .unwrap_or(if is_https { 443 } else { 9090 });
+            let ws_uri = build_http_ws_uri(&parsed, path_and_query);
             let tcp = tokio::time::timeout(
                 Duration::from_secs(4),
                 tokio::net::TcpStream::connect((host, port)),
@@ -878,7 +912,23 @@ where
             .await
             .context("连接 HTTP 控制器 TCP 超时")?
             .context("连接 HTTP 控制器 TCP 失败")?;
-            consume_ws_text_messages(tcp, path_and_query, secret.as_deref(), stop_rx, on_text).await
+
+            if is_https {
+                let clean_host = host.trim_matches(['[', ']']).to_string();
+                let server_name = rustls_pki_types::ServerName::try_from(clean_host)
+                    .map_err(|_| anyhow::anyhow!("无效的 HTTPS 控制器 TLS 主机名: '{host}'"))?;
+                let tls_stream = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    shared_ws_tls_connector().connect(server_name, tcp),
+                )
+                .await
+                .context("HTTPS 控制器 WebSocket TLS 握手超时")?
+                .context("HTTPS 控制器 WebSocket TLS 握手失败")?;
+                consume_ws_text_messages(tls_stream, &ws_uri, secret.as_deref(), stop_rx, on_text)
+                    .await
+            } else {
+                consume_ws_text_messages(tcp, &ws_uri, secret.as_deref(), stop_rx, on_text).await
+            }
         }
     }
 }

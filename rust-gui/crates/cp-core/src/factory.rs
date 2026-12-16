@@ -204,16 +204,60 @@ fn apply_yaml_overrides(
     Ok(())
 }
 
+fn deserialize_null_str_vec<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuleOverrideFile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_str_vec")]
     pub prepend: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_str_vec")]
     pub append: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_str_vec")]
     pub delete: Vec<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// Parses `rules/{id}.yaml` losslessly, supporting both Mapping (`prepend`/`append`/`delete`)
+/// and top-level Sequence (`- DOMAIN,example.com,PROXY`) formats without discarding existing rules.
+pub fn parse_rule_override_yaml(raw: &str) -> Result<RuleOverrideFile> {
+    if raw.trim().is_empty() {
+        return Ok(RuleOverrideFile::default());
+    }
+    let parsed_val: Value =
+        serde_yaml_ng::from_str(raw).context("解析规则覆写 YAML 失败，拒绝覆盖原文件")?;
+    match parsed_val {
+        Value::Null => Ok(RuleOverrideFile::default()),
+        Value::Mapping(_) => serde_yaml_ng::from_value::<RuleOverrideFile>(parsed_val)
+            .context("规则覆写映射结构无效"),
+        Value::Sequence(seq) => {
+            let mut prepend = Vec::with_capacity(seq.len());
+            for item in seq {
+                match item {
+                    Value::String(s) => prepend.push(s),
+                    Value::Sequence(parts) => {
+                        let joined: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
+                        if joined.len() == parts.len() && !joined.is_empty() {
+                            prepend.push(joined.join(","));
+                        } else {
+                            anyhow::bail!("规则列表包含非字符串规则项，拒绝覆盖原文件");
+                        }
+                    }
+                    Value::Null => {}
+                    _ => anyhow::bail!("规则列表包含不支持的元素类型，拒绝覆盖原文件"),
+                }
+            }
+            Ok(RuleOverrideFile {
+                prepend,
+                ..Default::default()
+            })
+        }
+        _ => anyhow::bail!("规则覆写文件顶层必须是 YAML 映射或规则序列"),
+    }
 }
 
 fn process_rules_with_offset(
@@ -269,26 +313,7 @@ fn apply_rule_file_injection(
         return Ok(());
     }
 
-    let Ok(parsed_val) = serde_yaml_ng::from_str::<Value>(&raw) else {
-        return Ok(());
-    };
-
-    let rule_data = match parsed_val {
-        Value::Mapping(_) => serde_yaml_ng::from_value::<RuleOverrideFile>(parsed_val).ok(),
-        Value::Sequence(seq) => {
-            let prepend = seq
-                .into_iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect();
-            Some(RuleOverrideFile {
-                prepend,
-                ..Default::default()
-            })
-        }
-        _ => None,
-    };
-
-    let Some(rule_data) = rule_data else {
+    let Ok(rule_data) = parse_rule_override_yaml(&raw) else {
         return Ok(());
     };
 

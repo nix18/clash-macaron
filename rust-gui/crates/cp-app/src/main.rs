@@ -19,6 +19,7 @@ struct CliOptions {
     force_portable: bool,
     force_silent: bool,
     check_config: bool,
+    replace_running: bool,
     deep_link_subscription: Option<(String, String)>,
 }
 
@@ -40,8 +41,9 @@ fn print_help() {
          \x20   -h, --help           Print this help message and exit\n\
          \x20       --portable       Force portable mode (<exe_dir>/data)\n\
          \x20       --minimized      Start silently hidden in the system tray\n\
-         \x20       --silent         Alias for --minimized\n\
-         \x20       --check-config   Validate and compile runtime Mihomo config, print path, and exit",
+         \x20       --silent            Alias for --minimized\n\
+         \x20       --replace-running   Wait for an exiting instance to release the data lock and take over\n\
+         \x20       --check-config      Validate and compile runtime Mihomo config, print path, and exit",
         DISPLAY_VERSION, UPSTREAM_VERSION, RELEASE_REPO
     );
 }
@@ -147,6 +149,9 @@ fn parse_cli_args() -> CliOptions {
             }
             "--check-config" => {
                 opts.check_config = true;
+            }
+            "--replace-running" => {
+                opts.replace_running = true;
             }
             other if other.starts_with("-psn_") => {
                 // Ignore macOS LaunchServices process serial number flag
@@ -369,6 +374,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         cp_core::InstanceHandoffPayload {
             wake: !cli.force_silent,
             deep_link: cli.deep_link_subscription.clone(),
+            replace_running: cli.replace_running,
         },
     )? {
         cp_core::InstanceAcquireOutcome::Primary(guard) => guard,

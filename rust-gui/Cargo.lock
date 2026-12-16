@@ -751,6 +751,8 @@ dependencies = [
  "open",
  "parking_lot",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -758,10 +760,12 @@ dependencies = [
  "sysproxy",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
  "url",
  "urlencoding",
+ "webpki-roots",
  "windows-sys 0.59.0",
 ]
 

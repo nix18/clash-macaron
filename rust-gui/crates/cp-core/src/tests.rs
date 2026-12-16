@@ -1475,6 +1475,7 @@ async fn single_instance_guard_forwards_deep_links_and_wakes_primary() {
         InstanceHandoffPayload {
             wake: true,
             deep_link: None,
+            replace_running: false,
         },
     )
     .expect("acquire primary instance");
@@ -1505,6 +1506,7 @@ async fn single_instance_guard_forwards_deep_links_and_wakes_primary() {
                     "Forwarded Airport".to_string(),
                     "https://sub.example.com/clash?token=a+b".to_string(),
                 )),
+                replace_running: false,
             },
         )
     })
@@ -1528,15 +1530,92 @@ async fn single_instance_guard_forwards_deep_links_and_wakes_primary() {
     assert!(snapshot.read().show_window_requested);
     assert_eq!(wake_hits.load(Ordering::SeqCst), 1);
 
-    // Dropping primary guard must release the OS lock so a new primary can take over cleanly
+    // Elevated restart (`replace_running: true`) must wait for primary lock release instead of exiting
+    let dir_for_replace = data_dir.clone();
+    let replace_task = tokio::task::spawn_blocking(move || {
+        acquire_or_handoff(
+            &dir_for_replace,
+            InstanceHandoffPayload {
+                wake: true,
+                deep_link: None,
+                replace_running: true,
+            },
+        )
+    });
+
+    let shutdown_cmd = tokio::time::timeout(std::time::Duration::from_secs(2), cmd_rx.recv())
+        .await
+        .expect("replace shutdown command timeout")
+        .expect("channel open");
+    assert!(matches!(shutdown_cmd, CoreCommand::Shutdown));
+    assert!(snapshot.read().quit_requested);
+
+    // Simulate the original window taking 120ms to finish exiting before releasing its lock
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     drop(primary_guard);
-    let third = acquire_or_handoff(
-        &data_dir,
-        InstanceHandoffPayload {
-            wake: false,
-            deep_link: None,
-        },
+
+    let elevated_outcome = replace_task
+        .await
+        .unwrap()
+        .expect("elevated takeover succeeds");
+    assert!(matches!(
+        elevated_outcome,
+        InstanceAcquireOutcome::Primary(_)
+    ));
+}
+
+#[test]
+fn quick_rule_preserves_sequence_form_rules_and_refuses_corrupt_overwrite() {
+    let tmp = TempTestDir::new("seq_rules");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+
+    let seq_path = dirs::rule_file_path(tmp.path(), "prof1");
+    fs::write(
+        &seq_path,
+        "- DOMAIN-SUFFIX,existing.example,PROXY\n- IP-CIDR,10.0.0.0/8,DIRECT\n",
     )
-    .expect("re-acquire after primary exit");
-    assert!(matches!(third, InstanceAcquireOutcome::Primary(_)));
+    .unwrap();
+
+    let added =
+        profile::add_quick_rule(tmp.path(), Some("prof1"), "DOMAIN", "new.example", "DIRECT")
+            .expect("add quick rule to sequence file");
+    assert_eq!(added, "DOMAIN,new.example,DIRECT");
+
+    let saved: factory::RuleOverrideFile =
+        serde_yaml_ng::from_str(&fs::read_to_string(&seq_path).unwrap()).unwrap();
+    assert_eq!(
+        saved.prepend,
+        vec![
+            "DOMAIN,new.example,DIRECT",
+            "DOMAIN-SUFFIX,existing.example,PROXY",
+            "IP-CIDR,10.0.0.0/8,DIRECT",
+        ]
+    );
+
+    // Corrupt YAML must return Err and leave the original bytes untouched
+    let corrupt_path = dirs::rule_file_path(tmp.path(), "corrupt1");
+    let raw_corrupt = "prepend: [unclosed_yaml\n";
+    fs::write(&corrupt_path, raw_corrupt).unwrap();
+    assert!(profile::add_quick_rule(
+        tmp.path(),
+        Some("corrupt1"),
+        "DOMAIN",
+        "blocked.example",
+        "REJECT"
+    )
+    .is_err());
+    assert_eq!(fs::read_to_string(&corrupt_path).unwrap(), raw_corrupt);
+
+    // Verify HTTPS external controller maps to `wss://` and initializes TLS connector cleanly
+    let https_url = url::Url::parse("https://controller.example.com:9443").unwrap();
+    assert_eq!(
+        ipc::build_http_ws_uri(&https_url, "/traffic"),
+        "wss://controller.example.com:9443/traffic"
+    );
+    let http_url = url::Url::parse("http://127.0.0.1:9090").unwrap();
+    assert_eq!(
+        ipc::build_http_ws_uri(&http_url, "/logs?level=info"),
+        "ws://127.0.0.1:9090/logs?level=info"
+    );
+    let _connector = ipc::shared_ws_tls_connector();
 }

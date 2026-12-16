@@ -349,9 +349,19 @@ pub fn restart_as_admin() -> Result<()> {
         let cwd = std::env::current_dir()
             .unwrap_or_else(|_| exe_path.parent().map(Path::to_path_buf).unwrap_or_default());
 
-        let joined_args: String = std::env::args()
+        let mut relaunch_args: Vec<String> = std::env::args()
             .skip(1)
-            .map(|a| quote_windows_arg(&a))
+            .filter(|a| {
+                let lower = a.trim().to_ascii_lowercase();
+                !lower.starts_with("clash:") && !lower.starts_with("mihomo:")
+            })
+            .collect();
+        if !relaunch_args.iter().any(|a| a == "--replace-running") {
+            relaunch_args.push("--replace-running".to_string());
+        }
+        let joined_args: String = relaunch_args
+            .iter()
+            .map(|a| quote_windows_arg(a))
             .collect::<Vec<_>>()
             .join(" ");
 
@@ -392,10 +402,25 @@ pub fn restart_as_admin() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         let exe_path = std::env::current_exe().context("无法定位当前可执行文件路径")?;
-        let escaped = exe_path.to_string_lossy().replace('\'', "'\\''");
+        let escaped_exe = exe_path.to_string_lossy().replace('\'', "'\\''");
+        let mut relaunch_args: Vec<String> = std::env::args()
+            .skip(1)
+            .filter(|a| {
+                let lower = a.trim().to_ascii_lowercase();
+                !lower.starts_with("clash:") && !lower.starts_with("mihomo:")
+            })
+            .collect();
+        if !relaunch_args.iter().any(|a| a == "--replace-running") {
+            relaunch_args.push("--replace-running".to_string());
+        }
+        let escaped_args = relaunch_args
+            .into_iter()
+            .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+            .collect::<Vec<_>>()
+            .join(" ");
         let script = format!(
-            "do shell script \"'{}' >/dev/null 2>&1 &\" with administrator privileges",
-            escaped
+            "do shell script \"'{}' {} >/dev/null 2>&1 &\" with administrator privileges",
+            escaped_exe, escaped_args
         );
         let status = std::process::Command::new("/usr/bin/osascript")
             .args(["-e", &script])

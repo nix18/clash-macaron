@@ -1,5 +1,5 @@
 use crate::dirs;
-use crate::factory::RuleOverrideFile;
+use crate::factory::{parse_rule_override_yaml, RuleOverrideFile};
 use anyhow::{Context, Result};
 use cp_types::{ProfileConfig, ProfileItem, SubscriptionUserInfo};
 use serde_yaml_ng::Value;
@@ -400,8 +400,9 @@ pub fn add_quick_rule(
     let path = dirs::rule_file_path(data_dir, rule_id);
 
     let mut rule_file = if path.exists() {
-        let raw = fs::read_to_string(&path).unwrap_or_default();
-        serde_yaml_ng::from_str::<RuleOverrideFile>(&raw).unwrap_or_default()
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("读取现有规则覆写文件失败: {}", path.display()))?;
+        parse_rule_override_yaml(&raw)?
     } else {
         RuleOverrideFile::default()
     };
