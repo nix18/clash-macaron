@@ -46,6 +46,7 @@ mod tests {
             CmdSender,
             std::path::PathBuf,
             bool,
+            bool,
             std::sync::Arc<std::sync::atomic::AtomicBool>,
         ) -> ClashPartyNativeApp;
         type TrayInitFn =

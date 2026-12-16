@@ -405,16 +405,21 @@ where
                                 file_opt = None;
                             }
                             if to_write < n {
-                                file_opt = None;
+                                if let Some(mut finished_file) = file_opt.take() {
+                                    let _ = finished_file.flush().await;
+                                }
                             }
-                        } else {
-                            file_opt = None;
+                        } else if let Some(mut finished_file) = file_opt.take() {
+                            let _ = finished_file.flush().await;
                         }
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
+        }
+        if let Some(mut f) = file_opt.take() {
+            let _ = f.flush().await;
         }
     })
 }

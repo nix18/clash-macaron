@@ -359,6 +359,28 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         return Ok(());
     }
 
+    let (data_dir, _is_portable) = cp_core::resolve_data_dir(cli.force_portable);
+
+    // Per-data-directory single-instance guard & deep-link / focus handoff:
+    // Ensures secondary launches (including `clash://install-config?...` protocol invocations)
+    // forward to the active controller instead of creating a split-brain YAML cache.
+    let mut primary_instance_guard = match cp_core::acquire_or_handoff(
+        &data_dir,
+        cp_core::InstanceHandoffPayload {
+            wake: !cli.force_silent,
+            deep_link: cli.deep_link_subscription.clone(),
+        },
+    )? {
+        cp_core::InstanceAcquireOutcome::Primary(guard) => guard,
+        cp_core::InstanceAcquireOutcome::ForwardedToRunning => {
+            tracing::info!(
+                data_dir = %data_dir.display(),
+                "handed off launch arguments to existing Clash Party instance"
+            );
+            return Ok(());
+        }
+    };
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("cp-core-worker")
@@ -392,12 +414,25 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         })
     };
 
+    let tray_wake_notify: Arc<dyn Fn() + Send + Sync> = {
+        let slot = Arc::clone(&egui_ctx_slot);
+        let hibernating = Arc::clone(&ui_hibernating);
+        Arc::new(move || {
+            hibernating.store(false, Ordering::Release);
+            if let Ok(guard) = slot.lock() {
+                if let Some(ctx) = guard.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        })
+    };
+
     let core_opts = cp_core::CoreInitOptions {
         display_version: DISPLAY_VERSION.to_string(),
         upstream_version: UPSTREAM_VERSION.to_string(),
         force_portable: cli.force_portable,
         startup_instant,
-        data_dir_override: None,
+        data_dir_override: Some(data_dir.clone()),
         allow_external_attach: true,
     };
 
@@ -407,6 +442,14 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
             Arc::clone(&telemetry_repaint_notify),
         ))
         .context("failed to initialize Clash Party core runtime")?;
+
+    primary_instance_guard
+        .spawn_handoff_server(
+            core.cmd_tx.clone(),
+            core.snapshot.clone(),
+            Arc::clone(&tray_wake_notify),
+        )
+        .context("failed to start single-instance handoff server")?;
 
     {
         let snap_for_probe = Arc::clone(&core.snapshot);
@@ -422,7 +465,6 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
             .send(CoreCommand::AddRemoteProfile { name, url });
     }
 
-    let (data_dir, _is_portable) = cp_core::resolve_data_dir(cli.force_portable);
     let saved_win = cp_core::load_window_state(&data_dir);
     let app_cfg = core.snapshot.read().app_config.clone();
 
@@ -461,19 +503,6 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     let native_options = eframe::NativeOptions {
         viewport,
         ..Default::default()
-    };
-
-    let tray_wake_notify: Arc<dyn Fn() + Send + Sync> = {
-        let slot = Arc::clone(&egui_ctx_slot);
-        let hibernating = Arc::clone(&ui_hibernating);
-        Arc::new(move || {
-            hibernating.store(false, Ordering::Release);
-            if let Ok(guard) = slot.lock() {
-                if let Some(ctx) = guard.as_ref() {
-                    ctx.request_repaint();
-                }
-            }
-        })
     };
 
     let shutdown_tx = core.cmd_tx.clone();
@@ -527,7 +556,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                                 error = %err,
                                 "system tray initialization failed; continuing without tray"
                             );
-                            if !initial_visible && !force_silent {
+                            if !initial_visible {
                                 cc.egui_ctx
                                     .send_viewport_cmd(egui::ViewportCommand::Visible(true));
                                 initial_hidden = false;
@@ -537,7 +566,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                         }
                     }
                 } else {
-                    if !initial_visible && !force_silent {
+                    if !initial_visible {
                         cc.egui_ctx
                             .send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         initial_hidden = false;
@@ -549,11 +578,20 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 None
             };
 
+            let tray_available = tray.is_some();
+            if !tray_available && initial_hidden {
+                cc.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                initial_hidden = false;
+                hibernating_for_creator.store(false, Ordering::Release);
+            }
+
             let inner = cp_ui::ClashPartyNativeApp::new(
                 cc,
                 core.snapshot.clone(),
                 core.cmd_tx.clone(),
                 data_dir.clone(),
+                tray_available,
                 initial_hidden,
                 Arc::clone(&hibernating_for_creator),
             );

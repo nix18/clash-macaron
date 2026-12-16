@@ -259,12 +259,21 @@ impl ControllerState {
                 self.refresh_core_views(&client).await;
 
                 if !was_attached && self.app_cfg.sys_proxy.enable {
-                    let port = self.mihomo_cfg.mixed_port;
                     let sys_cfg = self.app_cfg.sys_proxy.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        platform::apply_system_proxy(true, port, &sys_cfg)
-                    })
-                    .await;
+                    if let Some(port) = platform::effective_system_proxy_port(&self.mihomo_cfg) {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            platform::apply_system_proxy(true, port, &sys_cfg)
+                        })
+                        .await;
+                    } else {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            platform::apply_system_proxy(false, 7890, &sys_cfg)
+                        })
+                        .await;
+                        self.app_cfg.sys_proxy.enable = false;
+                        let _ = dirs::save_app_config(&self.data_dir, &self.app_cfg);
+                        self.sync_configs_to_snapshot();
+                    }
                 }
 
                 let mode_note = if was_attached {
@@ -943,7 +952,15 @@ impl ControllerState {
             }
 
             CoreCommand::ToggleSystemProxy(enable) => {
-                let port = self.mihomo_cfg.mixed_port;
+                let resolved_port = platform::effective_system_proxy_port(&self.mihomo_cfg);
+                if enable && resolved_port.is_none() {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "开启系统代理需要先启用 Mixed 混合端口或 HTTP 端口",
+                    );
+                    return true;
+                }
+                let port = resolved_port.unwrap_or(7890);
                 let sys_cfg = self.app_cfg.sys_proxy.clone();
                 let apply_res = tokio::task::spawn_blocking(move || {
                     platform::apply_system_proxy(enable, port, &sys_cfg)
@@ -1608,7 +1625,7 @@ impl ControllerState {
                     return true;
                 }
 
-                let old_mixed = self.mihomo_cfg.mixed_port;
+                let prev_sys_port = platform::effective_system_proxy_port(&self.mihomo_cfg);
                 self.mihomo_cfg.mixed_port = mixed_port;
                 self.mihomo_cfg.socks_port = socks_port;
                 self.mihomo_cfg.port = http_port;
@@ -1634,17 +1651,40 @@ impl ControllerState {
                     }
                 }
 
-                if self.app_cfg.sys_proxy.enable && mixed_port > 0 && mixed_port != old_mixed {
-                    let sys_cfg = self.app_cfg.sys_proxy.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        platform::apply_system_proxy(true, mixed_port, &sys_cfg)
-                    })
-                    .await;
+                let next_sys_port = platform::effective_system_proxy_port(&self.mihomo_cfg);
+                if self.app_cfg.sys_proxy.enable {
+                    match next_sys_port {
+                        Some(new_port) => {
+                            if Some(new_port) != prev_sys_port {
+                                let sys_cfg = self.app_cfg.sys_proxy.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    platform::apply_system_proxy(true, new_port, &sys_cfg)
+                                })
+                                .await;
+                            }
+                        }
+                        None => {
+                            let fallback_port = prev_sys_port.unwrap_or(7890);
+                            let sys_cfg = self.app_cfg.sys_proxy.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                platform::apply_system_proxy(false, fallback_port, &sys_cfg)
+                            })
+                            .await;
+                            self.app_cfg.sys_proxy.enable = false;
+                            let _ = dirs::save_app_config(&self.data_dir, &self.app_cfg);
+                            self.sync_configs_to_snapshot();
+                            self.toast(
+                                ToastLevel::Warning,
+                                "因 Mixed 与 HTTP 端口均已设为 0，已自动关闭系统代理以避免系统断网",
+                            );
+                            return true;
+                        }
+                    }
                 }
 
                 self.toast(
                     ToastLevel::Success,
-                    format!("端口与局域网设置已生效 (Mixed: {mixed_port})"),
+                    format!("端口与局域网设置已生效 (Mixed: {mixed_port}, HTTP: {http_port})"),
                 );
             }
 
@@ -1744,7 +1784,8 @@ impl ControllerState {
                     guard.stop();
                 }
                 if !self.process_mgr.is_attached_external() && self.app_cfg.sys_proxy.enable {
-                    let port = self.mihomo_cfg.mixed_port;
+                    let port =
+                        platform::effective_system_proxy_port(&self.mihomo_cfg).unwrap_or(7890);
                     let sys_cfg = self.app_cfg.sys_proxy.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         platform::apply_system_proxy(false, port, &sys_cfg)

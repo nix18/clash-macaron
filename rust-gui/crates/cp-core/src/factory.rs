@@ -444,6 +444,7 @@ fn merge_controlled_mihomo_config(
     let mut controlled_val = serde_yaml_ng::to_value(mihomo_cfg)
         .context("failed to convert ControledMihomoConfig to YAML Value")?;
 
+    let mut disable_ext_ctl = false;
     if let Value::Mapping(ref mut ctrl_map) = controlled_val {
         if !control_dns {
             ctrl_map.remove("dns");
@@ -458,12 +459,12 @@ fn merge_controlled_mihomo_config(
             ctrl_map.remove("sniffer");
         }
 
-        let remove_ext_ctl = match ctrl_map.get("external-controller") {
-            Some(Value::Null) => true,
+        disable_ext_ctl = match ctrl_map.get("external-controller") {
+            None | Some(Value::Null) => true,
             Some(Value::String(s)) => s.trim().is_empty(),
             _ => false,
         };
-        if remove_ext_ctl {
+        if disable_ext_ctl {
             ctrl_map.remove("external-controller");
         }
 
@@ -475,6 +476,23 @@ fn merge_controlled_mihomo_config(
     deep_merge_yaml(doc, controlled_val, false);
 
     if let Value::Mapping(root) = doc {
+        // Upstream parity (`src/main/core/factory.ts:253-261`): when local HTTP external-controller
+        // is empty/disabled, strip any `external-controller` / `external-ui` inherited from the subscription
+        // so an unauthenticated or unexpected TCP listener (e.g. `0.0.0.0:9090`) is never exposed.
+        if disable_ext_ctl {
+            root.remove("external-controller");
+            root.remove("external-controller-tls");
+            root.remove("external-controller-cors");
+            root.remove("external-ui");
+            root.remove("external-ui-url");
+        } else if root
+            .get("external-ui")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            root.remove("external-ui");
+            root.remove("external-ui-url");
+        }
         // Deduplicate & preserve `tun.route-exclude-address` from both profile/overrides and controlled config
         if !prior_excludes.is_empty() {
             let after_excludes = root

@@ -11,8 +11,6 @@ members = [
 version = "2.0.5+1"
 edition = "2021"
 license = "GPL-3.0-only"
-authors = ["Clash Party Rust Contributors"]
-repository = "https://github.com/nix18/clash-party"
 
 [workspace.dependencies]
 anyhow = "1.0"

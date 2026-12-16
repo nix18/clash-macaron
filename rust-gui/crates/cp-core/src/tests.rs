@@ -1391,3 +1391,152 @@ fn unix_socket_security_validates_type_and_uid() {
     std::os::unix::fs::symlink(&real_sock, &symlink_sock).unwrap();
     assert!(!manager::is_trusted_unix_socket(&symlink_sock, euid));
 }
+
+#[test]
+fn disabled_local_external_controller_strips_inherited_subscription_listener_and_resolves_proxy_port(
+) {
+    let tmp = TempTestDir::new("ext_ctl_strip");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+
+    let sub_yaml = r#"
+external-controller: "0.0.0.0:9090"
+external-ui: "ui"
+external-ui-url: "https://example.com/ui.zip"
+external-controller-cors:
+  allow-origins: ["*"]
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#;
+    fs::write(dirs::profile_file_path(tmp.path(), "sub1"), sub_yaml).unwrap();
+
+    let app_cfg = AppConfig::default();
+    let mut mihomo_cfg = ControledMihomoConfig {
+        external_controller: Some(String::new()),
+        ..Default::default()
+    };
+    let prof_cfg = ProfileConfig {
+        current: Some("sub1".to_string()),
+        items: vec![ProfileItem {
+            id: "sub1".to_string(),
+            name: "Sub 1".to_string(),
+            profile_type: "remote".to_string(),
+            url: None,
+            interval: None,
+            updated: None,
+            extra_info: None,
+            sub_info: None,
+            overrides: Vec::new(),
+            unknown: Default::default(),
+        }],
+        extra: Default::default(),
+    };
+    let ov_cfg = OverrideConfig::default();
+
+    let out_path =
+        factory::compile_runtime_config(tmp.path(), &app_cfg, &mihomo_cfg, &prof_cfg, &ov_cfg)
+            .unwrap();
+    let compiled: Value = serde_yaml_ng::from_str(&fs::read_to_string(out_path).unwrap()).unwrap();
+    let map = compiled.as_mapping().unwrap();
+    assert!(!map.contains_key("external-controller"));
+    assert!(!map.contains_key("external-ui"));
+    assert!(!map.contains_key("external-ui-url"));
+    assert!(!map.contains_key("external-controller-cors"));
+
+    // Verify system proxy port fallback: mixed_port -> http port -> None when only socks_port > 0
+    assert_eq!(
+        platform::effective_system_proxy_port(&mihomo_cfg),
+        Some(7890)
+    );
+    mihomo_cfg.mixed_port = 0;
+    mihomo_cfg.port = 7891;
+    mihomo_cfg.socks_port = 7892;
+    assert_eq!(
+        platform::effective_system_proxy_port(&mihomo_cfg),
+        Some(7891)
+    );
+    mihomo_cfg.port = 0;
+    assert_eq!(platform::effective_system_proxy_port(&mihomo_cfg), None);
+}
+
+#[tokio::test]
+async fn single_instance_guard_forwards_deep_links_and_wakes_primary() {
+    use crate::instance::{acquire_or_handoff, InstanceAcquireOutcome, InstanceHandoffPayload};
+    use cp_types::{CoreCommand, UiSnapshot};
+    use parking_lot::RwLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let tmp = TempTestDir::new("single_inst");
+    let data_dir = tmp.path().to_path_buf();
+
+    let first = acquire_or_handoff(
+        &data_dir,
+        InstanceHandoffPayload {
+            wake: true,
+            deep_link: None,
+        },
+    )
+    .expect("acquire primary instance");
+    let mut primary_guard = match first {
+        InstanceAcquireOutcome::Primary(g) => g,
+        InstanceAcquireOutcome::ForwardedToRunning => panic!("expected primary guard"),
+    };
+
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let snapshot = Arc::new(RwLock::new(UiSnapshot::default()));
+    let wake_hits = Arc::new(AtomicUsize::new(0));
+    let wake_hits_cb = Arc::clone(&wake_hits);
+    let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        wake_hits_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    primary_guard
+        .spawn_handoff_server(cmd_tx, Arc::clone(&snapshot), wake_cb)
+        .expect("start handoff server");
+
+    let dir_for_second = data_dir.clone();
+    let second = tokio::task::spawn_blocking(move || {
+        acquire_or_handoff(
+            &dir_for_second,
+            InstanceHandoffPayload {
+                wake: true,
+                deep_link: Some((
+                    "Forwarded Airport".to_string(),
+                    "https://sub.example.com/clash?token=a+b".to_string(),
+                )),
+            },
+        )
+    })
+    .await
+    .unwrap()
+    .expect("secondary handoff succeeds");
+
+    assert!(matches!(second, InstanceAcquireOutcome::ForwardedToRunning));
+
+    let forwarded_cmd = tokio::time::timeout(std::time::Duration::from_secs(2), cmd_rx.recv())
+        .await
+        .expect("handoff command timeout")
+        .expect("channel open");
+    match forwarded_cmd {
+        CoreCommand::AddRemoteProfile { name, url } => {
+            assert_eq!(name, "Forwarded Airport");
+            assert_eq!(url, "https://sub.example.com/clash?token=a+b");
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    assert!(snapshot.read().show_window_requested);
+    assert_eq!(wake_hits.load(Ordering::SeqCst), 1);
+
+    // Dropping primary guard must release the OS lock so a new primary can take over cleanly
+    drop(primary_guard);
+    let third = acquire_or_handoff(
+        &data_dir,
+        InstanceHandoffPayload {
+            wake: false,
+            deep_link: None,
+        },
+    )
+    .expect("re-acquire after primary exit");
+    assert!(matches!(third, InstanceAcquireOutcome::Primary(_)));
+}

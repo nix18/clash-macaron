@@ -39,6 +39,7 @@ pub struct ClashPartyNativeApp {
     palette: ThemePalette,
     applied_theme_key: Option<(ThemeMode, bool)>,
     brand_logo: Option<TextureHandle>,
+    tray_available: bool,
     hidden_to_tray: bool,
     ui_hibernating: Arc<AtomicBool>,
     shutdown_dispatched: bool,
@@ -59,6 +60,7 @@ impl ClashPartyNativeApp {
         snapshot: Arc<RwLock<UiSnapshot>>,
         cmd_tx: UnboundedSender<CoreCommand>,
         data_dir: PathBuf,
+        tray_available: bool,
         initial_hidden: bool,
         ui_hibernating: Arc<AtomicBool>,
     ) -> Self {
@@ -74,7 +76,8 @@ impl ClashPartyNativeApp {
                 .load_texture("cp_brand_logo", color_img, TextureOptions::LINEAR)
         });
 
-        ui_hibernating.store(initial_hidden, Ordering::Release);
+        let effective_hidden = initial_hidden && tray_available;
+        ui_hibernating.store(effective_hidden, Ordering::Release);
 
         Self {
             snapshot,
@@ -84,7 +87,8 @@ impl ClashPartyNativeApp {
             palette,
             applied_theme_key: Some((initial_theme_mode, is_dark)),
             brand_logo,
-            hidden_to_tray: initial_hidden,
+            tray_available,
+            hidden_to_tray: effective_hidden,
             ui_hibernating,
             shutdown_dispatched: false,
             command_palette: CommandPaletteState::default(),
@@ -145,9 +149,10 @@ impl ClashPartyNativeApp {
         }
 
         // 3. Intercept OS window close button -> Close-to-tray zero-repaint hibernation
+        // Only hide to tray when an actual OS tray icon was initialized; otherwise allow normal exit.
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested {
-            if !snap.app_config.disable_tray {
+            if self.tray_available && !snap.app_config.disable_tray {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.hidden_to_tray = true;
                 if !snap.app_config.show_floating_window {

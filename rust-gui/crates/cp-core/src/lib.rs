@@ -1,6 +1,7 @@
 pub mod controller;
 pub mod dirs;
 pub mod factory;
+pub mod instance;
 pub mod ipc;
 pub mod manager;
 pub mod platform;
@@ -15,3 +16,6 @@ pub use dirs::{
     sync_bundled_geo_files, validate_safe_id,
 };
 pub use factory::check_and_compile_runtime_config;
+pub use instance::{
+    acquire_or_handoff, InstanceAcquireOutcome, InstanceHandoffPayload, PrimaryInstanceGuard,
+};

@@ -1,6 +1,6 @@
 use crate::dirs;
 use anyhow::{Context, Result};
-use cp_types::{AppConfig, SysProxyConfig};
+use cp_types::{AppConfig, ControledMihomoConfig, SysProxyConfig};
 use std::path::Path;
 
 fn default_platform_bypass() -> Vec<&'static str> {
@@ -65,17 +65,33 @@ pub fn format_sysproxy_bypass(bypass: &[String]) -> String {
     }
 }
 
+/// Resolves the active HTTP-capable local listener port suitable for OS system proxy configuration.
+/// Prefers `mixed_port` (HTTP + SOCKS), falls back to `port` (HTTP), or returns `None` when only
+/// SOCKS/transparent listeners are enabled (`sysproxy` configures OS HTTP/HTTPS proxy endpoints).
+pub const fn effective_system_proxy_port(cfg: &ControledMihomoConfig) -> Option<u16> {
+    if cfg.mixed_port > 0 {
+        Some(cfg.mixed_port)
+    } else if cfg.port > 0 {
+        Some(cfg.port)
+    } else {
+        None
+    }
+}
+
 /// Applies OS-level HTTP/HTTPS/SOCKS system proxy via `sysproxy::Sysproxy`.
 pub fn apply_system_proxy(
     enable: bool,
-    mixed_port: u16,
+    proxy_port: u16,
     sys_proxy_cfg: &SysProxyConfig,
 ) -> Result<()> {
     if !sysproxy::Sysproxy::is_support() {
         anyhow::bail!("当前操作系统环境不支持自动配置系统代理");
     }
+    if enable && proxy_port == 0 {
+        anyhow::bail!("未启用 Mixed 混合端口或 HTTP 端口，无法开启系统代理");
+    }
 
-    let effective_port = if mixed_port > 0 { mixed_port } else { 7890 };
+    let effective_port = if proxy_port > 0 { proxy_port } else { 7890 };
     let bypass = format_sysproxy_bypass(&sys_proxy_cfg.bypass);
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
