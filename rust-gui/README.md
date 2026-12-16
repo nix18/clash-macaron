@@ -93,7 +93,7 @@ The Rust Native Edition shares the exact same data directory and YAML schemas as
 
 - **Rust Toolchain**: Rust `1.80+` (`stable`, `edition = "2021"`)
 - **Linux 系统依赖 (Ubuntu/Debian)**: `pkg-config libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libegl1-mesa-dev libgl1-mesa-dev`
-- **Sidecar 与 Geo 资源准备**: 可在仓库根目录运行零 Electron 依赖的 `node scripts/prepare-rust-sidecar.mjs --platform win32 --arch x64`（或 `--platform linux --arch x64`）自动下载最新 `mihomo` / `mihomo-alpha` / `mihomo-smart` 与 GeoIP/GeoSite 数据到 `extra/sidecar` 与 `extra/files`（运行时自动同步 Geo 数据并探测 `resources/` 或 `extra/` 目录）。
+- **Sidecar 与 Geo 资源准备**: 可在仓库根目录运行零 Electron 依赖的 `node scripts/prepare-rust-sidecar.mjs --platform win32 --arch x64`（或 `--platform linux --arch x64`）自动下载最新 `mihomo` / `mihomo-alpha` / `mihomo-smart` 与 GeoIP/GeoSite 数据到 `resources/sidecar` 与 `resources/files`（运行时自动同步 Geo 数据并探测可执行目录及祖先目录的 `resources/` 或 `extra/`）。
 
 ### 编译与测试 / Build & Test
 

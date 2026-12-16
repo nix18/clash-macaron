@@ -1403,7 +1403,17 @@ impl ControllerState {
                 let upstream_ver = self.upstream_version.clone();
                 let display_ver = self.display_version.clone();
                 let timeout_ms = self.app_cfg.subscription_timeout;
-                let mixed_port = self.mihomo_cfg.mixed_port;
+                let mixed_port = self
+                    .active_system_proxy_port()
+                    .unwrap_or(self.mihomo_cfg.mixed_port);
+                let global_ua = self
+                    .app_cfg
+                    .extra
+                    .get("userAgent")
+                    .and_then(serde_yaml_ng::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let tx = self.internal_tx.clone();
 
                 tokio::spawn(async move {
@@ -1412,6 +1422,9 @@ impl ControllerState {
                         display_version: &display_ver,
                         timeout_ms,
                         mixed_port,
+                        auth_token: None,
+                        user_agent_override: global_ua.as_deref(),
+                        prefer_proxy: false,
                     };
                     let result = profile::fetch_remote_subscription(&url, &params).await;
                     let _ = tx.send(InternalEvent::RemoteAdd { name, url, result });
@@ -1555,9 +1568,14 @@ impl ControllerState {
             }
 
             CoreCommand::UpdateProfile { id } => {
-                let (safe_id, url) =
-                    match profile::resolve_remote_profile_url(&self.profile_cfg, &id) {
-                        Ok(pair) => pair,
+                let global_ua = self
+                    .app_cfg
+                    .extra
+                    .get("userAgent")
+                    .and_then(serde_yaml_ng::Value::as_str);
+                let target =
+                    match profile::resolve_remote_fetch_target(&self.profile_cfg, global_ua, &id) {
+                        Ok(t) => t,
                         Err(err) => {
                             self.toast(ToastLevel::Error, format!("更新订阅失败: {err:#}"));
                             return true;
@@ -1567,8 +1585,12 @@ impl ControllerState {
                 self.toast(ToastLevel::Info, "正在更新远程订阅...");
                 let upstream_ver = self.upstream_version.clone();
                 let display_ver = self.display_version.clone();
-                let timeout_ms = self.app_cfg.subscription_timeout;
-                let mixed_port = self.mihomo_cfg.mixed_port;
+                let timeout_ms = target
+                    .timeout_override_ms
+                    .unwrap_or(self.app_cfg.subscription_timeout);
+                let mixed_port = self
+                    .active_system_proxy_port()
+                    .unwrap_or(self.mihomo_cfg.mixed_port);
                 let tx = self.internal_tx.clone();
 
                 tokio::spawn(async move {
@@ -1577,30 +1599,29 @@ impl ControllerState {
                         display_version: &display_ver,
                         timeout_ms,
                         mixed_port,
+                        auth_token: target.auth_token.as_deref(),
+                        user_agent_override: target.user_agent_override.as_deref(),
+                        prefer_proxy: target.prefer_proxy,
                     };
-                    let result = profile::fetch_remote_subscription(&url, &params).await;
+                    let result = profile::fetch_remote_subscription(&target.url, &params).await;
                     let _ = tx.send(InternalEvent::SingleUpdate {
-                        id: safe_id,
+                        id: target.id,
                         result,
                     });
                 });
             }
 
             CoreCommand::UpdateAllProfiles => {
-                let targets: Vec<(String, String)> = self
+                let global_ua = self
+                    .app_cfg
+                    .extra
+                    .get("userAgent")
+                    .and_then(serde_yaml_ng::Value::as_str);
+                let targets: Vec<profile::RemoteProfileFetchTarget> = self
                     .profile_cfg
                     .items
                     .iter()
-                    .filter_map(|p| {
-                        let safe_id = dirs::validate_safe_id(&p.id).ok()?.to_string();
-                        let url = p
-                            .url
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|u| !u.is_empty())?
-                            .to_string();
-                        Some((safe_id, url))
-                    })
+                    .filter_map(|p| profile::extract_remote_fetch_target(p, global_ua))
                     .collect();
 
                 if targets.is_empty() {
@@ -1615,14 +1636,16 @@ impl ControllerState {
 
                 let upstream_ver = self.upstream_version.clone();
                 let display_ver = self.display_version.clone();
-                let timeout_ms = self.app_cfg.subscription_timeout;
-                let mixed_port = self.mihomo_cfg.mixed_port;
+                let default_timeout_ms = self.app_cfg.subscription_timeout;
+                let mixed_port = self
+                    .active_system_proxy_port()
+                    .unwrap_or(self.mihomo_cfg.mixed_port);
                 let tx = self.internal_tx.clone();
 
                 tokio::spawn(async move {
                     let sem = Arc::new(tokio::sync::Semaphore::new(4));
                     let mut handles = Vec::with_capacity(targets.len());
-                    for (id, url) in targets {
+                    for target in targets {
                         let sem_clone = Arc::clone(&sem);
                         let up_v = upstream_ver.clone();
                         let disp_v = display_ver.clone();
@@ -1631,11 +1654,17 @@ impl ControllerState {
                             let params = profile::SubscriptionFetchParams {
                                 upstream_version: &up_v,
                                 display_version: &disp_v,
-                                timeout_ms,
+                                timeout_ms: target
+                                    .timeout_override_ms
+                                    .unwrap_or(default_timeout_ms),
                                 mixed_port,
+                                auth_token: target.auth_token.as_deref(),
+                                user_agent_override: target.user_agent_override.as_deref(),
+                                prefer_proxy: target.prefer_proxy,
                             };
-                            let res = profile::fetch_remote_subscription(&url, &params).await;
-                            (id, res)
+                            let res =
+                                profile::fetch_remote_subscription(&target.url, &params).await;
+                            (target.id, res)
                         }));
                     }
 

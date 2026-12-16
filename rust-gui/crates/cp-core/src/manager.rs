@@ -59,32 +59,64 @@ pub fn locate_core_binary_in_dirs(
     None
 }
 
-/// Searches for the Mihomo executable in priority order:
-/// 1. `<exe_dir>/resources/sidecar/{mihomo|mihomo-alpha|mihomo-smart}(.exe)` (plus dev `extra/sidecar`)
-/// 2. `<data_dir>/cores/{stem}(.exe)`
-/// 3. System `PATH`
-pub fn locate_core_binary(data_dir: &Path, variant: CoreVariant) -> Option<PathBuf> {
+/// Builds candidate sidecar directories relative to `exe_dir` (and optional `cwd`), including
+/// ancestor `resources/sidecar` (output of `scripts/prepare-rust-sidecar.mjs`) and `extra/sidecar`.
+pub(crate) fn collect_sidecar_candidate_dirs(
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    data_dir: &Path,
+) -> Vec<PathBuf> {
     let mut candidate_dirs = Vec::new();
-
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            candidate_dirs.push(exe_dir.join("resources").join("sidecar"));
-            candidate_dirs.push(exe_dir.join("sidecar"));
-            // Helpful when running directly from `rust-gui/target/{debug,release}` in repository checkout
-            for ancestor in exe_dir.ancestors().take(5) {
-                let extra_sidecar = ancestor.join("extra").join("sidecar");
-                if extra_sidecar.is_dir() {
-                    candidate_dirs.push(extra_sidecar);
-                }
-            }
+    fn push_unique_if_dir(out: &mut Vec<PathBuf>, p: PathBuf) {
+        if p.is_dir() && !out.contains(&p) {
+            out.push(p);
         }
     }
 
-    candidate_dirs.push(dirs::cores_dir(data_dir));
+    if let Some(dir) = exe_dir {
+        candidate_dirs.push(dir.join("resources").join("sidecar"));
+        candidate_dirs.push(dir.join("sidecar"));
+        // Helpful when running directly from `rust-gui/target/{debug,release}` in repository checkout
+        for ancestor in dir.ancestors().take(6) {
+            push_unique_if_dir(
+                &mut candidate_dirs,
+                ancestor.join("resources").join("sidecar"),
+            );
+            push_unique_if_dir(&mut candidate_dirs, ancestor.join("extra").join("sidecar"));
+        }
+    }
+
+    if let Some(current) = cwd {
+        for ancestor in current.ancestors().take(5) {
+            push_unique_if_dir(
+                &mut candidate_dirs,
+                ancestor.join("resources").join("sidecar"),
+            );
+            push_unique_if_dir(&mut candidate_dirs, ancestor.join("extra").join("sidecar"));
+        }
+    }
+
+    let cores = dirs::cores_dir(data_dir);
+    if !candidate_dirs.contains(&cores) {
+        candidate_dirs.push(cores);
+    }
+
+    candidate_dirs
+}
+
+/// Searches for the Mihomo executable in priority order:
+/// 1. `<exe_dir>/resources/sidecar/{mihomo|mihomo-alpha|mihomo-smart}(.exe)` (plus ancestor `resources/sidecar` & `extra/sidecar`)
+/// 2. `<data_dir>/cores/{stem}(.exe)`
+/// 3. System `PATH`
+pub fn locate_core_binary(data_dir: &Path, variant: CoreVariant) -> Option<PathBuf> {
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(Path::parent);
+    let cwd = std::env::current_dir().ok();
+    let mut candidate_dirs = collect_sidecar_candidate_dirs(exe_dir, cwd.as_deref(), data_dir);
 
     if let Some(path_os) = std::env::var_os("PATH") {
         for entry in std::env::split_paths(&path_os) {
-            if !entry.as_os_str().is_empty() {
+            if !entry.as_os_str().is_empty() && !candidate_dirs.contains(&entry) {
                 candidate_dirs.push(entry);
             }
         }

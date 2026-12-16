@@ -1762,3 +1762,118 @@ async fn timed_out_core_preflight_kills_and_reaps_validator_child() {
     assert!(err.to_string().contains("超时"));
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
 }
+
+#[tokio::test]
+async fn subscription_auth_token_forwarding_and_ancestor_resources_sidecar_discovery() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Ancestor `resources/sidecar` discovery from nested `rust-gui/target/release`
+    let tmp = TempTestDir::new("auth_and_sidecar");
+    let repo_root = tmp.path().join("repo");
+    let resources_sidecar = repo_root.join("resources").join("sidecar");
+    let fake_target_release = repo_root.join("rust-gui").join("target").join("release");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&resources_sidecar).unwrap();
+    fs::create_dir_all(&fake_target_release).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let dirs = manager::collect_sidecar_candidate_dirs(
+        Some(&fake_target_release),
+        Some(&repo_root),
+        &data_dir,
+    );
+    assert!(
+        dirs.contains(&resources_sidecar),
+        "must discover <repo_root>/resources/sidecar from rust-gui/target/release: {dirs:?}"
+    );
+
+    // 2. Saved `authToken` & custom `userAgent` extraction and HTTP Authorization header forwarding
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req_buf = vec![0u8; 4096];
+            let n = sock.read(&mut req_buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
+            let authorized = req_text.contains("authorization: bearer secret-sub-token-42")
+                && req_text.contains("user-agent: customsubagent/1.0");
+            let resp = if authorized {
+                let body = "proxies: []\nrules:\n  - MATCH,DIRECT\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else {
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized".to_string()
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let profile_yaml = format!(
+        r#"
+current: sub_auth
+items:
+  - id: sub_auth
+    name: Auth Protected Sub
+    type: remote
+    url: "http://{addr}/sub.yaml"
+    authToken: "Bearer secret-sub-token-42"
+    userAgent: "CustomSubAgent/1.0"
+    updateTimeout: 15
+"#
+    );
+    let parsed_cfg: ProfileConfig = serde_yaml_ng::from_str(&profile_yaml).unwrap();
+    let target =
+        profile::resolve_remote_fetch_target(&parsed_cfg, Some("GlobalUA/2.0"), "sub_auth")
+            .expect("resolve remote target");
+    assert_eq!(
+        target.auth_token.as_deref(),
+        Some("Bearer secret-sub-token-42")
+    );
+    assert_eq!(
+        target.user_agent_override.as_deref(),
+        Some("CustomSubAgent/1.0")
+    );
+    assert_eq!(target.timeout_override_ms, Some(15_000));
+
+    // Request without authToken must fail with 401
+    let unauth_res = profile::fetch_remote_subscription(
+        &target.url,
+        &profile::SubscriptionFetchParams {
+            upstream_version: "2.0.5",
+            display_version: "2.0.5.1",
+            timeout_ms: 5_000,
+            mixed_port: 0,
+            auth_token: None,
+            user_agent_override: None,
+            prefer_proxy: false,
+        },
+    )
+    .await;
+    assert!(unauth_res.is_err());
+
+    // Request forwarding saved authToken & userAgent must succeed
+    let authed_res = profile::fetch_remote_subscription(
+        &target.url,
+        &profile::SubscriptionFetchParams {
+            upstream_version: "2.0.5",
+            display_version: "2.0.5.1",
+            timeout_ms: target.timeout_override_ms.unwrap_or(5_000),
+            mixed_port: 0,
+            auth_token: target.auth_token.as_deref(),
+            user_agent_override: target.user_agent_override.as_deref(),
+            prefer_proxy: target.prefer_proxy,
+        },
+    )
+    .await
+    .expect("authenticated subscription fetch succeeds");
+    assert!(authed_res.yaml_content.contains("MATCH,DIRECT"));
+
+    let _ = server.await;
+}

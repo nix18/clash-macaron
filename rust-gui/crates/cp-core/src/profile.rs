@@ -81,14 +81,31 @@ pub struct SubscriptionFetchParams<'a> {
     pub display_version: &'a str,
     pub timeout_ms: u64,
     pub mixed_port: u16,
+    pub auth_token: Option<&'a str>,
+    pub user_agent_override: Option<&'a str>,
+    pub prefer_proxy: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteProfileFetchTarget {
+    pub id: String,
+    pub url: String,
+    pub auth_token: Option<String>,
+    pub user_agent_override: Option<String>,
+    pub timeout_override_ms: Option<u64>,
+    pub prefer_proxy: bool,
 }
 
 async fn download_once(
     client: &reqwest::Client,
     url: &str,
+    auth_token: Option<&str>,
 ) -> Result<(String, Option<SubscriptionUserInfo>)> {
-    let resp = client
-        .get(url)
+    let mut req = client.get(url);
+    if let Some(token) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header(reqwest::header::AUTHORIZATION, token);
+    }
+    let resp = req
         .send()
         .await
         .with_context(|| format!("请求订阅地址失败: {url}"))?;
@@ -124,18 +141,66 @@ pub async fn fetch_remote_subscription(
         anyhow::bail!("仅支持 http:// 或 https:// 订阅链接");
     }
 
-    let ua = build_subscription_user_agent(params.upstream_version, params.display_version);
+    let ua = params
+        .user_agent_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            build_subscription_user_agent(params.upstream_version, params.display_version)
+        });
     let timeout = Duration::from_millis(params.timeout_ms.clamp(3_000, 120_000));
     let mixed_port = params.mixed_port;
+    let auth_token = params.auth_token;
 
-    let direct_client = reqwest::Client::builder()
-        .no_proxy()
-        .user_agent(&ua)
-        .timeout(timeout)
-        .build()
-        .context("初始化直连 HTTP 客户端失败")?;
+    let build_direct = || -> Result<reqwest::Client> {
+        reqwest::Client::builder()
+            .no_proxy()
+            .user_agent(&ua)
+            .timeout(timeout)
+            .build()
+            .context("初始化直连 HTTP 客户端失败")
+    };
+    let build_proxy = |port: u16| -> Result<reqwest::Client> {
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        let proxy = reqwest::Proxy::all(&proxy_url)
+            .with_context(|| format!("构造本地回退代理 {proxy_url} 失败"))?;
+        reqwest::Client::builder()
+            .proxy(proxy)
+            .user_agent(&ua)
+            .timeout(timeout)
+            .build()
+            .context("初始化代理回退 HTTP 客户端失败")
+    };
 
-    match download_once(&direct_client, trimmed_url).await {
+    if params.prefer_proxy && mixed_port > 0 {
+        let proxy_client = build_proxy(mixed_port)?;
+        match download_once(&proxy_client, trimmed_url, auth_token).await {
+            Ok((yaml_content, sub_info)) => {
+                return Ok(FetchedSubscription {
+                    yaml_content,
+                    sub_info,
+                    used_local_proxy: true,
+                });
+            }
+            Err(proxy_err) => {
+                let direct_client = build_direct()?;
+                return match download_once(&direct_client, trimmed_url, auth_token).await {
+                    Ok((yaml_content, sub_info)) => Ok(FetchedSubscription {
+                        yaml_content,
+                        sub_info,
+                        used_local_proxy: false,
+                    }),
+                    Err(direct_err) => Err(anyhow::anyhow!(
+                        "本地代理 (127.0.0.1:{mixed_port}) 与直连拉取订阅均失败: 代理错误=[{proxy_err:#}]; 直连错误=[{direct_err:#}]"
+                    )),
+                };
+            }
+        }
+    }
+
+    let direct_client = build_direct()?;
+    match download_once(&direct_client, trimmed_url, auth_token).await {
         Ok((yaml_content, sub_info)) => Ok(FetchedSubscription {
             yaml_content,
             sub_info,
@@ -153,16 +218,8 @@ pub async fn fetch_remote_subscription(
                 "direct subscription download failed, retrying via local Mihomo mixed_port"
             );
 
-            let proxy = reqwest::Proxy::all(&proxy_url)
-                .with_context(|| format!("构造本地回退代理 {proxy_url} 失败"))?;
-            let proxy_client = reqwest::Client::builder()
-                .proxy(proxy)
-                .user_agent(&ua)
-                .timeout(timeout)
-                .build()
-                .context("初始化代理回退 HTTP 客户端失败")?;
-
-            match download_once(&proxy_client, trimmed_url).await {
+            let proxy_client = build_proxy(mixed_port)?;
+            match download_once(&proxy_client, trimmed_url, auth_token).await {
                 Ok((yaml_content, sub_info)) => Ok(FetchedSubscription {
                     yaml_content,
                     sub_info,
@@ -231,11 +288,62 @@ pub async fn add_remote_profile(
     persist_added_remote_profile(data_dir, profile_cfg, name, url, fetched)
 }
 
-/// Validates `id` and resolves its remote subscription URL from `profile_cfg`.
-pub fn resolve_remote_profile_url(
+/// Extracts saved Electron remote fetch metadata (`url`, `authToken`, `userAgent`, `updateTimeout`, `useProxy`)
+/// from a `ProfileItem`.
+pub fn extract_remote_fetch_target(
+    item: &ProfileItem,
+    global_user_agent: Option<&str>,
+) -> Option<RemoteProfileFetchTarget> {
+    let safe_id = dirs::validate_safe_id(&item.id).ok()?.to_string();
+    let url = item
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())?
+        .to_string();
+    let auth_token = item
+        .unknown
+        .get("authToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let item_ua = item
+        .unknown
+        .get("userAgent")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let global_ua = global_user_agent.map(str::trim).filter(|s| !s.is_empty());
+    let user_agent_override = item_ua.or(global_ua).map(str::to_string);
+    let timeout_override_ms = item
+        .unknown
+        .get("updateTimeout")
+        .and_then(Value::as_u64)
+        .filter(|&secs| secs > 0)
+        .map(|secs| secs.saturating_mul(1000));
+    let prefer_proxy = item
+        .unknown
+        .get("useProxy")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    Some(RemoteProfileFetchTarget {
+        id: safe_id,
+        url,
+        auth_token,
+        user_agent_override,
+        timeout_override_ms,
+        prefer_proxy,
+    })
+}
+
+/// Validates `id` and resolves its remote subscription URL + saved auth/UA metadata from `profile_cfg`.
+pub fn resolve_remote_fetch_target(
     profile_cfg: &ProfileConfig,
+    global_user_agent: Option<&str>,
     id: &str,
-) -> Result<(String, String)> {
+) -> Result<RemoteProfileFetchTarget> {
     let safe_id = dirs::validate_safe_id(id)?;
     let item = profile_cfg
         .items
@@ -243,13 +351,17 @@ pub fn resolve_remote_profile_url(
         .find(|p| p.id == safe_id)
         .with_context(|| format!("未找到 ID 为 '{safe_id}' 的订阅配置"))?;
 
-    let url = item
-        .url
-        .clone()
-        .filter(|u| !u.trim().is_empty())
-        .with_context(|| format!("订阅 '{}' 是本地配置，没有远程更新链接", item.name))?;
+    extract_remote_fetch_target(item, global_user_agent)
+        .with_context(|| format!("订阅 '{}' 是本地配置，没有远程更新链接", item.name))
+}
 
-    Ok((safe_id.to_string(), url))
+/// Validates `id` and resolves its remote subscription URL from `profile_cfg`.
+pub fn resolve_remote_profile_url(
+    profile_cfg: &ProfileConfig,
+    id: &str,
+) -> Result<(String, String)> {
+    let target = resolve_remote_fetch_target(profile_cfg, None, id)?;
+    Ok((target.id, target.url))
 }
 
 /// Applies a downloaded subscription update to `profiles/{id}.yaml` and updates `ProfileConfig` in memory
@@ -287,10 +399,22 @@ pub async fn update_existing_profile(
     id: &str,
     params: &SubscriptionFetchParams<'_>,
 ) -> Result<(String, bool)> {
-    let (safe_id, url) = resolve_remote_profile_url(profile_cfg, id)?;
-    let fetched = fetch_remote_subscription(&url, params).await?;
-
     let app_cfg = dirs::load_or_init_app_config(data_dir).unwrap_or_default();
+    let global_ua = app_cfg.extra.get("userAgent").and_then(Value::as_str);
+    let target = resolve_remote_fetch_target(profile_cfg, global_ua, id)?;
+    let merged_params = SubscriptionFetchParams {
+        upstream_version: params.upstream_version,
+        display_version: params.display_version,
+        timeout_ms: target.timeout_override_ms.unwrap_or(params.timeout_ms),
+        mixed_port: params.mixed_port,
+        auth_token: params.auth_token.or(target.auth_token.as_deref()),
+        user_agent_override: params
+            .user_agent_override
+            .or(target.user_agent_override.as_deref()),
+        prefer_proxy: params.prefer_proxy || target.prefer_proxy,
+    };
+    let fetched = fetch_remote_subscription(&target.url, &merged_params).await?;
+    let safe_id = target.id;
     let mihomo_cfg = dirs::load_or_init_mihomo_config(data_dir).unwrap_or_default();
     let override_cfg = dirs::load_or_init_override_config(data_dir).unwrap_or_default();
     let work_dir = dirs::work_dir(data_dir);
