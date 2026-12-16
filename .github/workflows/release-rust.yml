@@ -274,6 +274,7 @@ jobs:
           rm -rf dist
           mkdir -p dist
           HOST_ARCH="$(uname -m)"
+          sudo mdutil -a -i off >/dev/null 2>&1 || true
 
           for TARGET_ARCH in arm64 x64; do
             if [[ "${TARGET_ARCH}" == "arm64" ]]; then
@@ -400,12 +401,29 @@ jobs:
             cp -R "${APP_DIR}" "${DMG_STAGE}/${APP_NAME}"
             ln -s /Applications "${DMG_STAGE}/Applications"
             DMG_OUT="dist/clash-party-rust-macos-${VERSION}-${TARGET_ARCH}.dmg"
-            hdiutil create \
-              -volname "Clash Party Rust ${VERSION}" \
-              -srcfolder "${DMG_STAGE}" \
-              -ov \
-              -format UDZO \
-              "${DMG_OUT}"
+            DMG_VOLNAME="Clash Party Rust ${VERSION}"
+            DMG_CREATED=0
+            for attempt in 1 2 3 4 5; do
+              rm -f "${DMG_OUT}"
+              sync
+              if hdiutil create \
+                -volname "${DMG_VOLNAME}" \
+                -srcfolder "${DMG_STAGE}" \
+                -fs HFS+ \
+                -ov \
+                -format UDZO \
+                "${DMG_OUT}"; then
+                DMG_CREATED=1
+                break
+              fi
+              echo "hdiutil create failed (attempt ${attempt}/5, Resource busy); detaching and retrying..." >&2
+              hdiutil detach "/Volumes/${DMG_VOLNAME}" -force >/dev/null 2>&1 || true
+              sleep $((attempt * 3))
+            done
+            if [ "${DMG_CREATED}" -ne 1 ] || [ ! -s "${DMG_OUT}" ]; then
+              echo "Failed to create macOS DMG after 5 attempts: ${DMG_OUT}" >&2
+              exit 1
+            fi
 
             rm -rf "${BUNDLE_STAGE}" "${DMG_STAGE}"
           done
