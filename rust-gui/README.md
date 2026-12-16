@@ -11,14 +11,15 @@
 
 Upstream Clash Party is built on Electron (Chromium + Node.js), which carries a large runtime footprint and multi-process RAM overhead for an always-on proxy client. The `rust-gui/` workspace re-architects the desktop client in pure Rust (`eframe` / `egui` + `glow` + `tokio` + `tray-icon`), delivering native responsiveness and an order-of-magnitude reduction in memory and disk footprint while remaining 100% compatible with upstream configurations and Smart Core workflows.
 
-| 指标 / Metric                    | 原版 Electron / Upstream Electron        | Rust 原生版 / Rust Native Edition                          |
-| -------------------------------- | ---------------------------------------- | ---------------------------------------------------------- |
-| GUI 二进制体积 / GUI Binary Size | ~160–220 MB (Chromium + Node runtime)    | **~6–10 MB** (单文件原生可执行程序 / Single native binary) |
-| 前台活跃内存 / Active GUI RAM    | ~250–450 MB (多进程 / Multi-process)     | **~18–32 MB** (单进程即时渲染 / Single-process `egui`)     |
-| 托盘后台驻留内存 / Tray Idle RAM | ~120–200 MB                              | **~8–12 MB** (支持关闭释放窗口 / `releaseWindowOnClose`)   |
-| 冷启动耗时 / Cold Startup Time   | ~1,200–2,800 ms                          | **< 80 ms** (原生直启 / Instant native boot)               |
-| 悬浮流量监控 / Floating Monitor  | 需额外派生 `TrafficMonitor.exe` 子进程   | **零额外进程** (内置悬浮流量胶囊 / In-process capsule)     |
-| 常驻进程拓扑 / Process Topology  | 4–6 个 Electron 渲染/GPU/辅助进程 + 内核 | **1 个原生 GUI 进程 + 1 个 Mihomo 内核进程**               |
+| 指标 / Metric                    | 原版 Electron / Upstream Electron        | Rust 原生版 / Rust Native Edition                                                                                                         |
+| -------------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| GUI 二进制体积 / GUI Binary Size | ~160–220 MB (Chromium + Node runtime)    | **~6–10 MB** (单文件原生可执行程序 / Single native binary)                                                                                |
+| 前台活跃内存 / Active GUI RAM    | ~250–450 MB (多进程 / Multi-process)     | **~18–32 MB** (单进程即时渲染 / Single-process `egui`)                                                                                    |
+| 托盘后台驻留内存 / Tray Idle RAM | ~120–200 MB                              | **~8–12 MB** (支持关闭释放窗口 / `releaseWindowOnClose`)                                                                                  |
+| 冷启动耗时 / Cold Startup Time   | ~1,200–2,800 ms                          | **< 80 ms** (原生直启 / Instant native boot)                                                                                              |
+| 悬浮流量监控 / Floating Monitor  | 需额外派生 `TrafficMonitor.exe` 子进程   | **零额外进程** (内置悬浮流量胶囊 / In-process capsule)                                                                                    |
+| 常驻进程拓扑 / Process Topology  | 4–6 个 Electron 渲染/GPU/辅助进程 + 内核 | **1 个原生 GUI 进程 + 1 个 Mihomo 内核进程**                                                                                              |
+| 流水线产物矩阵 / Release Matrix  | Win/macOS/Linux 多架构包                 | **全平台多架构 18 包** (Win `x64/arm64/ia32`、macOS `arm64/x64` `.dmg/.app.tar.gz`、Linux `amd64/arm64` `.deb/.rpm/.pkg.tar.zst/.tar.gz`) |
 
 ---
 

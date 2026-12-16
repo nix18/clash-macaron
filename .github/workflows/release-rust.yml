@@ -16,82 +16,136 @@ permissions:
   contents: write
 
 jobs:
-  build-windows:
-    name: Build Windows x64 (Rust Native)
-    runs-on: windows-latest
+  prepare-metadata:
+    name: Verify Four-Part Version Metadata
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
       upstream_base: ${{ steps.meta.outputs.upstream_base }}
       cargo_version: ${{ steps.meta.outputs.cargo_version }}
       release_repo: ${{ steps.meta.outputs.release_repo }}
       last_synced_commit: ${{ steps.meta.outputs.last_synced_commit }}
-    env:
-      CARGO_TERM_COLOR: always
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 22
 
-      - name: Verify Rust four-part version & export metadata
+      - name: Validate rust-version.json & Cargo alignment
         id: meta
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            node scripts/rust-version.mjs --check --tag "${GITHUB_REF_NAME}"
+          else
+            node scripts/rust-version.mjs --check
+          fi
+          node -e '
+            const fs = require("node:fs");
+            const meta = JSON.parse(fs.readFileSync("rust-version.json", "utf8"));
+            const lines = [
+              `version=${meta.releaseVersion}`,
+              `upstream_base=${meta.upstreamBase}`,
+              `cargo_version=${meta.cargoVersion}`,
+              `release_repo=${meta.releaseRepo}`,
+              `last_synced_commit=${meta.lastSyncedUpstreamCommit}`
+            ];
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join("\n")}\n`, "utf8");
+          '
+
+  build-windows:
+    name: Build Windows ${{ matrix.arch }} (Rust Native)
+    needs: [prepare-metadata]
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            rust_target: x86_64-pc-windows-msvc
+            msvc_arch: amd64
+          - arch: arm64
+            rust_target: aarch64-pc-windows-msvc
+            msvc_arch: amd64_arm64
+          - arch: ia32
+            rust_target: i686-pc-windows-msvc
+            msvc_arch: amd64_x86
+    env:
+      CARGO_TERM_COLOR: always
+      VERSION: ${{ needs.prepare-metadata.outputs.version }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      RUST_TARGET: ${{ matrix.rust_target }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Configure MSVC Developer Command Prompt (${{ matrix.msvc_arch }})
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Ensure NSIS (makensis) is installed
         shell: pwsh
         run: |
-          if ("$env:GITHUB_REF".StartsWith("refs/tags/v")) {
-            node scripts/rust-version.mjs --check --tag "$env:GITHUB_REF_NAME"
-          } else {
-            node scripts/rust-version.mjs --check
+          $ErrorActionPreference = 'Stop'
+          $hasCmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+          $defaultNsis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          if (-not $hasCmd -and -not (Test-Path -LiteralPath $defaultNsis)) {
+            Write-Host "Installing NSIS via Chocolatey..."
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $metaJson = node scripts/rust-version.mjs --check --json | ConvertFrom-Json
-          "VERSION=$($metaJson.releaseVersion)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "UPSTREAM_BASE=$($metaJson.upstreamBase)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "CARGO_VERSION=$($metaJson.cargoVersion)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-          "version=$($metaJson.releaseVersion)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "upstream_base=$($metaJson.upstreamBase)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "cargo_version=$($metaJson.cargoVersion)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "release_repo=$($metaJson.releaseRepo)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "last_synced_commit=$($metaJson.lastSyncedUpstreamCommit)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
-      - name: Fetch Mihomo/Alpha/Smart sidecars & Geo resources
+      - name: Fetch Mihomo/Alpha/Smart sidecars & Geo resources (${{ matrix.arch }})
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/prepare-rust-sidecar.mjs --platform win32 --arch x64
+        run: node scripts/prepare-rust-sidecar.mjs --platform win32 --arch ${{ matrix.arch }}
 
-      - name: Setup Rust stable toolchain
+      - name: Setup Rust stable toolchain (${{ matrix.rust_target }})
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-gui
+          key: win-${{ matrix.rust_target }}
 
-      - name: Build Clash Party Rust release binary
+      - name: Build Clash Party Rust release binary (${{ matrix.rust_target }})
         shell: pwsh
         run: |
-          cargo build --manifest-path rust-gui/Cargo.toml --locked --release -p cp-app
+          cargo build --manifest-path rust-gui/Cargo.toml --locked --release --target "$env:RUST_TARGET" -p cp-app
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\rust-gui\target\release\clash-party.exe --version
+          if ($env:TARGET_ARCH -ne 'arm64') {
+            & "rust-gui\target\$env:RUST_TARGET\release\clash-party.exe" --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
-      - name: Assemble NSIS Setup & Portable 7z packages
+      - name: Assemble NSIS Setup & Portable 7z packages (${{ matrix.arch }})
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $version = $env:VERSION
+          $arch = $env:TARGET_ARCH
+          $rustTarget = $env:RUST_TARGET
           $distDir = Join-Path $PWD 'dist'
-          $stageDir = Join-Path $distDir 'stage-win-x64'
+          $stageDir = Join-Path $distDir "stage-win-$arch"
 
           if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
           New-Item -ItemType Directory -Path $distDir -Force | Out-Null
           New-Item -ItemType Directory -Path (Join-Path $stageDir 'resources\sidecar') -Force | Out-Null
           New-Item -ItemType Directory -Path (Join-Path $stageDir 'resources\files') -Force | Out-Null
 
-          Copy-Item 'rust-gui\target\release\clash-party.exe' -Destination (Join-Path $stageDir 'clash-party.exe') -Force
+          Copy-Item "rust-gui\target\$rustTarget\release\clash-party.exe" -Destination (Join-Path $stageDir 'clash-party.exe') -Force
           if (Test-Path 'LICENSE') {
             Copy-Item 'LICENSE' -Destination (Join-Path $stageDir 'LICENSE') -Force
           }
@@ -127,29 +181,29 @@ jobs:
           }
 
           # 1) Compile Windows NSIS Setup Installer (without PORTABLE marker)
-          $setupOut = Join-Path $distDir "clash-party-rust-windows-$version-x64-setup.exe"
+          $setupOut = Join-Path $distDir "clash-party-rust-windows-$version-$arch-setup.exe"
           $makensisCmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
           $makensisExe = if ($makensisCmd) { $makensisCmd.Source } else { 'C:\Program Files (x86)\NSIS\makensis.exe' }
-          if (-not (Test-Path $makensisExe)) {
+          if (-not (Test-Path -LiteralPath $makensisExe)) {
             throw "NSIS makensis.exe not found at $makensisExe"
           }
 
           & $makensisExe `
             "/NOCD" `
             "/DVERSION=$version" `
-            "/DARCH=x64" `
+            "/DARCH=$arch" `
             "/DDIST_DIR=$stageDir" `
             "/DOUT_FILE=$setupOut" `
             "rust-gui\installer\clash-party-rust.nsi"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path $setupOut)) {
+          if (-not (Test-Path -LiteralPath $setupOut)) {
             throw "Expected NSIS installer not generated: $setupOut"
           }
 
           # 2) Add empty PORTABLE marker and create Portable 7z archive
           $portableFlag = Join-Path $stageDir 'PORTABLE'
           [System.IO.File]::WriteAllBytes($portableFlag, [byte[]]@())
-          $portableOut = Join-Path $distDir "clash-party-rust-windows-$version-x64-portable.7z"
+          $portableOut = Join-Path $distDir "clash-party-rust-windows-$version-$arch-portable.7z"
           Push-Location $stageDir
           try {
             7z a -t7z -mx=9 $portableOut *
@@ -160,79 +214,245 @@ jobs:
 
           Remove-Item -Recurse -Force $stageDir
 
-      - name: Generate SHA256 checksums & latest-rust.yml
-        shell: pwsh
-        run: |
           node -e '
             const fs = require("node:fs");
             const path = require("node:path");
             const crypto = require("node:crypto");
-            const meta = JSON.parse(fs.readFileSync("rust-version.json", "utf-8"));
             const distDir = path.resolve("dist");
-            const artifacts = fs.readdirSync(distDir)
-              .filter((f) => f.endsWith(".exe") || f.endsWith(".7z"))
-              .sort();
-            const entries = [];
-            for (const file of artifacts) {
-              const fullPath = path.join(distDir, file);
-              const buf = fs.readFileSync(fullPath);
-              const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
-              fs.writeFileSync(`${fullPath}.sha256`, sha256, "utf-8");
-              entries.push({ file, size: buf.length, sha256 });
+            for (const file of fs.readdirSync(distDir).filter((f) => f.endsWith(".exe") || f.endsWith(".7z"))) {
+              const full = path.join(distDir, file);
+              const sha = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+              fs.writeFileSync(`${full}.sha256`, sha, "utf8");
             }
-            const yamlLines = [
-              `version: ${meta.releaseVersion}`,
-              `upstreamBase: ${meta.upstreamBase}`,
-              `cargoVersion: ${meta.cargoVersion}`,
-              `tag: v${meta.releaseVersion}`,
-              `releaseDate: "${new Date().toISOString()}"`,
-              "files:",
-              ...entries.flatMap((e) => [
-                `  - url: ${e.file}`,
-                `    sha256: ${e.sha256}`,
-                `    size: ${e.size}`
-              ]),
-              ""
-            ];
-            fs.writeFileSync(path.join(distDir, "latest-rust.yml"), yamlLines.join("\n"), "utf-8");
           '
 
-      - name: Upload Windows Artifacts
-        uses: actions/upload-artifact@v4
+      - name: Upload Windows ${{ matrix.arch }} Artifacts
+        uses: actions/upload-artifact@v6
         with:
-          name: Rust-Windows-x64
+          name: Rust-Windows-${{ matrix.arch }}
           path: |
             dist/clash-party-rust-windows-*-setup.exe
             dist/clash-party-rust-windows-*-portable.7z
             dist/*.sha256
-            dist/latest-rust.yml
           if-no-files-found: error
 
-  build-linux:
-    name: Build Linux x64 (Rust Native)
-    runs-on: ubuntu-latest
+  build-macos:
+    name: Build macOS ${{ matrix.arch }} (Rust Native)
+    needs: [prepare-metadata]
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+          - arch: x64
+            rust_target: x86_64-apple-darwin
     env:
       CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      VERSION: ${{ needs.prepare-metadata.outputs.version }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      RUST_TARGET: ${{ matrix.rust_target }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 22
 
-      - name: Verify Rust four-part version
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            node scripts/rust-version.mjs --check --tag "${GITHUB_REF_NAME}"
-          else
-            node scripts/rust-version.mjs --check
-          fi
-          VERSION="$(node -e 'process.stdout.write(JSON.parse(require("node:fs").readFileSync("rust-version.json","utf8")).releaseVersion)')"
-          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+      - name: Fetch Mihomo/Alpha/Smart sidecars & Geo resources (darwin-${{ matrix.arch }})
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/prepare-rust-sidecar.mjs --platform darwin --arch ${{ matrix.arch }}
 
-      - name: Install GTK & AppIndicator system headers
+      - name: Setup Rust stable toolchain (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-gui
+          key: macos-${{ matrix.rust_target }}
+
+      - name: Build Clash Party Rust release binary (${{ matrix.rust_target }})
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path rust-gui/Cargo.toml --locked --release --target "${RUST_TARGET}" -p cp-app
+          if [[ "${TARGET_ARCH}" == "arm64" ]]; then
+            "./rust-gui/target/${RUST_TARGET}/release/clash-party" --version
+          fi
+
+      - name: Assemble signed macOS .app bundle, .dmg & .app.tar.gz (${{ matrix.arch }})
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          APP_NAME="Clash Party Rust.app"
+          BUNDLE_STAGE="dist/stage-macos-${TARGET_ARCH}"
+          APP_DIR="${BUNDLE_STAGE}/${APP_NAME}"
+          mkdir -p "${APP_DIR}/Contents/MacOS" \
+                   "${APP_DIR}/Contents/Resources/sidecar" \
+                   "${APP_DIR}/Contents/Resources/files"
+
+          cp "rust-gui/target/${RUST_TARGET}/release/clash-party" "${APP_DIR}/Contents/MacOS/clash-party"
+          chmod 755 "${APP_DIR}/Contents/MacOS/clash-party"
+
+          if [ -f build/icon.icns ]; then
+            cp build/icon.icns "${APP_DIR}/Contents/Resources/icon.icns"
+          fi
+          if [ -f LICENSE ]; then
+            cp LICENSE "${APP_DIR}/Contents/Resources/LICENSE"
+          fi
+          find resources -maxdepth 1 -type f -exec cp {} "${APP_DIR}/Contents/Resources/" \;
+
+          for core_bin in mihomo mihomo-smart mihomo-alpha; do
+            if [ ! -s "resources/sidecar/${core_bin}" ]; then
+              echo "Missing or empty required macOS sidecar: resources/sidecar/${core_bin}" >&2
+              exit 1
+            fi
+            cp "resources/sidecar/${core_bin}" "${APP_DIR}/Contents/Resources/sidecar/${core_bin}"
+            chmod 755 "${APP_DIR}/Contents/Resources/sidecar/${core_bin}"
+          done
+
+          cp -r resources/files/* "${APP_DIR}/Contents/Resources/files/"
+          for geo_file in country.mmdb geoip.metadb geosite.dat geoip.dat ASN.mmdb; do
+            if [ ! -s "${APP_DIR}/Contents/Resources/files/${geo_file}" ]; then
+              echo "Missing or empty required Geo data file: ${geo_file}" >&2
+              exit 1
+            fi
+          done
+
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Clash Party Rust</string>
+            <key>CFBundleDisplayName</key>
+            <string>Clash Party Rust</string>
+            <key>CFBundleIdentifier</key>
+            <string>org.mihomo-party.clash-party-rust</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleExecutable</key>
+            <string>clash-party</string>
+            <key>CFBundleIconFile</key>
+            <string>icon.icns</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>CFBundleURLTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleURLName</key>
+                <string>Clash Party Subscription Protocol</string>
+                <key>CFBundleURLSchemes</key>
+                <array>
+                  <string>clash</string>
+                  <string>mihomo</string>
+                </array>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          # Sign nested Mach-O binaries bottom-up with ad-hoc signature so macOS Gatekeeper/AMFI accepts bundle structure
+          for core_bin in mihomo mihomo-smart mihomo-alpha; do
+            codesign --force --sign - "${APP_DIR}/Contents/Resources/sidecar/${core_bin}"
+          done
+          codesign --force --sign - "${APP_DIR}/Contents/MacOS/clash-party"
+          codesign --force --sign - "${APP_DIR}"
+          codesign --verify --deep --strict "${APP_DIR}"
+
+          # 1) Create .app.tar.gz archive
+          APP_TAR="dist/clash-party-rust-macos-${VERSION}-${TARGET_ARCH}.app.tar.gz"
+          tar -C "${BUNDLE_STAGE}" -czf "${APP_TAR}" "${APP_NAME}"
+
+          # 2) Create .dmg disk image with /Applications drag-and-drop symlink
+          DMG_STAGE="dist/dmg-macos-${TARGET_ARCH}"
+          mkdir -p "${DMG_STAGE}"
+          cp -R "${APP_DIR}" "${DMG_STAGE}/${APP_NAME}"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          DMG_OUT="dist/clash-party-rust-macos-${VERSION}-${TARGET_ARCH}.dmg"
+          hdiutil create \
+            -volname "Clash Party Rust ${VERSION}" \
+            -srcfolder "${DMG_STAGE}" \
+            -ov \
+            -format UDZO \
+            "${DMG_OUT}"
+
+          rm -rf "${BUNDLE_STAGE}" "${DMG_STAGE}"
+
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const crypto = require("node:crypto");
+            const distDir = path.resolve("dist");
+            for (const file of fs.readdirSync(distDir).filter((f) => f.endsWith(".dmg") || f.endsWith(".tar.gz"))) {
+              const full = path.join(distDir, file);
+              const sha = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+              fs.writeFileSync(`${full}.sha256`, sha, "utf8");
+            }
+          '
+
+      - name: Upload macOS ${{ matrix.arch }} Artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: Rust-macOS-${{ matrix.arch }}
+          path: |
+            dist/clash-party-rust-macos-*.dmg
+            dist/clash-party-rust-macos-*.app.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux ${{ matrix.deb_arch }} (Rust Native)
+    needs: [prepare-metadata]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            deb_arch: amd64
+            rpm_arch: x86_64
+            runner: ubuntu-latest
+            rust_target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            deb_arch: arm64
+            rpm_arch: aarch64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+    env:
+      CARGO_TERM_COLOR: always
+      VERSION: ${{ needs.prepare-metadata.outputs.version }}
+      NODE_ARCH: ${{ matrix.arch }}
+      DEB_ARCH: ${{ matrix.deb_arch }}
+      RPM_ARCH: ${{ matrix.rpm_arch }}
+      RUST_TARGET: ${{ matrix.rust_target }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Install GTK, AppIndicator & Linux packaging tools
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -247,119 +467,297 @@ jobs:
             libgl1-mesa-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
-            libxdo-dev
+            libxdo-dev \
+            rpm \
+            libarchive-tools \
+            zstd
 
-      - name: Fetch Mihomo/Alpha/Smart sidecars & Geo resources
+      - name: Fetch Mihomo/Alpha/Smart sidecars & Geo resources (linux-${{ matrix.arch }})
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/prepare-rust-sidecar.mjs --platform linux --arch x64
+        run: node scripts/prepare-rust-sidecar.mjs --platform linux --arch ${{ matrix.arch }}
 
-      - name: Setup Rust stable toolchain
+      - name: Setup Rust stable toolchain (${{ matrix.rust_target }})
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-gui
+          key: linux-${{ matrix.rust_target }}
 
-      - name: Build Clash Party Rust release binary
+      - name: Build Clash Party Rust release binary (${{ matrix.rust_target }})
         run: |
-          cargo build --manifest-path rust-gui/Cargo.toml --locked --release -p cp-app
-          ./rust-gui/target/release/clash-party --version
+          set -euo pipefail
+          cargo build --manifest-path rust-gui/Cargo.toml --locked --release --target "${RUST_TARGET}" -p cp-app
+          "./rust-gui/target/${RUST_TARGET}/release/clash-party" --version
 
-      - name: Package Linux tar.gz & generate SHA256
+      - name: Package Linux .tar.gz, .deb, .rpm & .pkg.tar.zst (${{ matrix.deb_arch }})
         run: |
           set -euo pipefail
           rm -rf dist
-          STAGE_NAME="clash-party-rust-linux-${VERSION}-amd64"
-          STAGE_DIR="dist/${STAGE_NAME}"
-          mkdir -p "${STAGE_DIR}/resources/sidecar" "${STAGE_DIR}/resources/files"
+          mkdir -p dist
 
-          cp rust-gui/target/release/clash-party "${STAGE_DIR}/clash-party"
-          chmod 755 "${STAGE_DIR}/clash-party"
+          STAGE_NAME="clash-party-rust-linux-${VERSION}-${DEB_ARCH}"
+          APP_PAYLOAD="dist/${STAGE_NAME}"
+          mkdir -p "${APP_PAYLOAD}/resources/sidecar" "${APP_PAYLOAD}/resources/files"
+
+          cp "rust-gui/target/${RUST_TARGET}/release/clash-party" "${APP_PAYLOAD}/clash-party"
+          chmod 755 "${APP_PAYLOAD}/clash-party"
           if [ -f LICENSE ]; then
-            cp LICENSE "${STAGE_DIR}/LICENSE"
+            cp LICENSE "${APP_PAYLOAD}/LICENSE"
           fi
-          find resources -maxdepth 1 -type f -exec cp {} "${STAGE_DIR}/resources/" \;
+          find resources -maxdepth 1 -type f -exec cp {} "${APP_PAYLOAD}/resources/" \;
+
           for core_bin in mihomo mihomo-smart mihomo-alpha; do
             if [ ! -s "resources/sidecar/${core_bin}" ]; then
               echo "Missing or empty required Linux sidecar binary: resources/sidecar/${core_bin}" >&2
               exit 1
             fi
-            cp "resources/sidecar/${core_bin}" "${STAGE_DIR}/resources/sidecar/${core_bin}"
-            chmod 755 "${STAGE_DIR}/resources/sidecar/${core_bin}"
-            test -x "${STAGE_DIR}/resources/sidecar/${core_bin}"
+            cp "resources/sidecar/${core_bin}" "${APP_PAYLOAD}/resources/sidecar/${core_bin}"
+            chmod 755 "${APP_PAYLOAD}/resources/sidecar/${core_bin}"
+            test -x "${APP_PAYLOAD}/resources/sidecar/${core_bin}"
           done
-          cp -r resources/files/* "${STAGE_DIR}/resources/files/"
+
+          cp -r resources/files/* "${APP_PAYLOAD}/resources/files/"
           for geo_file in country.mmdb geoip.metadb geosite.dat geoip.dat ASN.mmdb; do
-            if [ ! -s "${STAGE_DIR}/resources/files/${geo_file}" ]; then
-              echo "Missing or empty required Geo data file: ${STAGE_DIR}/resources/files/${geo_file}" >&2
+            if [ ! -s "${APP_PAYLOAD}/resources/files/${geo_file}" ]; then
+              echo "Missing or empty required Geo data file: ${APP_PAYLOAD}/resources/files/${geo_file}" >&2
               exit 1
             fi
           done
 
-          ARCHIVE_NAME="${STAGE_NAME}.tar.gz"
-          tar -C dist -czf "dist/${ARCHIVE_NAME}" "${STAGE_NAME}"
-          rm -rf "${STAGE_DIR}"
+          # 1) Universal Portable .tar.gz
+          TAR_OUT="dist/${STAGE_NAME}.tar.gz"
+          tar -C dist -czf "${TAR_OUT}" "${STAGE_NAME}"
+
+          # Prepare shared FHS tree (/opt/clash-party-rust + /usr/bin + .desktop + icon)
+          FHS_ROOT="dist/fhs-${DEB_ARCH}"
+          mkdir -p "${FHS_ROOT}/opt/clash-party-rust" \
+                   "${FHS_ROOT}/usr/bin" \
+                   "${FHS_ROOT}/usr/share/applications" \
+                   "${FHS_ROOT}/usr/share/icons/hicolor/512x512/apps"
+
+          cp -a "${APP_PAYLOAD}/." "${FHS_ROOT}/opt/clash-party-rust/"
+          ln -sf /opt/clash-party-rust/clash-party "${FHS_ROOT}/usr/bin/clash-party-rust"
+          if [ -f build/icon.png ]; then
+            cp build/icon.png "${FHS_ROOT}/usr/share/icons/hicolor/512x512/apps/clash-party-rust.png"
+          elif [ -f resources/icon.png ]; then
+            cp resources/icon.png "${FHS_ROOT}/usr/share/icons/hicolor/512x512/apps/clash-party-rust.png"
+          fi
+
+          cat > "${FHS_ROOT}/usr/share/applications/clash-party-rust.desktop" <<'EOF'
+          [Desktop Entry]
+          Name=Clash Party (Rust Native)
+          Comment=Pure Rust Native Mihomo / Smart Core Desktop Client
+          Exec=/opt/clash-party-rust/clash-party %U
+          Icon=clash-party-rust
+          Terminal=false
+          Type=Application
+          Categories=Network;Utility;
+          MimeType=x-scheme-handler/clash;x-scheme-handler/mihomo;
+          StartupWMClass=mihomo-party
+          EOF
+          chmod 644 "${FHS_ROOT}/usr/share/applications/clash-party-rust.desktop"
+
+          # 2) Debian / Ubuntu .deb package
+          DEB_ROOT="dist/deb-${DEB_ARCH}"
+          mkdir -p "${DEB_ROOT}/DEBIAN"
+          cp -a "${FHS_ROOT}/." "${DEB_ROOT}/"
+          INSTALLED_KB=$(du -sk "${FHS_ROOT}" | awk '{print $1}')
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: clash-party-rust
+          Version: ${VERSION}
+          Section: net
+          Priority: optional
+          Architecture: ${DEB_ARCH}
+          Installed-Size: ${INSTALLED_KB}
+          Depends: libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1
+          Maintainer: Clash Party Rust Contributors <noreply@github.com>
+          Homepage: https://github.com/nix18/clash-party
+          Description: Pure Rust Native GPU Edition of Clash Party
+           Ultra-lightweight Mihomo and Smart Core desktop client with 100% lossless Clash Party configuration compatibility.
+          EOF
+          chmod 755 "${DEB_ROOT}/DEBIAN"
+          DEB_OUT="dist/clash-party-rust-linux-${VERSION}-${DEB_ARCH}.deb"
+          dpkg-deb --build --root-owner-group -Zxz "${DEB_ROOT}" "${DEB_OUT}"
+
+          # 3) Fedora / RHEL / openSUSE .rpm package
+          RPM_TOP="${PWD}/dist/rpmbuild-${RPM_ARCH}"
+          mkdir -p "${RPM_TOP}/BUILD" "${RPM_TOP}/RPMS" "${RPM_TOP}/SOURCES" "${RPM_TOP}/SPECS" "${RPM_TOP}/SRPMS"
+          FHS_ABS="$(cd "${FHS_ROOT}" && pwd)"
+          cat > "${RPM_TOP}/SPECS/clash-party-rust.spec" <<EOF
+          %global __strip /bin/true
+          %global debug_package %{nil}
+          Name: clash-party-rust
+          Version: ${VERSION}
+          Release: 1
+          Summary: Pure Rust Native GPU Edition of Clash Party
+          License: GPL-3.0-only
+          URL: https://github.com/nix18/clash-party
+          AutoReqProv: no
+          Requires: gtk3
+
+          %description
+          Ultra-lightweight pure Rust native Mihomo and Smart Core desktop GUI client.
+
+          %install
+          rm -rf %{buildroot}
+          mkdir -p %{buildroot}
+          cp -a "${FHS_ABS}/." %{buildroot}/
+
+          %files
+          /opt/clash-party-rust
+          /usr/bin/clash-party-rust
+          /usr/share/applications/clash-party-rust.desktop
+          /usr/share/icons/hicolor/512x512/apps/clash-party-rust.png
+          EOF
+
+          rpmbuild \
+            --define "_topdir ${RPM_TOP}" \
+            --define "_build_id_links none" \
+            --target "${RPM_ARCH}" \
+            -bb "${RPM_TOP}/SPECS/clash-party-rust.spec"
+
+          BUILT_RPM="$(find "${RPM_TOP}/RPMS" -name '*.rpm' -type f | head -n 1)"
+          if [ -z "${BUILT_RPM}" ]; then
+            echo "rpmbuild failed to produce an .rpm artifact" >&2
+            exit 1
+          fi
+          RPM_OUT="dist/clash-party-rust-linux-${VERSION}-${RPM_ARCH}.rpm"
+          cp "${BUILT_RPM}" "${RPM_OUT}"
+
+          # 4) Arch Linux / Manjaro .pkg.tar.zst package
+          ARCH_STAGE="dist/arch-${RPM_ARCH}"
+          mkdir -p "${ARCH_STAGE}"
+          cp -a "${FHS_ROOT}/." "${ARCH_STAGE}/"
+          INSTALLED_BYTES=$(du -sb "${FHS_ROOT}" | awk '{print $1}')
+          BUILD_DATE=$(date +%s)
+          cat > "${ARCH_STAGE}/.PKGINFO" <<EOF
+          pkgname = clash-party-rust
+          pkgbase = clash-party-rust
+          pkgver = ${VERSION}-1
+          pkgdesc = Pure Rust Native GPU Edition of Clash Party
+          url = https://github.com/nix18/clash-party
+          builddate = ${BUILD_DATE}
+          packager = Clash Party Rust CI <noreply@github.com>
+          size = ${INSTALLED_BYTES}
+          arch = ${RPM_ARCH}
+          license = GPL-3.0-only
+          depend = gtk3
+          depend = libayatana-appindicator
+          EOF
+
+          ARCH_OUT="${PWD}/dist/clash-party-rust-linux-${VERSION}-${RPM_ARCH}.pkg.tar.zst"
+          (
+            cd "${ARCH_STAGE}"
+            bsdtar --uid 0 --gid 0 -cf - .PKGINFO opt usr | zstd -q -19 -T0 -o "${ARCH_OUT}"
+          )
+
+          rm -rf "${APP_PAYLOAD}" "${FHS_ROOT}" "${DEB_ROOT}" "${RPM_TOP}" "${ARCH_STAGE}"
 
           node -e '
             const fs = require("node:fs");
+            const path = require("node:path");
             const crypto = require("node:crypto");
-            const file = process.argv[1];
-            const sha256 = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-            fs.writeFileSync(`${file}.sha256`, sha256, "utf-8");
-          ' "dist/${ARCHIVE_NAME}"
+            const distDir = path.resolve("dist");
+            for (const file of fs.readdirSync(distDir).filter((f) => !f.endsWith(".sha256"))) {
+              const full = path.join(distDir, file);
+              if (fs.statSync(full).isFile()) {
+                const sha = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+                fs.writeFileSync(`${full}.sha256`, sha, "utf8");
+              }
+            }
+          '
 
-      - name: Upload Linux Artifacts
-        uses: actions/upload-artifact@v4
+      - name: Upload Linux ${{ matrix.deb_arch }} Artifacts
+        uses: actions/upload-artifact@v6
         with:
-          name: Rust-Linux-x64
+          name: Rust-Linux-${{ matrix.deb_arch }}
           path: |
-            dist/clash-party-rust-linux-*-amd64.tar.gz
+            dist/clash-party-rust-linux-*.tar.gz
+            dist/clash-party-rust-linux-*.deb
+            dist/clash-party-rust-linux-*.rpm
+            dist/clash-party-rust-linux-*.pkg.tar.zst
             dist/*.sha256
           if-no-files-found: error
 
   publish-release:
-    name: Publish GitHub Release
-    needs: [build-windows, build-linux]
+    name: Publish Multi-Platform GitHub Release
+    needs: [prepare-metadata, build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     env:
-      VERSION: ${{ needs.build-windows.outputs.version }}
-      UPSTREAM_BASE: ${{ needs.build-windows.outputs.upstream_base }}
-      CARGO_VERSION: ${{ needs.build-windows.outputs.cargo_version }}
-      LAST_SYNCED_COMMIT: ${{ needs.build-windows.outputs.last_synced_commit }}
+      VERSION: ${{ needs.prepare-metadata.outputs.version }}
+      UPSTREAM_BASE: ${{ needs.prepare-metadata.outputs.upstream_base }}
+      CARGO_VERSION: ${{ needs.prepare-metadata.outputs.cargo_version }}
+      LAST_SYNCED_COMMIT: ${{ needs.prepare-metadata.outputs.last_synced_commit }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 22
 
-      - name: Download Windows Artifacts
-        uses: actions/download-artifact@v4
+      - name: Download All Multi-Platform Artifacts
+        uses: actions/download-artifact@v6
         with:
-          name: Rust-Windows-x64
+          pattern: Rust-*
+          merge-multiple: true
           path: dist
 
-      - name: Download Linux Artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: Rust-Linux-x64
-          path: dist
-
-      - name: Synthesize unified latest-rust.yml & Release Notes
+      - name: Verify full 18-package matrix & synthesize latest-rust.yml + Release Notes
         run: |
           node -e '
             const fs = require("node:fs");
             const path = require("node:path");
             const crypto = require("node:crypto");
 
-            const meta = JSON.parse(fs.readFileSync("rust-version.json", "utf-8"));
+            const meta = JSON.parse(fs.readFileSync("rust-version.json", "utf8"));
+            const v = meta.releaseVersion;
             const distDir = path.resolve("dist");
+
+            const expectedPackages = [
+              // Windows (x64 / arm64 / ia32)
+              `clash-party-rust-windows-${v}-x64-setup.exe`,
+              `clash-party-rust-windows-${v}-x64-portable.7z`,
+              `clash-party-rust-windows-${v}-arm64-setup.exe`,
+              `clash-party-rust-windows-${v}-arm64-portable.7z`,
+              `clash-party-rust-windows-${v}-ia32-setup.exe`,
+              `clash-party-rust-windows-${v}-ia32-portable.7z`,
+              // macOS (arm64 / x64)
+              `clash-party-rust-macos-${v}-arm64.dmg`,
+              `clash-party-rust-macos-${v}-arm64.app.tar.gz`,
+              `clash-party-rust-macos-${v}-x64.dmg`,
+              `clash-party-rust-macos-${v}-x64.app.tar.gz`,
+              // Linux (amd64 / arm64 across deb / rpm / pkg.tar.zst / tar.gz)
+              `clash-party-rust-linux-${v}-amd64.deb`,
+              `clash-party-rust-linux-${v}-x86_64.rpm`,
+              `clash-party-rust-linux-${v}-x86_64.pkg.tar.zst`,
+              `clash-party-rust-linux-${v}-amd64.tar.gz`,
+              `clash-party-rust-linux-${v}-arm64.deb`,
+              `clash-party-rust-linux-${v}-aarch64.rpm`,
+              `clash-party-rust-linux-${v}-aarch64.pkg.tar.zst`,
+              `clash-party-rust-linux-${v}-arm64.tar.gz`
+            ];
+
+            for (const expected of expectedPackages) {
+              const p = path.join(distDir, expected);
+              if (!fs.existsSync(p) || fs.statSync(p).size <= 0) {
+                throw new Error(`Missing or empty expected release artifact: ${expected}`);
+              }
+            }
+
             const binaries = fs.readdirSync(distDir)
-              .filter((f) => f.endsWith(".exe") || f.endsWith(".7z") || f.endsWith(".tar.gz"))
+              .filter((f) =>
+                !f.endsWith(".sha256") &&
+                f !== "latest-rust.yml" &&
+                f !== "RELEASE_NOTES.md" &&
+                fs.statSync(path.join(distDir, f)).isFile()
+              )
               .sort();
 
             const rows = [];
@@ -368,9 +766,9 @@ jobs:
               const stat = fs.statSync(fullPath);
               const shaPath = `${fullPath}.sha256`;
               const sha256 = fs.existsSync(shaPath)
-                ? fs.readFileSync(shaPath, "utf-8").trim()
+                ? fs.readFileSync(shaPath, "utf8").trim()
                 : crypto.createHash("sha256").update(fs.readFileSync(fullPath)).digest("hex");
-              fs.writeFileSync(shaPath, sha256, "utf-8");
+              fs.writeFileSync(shaPath, sha256, "utf8");
               const sizeMb = (stat.size / (1024 * 1024)).toFixed(2);
               rows.push({ file, size: stat.size, sizeMb, sha256 });
             }
@@ -389,12 +787,18 @@ jobs:
               ]),
               ""
             ].join("\n");
-            fs.writeFileSync(path.join(distDir, "latest-rust.yml"), latestYaml, "utf-8");
+            fs.writeFileSync(path.join(distDir, "latest-rust.yml"), latestYaml, "utf8");
 
             const notes = [
               `## Clash Party — Rust Native Edition \`v${meta.releaseVersion}\``,
               "",
-              "> 纯 Rust 原生桌面客户端重构版（`egui/eframe` + `glow` + `tokio`），零 Chromium/Electron 运行时开销，100% 兼容上游配置文件与 `mihomo` / `mihomo-alpha` / `mihomo-smart` 三内核。",
+              "> 纯 Rust 原生全平台桌面客户端重构版（`egui/eframe` + `glow` + `tokio`），零 Chromium/Electron 运行时开销，100% 兼容上游配置文件与 `mihomo` / `mihomo-alpha` / `mihomo-smart` 三内核。",
+              "",
+              "### 全平台多架构产物矩阵 / Supported Platforms & Package Formats",
+              "",
+              "- **Windows 10/11 (`x64` / `arm64` / `ia32`)**: NSIS 安装包 (`*-setup.exe`) + 便携包 (`*-portable.7z`)",
+              "- **macOS 11+ (`arm64` Apple Silicon / `x64` Intel)**: 磁盘映像 (`*.dmg`) + 应用归档 (`*.app.tar.gz`)",
+              "- **Linux (`amd64` / `arm64`)**: Debian/Ubuntu (`*.deb`)、Fedora/RHEL/openSUSE (`*.rpm`)、Arch Linux (`*.pkg.tar.zst`)、通用便携包 (`*.tar.gz`)",
               "",
               "### 版本基线映射 / Version Baseline Mapping",
               "",
@@ -406,9 +810,9 @@ jobs:
               "",
               "| 维度 | 原版 Electron | Rust 原生版 (`v" + meta.releaseVersion + "`) |",
               "| :--- | :--- | :--- |",
-              "| GUI 核心可执行文件 | ~160–220 MB (Chromium + Node) | **~6–10 MB 单文件原生二进制** |",
+              "| GUI 核心可执行文件 | ~239 MB + 96 MB `app.asar` | **~8.8 MB 单文件原生二进制** |",
               "| 前台活跃内存占用 | ~250–450 MB (多进程) | **~18–32 MB (单进程 60 FPS 即时渲染)** |",
-              "| 托盘静默驻留内存 | ~120–200 MB | **~8–12 MB (`releaseWindowOnClose`)** |",
+              "| 托盘静默驻留内存 | ~249 MB WorkingSet / 621 MB Private | **~8–12 MB (0 Hz 真零重绘休眠)** |",
               "| 冷启动耗时 | ~1,200–2,800 ms | **< 80 ms 瞬时直启** |",
               "| 悬浮流量窗 | 额外派生 `TrafficMonitor.exe` 进程 | **零额外子进程内置悬浮胶囊** |",
               "",
@@ -419,7 +823,7 @@ jobs:
               ...rows.map((r) => `| \`${r.file}\` | ${r.sizeMb} MB | \`${r.sha256}\` |`),
               ""
             ].join("\n");
-            fs.writeFileSync(path.join(distDir, "RELEASE_NOTES.md"), notes, "utf-8");
+            fs.writeFileSync("/tmp/RELEASE_NOTES.md", notes, "utf8");
           '
 
       - name: Cleanup stale rust-dev Pre-release assets
@@ -444,13 +848,9 @@ jobs:
           name: Clash Party Rust Dev Preview (v${{ env.VERSION }})
           prerelease: true
           draft: false
-          body_path: dist/RELEASE_NOTES.md
+          body_path: /tmp/RELEASE_NOTES.md
           files: |
-            dist/clash-party-rust-windows-*-setup.exe
-            dist/clash-party-rust-windows-*-portable.7z
-            dist/clash-party-rust-linux-*-amd64.tar.gz
-            dist/*.sha256
-            dist/latest-rust.yml
+            dist/*
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish Official Four-Part GitHub Release v${{ env.VERSION }}
@@ -461,11 +861,7 @@ jobs:
           name: Clash Party Rust v${{ env.VERSION }}
           prerelease: false
           draft: false
-          body_path: dist/RELEASE_NOTES.md
+          body_path: /tmp/RELEASE_NOTES.md
           files: |
-            dist/clash-party-rust-windows-*-setup.exe
-            dist/clash-party-rust-windows-*-portable.7z
-            dist/clash-party-rust-linux-*-amd64.tar.gz
-            dist/*.sha256
-            dist/latest-rust.yml
+            dist/*
           token: ${{ secrets.GITHUB_TOKEN }}

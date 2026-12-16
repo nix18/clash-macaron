@@ -76,6 +76,13 @@ pub(crate) fn collect_sidecar_candidate_dirs(
     if let Some(dir) = exe_dir {
         candidate_dirs.push(dir.join("resources").join("sidecar"));
         candidate_dirs.push(dir.join("sidecar"));
+        // macOS `.app` bundle layout: `Contents/MacOS/clash-party` -> `Contents/Resources/sidecar`
+        if let Some(contents_dir) = dir.parent() {
+            push_unique_if_dir(
+                &mut candidate_dirs,
+                contents_dir.join("Resources").join("sidecar"),
+            );
+        }
         // Helpful when running directly from `rust-gui/target/{debug,release}` in repository checkout
         for ancestor in dir.ancestors().take(6) {
             push_unique_if_dir(
@@ -480,7 +487,7 @@ where
                     if let Some(f) = file_opt.as_mut() {
                         let prev = written_counter.load(Ordering::Relaxed);
                         if prev < max_bytes {
-                            let remaining = (max_bytes - prev) as usize;
+                            let remaining = (max_bytes - prev).min(buf.len() as u64) as usize;
                             let to_write = n.min(remaining);
                             if f.write_all(&buf[..to_write]).await.is_ok() {
                                 written_counter.fetch_add(to_write as u64, Ordering::Relaxed);

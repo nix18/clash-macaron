@@ -388,7 +388,7 @@ pub fn sync_geo_files_from_dirs(source_dirs: &[PathBuf], target_work_dir: &Path)
     }
 }
 
-fn bundled_geo_candidate_dirs() -> Vec<PathBuf> {
+pub(crate) fn collect_bundled_geo_dirs(exe_dir: Option<&Path>, cwd: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs_out = Vec::new();
     let mut push_if_dir = |p: PathBuf| {
         if p.is_dir() && !dirs_out.contains(&p) {
@@ -396,25 +396,34 @@ fn bundled_geo_candidate_dirs() -> Vec<PathBuf> {
         }
     };
 
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            push_if_dir(exe_dir.join("resources").join("files"));
-            push_if_dir(exe_dir.join("files"));
-            for ancestor in exe_dir.ancestors().take(6) {
-                push_if_dir(ancestor.join("extra").join("files"));
-                push_if_dir(ancestor.join("resources").join("files"));
-            }
+    if let Some(dir) = exe_dir {
+        push_if_dir(dir.join("resources").join("files"));
+        push_if_dir(dir.join("files"));
+        // macOS `.app` bundle layout: `Contents/MacOS/clash-party` -> `Contents/Resources/files`
+        if let Some(contents_dir) = dir.parent() {
+            push_if_dir(contents_dir.join("Resources").join("files"));
+        }
+        for ancestor in dir.ancestors().take(6) {
+            push_if_dir(ancestor.join("extra").join("files"));
+            push_if_dir(ancestor.join("resources").join("files"));
         }
     }
 
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors().take(5) {
+    if let Some(current) = cwd {
+        for ancestor in current.ancestors().take(5) {
             push_if_dir(ancestor.join("extra").join("files"));
             push_if_dir(ancestor.join("resources").join("files"));
         }
     }
 
     dirs_out
+}
+
+fn bundled_geo_candidate_dirs() -> Vec<PathBuf> {
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(Path::parent);
+    let cwd = std::env::current_dir().ok();
+    collect_bundled_geo_dirs(exe_dir, cwd.as_deref())
 }
 
 /// Synchronizes bundled Geo files (`country.mmdb`, `geoip.metadb`, `geoip.dat`, `geosite.dat`,

@@ -1787,6 +1787,20 @@ async fn subscription_auth_token_forwarding_and_ancestor_resources_sidecar_disco
         "must discover <repo_root>/resources/sidecar from rust-gui/target/release: {dirs:?}"
     );
 
+    // macOS `.app` bundle layout (`Clash Party Rust.app/Contents/MacOS` -> `Contents/Resources/{sidecar,files}`)
+    let mac_contents = tmp.path().join("Clash Party Rust.app").join("Contents");
+    let mac_macos_dir = mac_contents.join("MacOS");
+    let mac_res_sidecar = mac_contents.join("Resources").join("sidecar");
+    let mac_res_files = mac_contents.join("Resources").join("files");
+    fs::create_dir_all(&mac_macos_dir).unwrap();
+    fs::create_dir_all(&mac_res_sidecar).unwrap();
+    fs::create_dir_all(&mac_res_files).unwrap();
+    let mac_sidecar_dirs =
+        manager::collect_sidecar_candidate_dirs(Some(&mac_macos_dir), None, &data_dir);
+    assert!(mac_sidecar_dirs.contains(&mac_res_sidecar));
+    let mac_geo_dirs = dirs::collect_bundled_geo_dirs(Some(&mac_macos_dir), None);
+    assert!(mac_geo_dirs.contains(&mac_res_files));
+
     // 2. Saved `authToken` & custom `userAgent` extraction and HTTP Authorization header forwarding
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
