@@ -513,6 +513,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
 
     let shutdown_tx = core.cmd_tx.clone();
     let mut shutdown_done_rx = core.shutdown_done_rx.clone();
+    let emergency_cleanup = core.emergency_cleanup.clone();
     let slot_for_creator = Arc::clone(&egui_ctx_slot);
     let hibernating_for_creator = Arc::clone(&ui_hibernating);
 
@@ -620,13 +621,20 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         *guard = None;
     }
     let _ = shutdown_tx.send(CoreCommand::Shutdown);
-    rt.block_on(async {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(4),
+    let completed_in_time = rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(6),
             shutdown_done_rx.wait_for(|done| *done),
         )
-        .await;
+        .await
+        .is_ok()
     });
+    if !completed_in_time {
+        tracing::warn!(
+            "core runtime shutdown wait timed out; running synchronous emergency proxy cleanup"
+        );
+        emergency_cleanup.run_if_needed();
+    }
 
     run_res
 }

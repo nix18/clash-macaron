@@ -815,6 +815,7 @@ async fn start_core_runtime_and_command_dispatch_end_to_end() {
         cmd_tx,
         snapshot,
         mut shutdown_done_rx,
+        ..
     } = start_core_runtime(opts, notify)
         .await
         .expect("start core runtime");
@@ -1256,6 +1257,7 @@ async fn runtime_backup_warning_yaml_revision_and_nonblocking_shutdown() {
         cmd_tx,
         snapshot,
         mut shutdown_done_rx,
+        ..
     } = start_core_runtime(
         CoreInitOptions {
             display_version: "2.0.5.1".to_string(),
@@ -1997,4 +1999,104 @@ async fn save_profile_raw_yaml_preserves_revision_on_rejection_and_advances_on_s
         handle.shutdown_done_rx.wait_for(|&done| done),
     )
     .await;
+}
+
+#[tokio::test]
+async fn shutdown_preempts_inflight_preflight_and_tracks_exit_cleanup_state() {
+    use crate::{controller, CoreInitOptions};
+    use cp_types::CoreCommand;
+
+    let tmp = TempTestDir::new("shutdown-preempt-guard");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+
+    let mut pcfg = ProfileConfig::default();
+    let src_file = tmp.path().join("seed.yaml");
+    fs::write(&src_file, "proxies: []\nrules:\n  - MATCH,DIRECT\n").unwrap();
+    let item = profile::import_local_profile(tmp.path(), &mut pcfg, "Slow Preflight", &src_file)
+        .expect("seed local profile");
+
+    let mcfg = ControledMihomoConfig {
+        external_controller: Some(String::new()),
+        ..Default::default()
+    };
+    dirs::save_mihomo_config(tmp.path(), &mcfg).unwrap();
+
+    let mut handle = controller::start_core_runtime(
+        CoreInitOptions {
+            data_dir_override: Some(tmp.path().to_path_buf()),
+            force_portable: false,
+            startup_instant: std::time::Instant::now(),
+            allow_external_attach: false,
+            display_version: "2.0.5.1".into(),
+            upstream_version: "2.0.5".into(),
+        },
+        std::sync::Arc::new(|| {}),
+    )
+    .await
+    .expect("start isolated runtime");
+
+    // Wait for `initial_connect_or_start` to finish before installing the slow mock core binary
+    for _ in 0..40 {
+        if !handle.snapshot.read().toasts.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    #[cfg(unix)]
+    let uses_fake_core = {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_core = dirs::cores_dir(tmp.path()).join("mihomo");
+        fs::write(&fake_core, "#!/bin/sh\nsleep 10\n").unwrap();
+        fs::set_permissions(&fake_core, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::manager::locate_core_binary(tmp.path(), CoreVariant::Mihomo).as_deref()
+            == Some(fake_core.as_path())
+    };
+
+    // Dispatch a SaveProfileRawYaml (which blocks for 10s in preflight on Unix) followed by Shutdown
+    handle
+        .cmd_tx
+        .send(CoreCommand::SaveProfileRawYaml {
+            id: item.id.clone(),
+            yaml_content: "proxies: []\nrules:\n  - DOMAIN,slow.test,DIRECT\n  - MATCH,DIRECT\n"
+                .into(),
+        })
+        .unwrap();
+
+    #[cfg(unix)]
+    if uses_fake_core {
+        for _ in 0..30 {
+            if handle.snapshot.read().editing_profile_saving {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(
+            handle.snapshot.read().editing_profile_saving,
+            "SaveProfileRawYaml should be mid-flight inside slow preflight"
+        );
+    }
+
+    let shutdown_started = std::time::Instant::now();
+    handle.cmd_tx.send(CoreCommand::Shutdown).unwrap();
+
+    let wait_res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        handle.shutdown_done_rx.wait_for(|&done| done),
+    )
+    .await;
+    assert!(
+        wait_res.is_ok(),
+        "Shutdown must preempt slow in-flight work instead of waiting for 10-12s preflight timeout"
+    );
+    assert!(
+        shutdown_started.elapsed() < std::time::Duration::from_secs(2),
+        "Shutdown took too long: {:?}",
+        shutdown_started.elapsed()
+    );
+    assert!(handle.snapshot.read().quit_requested);
+    assert!(!handle.snapshot.read().editing_profile_saving);
+
+    // Emergency cleanup must be a safe no-op after clean shutdown completed
+    handle.emergency_cleanup.run_if_needed();
 }

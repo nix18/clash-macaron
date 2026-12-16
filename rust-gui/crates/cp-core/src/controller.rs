@@ -9,9 +9,10 @@ use crate::profile;
 use anyhow::Result;
 use cp_types::{
     AppConfig, ControledMihomoConfig, CoreCommand, CoreVariant, LogEntry, LogLevel, OutboundMode,
-    OverrideConfig, ProfileConfig, ResourceMetrics, ToastLevel, ToastMessage, UiSnapshot,
+    OverrideConfig, ProfileConfig, ResourceMetrics, SysProxyConfig, ToastLevel, ToastMessage,
+    UiSnapshot,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +23,23 @@ use tokio::sync::{mpsc, watch};
 static NEXT_TOAST_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_ACTIVE_TOASTS: usize = 6;
 const TOAST_TTL_MS: u64 = 6_000;
+
+macro_rules! abort_on_shutdown {
+    ($rx:expr, $fut:expr) => {{
+        let mut rx = $rx.clone();
+        if *rx.borrow() {
+            Err(anyhow::anyhow!("应用正在退出，已中止后台内核操作"))
+        } else {
+            tokio::select! {
+                biased;
+                _ = rx.wait_for(|&requested| requested) => {
+                    Err(anyhow::anyhow!("应用正在退出，已中止后台内核操作"))
+                }
+                res = $fut => res,
+            }
+        }
+    }};
+}
 
 /// Options passed by `cp-app` at process entry to initialize `cp-core`.
 #[derive(Debug, Clone)]
@@ -34,11 +52,60 @@ pub struct CoreInitOptions {
     pub allow_external_attach: bool,
 }
 
+#[derive(Debug, Clone)]
+struct ProxyCleanupState {
+    needs_disable_on_exit: bool,
+    attached_external: bool,
+    elevated_handoff_exit: bool,
+    cleaned_up: bool,
+    port: u16,
+    sys_cfg: SysProxyConfig,
+}
+
+/// Synchronous last-resort OS system-proxy cleanup guard invoked by `cp-app` if awaiting
+/// `shutdown_done_rx` ever times out before the Tokio runtime is dropped.
+#[derive(Debug, Clone)]
+pub struct EmergencyExitCleanup {
+    inner: Arc<Mutex<ProxyCleanupState>>,
+}
+
+impl EmergencyExitCleanup {
+    fn new(needs_disable_on_exit: bool, port: u16, sys_cfg: SysProxyConfig) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ProxyCleanupState {
+                needs_disable_on_exit,
+                attached_external: false,
+                elevated_handoff_exit: false,
+                cleaned_up: false,
+                port,
+                sys_cfg,
+            })),
+        }
+    }
+
+    pub fn run_if_needed(&self) {
+        let task = {
+            let mut guard = self.inner.lock();
+            if guard.cleaned_up
+                || guard.attached_external
+                || guard.elevated_handoff_exit
+                || !guard.needs_disable_on_exit
+            {
+                return;
+            }
+            guard.cleaned_up = true;
+            (guard.port, guard.sys_cfg.clone())
+        };
+        let _ = platform::apply_system_proxy(false, task.0, &task.1);
+    }
+}
+
 /// Asynchronous command channel and zero-lock-contention UI state handle returned to `cp-app`.
 pub struct CoreHandle {
     pub cmd_tx: mpsc::UnboundedSender<CoreCommand>,
     pub snapshot: Arc<RwLock<UiSnapshot>>,
     pub shutdown_done_rx: tokio::sync::watch::Receiver<bool>,
+    pub emergency_cleanup: EmergencyExitCleanup,
 }
 
 enum InternalEvent {
@@ -182,7 +249,12 @@ pub(crate) struct ControllerState {
     snapshot: Arc<RwLock<UiSnapshot>>,
     repaint_notify: Arc<dyn Fn() + Send + Sync>,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
+    shutdown_req_rx: watch::Receiver<bool>,
     shutdown_done_tx: watch::Sender<bool>,
+    inflight_sys_proxy_task: Option<tokio::task::JoinHandle<Result<()>>>,
+    sys_proxy_touched_enable: bool,
+    elevated_handoff_exit: bool,
+    exit_cleanup: EmergencyExitCleanup,
 }
 
 impl ControllerState {
@@ -206,6 +278,50 @@ impl ControllerState {
         Self::resolve_active_sys_proxy_port(self.live_listener_ports, &self.mihomo_cfg)
     }
 
+    fn is_shutdown_requested(&self) -> bool {
+        *self.shutdown_req_rx.borrow()
+    }
+
+    fn sync_exit_cleanup_state(&self) {
+        let mut guard = self.exit_cleanup.inner.lock();
+        guard.needs_disable_on_exit =
+            self.app_cfg.sys_proxy.enable || self.sys_proxy_touched_enable;
+        guard.attached_external = self.process_mgr.is_attached_external();
+        guard.elevated_handoff_exit = self.elevated_handoff_exit;
+        guard.port = self.active_system_proxy_port().unwrap_or(7890);
+        guard.sys_cfg = self.app_cfg.sys_proxy.clone();
+    }
+
+    async fn run_system_proxy_op(
+        &mut self,
+        enable: bool,
+        port: u16,
+        sys_cfg: SysProxyConfig,
+    ) -> std::result::Result<Result<()>, tokio::task::JoinError> {
+        if let Some(prev) = self.inflight_sys_proxy_task.take() {
+            let _ = prev.await;
+        }
+        if enable {
+            self.sys_proxy_touched_enable = true;
+        }
+        self.sync_exit_cleanup_state();
+        let handle = tokio::task::spawn_blocking(move || {
+            platform::apply_system_proxy(enable, port, &sys_cfg)
+        });
+        self.inflight_sys_proxy_task = Some(handle);
+        let res = self
+            .inflight_sys_proxy_task
+            .as_mut()
+            .expect("just inserted sys_proxy JoinHandle")
+            .await;
+        self.inflight_sys_proxy_task = None;
+        if !enable && matches!(res, Ok(Ok(()))) {
+            self.sys_proxy_touched_enable = false;
+        }
+        self.sync_exit_cleanup_state();
+        res
+    }
+
     /// Reconciles the OS-level system proxy setting whenever the effective HTTP/Mixed listener port
     /// may have changed (e.g. after `UpdatePorts`, `apply_compiled_config`, or `RefreshAll`).
     /// Returns `true` if system proxy was automatically disabled because both Mixed and HTTP ports
@@ -222,11 +338,7 @@ impl ControllerState {
         match self.active_system_proxy_port() {
             Some(new_port) => {
                 if force_apply || Some(new_port) != prev_sys_port {
-                    if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
-                        platform::apply_system_proxy(true, new_port, &sys_cfg)
-                    })
-                    .await
-                    {
+                    if let Ok(Err(err)) = self.run_system_proxy_op(true, new_port, sys_cfg).await {
                         self.toast(
                             ToastLevel::Warning,
                             format!("同步系统代理端口 ({new_port}) 失败: {err:#}"),
@@ -237,10 +349,9 @@ impl ControllerState {
             }
             None => {
                 let fallback_port = prev_sys_port.unwrap_or(7890);
-                let _ = tokio::task::spawn_blocking(move || {
-                    platform::apply_system_proxy(false, fallback_port, &sys_cfg)
-                })
-                .await;
+                let _ = self
+                    .run_system_proxy_op(false, fallback_port, sys_cfg)
+                    .await;
                 self.app_cfg.sys_proxy.enable = false;
                 let _ = dirs::save_app_config(&self.data_dir, &self.app_cfg);
                 self.sync_configs_to_snapshot();
@@ -254,6 +365,7 @@ impl ControllerState {
     }
 
     fn sync_configs_to_snapshot(&self) {
+        self.sync_exit_cleanup_state();
         {
             let mut snap = self.snapshot.write();
             snap.app_config = self.app_cfg.clone();
@@ -293,10 +405,18 @@ impl ControllerState {
         safe_id: &str,
         candidate_yaml: &str,
     ) -> Result<()> {
+        struct StagedFileGuard(PathBuf);
+        impl Drop for StagedFileGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
         let work_dir = dirs::work_dir(&self.data_dir);
         let _ = fs::create_dir_all(&work_dir);
         let staged_path = work_dir.join(format!(".staged-{safe_id}.yaml"));
-        let synth_res = factory::compile_staged_profile_candidate(
+        let _staged_guard = StagedFileGuard(staged_path.clone());
+        factory::compile_staged_profile_candidate(
             &self.data_dir,
             &self.app_cfg,
             &self.mihomo_cfg,
@@ -304,21 +424,15 @@ impl ControllerState {
             &self.override_cfg,
             (safe_id, candidate_yaml),
             &staged_path,
-        );
-        if let Err(err) = synth_res {
-            let _ = fs::remove_file(&staged_path);
-            return Err(err);
-        }
+        )?;
 
         if let Some(core_bin) =
             crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core)
         {
-            let preflight =
-                crate::manager::validate_config_with_core(&core_bin, &work_dir, &staged_path).await;
-            let _ = fs::remove_file(&staged_path);
-            preflight?;
-        } else {
-            let _ = fs::remove_file(&staged_path);
+            abort_on_shutdown!(
+                self.shutdown_req_rx,
+                crate::manager::validate_config_with_core(&core_bin, &work_dir, &staged_path)
+            )?;
         }
         Ok(())
     }
@@ -424,6 +538,9 @@ impl ControllerState {
     }
 
     async fn initial_connect_or_start(&mut self) {
+        if self.is_shutdown_requested() {
+            return;
+        }
         let compiled_path = match self.compile_work_config() {
             Ok(p) => p,
             Err(err) => {
@@ -435,17 +552,21 @@ impl ControllerState {
             }
         };
 
-        match self
-            .process_mgr
-            .connect_or_start(
+        let connect_res = abort_on_shutdown!(
+            self.shutdown_req_rx,
+            self.process_mgr.connect_or_start(
                 &self.data_dir,
                 &self.app_cfg,
                 &self.mihomo_cfg,
                 &compiled_path,
                 self.allow_external_attach,
             )
-            .await
-        {
+        );
+        if self.is_shutdown_requested() {
+            return;
+        }
+
+        match connect_res {
             Ok((client, version)) => {
                 let ep_name = client.endpoint().display_name();
                 let was_attached = self.process_mgr.is_attached_external();
@@ -458,6 +579,7 @@ impl ControllerState {
                 self.live_listener_ports = None;
                 self.restart_realtime_streams(&client);
                 self.refresh_core_views(&client).await;
+                self.sync_exit_cleanup_state();
 
                 if !was_attached {
                     let _ = self.reconcile_enabled_system_proxy(None, true).await;
@@ -488,16 +610,16 @@ impl ControllerState {
     async fn apply_compiled_config(&mut self, force_process_restart: bool) -> Result<()> {
         let prev_sys_port = self.active_system_proxy_port();
         let compiled_path = self.compile_work_config()?;
-        let (client, version) = self
-            .process_mgr
-            .reload_or_restart(
+        let (client, version) = abort_on_shutdown!(
+            self.shutdown_req_rx,
+            self.process_mgr.reload_or_restart(
                 &self.data_dir,
                 &self.app_cfg,
                 &self.mihomo_cfg,
                 &compiled_path,
                 force_process_restart,
             )
-            .await?;
+        )?;
 
         {
             let mut snap = self.snapshot.write();
@@ -508,6 +630,7 @@ impl ControllerState {
         self.live_listener_ports = None;
         self.restart_realtime_streams(&client);
         self.refresh_core_views(&client).await;
+        self.sync_exit_cleanup_state();
         let _ = self
             .reconcile_enabled_system_proxy(prev_sys_port, false)
             .await;
@@ -515,16 +638,25 @@ impl ControllerState {
     }
 
     async fn refresh_core_views(&mut self, client: &MihomoClient) {
+        if self.is_shutdown_requested() {
+            return;
+        }
         let group_order = configured_group_order_from_work_config(&self.data_dir);
         let mode = self.mihomo_cfg.mode;
 
-        let (ver_res, proxies_res, rules_res, conns_res, cfg_res) = tokio::join!(
-            client.get_version(),
-            client.get_proxies_with_context(mode, &group_order),
-            client.get_rules(),
-            client.get_connections(),
-            client.get_configs(),
-        );
+        let Ok((ver_res, proxies_res, rules_res, conns_res, cfg_res)) =
+            abort_on_shutdown!(self.shutdown_req_rx, async {
+                Ok::<_, anyhow::Error>(tokio::join!(
+                    client.get_version(),
+                    client.get_proxies_with_context(mode, &group_order),
+                    client.get_rules(),
+                    client.get_connections(),
+                    client.get_configs(),
+                ))
+            })
+        else {
+            return;
+        };
 
         {
             let mut snap = self.snapshot.write();
@@ -912,7 +1044,7 @@ impl ControllerState {
                 self.sync_configs_to_snapshot();
 
                 if let Some(client) = self.process_mgr.client().cloned() {
-                    if client.get_version().await.is_ok() {
+                    if abort_on_shutdown!(self.shutdown_req_rx, client.get_version()).is_ok() {
                         self.live_listener_ports = None;
                         self.refresh_core_views(&client).await;
                         if !self.process_mgr.is_attached_external() || prev_sys_enabled {
@@ -947,12 +1079,20 @@ impl ControllerState {
                 let _ = self.compile_work_config();
                 self.sync_configs_to_snapshot();
 
-                if let Some(client) = self.process_mgr.client().cloned() {
+                if let Some(client) = self
+                    .process_mgr
+                    .client()
+                    .cloned()
+                    .filter(|_| !self.is_shutdown_requested())
+                {
                     let patch = serde_json::json!({ "mode": mode.as_api_str() });
-                    match client.patch_configs(&patch).await {
+                    match abort_on_shutdown!(self.shutdown_req_rx, client.patch_configs(&patch)) {
                         Ok(()) => {
                             if self.app_cfg.auto_close_connection {
-                                let _ = client.close_all_connections().await;
+                                let _ = abort_on_shutdown!(
+                                    self.shutdown_req_rx,
+                                    client.close_all_connections()
+                                );
                             }
                             self.refresh_core_views(&client).await;
                             self.toast(
@@ -977,7 +1117,8 @@ impl ControllerState {
                     self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法切换代理节点");
                     return true;
                 };
-                match client.select_proxy(&group, &proxy).await {
+                match abort_on_shutdown!(self.shutdown_req_rx, client.select_proxy(&group, &proxy))
+                {
                     Ok(()) => {
                         {
                             let mut snap = self.snapshot.write();
@@ -986,7 +1127,10 @@ impl ControllerState {
                             }
                         }
                         if self.app_cfg.auto_close_connection {
-                            let _ = client.close_all_connections().await;
+                            let _ = abort_on_shutdown!(
+                                self.shutdown_req_rx,
+                                client.close_all_connections()
+                            );
                         }
                         self.refresh_core_views(&client).await;
                         self.toast(ToastLevel::Success, format!("[{group}] 已切换至 {proxy}"));
@@ -1005,7 +1149,7 @@ impl ControllerState {
                     self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法恢复自动选路");
                     return true;
                 };
-                match client.unfix_proxy(&group).await {
+                match abort_on_shutdown!(self.shutdown_req_rx, client.unfix_proxy(&group)) {
                     Ok(()) => {
                         self.refresh_core_views(&client).await;
                         self.toast(
@@ -1291,10 +1435,7 @@ impl ControllerState {
                 }
                 let port = resolved_port.unwrap_or(7890);
                 let sys_cfg = self.app_cfg.sys_proxy.clone();
-                let apply_res = tokio::task::spawn_blocking(move || {
-                    platform::apply_system_proxy(enable, port, &sys_cfg)
-                })
-                .await;
+                let apply_res = self.run_system_proxy_op(enable, port, sys_cfg).await;
 
                 match apply_res {
                     Ok(Ok(())) => {
@@ -1344,20 +1485,27 @@ impl ControllerState {
                 }
                 self.sync_configs_to_snapshot();
 
-                if let Some(client) = self.process_mgr.client().cloned() {
+                if let Some(client) = self
+                    .process_mgr
+                    .client()
+                    .cloned()
+                    .filter(|_| !self.is_shutdown_requested())
+                {
                     let prev_sys_port = self.active_system_proxy_port();
                     let compiled_opt = self.compile_work_config().ok();
                     let is_full_reload = compiled_opt.is_some()
                         && enable
                         && self.app_cfg.core == CoreVariant::MihomoSmart
                         && self.app_cfg.enable_smart_override;
-                    let apply_res = match compiled_opt.as_deref().filter(|_| is_full_reload) {
-                        Some(compiled_path) => client.reload_configs(true, compiled_path).await,
-                        None => {
-                            let patch = serde_json::json!({ "tun": { "enable": enable } });
-                            client.patch_configs(&patch).await
+                    let apply_res = abort_on_shutdown!(self.shutdown_req_rx, async {
+                        match compiled_opt.as_deref().filter(|_| is_full_reload) {
+                            Some(compiled_path) => client.reload_configs(true, compiled_path).await,
+                            None => {
+                                let patch = serde_json::json!({ "tun": { "enable": enable } });
+                                client.patch_configs(&patch).await
+                            }
                         }
-                    };
+                    });
 
                     match apply_res {
                         Ok(()) => {
@@ -1469,6 +1617,8 @@ impl ControllerState {
 
                     match tokio::task::spawn_blocking(platform::restart_as_admin).await {
                         Ok(Ok(())) => {
+                            self.elevated_handoff_exit = true;
+                            self.sync_exit_cleanup_state();
                             {
                                 let mut snap = self.snapshot.write();
                                 snap.core_running = false;
@@ -1653,6 +1803,29 @@ impl ControllerState {
                     self.toast(ToastLevel::Error, format!("未找到订阅 ID: {safe_id}"));
                     return true;
                 };
+
+                // Pre-flight target profile BEFORE writing `profile.yaml` so cancellation during
+                // shutdown can never leave `current` pointing at an unvalidated profile.
+                let raw_yaml = match profile::load_profile_raw_yaml(&self.data_dir, &safe_id) {
+                    Ok(y) => y,
+                    Err(err) => {
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("读取订阅「{profile_name}」失败: {err:#}"),
+                        );
+                        return true;
+                    }
+                };
+                if let Err(err) = self
+                    .preflight_candidate_profile_yaml(&safe_id, &raw_yaml)
+                    .await
+                {
+                    self.toast(
+                        ToastLevel::Error,
+                        format!("订阅「{profile_name}」校验未通过，已保持原订阅: {err:#}"),
+                    );
+                    return true;
+                }
 
                 let prev_current = self.profile_cfg.current.clone();
                 self.profile_cfg.current = Some(safe_id);
@@ -1947,7 +2120,7 @@ impl ControllerState {
                     &target,
                 ) {
                     Ok(formatted) => {
-                        if self.process_mgr.client().is_some() {
+                        if !self.is_shutdown_requested() && self.process_mgr.client().is_some() {
                             match self.apply_compiled_config(false).await {
                                 Ok(()) => self.toast(
                                     ToastLevel::Success,
@@ -1987,7 +2160,7 @@ impl ControllerState {
                     self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法断开连接");
                     return true;
                 };
-                match client.close_connection(&conn_id).await {
+                match abort_on_shutdown!(self.shutdown_req_rx, client.close_connection(&conn_id)) {
                     Ok(()) => {
                         {
                             let mut snap = self.snapshot.write();
@@ -2006,7 +2179,7 @@ impl ControllerState {
                     self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法清理连接");
                     return true;
                 };
-                match client.close_all_connections().await {
+                match abort_on_shutdown!(self.shutdown_req_rx, client.close_all_connections()) {
                     Ok(()) => {
                         {
                             let mut snap = self.snapshot.write();
@@ -2061,14 +2234,21 @@ impl ControllerState {
                 }
                 let _ = self.compile_work_config();
 
-                if let Some(client) = self.process_mgr.client().cloned() {
+                if let Some(client) = self
+                    .process_mgr
+                    .client()
+                    .cloned()
+                    .filter(|_| !self.is_shutdown_requested())
+                {
                     let patch = serde_json::json!({
                         "mixed-port": mixed_port,
                         "socks-port": socks_port,
                         "port": http_port,
                         "allow-lan": allow_lan,
                     });
-                    if let Err(err) = client.patch_configs(&patch).await {
+                    if let Err(err) =
+                        abort_on_shutdown!(self.shutdown_req_rx, client.patch_configs(&patch))
+                    {
                         self.toast(ToastLevel::Error, format!("应用新端口到内核失败: {err:#}"));
                         return true;
                     }
@@ -2132,6 +2312,7 @@ impl ControllerState {
                 self.sync_configs_to_snapshot();
 
                 if smart_changed
+                    && !self.is_shutdown_requested()
                     && self.app_cfg.core == CoreVariant::MihomoSmart
                     && self.process_mgr.client().is_some()
                 {
@@ -2183,31 +2364,49 @@ impl ControllerState {
             }
 
             CoreCommand::Shutdown => {
-                if let Some(guard) = self.streams_guard.take() {
-                    guard.stop();
-                }
-                if !self.process_mgr.is_attached_external() && self.app_cfg.sys_proxy.enable {
-                    let port = self.active_system_proxy_port().unwrap_or(7890);
-                    let sys_cfg = self.app_cfg.sys_proxy.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        platform::apply_system_proxy(false, port, &sys_cfg)
-                    })
-                    .await;
-                }
-                self.live_listener_ports = None;
-                self.process_mgr.stop_managed().await;
-                {
-                    let mut snap = self.snapshot.write();
-                    snap.core_running = false;
-                    snap.quit_requested = true;
-                }
-                (self.repaint_notify)();
-                self.shutdown_done_tx.send_replace(true);
                 return false;
             }
         }
 
         true
+    }
+
+    async fn execute_shutdown(&mut self) {
+        if let Some(guard) = self.streams_guard.take() {
+            guard.stop();
+        }
+        if let Some(inflight) = self.inflight_sys_proxy_task.take() {
+            let _ = inflight.await;
+        }
+
+        let should_disable_proxy = !self.elevated_handoff_exit
+            && !self.process_mgr.is_attached_external()
+            && (self.app_cfg.sys_proxy.enable || self.sys_proxy_touched_enable);
+        if should_disable_proxy {
+            let already_cleaned = self.exit_cleanup.inner.lock().cleaned_up;
+            if !already_cleaned {
+                let port = self.active_system_proxy_port().unwrap_or(7890);
+                let sys_cfg = self.app_cfg.sys_proxy.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    platform::apply_system_proxy(false, port, &sys_cfg)
+                })
+                .await;
+                self.exit_cleanup.inner.lock().cleaned_up = true;
+            }
+        } else {
+            self.exit_cleanup.inner.lock().cleaned_up = true;
+        }
+
+        self.live_listener_ports = None;
+        self.process_mgr.stop_managed().await;
+        {
+            let mut snap = self.snapshot.write();
+            snap.core_running = false;
+            snap.editing_profile_saving = false;
+            snap.quit_requested = true;
+        }
+        (self.repaint_notify)();
+        self.shutdown_done_tx.send_replace(true);
     }
 }
 
@@ -2282,10 +2481,40 @@ pub async fn start_core_runtime(
         push_toast_and_notify(&snapshot, &repaint_notify, ToastLevel::Warning, warn_msg);
     }
 
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<CoreCommand>();
+    let (cmd_tx, mut ingress_rx) = mpsc::unbounded_channel::<CoreCommand>();
+    let (worker_cmd_tx, mut worker_cmd_rx) = mpsc::unbounded_channel::<CoreCommand>();
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
+    let (shutdown_req_tx, shutdown_req_rx) = watch::channel(false);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let (shutdown_done_tx, shutdown_done_rx) = watch::channel(false);
+
+    let initial_proxy_port =
+        ControllerState::resolve_active_sys_proxy_port(None, &mihomo_cfg).unwrap_or(7890);
+    let emergency_cleanup = EmergencyExitCleanup::new(
+        app_cfg.sys_proxy.enable,
+        initial_proxy_port,
+        app_cfg.sys_proxy.clone(),
+    );
+
+    // Non-blocking command ingress router: immediately raises `shutdown_req_tx` when
+    // `CoreCommand::Shutdown` arrives (preempting any 10-20s subprocess or IPC wait via
+    // `abort_on_shutdown!`) while forwarding `Shutdown` in FIFO order so preceding fast
+    // config-save commands still complete deterministically.
+    {
+        let shutdown_req_tx = shutdown_req_tx.clone();
+        tokio::spawn(async move {
+            while let Some(cmd) = ingress_rx.recv().await {
+                let is_shutdown = matches!(cmd, CoreCommand::Shutdown);
+                if is_shutdown {
+                    shutdown_req_tx.send_replace(true);
+                }
+                if worker_cmd_tx.send(cmd).is_err() || is_shutdown {
+                    break;
+                }
+            }
+            shutdown_req_tx.send_replace(true);
+        });
+    }
 
     // 2-second GUI process RSS sampler & expired toast sweeper
     {
@@ -2340,15 +2569,31 @@ pub async fn start_core_runtime(
             snapshot: snap_loop,
             repaint_notify: notify_loop,
             internal_tx,
+            shutdown_req_rx,
             shutdown_done_tx,
+            inflight_sys_proxy_task: None,
+            sys_proxy_touched_enable: false,
+            elevated_handoff_exit: false,
+            exit_cleanup: emergency_cleanup.clone(),
         };
 
         tokio::spawn(async move {
             state.initial_connect_or_start().await;
             loop {
+                if state.is_shutdown_requested() {
+                    // Drain remaining fast commands up to `CoreCommand::Shutdown`, skipping background fetch results
+                    let Some(cmd) = worker_cmd_rx.recv().await else {
+                        break;
+                    };
+                    if !state.handle_command(cmd).await {
+                        break;
+                    }
+                    continue;
+                }
+
                 tokio::select! {
                     biased;
-                    cmd_opt = cmd_rx.recv() => {
+                    cmd_opt = worker_cmd_rx.recv() => {
                         let Some(cmd) = cmd_opt else {
                             break;
                         };
@@ -2363,8 +2608,9 @@ pub async fn start_core_runtime(
                     }
                 }
             }
+
+            state.execute_shutdown().await;
             let _ = shutdown_tx.send(true);
-            state.shutdown_done_tx.send_replace(true);
         });
     }
 
@@ -2372,5 +2618,6 @@ pub async fn start_core_runtime(
         cmd_tx,
         snapshot,
         shutdown_done_rx,
+        emergency_cleanup,
     })
 }

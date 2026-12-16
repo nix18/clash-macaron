@@ -10,7 +10,7 @@ pub mod profile;
 #[cfg(test)]
 mod tests;
 
-pub use controller::{start_core_runtime, CoreHandle, CoreInitOptions};
+pub use controller::{start_core_runtime, CoreHandle, CoreInitOptions, EmergencyExitCleanup};
 pub use dirs::{
     backup_corrupted_yaml, load_window_state, resolve_data_dir, save_window_state,
     sync_bundled_geo_files, validate_safe_id,
