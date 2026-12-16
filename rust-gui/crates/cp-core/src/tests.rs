@@ -532,7 +532,7 @@ fn process_memory_sampling_and_statm_parser_are_accurate() {
     assert_eq!(platform::parse_linux_statm_rss_bytes("invalid", 4096), None);
 
     let rss = platform::current_process_rss_bytes();
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         assert!(
             rss > 512 * 1024,
@@ -1890,4 +1890,111 @@ items:
     assert!(authed_res.yaml_content.contains("MATCH,DIRECT"));
 
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn save_profile_raw_yaml_preserves_revision_on_rejection_and_advances_on_success() {
+    use crate::{controller, CoreInitOptions};
+    use cp_types::CoreCommand;
+
+    let tmp = TempTestDir::new("save-yaml-revision-guard");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+
+    let mut pcfg = ProfileConfig::default();
+    let src_file = tmp.path().join("seed.yaml");
+    fs::write(&src_file, "proxies: []\nrules:\n  - MATCH,DIRECT\n").unwrap();
+    let item = profile::import_local_profile(tmp.path(), &mut pcfg, "Editor Test", &src_file)
+        .expect("seed local profile");
+
+    // Disable external controller probing so runtime stays offline in this isolated data_dir
+    let mcfg = ControledMihomoConfig {
+        external_controller: Some(String::new()),
+        ..Default::default()
+    };
+    dirs::save_mihomo_config(tmp.path(), &mcfg).unwrap();
+
+    let mut handle = controller::start_core_runtime(
+        CoreInitOptions {
+            data_dir_override: Some(tmp.path().to_path_buf()),
+            force_portable: false,
+            startup_instant: std::time::Instant::now(),
+            allow_external_attach: false,
+            display_version: "2.0.5.1".into(),
+            upstream_version: "2.0.5".into(),
+        },
+        std::sync::Arc::new(|| {}),
+    )
+    .await
+    .expect("start isolated core runtime");
+
+    handle
+        .cmd_tx
+        .send(CoreCommand::LoadProfileRawYaml {
+            id: item.id.clone(),
+        })
+        .unwrap();
+
+    let mut loaded_rev = 0;
+    for _ in 0..40 {
+        {
+            let snap = handle.snapshot.read();
+            if !snap.editing_profile_loading
+                && snap.editing_profile_id.as_deref() == Some(item.id.as_str())
+            {
+                loaded_rev = snap.editing_profile_revision;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(loaded_rev > 0, "initial load must bump revision");
+
+    // Rejected YAML (not a mapping) must leave revision unchanged and reset `editing_profile_saving`
+    handle
+        .cmd_tx
+        .send(CoreCommand::SaveProfileRawYaml {
+            id: item.id.clone(),
+            yaml_content: "- invalid-sequence-root\n".into(),
+        })
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    {
+        let snap = handle.snapshot.read();
+        assert!(!snap.editing_profile_saving);
+        assert_eq!(
+            snap.editing_profile_revision, loaded_rev,
+            "failed save must not advance revision so UI keeps user draft open"
+        );
+    }
+
+    // Valid YAML must advance revision and reset `editing_profile_saving`
+    handle
+        .cmd_tx
+        .send(CoreCommand::SaveProfileRawYaml {
+            id: item.id.clone(),
+            yaml_content: "proxies: []\nrules:\n  - DOMAIN,ok.example,DIRECT\n  - MATCH,DIRECT\n"
+                .into(),
+        })
+        .unwrap();
+
+    let mut saved_ok = false;
+    for _ in 0..50 {
+        {
+            let snap = handle.snapshot.read();
+            if !snap.editing_profile_saving && snap.editing_profile_revision > loaded_rev {
+                assert!(snap.editing_profile_yaml.contains("ok.example"));
+                saved_ok = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(saved_ok, "valid save must advance editing_profile_revision");
+
+    let _ = handle.cmd_tx.send(CoreCommand::Shutdown);
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        handle.shutdown_done_rx.wait_for(|&done| done),
+    )
+    .await;
 }

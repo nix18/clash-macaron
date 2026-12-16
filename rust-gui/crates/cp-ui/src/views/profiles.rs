@@ -18,6 +18,7 @@ pub struct ProfilesViewState {
     pub editor_profile_name: String,
     pub editor_yaml_draft: String,
     pub last_synced_revision: Option<u64>,
+    pub pending_save_base_rev: Option<u64>,
 }
 
 impl ProfilesViewState {
@@ -30,9 +31,24 @@ impl ProfilesViewState {
         i18n: I18n,
         cmd_tx: &UnboundedSender<CoreCommand>,
     ) {
-        // Synchronize incoming raw YAML payload from cp-core into editor draft
+        // Close YAML editor automatically once an asynchronous SaveProfileRawYaml succeeds
+        if let (Some(ref open_id), Some(base_rev)) =
+            (&self.editor_profile_id, self.pending_save_base_rev)
+        {
+            if !snap.editing_profile_saving
+                && snap.editing_profile_id.as_deref() == Some(open_id.as_str())
+                && snap.editing_profile_revision != base_rev
+            {
+                self.editor_profile_id = None;
+                self.last_synced_revision = None;
+                self.pending_save_base_rev = None;
+            }
+        }
+
+        // Synchronize incoming raw YAML payload from cp-core into editor draft (only when not holding an unsaved draft)
         if let Some(ref open_id) = self.editor_profile_id {
-            if !snap.editing_profile_loading
+            if self.pending_save_base_rev.is_none()
+                && !snap.editing_profile_loading
                 && snap.editing_profile_id.as_deref() == Some(open_id.as_str())
                 && Some(snap.editing_profile_revision) != self.last_synced_revision
             {
@@ -353,6 +369,7 @@ impl ProfilesViewState {
                         self.editor_profile_name = item.name.clone();
                         self.editor_yaml_draft.clear();
                         self.last_synced_revision = None;
+                        self.pending_save_base_rev = None;
                         let _ = cmd_tx.send(CoreCommand::LoadProfileRawYaml {
                             id: item.id.clone(),
                         });
@@ -514,7 +531,7 @@ impl ProfilesViewState {
                                 ""
                             };
                             ui.add_enabled(
-                                !is_loading,
+                                !is_loading && !snap.editing_profile_saving,
                                 TextEdit::multiline(&mut self.editor_yaml_draft)
                                     .hint_text(hint)
                                     .code_editor()
@@ -527,7 +544,10 @@ impl ProfilesViewState {
 
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(!is_loading, egui::Button::new(i18n.tr(TextKey::CopyText)))
+                            .add_enabled(
+                                !is_loading && !snap.editing_profile_saving,
+                                egui::Button::new(i18n.tr(TextKey::CopyText)),
+                            )
                             .clicked()
                         {
                             ctx.copy_text(self.editor_yaml_draft.clone());
@@ -545,22 +565,38 @@ impl ProfilesViewState {
                         );
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let is_saving = snap.editing_profile_saving;
                             let can_save = !snap.editing_profile_loading
+                                && !is_saving
                                 && self.last_synced_revision.is_some()
                                 && matches!(yaml_check, Ok(ref v) if v.is_mapping());
+                            let save_label = if is_saving {
+                                if i18n.is_zh() {
+                                    "校验保存中..."
+                                } else {
+                                    "Validating..."
+                                }
+                            } else {
+                                i18n.tr(TextKey::SaveAndReload)
+                            };
                             ui.add_enabled_ui(can_save, |ui| {
-                                if accent_button(ui, i18n.tr(TextKey::SaveAndReload), palette)
-                                    .clicked()
-                                {
+                                if accent_button(ui, save_label, palette).clicked() {
+                                    self.pending_save_base_rev =
+                                        Some(snap.editing_profile_revision);
                                     let _ = cmd_tx.send(CoreCommand::SaveProfileRawYaml {
                                         id: profile_id.clone(),
                                         yaml_content: self.editor_yaml_draft.clone(),
                                     });
-                                    should_close = true;
                                 }
                             });
 
-                            if ui.button(i18n.tr(TextKey::Cancel)).clicked() {
+                            if ui
+                                .add_enabled(
+                                    !is_saving,
+                                    egui::Button::new(i18n.tr(TextKey::Cancel)),
+                                )
+                                .clicked()
+                            {
                                 should_close = true;
                             }
                         });
@@ -568,9 +604,10 @@ impl ProfilesViewState {
                 });
             });
 
-        if should_close {
+        if should_close && !snap.editing_profile_saving {
             self.editor_profile_id = None;
             self.last_synced_revision = None;
+            self.pending_save_base_rev = None;
         }
     }
 }

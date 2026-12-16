@@ -7,14 +7,12 @@ license.workspace = true
 [dependencies]
 cp-types = { path = "../cp-types" }
 anyhow.workspace = true
-arboard.workspace = true
 chrono.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui_extras.workspace = true
 image.workspace = true
 muda.workspace = true
-open.workspace = true
 parking_lot.workspace = true
 rfd.workspace = true
 serde.workspace = true

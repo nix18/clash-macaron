@@ -590,6 +590,7 @@ jobs:
           FHS_ABS="$(cd "${FHS_ROOT}" && pwd)"
           cat > "${RPM_TOP}/SPECS/clash-party-rust.spec" <<EOF
           %global __strip /bin/true
+          %global __os_install_post %{nil}
           %global debug_package %{nil}
           Name: clash-party-rust
           Version: ${VERSION}

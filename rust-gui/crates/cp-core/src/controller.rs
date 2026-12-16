@@ -206,6 +206,53 @@ impl ControllerState {
         Self::resolve_active_sys_proxy_port(self.live_listener_ports, &self.mihomo_cfg)
     }
 
+    /// Reconciles the OS-level system proxy setting whenever the effective HTTP/Mixed listener port
+    /// may have changed (e.g. after `UpdatePorts`, `apply_compiled_config`, or `RefreshAll`).
+    /// Returns `true` if system proxy was automatically disabled because both Mixed and HTTP ports
+    /// resolved to `0`.
+    async fn reconcile_enabled_system_proxy(
+        &mut self,
+        prev_sys_port: Option<u16>,
+        force_apply: bool,
+    ) -> bool {
+        if !self.app_cfg.sys_proxy.enable {
+            return false;
+        }
+        let sys_cfg = self.app_cfg.sys_proxy.clone();
+        match self.active_system_proxy_port() {
+            Some(new_port) => {
+                if force_apply || Some(new_port) != prev_sys_port {
+                    if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+                        platform::apply_system_proxy(true, new_port, &sys_cfg)
+                    })
+                    .await
+                    {
+                        self.toast(
+                            ToastLevel::Warning,
+                            format!("同步系统代理端口 ({new_port}) 失败: {err:#}"),
+                        );
+                    }
+                }
+                false
+            }
+            None => {
+                let fallback_port = prev_sys_port.unwrap_or(7890);
+                let _ = tokio::task::spawn_blocking(move || {
+                    platform::apply_system_proxy(false, fallback_port, &sys_cfg)
+                })
+                .await;
+                self.app_cfg.sys_proxy.enable = false;
+                let _ = dirs::save_app_config(&self.data_dir, &self.app_cfg);
+                self.sync_configs_to_snapshot();
+                self.toast(
+                    ToastLevel::Warning,
+                    "因 Mixed 与 HTTP 端口均已关闭，已自动关闭系统代理以避免系统断网",
+                );
+                true
+            }
+        }
+    }
+
     fn sync_configs_to_snapshot(&self) {
         {
             let mut snap = self.snapshot.write();
@@ -276,6 +323,93 @@ impl ControllerState {
         Ok(())
     }
 
+    async fn execute_save_profile_raw_yaml(&mut self, id: String, yaml_content: String) {
+        let safe_id = match dirs::validate_safe_id(&id) {
+            Ok(s) => s.to_string(),
+            Err(err) => {
+                self.toast(ToastLevel::Error, format!("非法订阅 ID: {err:#}"));
+                return;
+            }
+        };
+        if let Err(err) = profile::validate_profile_yaml(&yaml_content) {
+            self.toast(ToastLevel::Error, format!("保存订阅 YAML 失败: {err:#}"));
+            return;
+        }
+
+        // Stage & preflight-validate candidate BEFORE replacing the working `profiles/{id}.yaml`
+        if let Err(err) = self
+            .preflight_candidate_profile_yaml(&safe_id, &yaml_content)
+            .await
+        {
+            self.toast(
+                ToastLevel::Error,
+                format!("Mihomo 配置校验未通过，已保留原订阅文件: {err:#}"),
+            );
+            return;
+        }
+
+        let profile_path = dirs::profile_file_path(&self.data_dir, &safe_id);
+        let prev_file_content = fs::read_to_string(&profile_path).ok();
+        let prev_updated = self
+            .profile_cfg
+            .items
+            .iter()
+            .find(|p| p.id == safe_id)
+            .and_then(|p| p.updated);
+
+        match profile::save_profile_raw_yaml(
+            &self.data_dir,
+            &mut self.profile_cfg,
+            &safe_id,
+            &yaml_content,
+        ) {
+            Ok(()) => {
+                if self.profile_cfg.current.as_deref() == Some(safe_id.as_str())
+                    && self.process_mgr.client().is_some()
+                {
+                    if let Err(err) = self.apply_compiled_config(false).await {
+                        // Roll back working profile file & metadata on live reload rejection
+                        match prev_file_content {
+                            Some(prev) => {
+                                let _ = dirs::atomic_write_str(&profile_path, &prev);
+                            }
+                            None => {
+                                let _ = fs::remove_file(&profile_path);
+                            }
+                        }
+                        if let Some(item) =
+                            self.profile_cfg.items.iter_mut().find(|p| p.id == safe_id)
+                        {
+                            item.updated = prev_updated;
+                            let _ = dirs::save_profile_config(&self.data_dir, &self.profile_cfg);
+                        }
+                        let _ = self.compile_work_config();
+                        self.sync_configs_to_snapshot();
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("内核热重载拒绝该配置，已自动恢复原订阅文件: {err:#}"),
+                        );
+                        return;
+                    }
+                }
+
+                {
+                    let mut snap = self.snapshot.write();
+                    snap.editing_profile_id = Some(safe_id);
+                    snap.editing_profile_yaml = yaml_content;
+                    snap.editing_profile_loading = false;
+                    snap.editing_profile_saving = false;
+                    snap.editing_profile_revision = snap.editing_profile_revision.wrapping_add(1);
+                }
+                self.sync_configs_to_snapshot();
+                self.toast(ToastLevel::Success, "订阅 YAML 已通过校验并保存生效");
+            }
+            Err(err) => {
+                self.toast(ToastLevel::Error, format!("保存订阅 YAML 失败: {err:#}"));
+            }
+        }
+    }
+
     fn restart_realtime_streams(&mut self, client: &MihomoClient) {
         if let Some(old) = self.streams_guard.take() {
             old.stop();
@@ -321,25 +455,12 @@ impl ControllerState {
                     snap.core_version = version.clone();
                     snap.metrics.ipc_endpoint = ep_name.clone();
                 }
+                self.live_listener_ports = None;
                 self.restart_realtime_streams(&client);
                 self.refresh_core_views(&client).await;
 
-                if !was_attached && self.app_cfg.sys_proxy.enable {
-                    let sys_cfg = self.app_cfg.sys_proxy.clone();
-                    if let Some(port) = self.active_system_proxy_port() {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            platform::apply_system_proxy(true, port, &sys_cfg)
-                        })
-                        .await;
-                    } else {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            platform::apply_system_proxy(false, 7890, &sys_cfg)
-                        })
-                        .await;
-                        self.app_cfg.sys_proxy.enable = false;
-                        let _ = dirs::save_app_config(&self.data_dir, &self.app_cfg);
-                        self.sync_configs_to_snapshot();
-                    }
+                if !was_attached {
+                    let _ = self.reconcile_enabled_system_proxy(None, true).await;
                 }
 
                 let mode_note = if was_attached {
@@ -365,6 +486,7 @@ impl ControllerState {
     }
 
     async fn apply_compiled_config(&mut self, force_process_restart: bool) -> Result<()> {
+        let prev_sys_port = self.active_system_proxy_port();
         let compiled_path = self.compile_work_config()?;
         let (client, version) = self
             .process_mgr
@@ -383,8 +505,12 @@ impl ControllerState {
             snap.core_version = version;
             snap.metrics.ipc_endpoint = client.endpoint().display_name();
         }
+        self.live_listener_ports = None;
         self.restart_realtime_streams(&client);
         self.refresh_core_views(&client).await;
+        let _ = self
+            .reconcile_enabled_system_proxy(prev_sys_port, false)
+            .await;
         Ok(())
     }
 
@@ -780,12 +906,23 @@ impl ControllerState {
     async fn handle_command(&mut self, cmd: CoreCommand) -> bool {
         match cmd {
             CoreCommand::RefreshAll => {
+                let prev_sys_enabled = self.app_cfg.sys_proxy.enable;
+                let prev_sys_port = self.active_system_proxy_port();
                 self.reload_configs_from_disk();
                 self.sync_configs_to_snapshot();
 
                 if let Some(client) = self.process_mgr.client().cloned() {
                     if client.get_version().await.is_ok() {
+                        self.live_listener_ports = None;
                         self.refresh_core_views(&client).await;
+                        if !self.process_mgr.is_attached_external() || prev_sys_enabled {
+                            let _ = self
+                                .reconcile_enabled_system_proxy(
+                                    prev_sys_port,
+                                    !prev_sys_enabled && self.app_cfg.sys_proxy.enable,
+                                )
+                                .await;
+                        }
                         self.toast(ToastLevel::Success, "已刷新内核运行状态与策略组列表");
                         return true;
                     }
@@ -1208,13 +1345,13 @@ impl ControllerState {
                 self.sync_configs_to_snapshot();
 
                 if let Some(client) = self.process_mgr.client().cloned() {
+                    let prev_sys_port = self.active_system_proxy_port();
                     let compiled_opt = self.compile_work_config().ok();
-                    let smart_tun_reload = compiled_opt.as_deref().filter(|_| {
-                        enable
-                            && self.app_cfg.core == CoreVariant::MihomoSmart
-                            && self.app_cfg.enable_smart_override
-                    });
-                    let apply_res = match smart_tun_reload {
+                    let is_full_reload = compiled_opt.is_some()
+                        && enable
+                        && self.app_cfg.core == CoreVariant::MihomoSmart
+                        && self.app_cfg.enable_smart_override;
+                    let apply_res = match compiled_opt.as_deref().filter(|_| is_full_reload) {
                         Some(compiled_path) => client.reload_configs(true, compiled_path).await,
                         None => {
                             let patch = serde_json::json!({ "tun": { "enable": enable } });
@@ -1224,6 +1361,13 @@ impl ControllerState {
 
                     match apply_res {
                         Ok(()) => {
+                            if is_full_reload {
+                                self.live_listener_ports = None;
+                                self.refresh_core_views(&client).await;
+                                let _ = self
+                                    .reconcile_enabled_system_proxy(prev_sys_port, false)
+                                    .await;
+                            }
                             let label = if enable { "已启用" } else { "已关闭" };
                             self.toast(ToastLevel::Success, format!("TUN 虚拟网卡模式{label}"));
                         }
@@ -1718,6 +1862,7 @@ impl ControllerState {
                         snap.editing_profile_id = None;
                         snap.editing_profile_yaml.clear();
                         snap.editing_profile_loading = false;
+                        snap.editing_profile_saving = false;
                         snap.editing_profile_revision =
                             snap.editing_profile_revision.wrapping_add(1);
                     }
@@ -1735,6 +1880,7 @@ impl ControllerState {
                     let mut snap = self.snapshot.write();
                     snap.editing_profile_id = Some(id.clone());
                     snap.editing_profile_loading = true;
+                    snap.editing_profile_saving = false;
                     snap.editing_profile_yaml.clear();
                 }
                 (self.repaint_notify)();
@@ -1762,93 +1908,19 @@ impl ControllerState {
             }
 
             CoreCommand::SaveProfileRawYaml { id, yaml_content } => {
-                let safe_id = match dirs::validate_safe_id(&id) {
-                    Ok(s) => s.to_string(),
-                    Err(err) => {
-                        self.toast(ToastLevel::Error, format!("非法订阅 ID: {err:#}"));
-                        return true;
-                    }
-                };
-                if let Err(err) = profile::validate_profile_yaml(&yaml_content) {
-                    self.toast(ToastLevel::Error, format!("保存订阅 YAML 失败: {err:#}"));
-                    return true;
-                }
-
-                // Stage & preflight-validate candidate BEFORE replacing the working `profiles/{id}.yaml`
-                if let Err(err) = self
-                    .preflight_candidate_profile_yaml(&safe_id, &yaml_content)
-                    .await
                 {
-                    self.toast(
-                        ToastLevel::Error,
-                        format!("Mihomo 配置校验未通过，已保留原订阅文件: {err:#}"),
-                    );
-                    return true;
+                    let mut snap = self.snapshot.write();
+                    snap.editing_profile_saving = true;
                 }
+                (self.repaint_notify)();
 
-                let profile_path = dirs::profile_file_path(&self.data_dir, &safe_id);
-                let prev_file_content = fs::read_to_string(&profile_path).ok();
-                let prev_updated = self
-                    .profile_cfg
-                    .items
-                    .iter()
-                    .find(|p| p.id == safe_id)
-                    .and_then(|p| p.updated);
+                self.execute_save_profile_raw_yaml(id, yaml_content).await;
 
-                match profile::save_profile_raw_yaml(
-                    &self.data_dir,
-                    &mut self.profile_cfg,
-                    &safe_id,
-                    &yaml_content,
-                ) {
-                    Ok(()) => {
-                        if self.profile_cfg.current.as_deref() == Some(safe_id.as_str())
-                            && self.process_mgr.client().is_some()
-                        {
-                            if let Err(err) = self.apply_compiled_config(false).await {
-                                // Roll back working profile file & metadata on live reload rejection
-                                match prev_file_content {
-                                    Some(prev) => {
-                                        let _ = dirs::atomic_write_str(&profile_path, &prev);
-                                    }
-                                    None => {
-                                        let _ = fs::remove_file(&profile_path);
-                                    }
-                                }
-                                if let Some(item) =
-                                    self.profile_cfg.items.iter_mut().find(|p| p.id == safe_id)
-                                {
-                                    item.updated = prev_updated;
-                                    let _ = dirs::save_profile_config(
-                                        &self.data_dir,
-                                        &self.profile_cfg,
-                                    );
-                                }
-                                let _ = self.compile_work_config();
-                                self.sync_configs_to_snapshot();
-                                self.toast(
-                                    ToastLevel::Error,
-                                    format!("内核热重载拒绝该配置，已自动恢复原订阅文件: {err:#}"),
-                                );
-                                return true;
-                            }
-                        }
-
-                        {
-                            let mut snap = self.snapshot.write();
-                            snap.editing_profile_id = Some(safe_id);
-                            snap.editing_profile_yaml = yaml_content;
-                            snap.editing_profile_loading = false;
-                            snap.editing_profile_revision =
-                                snap.editing_profile_revision.wrapping_add(1);
-                        }
-                        self.sync_configs_to_snapshot();
-                        self.toast(ToastLevel::Success, "订阅 YAML 已通过校验并保存生效");
-                    }
-                    Err(err) => {
-                        self.toast(ToastLevel::Error, format!("保存订阅 YAML 失败: {err:#}"));
-                    }
+                {
+                    let mut snap = self.snapshot.write();
+                    snap.editing_profile_saving = false;
                 }
+                (self.repaint_notify)();
             }
 
             CoreCommand::AddQuickRule {
@@ -2006,35 +2078,11 @@ impl ControllerState {
                 }
                 self.sync_configs_to_snapshot();
 
-                let next_sys_port = self.active_system_proxy_port();
-                if self.app_cfg.sys_proxy.enable {
-                    match next_sys_port {
-                        Some(new_port) => {
-                            if Some(new_port) != prev_sys_port {
-                                let sys_cfg = self.app_cfg.sys_proxy.clone();
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    platform::apply_system_proxy(true, new_port, &sys_cfg)
-                                })
-                                .await;
-                            }
-                        }
-                        None => {
-                            let fallback_port = prev_sys_port.unwrap_or(7890);
-                            let sys_cfg = self.app_cfg.sys_proxy.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                platform::apply_system_proxy(false, fallback_port, &sys_cfg)
-                            })
-                            .await;
-                            self.app_cfg.sys_proxy.enable = false;
-                            let _ = dirs::save_app_config(&self.data_dir, &self.app_cfg);
-                            self.sync_configs_to_snapshot();
-                            self.toast(
-                                ToastLevel::Warning,
-                                "因 Mixed 与 HTTP 端口均已设为 0，已自动关闭系统代理以避免系统断网",
-                            );
-                            return true;
-                        }
-                    }
+                if self
+                    .reconcile_enabled_system_proxy(prev_sys_port, false)
+                    .await
+                {
+                    return true;
                 }
 
                 self.toast(
