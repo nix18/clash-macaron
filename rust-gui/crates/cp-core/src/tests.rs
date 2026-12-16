@@ -2335,4 +2335,8 @@ fn pac_auto_proxy_server_and_elevated_data_dir_relaunch_args_match_upstream() {
     assert!(osascript.contains("with administrator privileges"));
     assert!(osascript.contains("--data-dir"));
     assert!(osascript.contains("/Users/alice/Library/Application Support/mihomo-party"));
+
+    // 3. When GUI does not own an active PAC server, attached-session PAC exit cleanup is a strict no-op
+    assert!(!platform::has_owned_pac_server());
+    assert!(!platform::cleanup_owned_pac_on_attached_exit(Some(7897), &app_cfg.sys_proxy).unwrap());
 }

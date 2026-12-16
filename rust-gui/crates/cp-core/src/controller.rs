@@ -59,7 +59,7 @@ struct ProxyCleanupState {
     attached_external: bool,
     elevated_handoff_exit: bool,
     cleaned_up: bool,
-    port: u16,
+    active_port: Option<u16>,
     sys_cfg: SysProxyConfig,
 }
 
@@ -71,33 +71,48 @@ pub struct EmergencyExitCleanup {
 }
 
 impl EmergencyExitCleanup {
-    fn new(needs_disable_on_exit: bool, port: u16, sys_cfg: SysProxyConfig) -> Self {
+    fn new(needs_disable_on_exit: bool, active_port: Option<u16>, sys_cfg: SysProxyConfig) -> Self {
         Self {
             inner: Arc::new(Mutex::new(ProxyCleanupState {
                 needs_disable_on_exit,
                 attached_external: false,
                 elevated_handoff_exit: false,
                 cleaned_up: false,
-                port,
+                active_port,
                 sys_cfg,
             })),
         }
     }
 
     pub fn run_if_needed(&self) {
-        let task = {
+        let action = {
             let mut guard = self.inner.lock();
-            if guard.cleaned_up
-                || guard.attached_external
-                || guard.elevated_handoff_exit
-                || !guard.needs_disable_on_exit
-            {
+            if guard.cleaned_up || guard.elevated_handoff_exit {
                 return;
             }
-            guard.cleaned_up = true;
-            (guard.port, guard.sys_cfg.clone())
+            if guard.attached_external {
+                if !platform::has_owned_pac_server() {
+                    guard.cleaned_up = true;
+                    return;
+                }
+                guard.cleaned_up = true;
+                (true, guard.active_port, guard.sys_cfg.clone())
+            } else {
+                if !guard.needs_disable_on_exit {
+                    guard.cleaned_up = true;
+                    return;
+                }
+                guard.cleaned_up = true;
+                (false, guard.active_port, guard.sys_cfg.clone())
+            }
         };
-        let _ = platform::apply_system_proxy(false, task.0, &task.1);
+
+        let (is_attached, active_port, sys_cfg) = action;
+        if is_attached {
+            let _ = platform::cleanup_owned_pac_on_attached_exit(active_port, &sys_cfg);
+        } else {
+            let _ = platform::apply_system_proxy(false, active_port.unwrap_or(7890), &sys_cfg);
+        }
     }
 }
 
@@ -312,7 +327,7 @@ impl ControllerState {
             self.app_cfg.sys_proxy.enable || self.sys_proxy_touched_enable;
         guard.attached_external = self.process_mgr.is_attached_external();
         guard.elevated_handoff_exit = self.elevated_handoff_exit;
-        guard.port = self.active_system_proxy_port().unwrap_or(7890);
+        guard.active_port = self.active_system_proxy_port();
         guard.sys_cfg = self.app_cfg.sys_proxy.clone();
     }
 
@@ -2699,21 +2714,33 @@ impl ControllerState {
             let _ = inflight.await;
         }
 
-        let should_disable_proxy = !self.elevated_handoff_exit
-            && !self.process_mgr.is_attached_external()
-            && (self.app_cfg.sys_proxy.enable || self.sys_proxy_touched_enable);
-        if should_disable_proxy {
+        if !self.elevated_handoff_exit {
             let already_cleaned = self.exit_cleanup.inner.lock().cleaned_up;
             if !already_cleaned {
-                let port = self.active_system_proxy_port().unwrap_or(7890);
-                let sys_cfg = self.app_cfg.sys_proxy.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    platform::apply_system_proxy(false, port, &sys_cfg)
-                })
-                .await;
-                self.exit_cleanup.inner.lock().cleaned_up = true;
+                if self.process_mgr.is_attached_external() {
+                    if platform::has_owned_pac_server() {
+                        let active_port = self.active_system_proxy_port();
+                        let sys_cfg = self.app_cfg.sys_proxy.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            platform::cleanup_owned_pac_on_attached_exit(active_port, &sys_cfg)
+                        })
+                        .await;
+                    }
+                    self.exit_cleanup.inner.lock().cleaned_up = true;
+                } else if self.app_cfg.sys_proxy.enable || self.sys_proxy_touched_enable {
+                    let port = self.active_system_proxy_port().unwrap_or(7890);
+                    let sys_cfg = self.app_cfg.sys_proxy.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        platform::apply_system_proxy(false, port, &sys_cfg)
+                    })
+                    .await;
+                    self.exit_cleanup.inner.lock().cleaned_up = true;
+                } else {
+                    self.exit_cleanup.inner.lock().cleaned_up = true;
+                }
             }
         } else {
+            platform::stop_owned_pac_server_only();
             self.exit_cleanup.inner.lock().cleaned_up = true;
         }
 
@@ -2810,8 +2837,7 @@ pub async fn start_core_runtime(
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let (shutdown_done_tx, shutdown_done_rx) = watch::channel(false);
 
-    let initial_proxy_port =
-        ControllerState::resolve_active_sys_proxy_port(None, &mihomo_cfg).unwrap_or(7890);
+    let initial_proxy_port = ControllerState::resolve_active_sys_proxy_port(None, &mihomo_cfg);
     let emergency_cleanup = EmergencyExitCleanup::new(
         app_cfg.sys_proxy.enable,
         initial_proxy_port,

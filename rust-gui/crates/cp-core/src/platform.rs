@@ -37,6 +37,50 @@ impl Drop for ActivePacServer {
 
 static ACTIVE_PAC_SERVER: Mutex<Option<ActivePacServer>> = Mutex::new(None);
 
+/// Returns `true` if this GUI process currently owns an active embedded PAC HTTP server.
+pub fn has_owned_pac_server() -> bool {
+    ACTIVE_PAC_SERVER.lock().is_some()
+}
+
+/// Stops any embedded PAC HTTP listener socket owned by this GUI process without modifying OS proxy state.
+pub fn stop_owned_pac_server_only() {
+    drop(ACTIVE_PAC_SERVER.lock().take());
+}
+
+/// Cleans up or hands off GUI-owned PAC auto-proxy settings when exiting an attached-core session.
+/// Because the embedded PAC HTTP server terminates with this GUI process even though the external
+/// Mihomo core stays alive, we transition OS routing to manual proxy against the surviving core's
+/// active HTTP/Mixed port (matching Electron's `switchPacSysProxyToManual`), or disable auto-proxy
+/// if no HTTP/Mixed listener is active. No-op when this GUI did not start a PAC server.
+pub fn cleanup_owned_pac_on_attached_exit(
+    active_port: Option<u16>,
+    sys_proxy_cfg: &SysProxyConfig,
+) -> Result<bool> {
+    let Some(pac_server) = ACTIVE_PAC_SERVER.lock().take() else {
+        return Ok(false);
+    };
+    drop(pac_server);
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    {
+        let _ = set_os_auto_proxy(false, "");
+        if let Some(port) = active_port.filter(|&p| p > 0) {
+            if sysproxy::Sysproxy::is_support() {
+                let mut manual_cfg = sys_proxy_cfg.clone();
+                manual_cfg.mode = "manual".to_string();
+                apply_system_proxy(true, port, &manual_cfg)?;
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (active_port, sys_proxy_cfg);
+        Ok(true)
+    }
+}
+
 pub(crate) fn start_pac_http_server(bind_host: &str, script: String) -> Result<ActivePacServer> {
     let listener = (10_000u16..=10_064)
         .find_map(|candidate_port| TcpListener::bind((bind_host, candidate_port)).ok())
