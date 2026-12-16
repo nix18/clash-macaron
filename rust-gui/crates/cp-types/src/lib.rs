@@ -432,6 +432,8 @@ fn deserialize_tolerant_opt_u64<'de, D: serde::Deserializer<'de>>(
 pub struct SysProxyConfig {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub enable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     #[serde(
         default = "default_sysproxy_mode",
         deserialize_with = "deserialize_sysproxy_mode"
@@ -441,6 +443,18 @@ pub struct SysProxyConfig {
     pub bypass: Vec<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+impl SysProxyConfig {
+    /// Returns the configured non-empty `sysProxy.host`, defaulting to `"127.0.0.1"` when absent or blank
+    /// (matching upstream Electron `src/main/sys/sysproxy.ts`).
+    pub fn resolved_host(&self) -> &str {
+        self.host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1")
+    }
 }
 
 fn default_sysproxy_mode() -> String {
@@ -459,6 +473,7 @@ impl Default for SysProxyConfig {
     fn default() -> Self {
         Self {
             enable: false,
+            host: None,
             mode: default_sysproxy_mode(),
             bypass: vec![
                 "localhost".to_string(),

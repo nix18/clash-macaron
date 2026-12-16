@@ -242,6 +242,7 @@ pub(crate) struct ControllerState {
     app_cfg: AppConfig,
     mihomo_cfg: ControledMihomoConfig,
     live_listener_ports: Option<(u16, u16, u16)>,
+    live_tun_enabled: Option<bool>,
     profile_cfg: ProfileConfig,
     override_cfg: OverrideConfig,
     process_mgr: CoreProcessManager,
@@ -375,6 +376,9 @@ impl ControllerState {
                     view_mihomo.mixed_port = live_mixed;
                     view_mihomo.port = live_http;
                     view_mihomo.socks_port = live_socks;
+                }
+                if let Some(live_tun) = self.live_tun_enabled {
+                    view_mihomo.tun.enable = live_tun;
                 }
             }
             snap.mihomo_config = view_mihomo;
@@ -577,6 +581,7 @@ impl ControllerState {
                     snap.metrics.ipc_endpoint = ep_name.clone();
                 }
                 self.live_listener_ports = None;
+                self.live_tun_enabled = None;
                 self.restart_realtime_streams(&client);
                 self.refresh_core_views(&client).await;
                 self.sync_exit_cleanup_state();
@@ -594,6 +599,7 @@ impl ControllerState {
             }
             Err(err) => {
                 self.live_listener_ports = None;
+                self.live_tun_enabled = None;
                 {
                     let mut snap = self.snapshot.write();
                     snap.core_running = false;
@@ -628,6 +634,7 @@ impl ControllerState {
             snap.metrics.ipc_endpoint = client.endpoint().display_name();
         }
         self.live_listener_ports = None;
+        self.live_tun_enabled = None;
         self.restart_realtime_streams(&client);
         self.refresh_core_views(&client).await;
         self.sync_exit_cleanup_state();
@@ -693,6 +700,16 @@ impl ControllerState {
                         snap.mihomo_config.mixed_port = mixed;
                         snap.mihomo_config.port = http;
                         snap.mihomo_config.socks_port = socks;
+                    }
+                }
+                if let Some(live_tun) = remote_cfg
+                    .get("tun")
+                    .and_then(|t| t.get("enable"))
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    self.live_tun_enabled = Some(live_tun);
+                    if self.process_mgr.is_attached_external() {
+                        snap.mihomo_config.tun.enable = live_tun;
                     }
                 }
                 if let Some(m_str) = remote_cfg.get("mode").and_then(serde_json::Value::as_str) {
@@ -1046,6 +1063,7 @@ impl ControllerState {
                 if let Some(client) = self.process_mgr.client().cloned() {
                     if abort_on_shutdown!(self.shutdown_req_rx, client.get_version()).is_ok() {
                         self.live_listener_ports = None;
+                        self.live_tun_enabled = None;
                         self.refresh_core_views(&client).await;
                         if !self.process_mgr.is_attached_external() || prev_sys_enabled {
                             let _ = self
@@ -1445,9 +1463,15 @@ impl ControllerState {
                         } else {
                             self.sync_configs_to_snapshot();
                             let label = if enable { "已开启" } else { "已关闭" };
+                            let host = self.app_cfg.sys_proxy.resolved_host();
+                            let endpoint = if host.contains(':') && !host.starts_with('[') {
+                                format!("[{host}]:{port}")
+                            } else {
+                                format!("{host}:{port}")
+                            };
                             self.toast(
                                 ToastLevel::Success,
-                                format!("系统代理{label} (127.0.0.1:{port})"),
+                                format!("系统代理{label} ({endpoint})"),
                             );
                         }
                     }
@@ -1477,11 +1501,15 @@ impl ControllerState {
                 }
 
                 let prev = self.mihomo_cfg.tun.enable;
+                let prev_live_tun = self.live_tun_enabled;
                 self.mihomo_cfg.tun.enable = enable;
                 if let Err(err) = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg) {
                     self.mihomo_cfg.tun.enable = prev;
                     self.toast(ToastLevel::Error, format!("写入 TUN 配置失败: {err:#}"));
                     return true;
+                }
+                if self.process_mgr.is_attached_external() {
+                    self.live_tun_enabled = Some(enable);
                 }
                 self.sync_configs_to_snapshot();
 
@@ -1493,7 +1521,8 @@ impl ControllerState {
                 {
                     let prev_sys_port = self.active_system_proxy_port();
                     let compiled_opt = self.compile_work_config().ok();
-                    let is_full_reload = compiled_opt.is_some()
+                    let is_full_reload = !self.process_mgr.is_attached_external()
+                        && compiled_opt.is_some()
                         && enable
                         && self.app_cfg.core == CoreVariant::MihomoSmart
                         && self.app_cfg.enable_smart_override;
@@ -1509,8 +1538,10 @@ impl ControllerState {
 
                     match apply_res {
                         Ok(()) => {
+                            self.live_tun_enabled = Some(enable);
                             if is_full_reload {
                                 self.live_listener_ports = None;
+                                self.live_tun_enabled = None;
                                 self.refresh_core_views(&client).await;
                                 let _ = self
                                     .reconcile_enabled_system_proxy(prev_sys_port, false)
@@ -1521,6 +1552,7 @@ impl ControllerState {
                         }
                         Err(err) => {
                             self.mihomo_cfg.tun.enable = prev;
+                            self.live_tun_enabled = prev_live_tun;
                             let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
                             let _ = self.compile_work_config();
                             self.sync_configs_to_snapshot();
@@ -2398,6 +2430,7 @@ impl ControllerState {
         }
 
         self.live_listener_ports = None;
+        self.live_tun_enabled = None;
         self.process_mgr.stop_managed().await;
         {
             let mut snap = self.snapshot.write();
@@ -2562,6 +2595,7 @@ pub async fn start_core_runtime(
             app_cfg,
             mihomo_cfg,
             live_listener_ports: None,
+            live_tun_enabled: None,
             profile_cfg,
             override_cfg,
             process_mgr: CoreProcessManager::with_allow_attach(opts.allow_external_attach),

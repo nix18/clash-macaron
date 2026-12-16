@@ -237,23 +237,13 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS ${{ matrix.arch }} (Rust Native)
+    name: Build macOS arm64 & x64 (Rust Native)
     needs: [prepare-metadata]
-    runs-on: macos-15-intel
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            rust_target: aarch64-apple-darwin
-          - arch: x64
-            rust_target: x86_64-apple-darwin
+    runs-on: macos-latest
     env:
       CARGO_TERM_COLOR: always
       MACOSX_DEPLOYMENT_TARGET: '11.0'
       VERSION: ${{ needs.prepare-metadata.outputs.version }}
-      TARGET_ARCH: ${{ matrix.arch }}
-      RUST_TARGET: ${{ matrix.rust_target }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -263,140 +253,160 @@ jobs:
         with:
           node-version: 22
 
-      - name: Fetch Mihomo/Alpha/Smart sidecars & Geo resources (darwin-${{ matrix.arch }})
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/prepare-rust-sidecar.mjs --platform darwin --arch ${{ matrix.arch }}
-
-      - name: Setup Rust stable toolchain (${{ matrix.rust_target }})
+      - name: Setup Rust stable toolchain (arm64 + x64)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
 
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-gui
-          key: macos-${{ matrix.rust_target }}
+          key: macos-universal-targets
 
-      - name: Build Clash Party Rust release binary (${{ matrix.rust_target }})
-        run: |
-          set -euo pipefail
-          cargo build --manifest-path rust-gui/Cargo.toml --locked --release --target "${RUST_TARGET}" -p cp-app
-          file "./rust-gui/target/${RUST_TARGET}/release/clash-party"
-          HOST_ARCH="$(uname -m)"
-          if [[ ("${HOST_ARCH}" == "arm64" && "${TARGET_ARCH}" == "arm64") || ("${HOST_ARCH}" == "x86_64" && "${TARGET_ARCH}" == "x64") ]]; then
-            "./rust-gui/target/${RUST_TARGET}/release/clash-party" --version
-          fi
-
-      - name: Assemble signed macOS .app bundle, .dmg & .app.tar.gz (${{ matrix.arch }})
+      - name: Build & Package signed macOS arm64 & x64 .dmg + .app.tar.gz
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           rm -rf dist
           mkdir -p dist
+          HOST_ARCH="$(uname -m)"
 
-          APP_NAME="Clash Party Rust.app"
-          BUNDLE_STAGE="dist/stage-macos-${TARGET_ARCH}"
-          APP_DIR="${BUNDLE_STAGE}/${APP_NAME}"
-          mkdir -p "${APP_DIR}/Contents/MacOS" \
-                   "${APP_DIR}/Contents/Resources/sidecar" \
-                   "${APP_DIR}/Contents/Resources/files"
+          for TARGET_ARCH in arm64 x64; do
+            if [[ "${TARGET_ARCH}" == "arm64" ]]; then
+              RUST_TARGET="aarch64-apple-darwin"
+              EXPECTED_MACHO="arm64"
+            else
+              RUST_TARGET="x86_64-apple-darwin"
+              EXPECTED_MACHO="x86_64"
+            fi
 
-          cp "rust-gui/target/${RUST_TARGET}/release/clash-party" "${APP_DIR}/Contents/MacOS/clash-party"
-          chmod 755 "${APP_DIR}/Contents/MacOS/clash-party"
+            echo "=== Building Clash Party Rust macOS (${TARGET_ARCH} / ${RUST_TARGET}) ==="
+            rm -rf resources/sidecar
+            node scripts/prepare-rust-sidecar.mjs --platform darwin --arch "${TARGET_ARCH}"
 
-          if [ -f build/icon.icns ]; then
-            cp build/icon.icns "${APP_DIR}/Contents/Resources/icon.icns"
-          fi
-          if [ -f LICENSE ]; then
-            cp LICENSE "${APP_DIR}/Contents/Resources/LICENSE"
-          fi
-          find resources -maxdepth 1 -type f -exec cp {} "${APP_DIR}/Contents/Resources/" \;
-
-          for core_bin in mihomo mihomo-smart mihomo-alpha; do
-            if [ ! -s "resources/sidecar/${core_bin}" ]; then
-              echo "Missing or empty required macOS sidecar: resources/sidecar/${core_bin}" >&2
+            cargo build --manifest-path rust-gui/Cargo.toml --locked --release --target "${RUST_TARGET}" -p cp-app
+            BIN_INFO="$(file "./rust-gui/target/${RUST_TARGET}/release/clash-party")"
+            echo "${BIN_INFO}"
+            if [[ "${BIN_INFO}" != *"${EXPECTED_MACHO}"* ]]; then
+              echo "Unexpected Mach-O architecture for ${TARGET_ARCH}: ${BIN_INFO}" >&2
               exit 1
             fi
-            cp "resources/sidecar/${core_bin}" "${APP_DIR}/Contents/Resources/sidecar/${core_bin}"
-            chmod 755 "${APP_DIR}/Contents/Resources/sidecar/${core_bin}"
-          done
-
-          cp -r resources/files/* "${APP_DIR}/Contents/Resources/files/"
-          for geo_file in country.mmdb geoip.metadb geosite.dat geoip.dat ASN.mmdb; do
-            if [ ! -s "${APP_DIR}/Contents/Resources/files/${geo_file}" ]; then
-              echo "Missing or empty required Geo data file: ${geo_file}" >&2
-              exit 1
+            if [[ ("${HOST_ARCH}" == "arm64" && "${TARGET_ARCH}" == "arm64") || ("${HOST_ARCH}" == "x86_64" && "${TARGET_ARCH}" == "x64") ]]; then
+              "./rust-gui/target/${RUST_TARGET}/release/clash-party" --version
             fi
+
+            APP_NAME="Clash Party Rust.app"
+            BUNDLE_STAGE="dist/stage-macos-${TARGET_ARCH}"
+            APP_DIR="${BUNDLE_STAGE}/${APP_NAME}"
+            mkdir -p "${APP_DIR}/Contents/MacOS" \
+                     "${APP_DIR}/Contents/Resources/sidecar" \
+                     "${APP_DIR}/Contents/Resources/files"
+
+            cp "rust-gui/target/${RUST_TARGET}/release/clash-party" "${APP_DIR}/Contents/MacOS/clash-party"
+            chmod 755 "${APP_DIR}/Contents/MacOS/clash-party"
+
+            if [ -f build/icon.icns ]; then
+              cp build/icon.icns "${APP_DIR}/Contents/Resources/icon.icns"
+            fi
+            if [ -f LICENSE ]; then
+              cp LICENSE "${APP_DIR}/Contents/Resources/LICENSE"
+            fi
+            find resources -maxdepth 1 -type f -exec cp {} "${APP_DIR}/Contents/Resources/" \;
+
+            for core_bin in mihomo mihomo-smart mihomo-alpha; do
+              if [ ! -s "resources/sidecar/${core_bin}" ]; then
+                echo "Missing or empty required macOS sidecar: resources/sidecar/${core_bin}" >&2
+                exit 1
+              fi
+              cp "resources/sidecar/${core_bin}" "${APP_DIR}/Contents/Resources/sidecar/${core_bin}"
+              chmod 755 "${APP_DIR}/Contents/Resources/sidecar/${core_bin}"
+            done
+
+            cp -r resources/files/* "${APP_DIR}/Contents/Resources/files/"
+            for geo_file in country.mmdb geoip.metadb geosite.dat geoip.dat ASN.mmdb; do
+              if [ ! -s "${APP_DIR}/Contents/Resources/files/${geo_file}" ]; then
+                echo "Missing or empty required Geo data file: ${geo_file}" >&2
+                exit 1
+              fi
+            done
+
+            APP_DIR_ENV="${APP_DIR}" node -e '
+              const fs = require("node:fs");
+              const path = require("node:path");
+              const v = process.env.VERSION;
+              const plist = [
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+                "<plist version=\"1.0\">",
+                "<dict>",
+                "  <key>CFBundleName</key>",
+                "  <string>Clash Party Rust</string>",
+                "  <key>CFBundleDisplayName</key>",
+                "  <string>Clash Party Rust</string>",
+                "  <key>CFBundleIdentifier</key>",
+                "  <string>org.mihomo-party.clash-party-rust</string>",
+                "  <key>CFBundleVersion</key>",
+                `  <string>${v}</string>`,
+                "  <key>CFBundleShortVersionString</key>",
+                `  <string>${v}</string>`,
+                "  <key>CFBundlePackageType</key>",
+                "  <string>APPL</string>",
+                "  <key>CFBundleExecutable</key>",
+                "  <string>clash-party</string>",
+                "  <key>CFBundleIconFile</key>",
+                "  <string>icon.icns</string>",
+                "  <key>LSMinimumSystemVersion</key>",
+                "  <string>11.0</string>",
+                "  <key>NSHighResolutionCapable</key>",
+                "  <true/>",
+                "  <key>CFBundleURLTypes</key>",
+                "  <array>",
+                "    <dict>",
+                "      <key>CFBundleURLName</key>",
+                "      <string>Clash Party Subscription Protocol</string>",
+                "      <key>CFBundleURLSchemes</key>",
+                "      <array>",
+                "        <string>clash</string>",
+                "        <string>mihomo</string>",
+                "      </array>",
+                "    </dict>",
+                "  </array>",
+                "</dict>",
+                "</plist>",
+                ""
+              ].join("\n");
+              fs.writeFileSync(path.join(process.env.APP_DIR_ENV, "Contents", "Info.plist"), plist, "utf8");
+            '
+
+            # Sign nested Mach-O binaries bottom-up with ad-hoc signature so macOS Gatekeeper/AMFI accepts bundle structure
+            for core_bin in mihomo mihomo-smart mihomo-alpha; do
+              codesign --force --sign - "${APP_DIR}/Contents/Resources/sidecar/${core_bin}"
+            done
+            codesign --force --sign - "${APP_DIR}/Contents/MacOS/clash-party"
+            codesign --force --sign - "${APP_DIR}"
+            codesign --verify --deep --strict "${APP_DIR}"
+
+            # 1) Create .app.tar.gz archive
+            APP_TAR="dist/clash-party-rust-macos-${VERSION}-${TARGET_ARCH}.app.tar.gz"
+            tar -C "${BUNDLE_STAGE}" -czf "${APP_TAR}" "${APP_NAME}"
+
+            # 2) Create .dmg disk image with /Applications drag-and-drop symlink
+            DMG_STAGE="dist/dmg-macos-${TARGET_ARCH}"
+            mkdir -p "${DMG_STAGE}"
+            cp -R "${APP_DIR}" "${DMG_STAGE}/${APP_NAME}"
+            ln -s /Applications "${DMG_STAGE}/Applications"
+            DMG_OUT="dist/clash-party-rust-macos-${VERSION}-${TARGET_ARCH}.dmg"
+            hdiutil create \
+              -volname "Clash Party Rust ${VERSION}" \
+              -srcfolder "${DMG_STAGE}" \
+              -ov \
+              -format UDZO \
+              "${DMG_OUT}"
+
+            rm -rf "${BUNDLE_STAGE}" "${DMG_STAGE}"
           done
-
-          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key>
-            <string>Clash Party Rust</string>
-            <key>CFBundleDisplayName</key>
-            <string>Clash Party Rust</string>
-            <key>CFBundleIdentifier</key>
-            <string>org.mihomo-party.clash-party-rust</string>
-            <key>CFBundleVersion</key>
-            <string>${VERSION}</string>
-            <key>CFBundleShortVersionString</key>
-            <string>${VERSION}</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleExecutable</key>
-            <string>clash-party</string>
-            <key>CFBundleIconFile</key>
-            <string>icon.icns</string>
-            <key>LSMinimumSystemVersion</key>
-            <string>11.0</string>
-            <key>NSHighResolutionCapable</key>
-            <true/>
-            <key>CFBundleURLTypes</key>
-            <array>
-              <dict>
-                <key>CFBundleURLName</key>
-                <string>Clash Party Subscription Protocol</string>
-                <key>CFBundleURLSchemes</key>
-                <array>
-                  <string>clash</string>
-                  <string>mihomo</string>
-                </array>
-              </dict>
-            </array>
-          </dict>
-          </plist>
-          EOF
-
-          # Sign nested Mach-O binaries bottom-up with ad-hoc signature so macOS Gatekeeper/AMFI accepts bundle structure
-          for core_bin in mihomo mihomo-smart mihomo-alpha; do
-            codesign --force --sign - "${APP_DIR}/Contents/Resources/sidecar/${core_bin}"
-          done
-          codesign --force --sign - "${APP_DIR}/Contents/MacOS/clash-party"
-          codesign --force --sign - "${APP_DIR}"
-          codesign --verify --deep --strict "${APP_DIR}"
-
-          # 1) Create .app.tar.gz archive
-          APP_TAR="dist/clash-party-rust-macos-${VERSION}-${TARGET_ARCH}.app.tar.gz"
-          tar -C "${BUNDLE_STAGE}" -czf "${APP_TAR}" "${APP_NAME}"
-
-          # 2) Create .dmg disk image with /Applications drag-and-drop symlink
-          DMG_STAGE="dist/dmg-macos-${TARGET_ARCH}"
-          mkdir -p "${DMG_STAGE}"
-          cp -R "${APP_DIR}" "${DMG_STAGE}/${APP_NAME}"
-          ln -s /Applications "${DMG_STAGE}/Applications"
-          DMG_OUT="dist/clash-party-rust-macos-${VERSION}-${TARGET_ARCH}.dmg"
-          hdiutil create \
-            -volname "Clash Party Rust ${VERSION}" \
-            -srcfolder "${DMG_STAGE}" \
-            -ov \
-            -format UDZO \
-            "${DMG_OUT}"
-
-          rm -rf "${BUNDLE_STAGE}" "${DMG_STAGE}"
 
           node -e '
             const fs = require("node:fs");
@@ -410,10 +420,10 @@ jobs:
             }
           '
 
-      - name: Upload macOS ${{ matrix.arch }} Artifacts
+      - name: Upload macOS arm64 & x64 Artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: Rust-macOS-${{ matrix.arch }}
+          name: Rust-macOS
           path: |
             dist/clash-party-rust-macos-*.dmg
             dist/clash-party-rust-macos-*.app.tar.gz

@@ -92,25 +92,26 @@ pub fn apply_system_proxy(
     }
 
     let effective_port = if proxy_port > 0 { proxy_port } else { 7890 };
+    let host = sys_proxy_cfg.resolved_host().to_string();
     let bypass = format_sysproxy_bypass(&sys_proxy_cfg.bypass);
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
         let proxy = sysproxy::Sysproxy {
             enable,
-            host: "127.0.0.1".to_string(),
+            host: host.clone(),
             port: effective_port,
             bypass,
         };
         proxy.set_system_proxy().with_context(|| {
-            format!("调用系统代理接口失败 (enable={enable}, port={effective_port})")
+            format!("调用系统代理接口失败 (enable={enable}, host={host}, port={effective_port})")
         })?;
         Ok(())
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        let _ = (enable, effective_port, bypass);
+        let _ = (enable, host, effective_port, bypass);
         anyhow::bail!("当前平台未启用 sysproxy 支持")
     }
 }

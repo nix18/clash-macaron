@@ -2100,3 +2100,22 @@ async fn shutdown_preempts_inflight_preflight_and_tracks_exit_cleanup_state() {
     // Emergency cleanup must be a safe no-op after clean shutdown completed
     handle.emergency_cleanup.run_if_needed();
 }
+
+#[test]
+fn sys_proxy_host_resolution_and_lossless_roundtrip_match_upstream() {
+    let default_cfg = cp_types::SysProxyConfig::default();
+    assert_eq!(default_cfg.resolved_host(), "127.0.0.1");
+
+    let blank_yaml = "sysProxy:\n  enable: true\n  host: \"   \"\n";
+    let blank_app: AppConfig = serde_yaml_ng::from_str(blank_yaml).unwrap();
+    assert_eq!(blank_app.sys_proxy.resolved_host(), "127.0.0.1");
+
+    let custom_yaml = "sysProxy:\n  enable: true\n  host: 192.168.50.10\n  mode: manual\n";
+    let custom_app: AppConfig = serde_yaml_ng::from_str(custom_yaml).unwrap();
+    assert_eq!(custom_app.sys_proxy.resolved_host(), "192.168.50.10");
+
+    let reserialized = serde_yaml_ng::to_string(&custom_app).unwrap();
+    let reparsed: AppConfig = serde_yaml_ng::from_str(&reserialized).unwrap();
+    assert_eq!(reparsed.sys_proxy.host.as_deref(), Some("192.168.50.10"));
+    assert_eq!(reparsed.sys_proxy.resolved_host(), "192.168.50.10");
+}
