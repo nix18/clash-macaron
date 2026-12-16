@@ -248,6 +248,7 @@ pub(crate) struct ControllerState {
     mihomo_cfg: ControledMihomoConfig,
     live_listener_ports: Option<(u16, u16, u16)>,
     live_tun_enabled: Option<bool>,
+    live_outbound_mode: Option<OutboundMode>,
     profile_cfg: ProfileConfig,
     override_cfg: OverrideConfig,
     process_mgr: CoreProcessManager,
@@ -263,6 +264,21 @@ pub(crate) struct ControllerState {
     exit_cleanup: EmergencyExitCleanup,
     profile_updaters: HashMap<String, (String, tokio::task::JoinHandle<()>)>,
     inflight_scheduled_updates: Arc<Mutex<HashSet<String>>>,
+}
+
+pub(crate) fn parse_live_outbound_mode(remote_cfg: &serde_json::Value) -> Option<OutboundMode> {
+    match remote_cfg
+        .get("mode")
+        .and_then(serde_json::Value::as_str)?
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "global" => Some(OutboundMode::Global),
+        "direct" => Some(OutboundMode::Direct),
+        "rule" => Some(OutboundMode::Rule),
+        _ => None,
+    }
 }
 
 impl ControllerState {
@@ -386,6 +402,9 @@ impl ControllerState {
                 }
                 if let Some(live_tun) = self.live_tun_enabled {
                     view_mihomo.tun.enable = live_tun;
+                }
+                if let Some(live_mode) = self.live_outbound_mode {
+                    view_mihomo.mode = live_mode;
                 }
             }
             snap.mihomo_config = view_mihomo;
@@ -676,6 +695,7 @@ impl ControllerState {
                 }
                 self.live_listener_ports = None;
                 self.live_tun_enabled = None;
+                self.live_outbound_mode = None;
                 self.restart_realtime_streams(&client);
                 self.refresh_core_views(&client).await;
                 self.sync_exit_cleanup_state();
@@ -694,6 +714,7 @@ impl ControllerState {
             Err(err) => {
                 self.live_listener_ports = None;
                 self.live_tun_enabled = None;
+                self.live_outbound_mode = None;
                 {
                     let mut snap = self.snapshot.write();
                     snap.core_running = false;
@@ -729,6 +750,7 @@ impl ControllerState {
         }
         self.live_listener_ports = None;
         self.live_tun_enabled = None;
+        self.live_outbound_mode = None;
         self.restart_realtime_streams(&client);
         self.refresh_core_views(&client).await;
         self.sync_exit_cleanup_state();
@@ -743,16 +765,31 @@ impl ControllerState {
             return;
         }
         let group_order = configured_group_order_from_work_config(&self.data_dir);
-        let mode = self.mihomo_cfg.mode;
+        let fallback_mode = self
+            .live_outbound_mode
+            .filter(|_| self.process_mgr.is_attached_external())
+            .unwrap_or(self.mihomo_cfg.mode);
 
-        let Ok((ver_res, proxies_res, rules_res, conns_res, cfg_res)) =
+        // Resolve live `/configs` BEFORE requesting mode-dependent proxy groups so attaching to a
+        // core running `rule`/`global` while local `mihomo.yaml` says `direct` never filters out groups.
+        let Ok((ver_res, rules_res, conns_res, (cfg_res, proxies_res))) =
             abort_on_shutdown!(self.shutdown_req_rx, async {
                 Ok::<_, anyhow::Error>(tokio::join!(
                     client.get_version(),
-                    client.get_proxies_with_context(mode, &group_order),
                     client.get_rules(),
                     client.get_connections(),
-                    client.get_configs(),
+                    async {
+                        let cfg_res = client.get_configs().await;
+                        let effective_mode = cfg_res
+                            .as_ref()
+                            .ok()
+                            .and_then(parse_live_outbound_mode)
+                            .unwrap_or(fallback_mode);
+                        let proxies_res = client
+                            .get_proxies_with_context(effective_mode, &group_order)
+                            .await;
+                        (cfg_res, proxies_res)
+                    },
                 ))
             })
         else {
@@ -806,17 +843,12 @@ impl ControllerState {
                         snap.mihomo_config.tun.enable = live_tun;
                     }
                 }
-                if let Some(m_str) = remote_cfg.get("mode").and_then(serde_json::Value::as_str) {
-                    let live_mode = match m_str.to_ascii_lowercase().as_str() {
-                        "global" => Some(OutboundMode::Global),
-                        "direct" => Some(OutboundMode::Direct),
-                        "rule" => Some(OutboundMode::Rule),
-                        _ => None,
-                    };
-                    if let Some(lm) = live_mode {
+                if let Some(lm) = parse_live_outbound_mode(&remote_cfg) {
+                    self.live_outbound_mode = Some(lm);
+                    if !self.process_mgr.is_attached_external() {
                         self.mihomo_cfg.mode = lm;
-                        snap.mihomo_config.mode = lm;
                     }
+                    snap.mihomo_config.mode = lm;
                 }
             }
         }
@@ -1290,6 +1322,7 @@ impl ControllerState {
                     if abort_on_shutdown!(self.shutdown_req_rx, client.get_version()).is_ok() {
                         self.live_listener_ports = None;
                         self.live_tun_enabled = None;
+                        self.live_outbound_mode = None;
                         self.refresh_core_views(&client).await;
                         if !self.process_mgr.is_attached_external() || prev_sys_enabled {
                             let _ = self
@@ -1315,10 +1348,16 @@ impl ControllerState {
             },
 
             CoreCommand::SetOutboundMode(mode) => {
+                let prev_mode = self.mihomo_cfg.mode;
+                let prev_live_mode = self.live_outbound_mode;
                 self.mihomo_cfg.mode = mode;
                 if let Err(err) = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg) {
+                    self.mihomo_cfg.mode = prev_mode;
                     self.toast(ToastLevel::Error, format!("保存出站模式失败: {err:#}"));
                     return true;
+                }
+                if self.process_mgr.is_attached_external() {
+                    self.live_outbound_mode = Some(mode);
                 }
                 let _ = self.compile_work_config();
                 self.sync_configs_to_snapshot();
@@ -1332,6 +1371,7 @@ impl ControllerState {
                     let patch = serde_json::json!({ "mode": mode.as_api_str() });
                     match abort_on_shutdown!(self.shutdown_req_rx, client.patch_configs(&patch)) {
                         Ok(()) => {
+                            self.live_outbound_mode = Some(mode);
                             if self.app_cfg.auto_close_connection {
                                 let _ = abort_on_shutdown!(
                                     self.shutdown_req_rx,
@@ -1345,6 +1385,11 @@ impl ControllerState {
                             );
                         }
                         Err(err) => {
+                            self.mihomo_cfg.mode = prev_mode;
+                            self.live_outbound_mode = prev_live_mode;
+                            let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
+                            let _ = self.compile_work_config();
+                            self.sync_configs_to_snapshot();
                             self.toast(ToastLevel::Error, format!("切换内核出站模式失败: {err:#}"));
                         }
                     }
@@ -1768,6 +1813,7 @@ impl ControllerState {
                             if is_full_reload {
                                 self.live_listener_ports = None;
                                 self.live_tun_enabled = None;
+                                self.live_outbound_mode = None;
                                 self.refresh_core_views(&client).await;
                                 let _ = self
                                     .reconcile_enabled_system_proxy(prev_sys_port, false)
@@ -2662,6 +2708,7 @@ impl ControllerState {
 
         self.live_listener_ports = None;
         self.live_tun_enabled = None;
+        self.live_outbound_mode = None;
         self.process_mgr.stop_managed().await;
         {
             let mut snap = self.snapshot.write();
@@ -2827,6 +2874,7 @@ pub async fn start_core_runtime(
             mihomo_cfg,
             live_listener_ports: None,
             live_tun_enabled: None,
+            live_outbound_mode: None,
             profile_cfg,
             override_cfg,
             process_mgr: CoreProcessManager::with_allow_attach(opts.allow_external_attach),

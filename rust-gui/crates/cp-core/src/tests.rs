@@ -2258,3 +2258,23 @@ async fn five_field_cron_and_startup_auto_update_scheduler_refresh_saved_subscri
     .await;
     let _ = server.await;
 }
+
+#[test]
+fn parse_live_outbound_mode_resolves_remote_configs_case_insensitively() {
+    assert_eq!(
+        crate::controller::parse_live_outbound_mode(&serde_json::json!({ "mode": "Rule" })),
+        Some(OutboundMode::Rule)
+    );
+    assert_eq!(
+        crate::controller::parse_live_outbound_mode(&serde_json::json!({ "mode": "GLOBAL" })),
+        Some(OutboundMode::Global)
+    );
+    assert_eq!(
+        crate::controller::parse_live_outbound_mode(&serde_json::json!({ "mode": "direct" })),
+        Some(OutboundMode::Direct)
+    );
+    assert_eq!(
+        crate::controller::parse_live_outbound_mode(&serde_json::json!({})),
+        None
+    );
+}
