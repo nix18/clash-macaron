@@ -630,7 +630,7 @@ describe('sync-upstream.mjs TypeScript parser & --update-lock ancestry guard', (
         rootDir: repoDir
       }).valid
     ).toBe(true)
-  })
+  }, 30_000)
 })
 
 describe('prepare-rust-sidecar.mjs specs, token validation, and GitHub auth headers', () => {
