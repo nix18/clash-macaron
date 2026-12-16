@@ -1,0 +1,232 @@
+; Clash Party (Rust Native Edition) - Windows Unicode NSIS Installer Script
+; Usage:
+;   makensis /NOCD /DVERSION=2.0.5.1 /DDIST_DIR=C:\path\to\stage /DOUT_FILE=C:\path\to\setup.exe /DARCH=x64 rust-gui\installer\clash-party-rust.nsi
+
+Unicode True
+
+!ifndef VERSION
+  !define VERSION "2.0.5.1"
+!endif
+
+!ifndef ARCH
+  !define ARCH "x64"
+!endif
+
+!ifndef DIST_DIR
+  !define DIST_DIR "${__FILEDIR__}\..\..\dist\stage-win-${ARCH}"
+!endif
+
+!ifndef OUT_FILE
+  !define OUT_FILE "${__FILEDIR__}\..\..\dist\clash-party-rust-windows-${VERSION}-${ARCH}-setup.exe"
+!endif
+
+!define APP_NAME "Clash Party Rust"
+!define APP_DISPLAY_NAME "Clash Party (Rust Native Edition)"
+!define APP_EXE "clash-party.exe"
+!define UNINSTALL_EXE "Uninstall Clash Party Rust.exe"
+!define INSTALL_REG_KEY "Software\ClashPartyRust"
+!define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClashPartyRust"
+!define APP_PUBLISHER "Clash Party Rust Contributors"
+!define APP_URL "https://github.com/nix18/clash-party"
+
+Name "${APP_DISPLAY_NAME} ${VERSION}"
+OutFile "${OUT_FILE}"
+RequestExecutionLevel admin
+SetCompressor /SOLID lzma
+ShowInstDetails show
+ShowUninstDetails show
+
+!if "${ARCH}" == "ia32"
+  InstallDir "$PROGRAMFILES\Clash Party Rust"
+!else
+  InstallDir "$PROGRAMFILES64\Clash Party Rust"
+!endif
+InstallDirRegKey HKLM "Software\ClashPartyRust" "Install_Dir"
+
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "FileFunc.nsh"
+
+!define MUI_ABORTWARNING
+!define MUI_ICON "${__FILEDIR__}\..\..\build\installerIcon.ico"
+!define MUI_UNICON "${__FILEDIR__}\..\..\build\icon.ico"
+
+; Finish page options: launch Clash Party after setup completes
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!define MUI_FINISHPAGE_RUN_TEXT "Run ${APP_NAME}"
+
+; Installer Wizard Pages
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+
+; Uninstaller Wizard Pages
+!insertmacro MUI_UNPAGE_WELCOME
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_UNPAGE_FINISH
+
+; Languages (must be loaded before VIAddVersionKey)
+!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
+
+; Four-part Windows PE Version Info (e.g. 2.0.5.1)
+VIProductVersion "${VERSION}"
+VIFileVersion "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${APP_DISPLAY_NAME}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "Clash Party (Rust Native Edition) Setup"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "${APP_PUBLISHER}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "GPL-3.0-only"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "ProductName" "${APP_DISPLAY_NAME}"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileDescription" "Clash Party (Rust 原生版) 安装程序"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "CompanyName" "${APP_PUBLISHER}"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "LegalCopyright" "GPL-3.0-only"
+
+Function .onInit
+!if "${ARCH}" != "ia32"
+  SetRegView 64
+  ${If} $INSTDIR == "$PROGRAMFILES64\Clash Party Rust"
+    ReadRegStr $0 HKLM "${INSTALL_REG_KEY}" "Install_Dir"
+    ${If} $0 != ""
+      StrCpy $INSTDIR $0
+    ${EndIf}
+  ${EndIf}
+!endif
+FunctionEnd
+
+Function un.onInit
+!if "${ARCH}" != "ia32"
+  SetRegView 64
+!endif
+FunctionEnd
+
+!macro STOP_RUNNING_PROCESSES
+  DetailPrint "Stopping running Clash Party / Mihomo processes if active..."
+  nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "${APP_EXE}"`
+  Pop $0
+  nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "mihomo.exe"`
+  Pop $0
+  nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "mihomo-alpha.exe"`
+  Pop $0
+  nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "mihomo-smart.exe"`
+  Pop $0
+  Sleep 300
+!macroend
+
+Section "Clash Party Core & Native GUI" SecMain
+  SectionIn RO
+  SetShellVarContext all
+
+  !insertmacro STOP_RUNNING_PROCESSES
+
+  ; Install main Rust Native executable & license
+  SetOutPath "$INSTDIR"
+  File "${DIST_DIR}\${APP_EXE}"
+  File /nonfatal "${DIST_DIR}\LICENSE"
+
+  ; Install application icon resources
+  CreateDirectory "$INSTDIR\resources"
+  SetOutPath "$INSTDIR\resources"
+  File /nonfatal "${DIST_DIR}\resources\*.ico"
+  File /nonfatal "${DIST_DIR}\resources\*.png"
+
+  ; Install Mihomo sidecar binaries (mandatory compile-time assertions)
+  CreateDirectory "$INSTDIR\resources\sidecar"
+  SetOutPath "$INSTDIR\resources\sidecar"
+  File "${DIST_DIR}\resources\sidecar\mihomo.exe"
+  File "${DIST_DIR}\resources\sidecar\mihomo-smart.exe"
+  File "${DIST_DIR}\resources\sidecar\mihomo-alpha.exe"
+
+  ; Install core GeoIP/GeoSite/MMDB/ASN resource files (mandatory compile-time assertions)
+  CreateDirectory "$INSTDIR\resources\files"
+  SetOutPath "$INSTDIR\resources\files"
+  File "${DIST_DIR}\resources\files\country.mmdb"
+  File "${DIST_DIR}\resources\files\geoip.metadb"
+  File "${DIST_DIR}\resources\files\geosite.dat"
+  File "${DIST_DIR}\resources\files\geoip.dat"
+  File "${DIST_DIR}\resources\files\ASN.mmdb"
+
+  ; Installed edition MUST NOT contain a PORTABLE marker file so that it uses
+  ; %APPDATA%\mihomo-party seamlessly alongside the upstream Electron edition.
+  Delete "$INSTDIR\PORTABLE"
+
+  ; Restore working directory to $INSTDIR before creating shortcuts
+  SetOutPath "$INSTDIR"
+
+  ; Write Uninstaller
+  WriteUninstaller "$INSTDIR\${UNINSTALL_EXE}"
+
+  ; Create isolated Start Menu & Desktop shortcuts ("Clash Party Rust.lnk")
+  CreateDirectory "$SMPROGRAMS\${APP_NAME}"
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\Clash Party Rust.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\${UNINSTALL_EXE}" "" "$INSTDIR\${UNINSTALL_EXE}" 0
+  CreateShortCut "$DESKTOP\Clash Party Rust.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+
+  ; Register clash:// and mihomo:// deep-link URI schemes
+  WriteRegStr HKCR "clash" "" "URL:Clash Party Protocol"
+  WriteRegStr HKCR "clash" "URL Protocol" ""
+  WriteRegStr HKCR "clash\DefaultIcon" "" "$INSTDIR\${APP_EXE},0"
+  WriteRegStr HKCR "clash\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
+
+  WriteRegStr HKCR "mihomo" "" "URL:Mihomo Party Protocol"
+  WriteRegStr HKCR "mihomo" "URL Protocol" ""
+  WriteRegStr HKCR "mihomo\DefaultIcon" "" "$INSTDIR\${APP_EXE},0"
+  WriteRegStr HKCR "mihomo\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
+
+  ; Compute installed size in KB for Windows Installed Apps
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  IntFmt $0 "0x%08X" $0
+
+  ; Persist isolated installation path & Windows Uninstall Registry metadata (${VERSION})
+  WriteRegStr HKLM "${INSTALL_REG_KEY}" "Install_Dir" "$INSTDIR"
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayName" "${APP_DISPLAY_NAME}"
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "Publisher" "${APP_PUBLISHER}"
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE},0"
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "UninstallString" '"$INSTDIR\${UNINSTALL_EXE}"'
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "QuietUninstallString" '"$INSTDIR\${UNINSTALL_EXE}" /S'
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "URLInfoAbout" "${APP_URL}"
+  WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"
+  WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoModify" 1
+  WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoRepair" 1
+SectionEnd
+
+Section "Uninstall"
+  SetShellVarContext all
+
+  !insertmacro STOP_RUNNING_PROCESSES
+
+  ; Precisely remove installed program binaries & bundled resources
+  ; Never use RMDir /r on $INSTDIR or $INSTDIR\resources to protect foreign files (e.g. app.asar)
+  Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\${UNINSTALL_EXE}"
+  RMDir /r "$INSTDIR\resources\sidecar"
+  RMDir /r "$INSTDIR\resources\files"
+  Delete "$INSTDIR\resources\*.ico"
+  Delete "$INSTDIR\resources\*.png"
+  RMDir "$INSTDIR\resources"
+
+  ; Release uninstaller working directory handle before removing $INSTDIR
+  SetOutPath "$TEMP"
+  RMDir "$INSTDIR"
+
+  ; Remove Start Menu & Desktop shortcuts
+  Delete "$DESKTOP\Clash Party Rust.lnk"
+  RMDir /r "$SMPROGRAMS\${APP_NAME}"
+
+  ; Remove isolated install/uninstall registry keys & protocol handlers
+  DeleteRegKey HKLM "${INSTALL_REG_KEY}"
+  DeleteRegKey HKLM "${UNINSTALL_REG_KEY}"
+  DeleteRegKey HKCR "clash"
+  DeleteRegKey HKCR "mihomo"
+
+  ; Preserve user configuration data in %APPDATA%\mihomo-party by default
+  DetailPrint "User profiles and settings in %APPDATA%\mihomo-party have been preserved."
+SectionEnd

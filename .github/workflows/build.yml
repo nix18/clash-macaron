@@ -2,7 +2,8 @@ name: Build
 on:
   push:
     tags:
-      - v*
+      - 'v*'
+      - '!v*.*.*.*'
     paths-ignore:
       - 'README.md'
       - '.github/ISSUE_TEMPLATE/**'
