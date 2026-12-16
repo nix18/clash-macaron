@@ -239,7 +239,9 @@ jobs:
   build-macos:
     name: Build macOS arm64 & x64 (Rust Native)
     needs: [prepare-metadata]
-    runs-on: macos-latest
+    # Use macos-15-intel x64 runner pool (Universal Xcode 16 SDK cross-compiles both
+    # aarch64-apple-darwin and x86_64-apple-darwin) to avoid GitHub's macos-latest arm64 queue saturation.
+    runs-on: macos-15-intel
     env:
       CARGO_TERM_COLOR: always
       MACOSX_DEPLOYMENT_TARGET: '11.0'
