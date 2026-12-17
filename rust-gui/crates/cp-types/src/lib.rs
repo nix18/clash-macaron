@@ -2352,7 +2352,7 @@ impl Default for UiSnapshot {
         Self {
             display_version: "2.0.5.6".to_string(),
             upstream_version: "2.0.5".to_string(),
-            release_repo: "nix18/clash-party".to_string(),
+            release_repo: "nix18/clash-macaron".to_string(),
             core_version: String::new(),
             core_running: false,
             active_core_path: None,

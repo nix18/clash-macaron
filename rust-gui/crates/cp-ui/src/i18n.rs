@@ -301,7 +301,7 @@ impl I18n {
 
     pub const fn tr(self, key: TextKey) -> &'static str {
         match (self.lang, key) {
-            (_, TextKey::AppTitle) => "Clash Party",
+            (_, TextKey::AppTitle) => "Clash Macaron",
             (AppLanguage::ZhCn, TextKey::NavProxies) => "代理节点",
             (AppLanguage::EnUs, TextKey::NavProxies) => "Proxies",
             (AppLanguage::ZhCn, TextKey::NavProfiles) => "订阅配置",

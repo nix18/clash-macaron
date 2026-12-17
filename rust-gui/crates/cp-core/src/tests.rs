@@ -1806,8 +1806,8 @@ async fn subscription_auth_token_forwarding_and_ancestor_resources_sidecar_disco
         "must discover <repo_root>/resources/sidecar from rust-gui/target/release: {dirs:?}"
     );
 
-    // macOS `.app` bundle layout (`Clash Party Rust.app/Contents/MacOS` -> `Contents/Resources/{sidecar,files}`)
-    let mac_contents = tmp.path().join("Clash Party Rust.app").join("Contents");
+    // macOS `.app` bundle layout (`Clash Macaron.app/Contents/MacOS` -> `Contents/Resources/{sidecar,files}`)
+    let mac_contents = tmp.path().join("Clash Macaron.app").join("Contents");
     let mac_macos_dir = mac_contents.join("MacOS");
     let mac_res_sidecar = mac_contents.join("Resources").join("sidecar");
     let mac_res_files = mac_contents.join("Resources").join("files");
@@ -2360,7 +2360,7 @@ fn pac_auto_proxy_server_and_elevated_data_dir_relaunch_args_match_upstream() {
     );
 
     let osascript = platform::build_macos_admin_osascript(
-        Path::new("/Applications/Clash Party Rust.app/Contents/MacOS/clash-party"),
+        Path::new("/Applications/Clash Macaron.app/Contents/MacOS/clash-macaron"),
         &args,
     );
     assert!(osascript.contains("with administrator privileges"));
@@ -2659,12 +2659,12 @@ fn private_memory_working_set_and_floating_window_state_roundtrip() {
 
     // 2. Linux `/proc/self/status` `RssAnon:` with fallback to `VmRSS:`
     let status_with_anon =
-        "Name:\tclash-party\nVmRSS:\t   28400 kB\nRssAnon:\t    9200 kB\nRssFile:\t   19200 kB\n";
+        "Name:\tclash-macaron\nVmRSS:\t   28400 kB\nRssAnon:\t    9200 kB\nRssFile:\t   19200 kB\n";
     assert_eq!(
         platform::parse_linux_status_private_bytes(status_with_anon),
         Some(9200 * 1024)
     );
-    let status_legacy = "Name:\tclash-party\nVmRSS:\t   16000 kB\n";
+    let status_legacy = "Name:\tclash-macaron\nVmRSS:\t   16000 kB\n";
     assert_eq!(
         platform::parse_linux_status_private_bytes(status_legacy),
         Some(16000 * 1024)
@@ -4446,8 +4446,8 @@ fn local_real_geoip_databases_parse_if_present() {
 #[test]
 fn auto_launch_xml_escape_handles_all_special_chars() {
     assert_eq!(
-        platform::xml_escape("plain/path/clash-party"),
-        "plain/path/clash-party"
+        platform::xml_escape("plain/path/clash-macaron"),
+        "plain/path/clash-macaron"
     );
     assert_eq!(
         platform::xml_escape(r#"A&B <C> "D" 'E'"#),
@@ -4457,7 +4457,7 @@ fn auto_launch_xml_escape_handles_all_special_chars() {
 
 #[test]
 fn auto_launch_windows_task_xml_supports_admin_silent_and_xml_escaping() {
-    let normal_exe = Path::new(r"C:\Program Files\Clash & Party\clash-party.exe");
+    let normal_exe = Path::new(r"C:\Program Files\Clash & Macaron\clash-macaron.exe");
     let xml_normal = platform::build_windows_autostart_task_xml(normal_exe, false, false);
     assert!(xml_normal.starts_with(r#"<?xml version="1.0" encoding="UTF-16"?>"#));
     assert!(xml_normal.contains(r#"<Task version="1.2""#));
@@ -4467,24 +4467,26 @@ fn auto_launch_windows_task_xml_supports_admin_silent_and_xml_escaping() {
     assert!(xml_normal.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
     assert!(xml_normal.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
     assert!(xml_normal.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
-    assert!(xml_normal
-        .contains(r#"<Command>"C:\Program Files\Clash &amp; Party\clash-party.exe"</Command>"#));
+    assert!(xml_normal.contains(
+        r#"<Command>"C:\Program Files\Clash &amp; Macaron\clash-macaron.exe"</Command>"#
+    ));
     assert!(!xml_normal.contains("<Arguments>"));
 
     let xml_admin_silent = platform::build_windows_autostart_task_xml(normal_exe, true, true);
     assert!(xml_admin_silent.contains("<RunLevel>HighestAvailable</RunLevel>"));
     assert!(xml_admin_silent.contains("<Arguments>--minimized</Arguments>"));
-    assert!(xml_admin_silent
-        .contains(r#"<Command>"C:\Program Files\Clash &amp; Party\clash-party.exe"</Command>"#));
+    assert!(xml_admin_silent.contains(
+        r#"<Command>"C:\Program Files\Clash &amp; Macaron\clash-macaron.exe"</Command>"#
+    ));
 }
 
 #[test]
 fn auto_launch_macos_plist_and_linux_desktop_builders_format_cleanly() {
-    let mac_exe = Path::new("/Applications/Clash & Party.app/Contents/MacOS/clash-party");
+    let mac_exe = Path::new("/Applications/Clash & Macaron.app/Contents/MacOS/clash-macaron");
     let plist_normal = platform::build_macos_launch_agent_plist(mac_exe, false);
-    assert!(plist_normal.contains("<key>Label</key>\n  <string>org.mihomo.party.rust</string>"));
+    assert!(plist_normal.contains("<key>Label</key>\n  <string>org.nix18.clash-macaron</string>"));
     assert!(plist_normal.contains(
-        "<string>/Applications/Clash &amp; Party.app/Contents/MacOS/clash-party</string>"
+        "<string>/Applications/Clash &amp; Macaron.app/Contents/MacOS/clash-macaron</string>"
     ));
     assert!(!plist_normal.contains("<string>--minimized</string>"));
     assert!(plist_normal.contains("<key>RunAtLoad</key>\n  <true/>"));
@@ -4494,34 +4496,37 @@ fn auto_launch_macos_plist_and_linux_desktop_builders_format_cleanly() {
     let plist_silent = platform::build_macos_launch_agent_plist(mac_exe, true);
     assert!(plist_silent.contains("<string>--minimized</string>"));
 
-    let linux_exe = Path::new("/opt/Clash Party/bin/clash-party");
+    let linux_exe = Path::new("/opt/Clash Macaron/bin/clash-macaron");
     let desktop_normal = platform::build_linux_autostart_desktop(linux_exe, false);
     assert!(desktop_normal.starts_with("[Desktop Entry]\n"));
     assert!(desktop_normal.contains("Type=Application\n"));
-    assert!(desktop_normal.contains("Name=Clash Party\n"));
-    assert!(desktop_normal.contains("Comment=Clash Party (Rust Native)\n"));
-    assert!(desktop_normal.contains("Exec=\"/opt/Clash Party/bin/clash-party\"\n"));
+    assert!(desktop_normal.contains("Name=Clash Macaron\n"));
+    assert!(desktop_normal.contains("Comment=Clash Macaron (Rust Native)\n"));
+    assert!(desktop_normal.contains("Exec=\"/opt/Clash Macaron/bin/clash-macaron\"\n"));
     assert!(desktop_normal.contains("Terminal=false\n"));
-    assert!(desktop_normal.contains("Icon=clash-party-rust\n"));
+    assert!(desktop_normal.contains("Icon=clash-macaron\n"));
     assert!(desktop_normal.contains("X-GNOME-Autostart-enabled=true\n"));
 
-    let linux_special_exe = Path::new("/opt/a\"b$c`d%e\\f\ng\rh/clash-party");
+    let linux_special_exe = Path::new("/opt/a\"b$c`d%e\\f\ng\rh/clash-macaron");
     let desktop_silent = platform::build_linux_autostart_desktop(linux_special_exe, true);
     assert!(
-        desktop_silent
-            .contains("Exec=\"/opt/a\\\\\"b\\\\$c\\\\`d%%e\\\\\\\\fgh/clash-party\" --minimized\n"),
+        desktop_silent.contains(
+            "Exec=\"/opt/a\\\\\"b\\\\$c\\\\`d%%e\\\\\\\\fgh/clash-macaron\" --minimized\n"
+        ),
         "unexpected desktop entry: {desktop_silent}"
     );
 
     assert_eq!(
-        platform::strip_windows_extended_prefix(Path::new(r"\\?\C:\Program Files\clash-party.exe")),
-        Path::new(r"C:\Program Files\clash-party.exe")
+        platform::strip_windows_extended_prefix(Path::new(
+            r"\\?\C:\Program Files\clash-macaron.exe"
+        )),
+        Path::new(r"C:\Program Files\clash-macaron.exe")
     );
     assert_eq!(
         platform::strip_windows_extended_prefix(Path::new(
-            r"\\?\UNC\fileserver\apps\clash-party.exe"
+            r"\\?\UNC\fileserver\apps\clash-macaron.exe"
         )),
-        Path::new(r"\\fileserver\apps\clash-party.exe")
+        Path::new(r"\\fileserver\apps\clash-macaron.exe")
     );
 }
 

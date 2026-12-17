@@ -16,7 +16,7 @@ const DISPLAY_VERSION: &str = env!("CP_DISPLAY_VERSION");
 const UPSTREAM_VERSION: &str = env!("CP_UPSTREAM_VERSION");
 const RELEASE_REPO: &str = match option_env!("CP_RELEASE_REPO") {
     Some(v) if !v.is_empty() => v,
-    _ => "nix18/clash-party",
+    _ => "nix18/clash-macaron",
 };
 const DELAYED_TRIM_FIRST_MS: u64 = 450;
 const DELAYED_TRIM_SECOND_DELTA_MS: u64 = 1_550;
@@ -33,17 +33,17 @@ struct CliOptions {
 
 fn print_version() {
     println!(
-        "Clash Party v{} (upstream {})",
+        "Clash Macaron v{} (upstream {})",
         DISPLAY_VERSION, UPSTREAM_VERSION
     );
 }
 
 fn print_help() {
     println!(
-        "Clash Party v{} (upstream {})\n\
+        "Clash Macaron v{} (upstream {})\n\
          Repository: https://github.com/{}\n\n\
          USAGE:\n\
-         \x20   clash-party [OPTIONS] [DEEP_LINK_URL]\n\n\
+         \x20   clash-macaron [OPTIONS] [DEEP_LINK_URL]\n\n\
          OPTIONS:\n\
          \x20   -V, --version        Print four-part version information and exit\n\
          \x20   -h, --help           Print this help message and exit\n\
@@ -356,7 +356,7 @@ fn init_tracing(data_dir: &Path, disable_file_log: bool) {
     } else {
         let logs_dir = data_dir.join("logs");
         let _ = fs::create_dir_all(&logs_dir);
-        let log_name = format!("clash-party-rust-{}.log", current_log_date_string());
+        let log_name = format!("clash-macaron-{}.log", current_log_date_string());
         let log_path = logs_dir.join(log_name);
         OpenOptions::new()
             .create(true)
@@ -375,7 +375,7 @@ fn init_tracing(data_dir: &Path, disable_file_log: bool) {
 }
 
 fn load_fallback_embedded_icon() -> Option<(Vec<u8>, u32, u32)> {
-    const EMBEDDED_ICO: &[u8] = include_bytes!("../../../../build/icon.ico");
+    const EMBEDDED_ICO: &[u8] = include_bytes!("../../../assets/icons/icon.ico");
     let img = image::load_from_memory(EMBEDDED_ICO).ok()?.into_rgba8();
     let (width, height) = img.dimensions();
     Some((img.into_raw(), width, height))
@@ -1473,7 +1473,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         cp_core::InstanceAcquireOutcome::ForwardedToRunning => {
             tracing::info!(
                 data_dir = %data_dir.display(),
-                "handed off launch arguments to existing Clash Party instance"
+                "handed off launch arguments to existing Clash Macaron instance"
             );
             return Ok(());
         }
@@ -1519,7 +1519,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
             core_opts,
             Arc::clone(&telemetry_repaint_notify),
         ))
-        .context("failed to initialize Clash Party core runtime")?;
+        .context("failed to initialize Clash Macaron core runtime")?;
 
     let saved_win = cp_core::load_window_state(&data_dir);
     let app_cfg = core.snapshot.read().app_config.clone();
@@ -1676,8 +1676,8 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     let init_height = (saved_win.height.max(560)) as f32;
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(format!("Clash Party v{DISPLAY_VERSION}"))
-        .with_app_id("mihomo-party")
+        .with_title(format!("Clash Macaron v{DISPLAY_VERSION}"))
+        .with_app_id("clash-macaron")
         .with_decorations(app_cfg.use_window_frame)
         .with_visible(initial_visible)
         .with_inner_size([init_width, init_height])
@@ -1716,7 +1716,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     let tray_slot_for_creator = Arc::clone(&shared_tray_slot);
 
     let run_res = eframe::run_native(
-        "Clash Party",
+        "Clash Macaron",
         native_options,
         Box::new(move |cc| {
             let hwnd = cp_ui::floating_pill::extract_win32_hwnd(cc);

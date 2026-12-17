@@ -39,7 +39,7 @@ struct LocalUiToast {
     expires_unix_ms: u64,
 }
 
-/// Pure-Rust native GPU desktop GUI for Clash Party (`egui` / `eframe` 0.31).
+/// Pure-Rust native GPU desktop GUI for Clash Macaron (`egui` / `eframe` 0.31).
 pub struct ClashPartyNativeApp {
     snapshot: Arc<RwLock<UiSnapshot>>,
     cmd_tx: UnboundedSender<CoreCommand>,

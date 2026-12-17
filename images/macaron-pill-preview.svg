@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220" role="img" aria-label="Clash Party Rust Native — Patisserie Macaron Floating Capsule &amp; Resource Footprint">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220" role="img" aria-label="Clash Macaron — Patisserie Macaron Floating Capsule &amp; Resource Footprint">
   <defs>
     <filter id="cardDrop" x="-10%" y="-15%" width="120%" height="145%">
       <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#453D3B" flood-opacity="0.11"/>
@@ -8,7 +8,7 @@
   <rect width="960" height="220" rx="22" fill="#F7F3EC" stroke="#E5DDD1" stroke-width="1.4"/>
 
   <!-- Left Panel: Light & Dark 196 x 48 Macaron Pills with Proxy Status Badge -->
-  <text x="26" y="38" font-family="'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#453D3B">Macaron Desktop Capsule (196 × 48 px · v2.0.5.6)</text>
+  <text x="26" y="38" font-family="'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif" font-size="13.5" font-weight="700" fill="#453D3B">Clash Macaron Desktop Capsule (196 × 48 px · v2.0.5.6)</text>
   <text x="26" y="57" font-family="'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif" font-size="11.2" fill="#827772">Rotating mascot · Live speed · High-contrast proxy status &amp; mode badge</text>
 
   <!-- Light Pill (Vanilla Oat Patisserie · 196 x 48 · 系统代理 / 规则) -->
@@ -87,8 +87,8 @@
   <text x="484" y="38" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#453D3B">Idle Tray Memory &amp; Cold Start</text>
   <text x="484" y="57" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="11.2" fill="#827772">Post-hibernation working-set trim + zero-bloat Win32 on-demand tray HMENU</text>
 
-  <!-- Bar 1: Rust Native Tray Idle -->
-  <text x="484" y="100" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#2E6E56">Rust Native (Tray Idle)</text>
+  <!-- Bar 1: Clash Macaron Tray Idle -->
+  <text x="484" y="100" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#2E6E56">Clash Macaron (Tray Idle)</text>
   <rect x="660" y="86" width="266" height="18" rx="9" fill="#EFE9E0"/>
   <rect x="660" y="86" width="16" height="18" rx="9" fill="#2E6E56"/>
   <text x="686" y="99" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#2E6E56">~4 - 6 MB</text>

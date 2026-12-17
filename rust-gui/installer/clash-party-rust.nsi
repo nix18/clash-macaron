@@ -1,11 +1,11 @@
-; Clash Party (Rust Native Edition) - Windows Unicode NSIS Installer Script
+; Clash Macaron - Windows Unicode NSIS Installer Script
 ; Usage:
-;   makensis /NOCD /DVERSION=2.0.5.1 /DDIST_DIR=C:\path\to\stage /DOUT_FILE=C:\path\to\setup.exe /DARCH=x64 rust-gui\installer\clash-party-rust.nsi
+;   makensis /NOCD /DVERSION=2.0.5.6 /DDIST_DIR=C:\path\to\stage /DOUT_FILE=C:\path\to\setup.exe /DARCH=x64 rust-gui\installer\clash-party-rust.nsi
 
 Unicode True
 
 !ifndef VERSION
-  !define VERSION "2.0.5.1"
+  !define VERSION "2.0.5.6"
 !endif
 
 !ifndef ARCH
@@ -17,17 +17,17 @@ Unicode True
 !endif
 
 !ifndef OUT_FILE
-  !define OUT_FILE "${__FILEDIR__}\..\..\dist\clash-party-rust-windows-${VERSION}-${ARCH}-setup.exe"
+  !define OUT_FILE "${__FILEDIR__}\..\..\dist\clash-macaron-windows-${VERSION}-${ARCH}-setup.exe"
 !endif
 
-!define APP_NAME "Clash Party Rust"
-!define APP_DISPLAY_NAME "Clash Party (Rust Native Edition)"
-!define APP_EXE "clash-party.exe"
-!define UNINSTALL_EXE "Uninstall Clash Party Rust.exe"
-!define INSTALL_REG_KEY "Software\ClashPartyRust"
-!define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClashPartyRust"
-!define APP_PUBLISHER "Clash Party Rust Contributors"
-!define APP_URL "https://github.com/nix18/clash-party"
+!define APP_NAME "Clash Macaron"
+!define APP_DISPLAY_NAME "Clash Macaron"
+!define APP_EXE "clash-macaron.exe"
+!define UNINSTALL_EXE "Uninstall Clash Macaron.exe"
+!define INSTALL_REG_KEY "Software\ClashMacaron"
+!define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClashMacaron"
+!define APP_PUBLISHER "Clash Macaron Contributors"
+!define APP_URL "https://github.com/nix18/clash-macaron"
 
 Name "${APP_DISPLAY_NAME} ${VERSION}"
 OutFile "${OUT_FILE}"
@@ -37,21 +37,21 @@ ShowInstDetails show
 ShowUninstDetails show
 
 !if "${ARCH}" == "ia32"
-  InstallDir "$PROGRAMFILES\Clash Party Rust"
+  InstallDir "$PROGRAMFILES\Clash Macaron"
 !else
-  InstallDir "$PROGRAMFILES64\Clash Party Rust"
+  InstallDir "$PROGRAMFILES64\Clash Macaron"
 !endif
-InstallDirRegKey HKLM "Software\ClashPartyRust" "Install_Dir"
+InstallDirRegKey HKLM "${INSTALL_REG_KEY}" "Install_Dir"
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
 
 !define MUI_ABORTWARNING
-!define MUI_ICON "${__FILEDIR__}\..\..\build\installerIcon.ico"
-!define MUI_UNICON "${__FILEDIR__}\..\..\build\icon.ico"
+!define MUI_ICON "${__FILEDIR__}\..\assets\icons\installerIcon.ico"
+!define MUI_UNICON "${__FILEDIR__}\..\assets\icons\icon.ico"
 
-; Finish page options: launch Clash Party after setup completes
+; Finish page options: launch Clash Macaron after setup completes
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Run ${APP_NAME}"
 
@@ -71,26 +71,33 @@ InstallDirRegKey HKLM "Software\ClashPartyRust" "Install_Dir"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
-; Four-part Windows PE Version Info (e.g. 2.0.5.1)
+; Four-part Windows PE Version Info (e.g. 2.0.5.6)
 VIProductVersion "${VERSION}"
 VIFileVersion "${VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${APP_DISPLAY_NAME}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${VERSION}"
-VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "Clash Party (Rust Native Edition) Setup"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "Clash Macaron Setup"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "GPL-3.0-only"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "ProductName" "${APP_DISPLAY_NAME}"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileVersion" "${VERSION}"
-VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileDescription" "Clash Party (Rust 原生版) 安装程序"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileDescription" "Clash Macaron 安装程序"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "LegalCopyright" "GPL-3.0-only"
 
 Function .onInit
 !if "${ARCH}" != "ia32"
   SetRegView 64
-  ${If} $INSTDIR == "$PROGRAMFILES64\Clash Party Rust"
+  ${If} $INSTDIR == "$PROGRAMFILES64\Clash Macaron"
+    ReadRegStr $0 HKLM "${INSTALL_REG_KEY}" "Install_Dir"
+    ${If} $0 != ""
+      StrCpy $INSTDIR $0
+    ${EndIf}
+  ${EndIf}
+!else
+  ${If} $INSTDIR == "$PROGRAMFILES\Clash Macaron"
     ReadRegStr $0 HKLM "${INSTALL_REG_KEY}" "Install_Dir"
     ${If} $0 != ""
       StrCpy $INSTDIR $0
@@ -121,8 +128,11 @@ Function un.onInit
 FunctionEnd
 
 !macro STOP_RUNNING_PROCESSES
-  DetailPrint "Stopping running Clash Party / Mihomo processes if active..."
+  DetailPrint "Stopping running Clash Macaron / legacy Clash Party / Mihomo processes if active..."
   nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "${APP_EXE}"`
+  Pop $0
+  ; Also stop legacy v2.0.5.5 executable for seamless upgrades
+  nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "clash-party.exe"`
   Pop $0
   nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "mihomo.exe"`
   Pop $0
@@ -135,7 +145,7 @@ FunctionEnd
   Sleep 300
 !macroend
 
-Section "Clash Party Core & Native GUI" SecMain
+Section "Clash Macaron Core & Native GUI" SecMain
   SectionIn RO
   SetShellVarContext all
 
@@ -178,19 +188,19 @@ Section "Clash Party Core & Native GUI" SecMain
   ; Write Uninstaller
   WriteUninstaller "$INSTDIR\${UNINSTALL_EXE}"
 
-  ; Create isolated Start Menu & Desktop shortcuts ("Clash Party Rust.lnk")
+  ; Create isolated Start Menu & Desktop shortcuts ("Clash Macaron.lnk")
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\Clash Party Rust.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\Clash Macaron.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\${UNINSTALL_EXE}" "" "$INSTDIR\${UNINSTALL_EXE}" 0
-  CreateShortCut "$DESKTOP\Clash Party Rust.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+  CreateShortCut "$DESKTOP\Clash Macaron.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 
   ; Register clash:// and mihomo:// deep-link URI schemes
-  WriteRegStr HKCR "clash" "" "URL:Clash Party Protocol"
+  WriteRegStr HKCR "clash" "" "URL:Clash Macaron Protocol"
   WriteRegStr HKCR "clash" "URL Protocol" ""
   WriteRegStr HKCR "clash\DefaultIcon" "" "$INSTDIR\${APP_EXE},0"
   WriteRegStr HKCR "clash\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
 
-  WriteRegStr HKCR "mihomo" "" "URL:Mihomo Party Protocol"
+  WriteRegStr HKCR "mihomo" "" "URL:Mihomo Protocol"
   WriteRegStr HKCR "mihomo" "URL Protocol" ""
   WriteRegStr HKCR "mihomo\DefaultIcon" "" "$INSTDIR\${APP_EXE},0"
   WriteRegStr HKCR "mihomo\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
@@ -235,7 +245,7 @@ Section "Uninstall"
   RMDir "$INSTDIR"
 
   ; Remove Start Menu & Desktop shortcuts
-  Delete "$DESKTOP\Clash Party Rust.lnk"
+  Delete "$DESKTOP\Clash Macaron.lnk"
   RMDir /r "$SMPROGRAMS\${APP_NAME}"
 
   ; Remove isolated install/uninstall registry keys & protocol handlers

@@ -253,9 +253,9 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
                 "Enable Launch at Login".to_string()
             },
             if i18n.is_zh() {
-                "登录系统时自动启动 Clash Party".to_string()
+                "登录系统时自动启动 Clash Macaron".to_string()
             } else {
-                "Automatically launch Clash Party on system login".to_string()
+                "Automatically launch Clash Macaron on system login".to_string()
             },
             Some(if auto_launch_on { "ON" } else { "OFF" }),
             auto_launch_on,

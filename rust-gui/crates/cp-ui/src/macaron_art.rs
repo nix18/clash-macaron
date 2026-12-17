@@ -188,55 +188,86 @@ fn paint_cat_face(painter: &Painter, center: Pos2, scale_r: f32, palette: &Theme
         tint_fill(palette.sakura.border, 0.92)
     };
 
-    // Outer ears (convex triangles) + plump cat head silhouette (convex 24-gon)
+    // Outer ears (convex triangles) + plump top macaron-cat dome
     painter.add(Shape::convex_polygon(
-        vec![pt(-0.42, -0.06), pt(-0.35, -0.52), pt(-0.10, -0.26)],
+        vec![pt(-0.42, -0.14), pt(-0.35, -0.58), pt(-0.10, -0.32)],
         head_col,
         Stroke::NONE,
     ));
     painter.add(Shape::convex_polygon(
-        vec![pt(0.42, -0.06), pt(0.35, -0.52), pt(0.10, -0.26)],
+        vec![pt(0.42, -0.14), pt(0.35, -0.58), pt(0.10, -0.32)],
         head_col,
         Stroke::NONE,
     ));
+    // Bottom macaron shell
     painter.add(Shape::convex_polygon(
-        ellipse_points(pt(0.0, 0.04), 0.44 * scale_r, 0.34 * scale_r, 24),
+        ellipse_points(pt(0.0, 0.30), 0.41 * scale_r, 0.21 * scale_r, 20),
+        head_col,
+        Stroke::NONE,
+    ));
+    // Signature Mint & Vanilla cream filling band between shells
+    let cream_fill = if palette.is_dark {
+        palette.text_primary
+    } else {
+        palette.bg_card
+    };
+    let mint_fill = if palette.is_dark {
+        palette.mint.ink
+    } else {
+        palette.mint.border
+    };
+    let fill_band =
+        Rect::from_center_size(pt(0.0, 0.19), egui::vec2(0.84 * scale_r, 0.14 * scale_r));
+    painter.rect_filled(
+        fill_band,
+        CornerRadius::same((0.07 * scale_r).round().max(2.0) as u8),
+        mint_fill,
+    );
+    let cream_ribbon =
+        Rect::from_center_size(pt(0.0, 0.215), egui::vec2(0.76 * scale_r, 0.065 * scale_r));
+    painter.rect_filled(
+        cream_ribbon,
+        CornerRadius::same((0.035 * scale_r).round().max(1.0) as u8),
+        cream_fill,
+    );
+    // Top domed cat-macaron shell
+    painter.add(Shape::convex_polygon(
+        ellipse_points(pt(0.0, -0.05), 0.45 * scale_r, 0.28 * scale_r, 24),
         head_col,
         Stroke::NONE,
     ));
 
     // Pastel inner ears (mint left, sky right)
     painter.add(Shape::convex_polygon(
-        vec![pt(-0.33, -0.18), pt(-0.29, -0.41), pt(-0.17, -0.27)],
+        vec![pt(-0.33, -0.25), pt(-0.29, -0.47), pt(-0.17, -0.33)],
         left_ear_inner,
         Stroke::NONE,
     ));
     painter.add(Shape::convex_polygon(
-        vec![pt(0.33, -0.18), pt(0.29, -0.41), pt(0.17, -0.27)],
+        vec![pt(0.33, -0.25), pt(0.29, -0.47), pt(0.17, -0.33)],
         right_ear_inner,
         Stroke::NONE,
     ));
 
     // Crisp eyes
-    let eye_r = (0.075 * scale_r).max(1.0);
-    painter.circle_filled(pt(-0.16, -0.02), eye_r, eye_col);
-    painter.circle_filled(pt(0.16, -0.02), eye_r, eye_col);
+    let eye_r = (0.072 * scale_r).max(1.0);
+    painter.circle_filled(pt(-0.16, -0.08), eye_r, eye_col);
+    painter.circle_filled(pt(0.16, -0.08), eye_r, eye_col);
 
-    // Soft sakura cheek blush dots
-    let cheek_r = (0.072 * scale_r).max(0.9);
-    painter.circle_filled(pt(-0.27, 0.09), cheek_r, cheek_col);
-    painter.circle_filled(pt(0.27, 0.09), cheek_r, cheek_col);
+    // Soft sakura nose dot
+    let nose_r = (0.06 * scale_r).max(0.9);
+    painter.circle_filled(pt(0.0, -0.015), nose_r, cheek_col);
 
     // Gentle cat smile arc
     let smile_pts: Vec<Pos2> = (0..=6)
         .map(|i| {
             let t = i as f32 / 6.0;
-            quad_bezier(pt(-0.08, 0.085), pt(0.0, 0.165), pt(0.08, 0.085), t)
+            quad_bezier(pt(-0.07, 0.045), pt(0.0, 0.11), pt(0.07, 0.045), t)
         })
         .collect();
     painter.add(Shape::line(
         smile_pts,
-        Stroke::new((0.055 * scale_r).clamp(0.9, 1.6), eye_col),
+        Stroke::new((0.05 * scale_r).clamp(0.9, 1.5), eye_col),
     ));
 }
 

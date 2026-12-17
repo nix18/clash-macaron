@@ -58,7 +58,7 @@ pub struct CoreInitOptions {
     pub display_version: String,
     /// Upstream three-part base version (e.g. `"2.0.5"`).
     pub upstream_version: String,
-    /// GitHub `owner/repo` slug used for application self-updates (default `"nix18/clash-party"`).
+    /// GitHub `owner/repo` slug used for application self-updates (default `"nix18/clash-macaron"`).
     pub release_repo: String,
     /// Force portable data directory (`<exe_dir>/data`) regardless of sibling `PORTABLE` file.
     pub force_portable: bool,
@@ -1901,7 +1901,7 @@ fn push_toast_and_notify(
             LogEntry {
                 time: chrono::Local::now().format("%H:%M:%S").to_string(),
                 level: log_level,
-                payload: format!("[Clash Party] {msg}"),
+                payload: format!("[Clash Macaron] {msg}"),
             },
         );
     }
@@ -3647,7 +3647,7 @@ impl ControllerState {
                     if is_newer && manual {
                         self.toast(
                             ToastLevel::Info,
-                            format!("发现新版本 Clash Party Rust v{latest_ver}"),
+                            format!("发现新版本 Clash Macaron v{latest_ver}"),
                         );
                     } else if !is_newer && manual {
                         self.toast(
@@ -5930,7 +5930,7 @@ impl ControllerState {
                 tokio::spawn(async move {
                     let builder = reqwest::Client::builder()
                         .timeout(Duration::from_millis(5_000))
-                        .user_agent("Mozilla/5.0 (compatible; ClashParty-Rust/2.0)");
+                        .user_agent("Mozilla/5.0 (compatible; ClashMacaron/2.0)");
                     let client_res = match proxy_port {
                         Some(port) => reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
                             .and_then(|p| builder.proxy(p).build()),

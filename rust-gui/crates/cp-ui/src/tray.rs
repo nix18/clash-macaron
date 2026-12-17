@@ -28,11 +28,12 @@ pub const MAX_NATIVE_MENU_COMMANDS: usize = 65_000;
 /// always receive valid command IDs even with huge proxy lists.
 const FOOTER_COMMAND_RESERVE: usize = 128;
 
-const ICON_DEFAULT_PNG: &[u8] = include_bytes!("../../../../resources/icon.png");
-const ICON_TEMPLATE_PNG: &[u8] = include_bytes!("../../../../resources/iconTemplate.png");
-const ICON_BLUE_PNG: &[u8] = include_bytes!("../../../../resources/icon_blue.png");
-const ICON_GREEN_PNG: &[u8] = include_bytes!("../../../../resources/icon_green.png");
-const ICON_RED_PNG: &[u8] = include_bytes!("../../../../resources/icon_red.png");
+const ICON_APP_PNG: &[u8] = include_bytes!("../../../assets/icons/icon.png");
+const ICON_DEFAULT_PNG: &[u8] = include_bytes!("../../../assets/icons/tray_default.png");
+const ICON_TEMPLATE_PNG: &[u8] = include_bytes!("../../../assets/icons/tray_template.png");
+const ICON_BLUE_PNG: &[u8] = include_bytes!("../../../assets/icons/tray_blue.png");
+const ICON_GREEN_PNG: &[u8] = include_bytes!("../../../assets/icons/tray_green.png");
+const ICON_RED_PNG: &[u8] = include_bytes!("../../../assets/icons/tray_red.png");
 
 /// Visual color state of the system tray icon reflecting active proxy interception modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,9 +69,9 @@ pub fn decode_png_rgba(png_bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((img.into_raw(), w, h))
 }
 
-/// Decodes the embedded primary application icon (`resources/icon.png`) into `(rgba, width, height)`.
+/// Decodes the embedded primary application icon (`rust-gui/assets/icons/icon.png`) into `(rgba, width, height)`.
 pub fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
-    decode_png_rgba(ICON_DEFAULT_PNG)
+    decode_png_rgba(ICON_APP_PNG)
 }
 
 /// Decodes the embedded PNG bytes for a specific [`TrayVisualState`] into `(rgba, width, height)`.
@@ -139,7 +140,7 @@ pub fn format_tray_tooltip(snap: &UiSnapshot) -> String {
         "TUN:OFF"
     };
     format!(
-        "Clash Party v{} ({})\n{} | {}\nDL {}   UL {}",
+        "Clash Macaron v{} ({})\n{} | {}\nDL {}   UL {}",
         snap.display_version,
         mode_txt,
         sys_flag,
@@ -396,9 +397,9 @@ pub fn build_native_menu_plan(data: &TrayMenuData) -> (Vec<MenuEntry>, Vec<TrayA
 
     // 0. Disabled version header
     let version_str = if data.display_version.trim().is_empty() {
-        "Clash Party".to_string()
+        "Clash Macaron".to_string()
     } else {
-        format!("Clash Party v{}", data.display_version.trim())
+        format!("Clash Macaron v{}", data.display_version.trim())
     };
     entries.push(MenuEntry::Item {
         command_id: None,
@@ -2268,8 +2269,9 @@ mod tests {
                 label,
                 enabled: false,
                 ..
-            } if label.contains("2.0.5.4")
+            } if label == "Clash Macaron v2.0.5.4"
         ));
+        assert!(format_tray_tooltip(&snap).starts_with("Clash Macaron v2.0.5.4 "));
 
         let mut cmd_entries = Vec::new();
         collect_command_ids(&entries, &mut cmd_entries);

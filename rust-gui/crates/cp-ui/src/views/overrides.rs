@@ -20,7 +20,7 @@ use egui::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-const DEFAULT_LOCAL_OVERRIDE_TEMPLATE: &str = "# Clash Party Local YAML Override\n# Any fields defined here merge cleanly onto active subscriptions.\n# Example:\n# ipv6: false\n";
+const DEFAULT_LOCAL_OVERRIDE_TEMPLATE: &str = "# Clash Macaron Local YAML Override\n# Any fields defined here merge cleanly onto active subscriptions.\n# Example:\n# ipv6: false\n";
 
 #[derive(Debug, Default)]
 pub struct OverridesViewState {

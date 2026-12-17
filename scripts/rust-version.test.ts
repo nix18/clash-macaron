@@ -86,8 +86,8 @@ function createTempWorkspace({
     forkPatch: 1,
     releaseVersion: '2.0.5.1',
     cargoVersion: '2.0.5+1',
-    releaseRepo: 'nix18/clash-party',
-    lastSyncedUpstreamCommit: '5a77c8f'
+    releaseRepo: 'nix18/clash-macaron',
+    lastSyncedUpstreamCommit: '89740f42'
   },
   cargoVersion = '2.0.5+1',
   lockOverrides = {},
@@ -99,7 +99,7 @@ function createTempWorkspace({
   lockOverrides?: Record<string, string>
   omitLockCrates?: string[]
 } = {}): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clash-party-rust-version-test-'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clash-macaron-version-test-'))
   tempDirs.push(dir)
 
   fs.mkdirSync(path.join(dir, 'rust-gui'), { recursive: true })
@@ -176,9 +176,22 @@ describe('computeNextRustVersion', () => {
     forkPatch: 1,
     releaseVersion: '2.0.5.1',
     cargoVersion: '2.0.5+1',
-    releaseRepo: 'nix18/clash-party',
-    lastSyncedUpstreamCommit: '5a77c8f'
+    releaseRepo: 'nix18/clash-macaron',
+    lastSyncedUpstreamCommit: '89740f42'
   }
+
+  it('defaults releaseRepo to nix18/clash-macaron when omitted from state', () => {
+    const next = computeNextRustVersion(
+      {
+        upstreamBase: '2.0.5',
+        forkPatch: 1
+      },
+      '2.0.5',
+      { bump: false, existingTags: [] }
+    ) as RustVersionState
+
+    expect(next.releaseRepo).toBe('nix18/clash-macaron')
+  })
 
   it('remains idempotent at 2.0.5.1 when upstream is unchanged and tag is unreleased', () => {
     const next = computeNextRustVersion(baseState, '2.0.5', {
@@ -200,7 +213,7 @@ describe('computeNextRustVersion', () => {
     expect(next.forkPatch).toBe(2)
     expect(next.releaseVersion).toBe('2.0.5.2')
     expect(next.cargoVersion).toBe('2.0.5+2')
-    expect(next.lastSyncedUpstreamCommit).toBe('5a77c8f')
+    expect(next.lastSyncedUpstreamCommit).toBe('89740f42')
   })
 
   it('auto-advances forkPatch when current 4-segment tag already exists', () => {
@@ -399,8 +412,8 @@ describe('applyRustVersion & CLI gate checks', () => {
         forkPatch: 65536,
         releaseVersion: '2.0.5.65536',
         cargoVersion: '2.0.5+65536',
-        releaseRepo: 'nix18/clash-party',
-        lastSyncedUpstreamCommit: '5a77c8f'
+        releaseRepo: 'nix18/clash-macaron',
+        lastSyncedUpstreamCommit: '89740f42'
       },
       cargoVersion: '2.0.5+65536'
     })

@@ -386,7 +386,7 @@ impl SettingsViewState {
                         );
                         ui.add_space(18.0);
 
-                        // 4. App Update Card (nix18/clash-party)
+                        // 4. App Update Card (nix18/clash-macaron)
                         self.render_app_update_section(
                             ui,
                             col_w,
@@ -669,9 +669,9 @@ impl SettingsViewState {
                     "Launch at Login"
                 },
                 Some(if i18n.is_zh() {
-                    "登录系统时自动启动 Clash Party（Windows 任务计划/注册表 · macOS LaunchAgent · Linux Autostart）"
+                    "登录系统时自动启动 Clash Macaron（Windows 任务计划/注册表 · macOS LaunchAgent · Linux Autostart）"
                 } else {
-                    "Automatically launch Clash Party on system login"
+                    "Automatically launch Clash Macaron on system login"
                 }),
                 36.0,
                 false,
@@ -3405,7 +3405,7 @@ fn format_display_version(raw: &str) -> String {
 fn effective_release_repo(snap: &UiSnapshot) -> &str {
     let trimmed = snap.release_repo.trim();
     if trimmed.is_empty() {
-        "nix18/clash-party"
+        "nix18/clash-macaron"
     } else {
         trimmed
     }
@@ -3895,7 +3895,7 @@ mod tests {
             snap.app_update.status = status;
             snap.app_update.latest_version = Some("2.0.5.5".to_string());
             snap.app_update.release_date = Some("2026-12-17".to_string());
-            snap.app_update.asset_name = Some("clash-party-2.0.5.5-x64-setup.exe".to_string());
+            snap.app_update.asset_name = Some("clash-macaron-2.0.5.5-x64-setup.exe".to_string());
             snap.app_update.asset_size = 12 * 1024 * 1024;
             snap.app_update.downloaded_bytes = 5 * 1024 * 1024;
             snap.app_update.downloaded_path = Some(PathBuf::from("C:/Temp/setup.exe"));

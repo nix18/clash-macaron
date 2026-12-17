@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
-/// Payload forwarded from a secondary invocation (`clash-party` or `clash://install-config?...`)
+/// Payload forwarded from a secondary invocation (`clash-macaron` or `clash://install-config?...`)
 /// to the primary running instance owning the same `data_dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceHandoffPayload {
@@ -301,7 +301,7 @@ pub fn acquire_or_handoff(
             std::thread::sleep(Duration::from_millis(50));
         }
         return Err(anyhow!(
-            "timed out waiting for previous Clash Party instance to release data directory '{}'",
+            "timed out waiting for previous Clash Macaron instance to release data directory '{}'",
             data_dir.display()
         ));
     }
@@ -320,7 +320,7 @@ pub fn acquire_or_handoff(
     }
 
     Err(anyhow!(
-        "another Clash Party instance is already active for data directory '{}' (handoff timed out)",
+        "another Clash Macaron instance is already active for data directory '{}' (handoff timed out)",
         data_dir.display()
     ))
 }

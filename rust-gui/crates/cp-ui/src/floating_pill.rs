@@ -437,7 +437,7 @@ pub fn show_floating_pill(
 
     let vp_id = ViewportId::from_hash_of("clash_party_floating_pill");
     let builder = ViewportBuilder::default()
-        .with_title("Clash Party Traffic Pill")
+        .with_title("Clash Macaron Traffic Pill")
         .with_position([1200.0, 72.0])
         .with_inner_size([PILL_WIDTH, PILL_HEIGHT])
         .with_min_inner_size([PILL_WIDTH, PILL_HEIGHT])
@@ -2407,7 +2407,7 @@ mod win32_capsule {
 
                     let class_name: Vec<u16> =
                         "ClashPartyNativeCapsuleWnd\0".encode_utf16().collect();
-                    let title: Vec<u16> = "Clash Party Capsule\0".encode_utf16().collect();
+                    let title: Vec<u16> = "Clash Macaron Capsule\0".encode_utf16().collect();
 
                     // SAFETY: Creates a borderless topmost layered toolwindow (`WS_EX_NOACTIVATE`)
                     // that never steals focus, never occupies the taskbar, and omits Alt+Tab entry.

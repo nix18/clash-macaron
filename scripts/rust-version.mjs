@@ -146,7 +146,7 @@ export function computeNextRustVersion(
     releaseRepo:
       currentState && typeof currentState.releaseRepo === 'string' && currentState.releaseRepo
         ? currentState.releaseRepo
-        : 'nix18/clash-party',
+        : 'nix18/clash-macaron',
     lastSyncedUpstreamCommit:
       currentState && typeof currentState.lastSyncedUpstreamCommit === 'string'
         ? currentState.lastSyncedUpstreamCommit

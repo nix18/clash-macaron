@@ -57,7 +57,7 @@ jobs:
           '
 
   build-windows:
-    name: Build Windows ${{ matrix.arch }} (Rust Native)
+    name: Build Windows ${{ matrix.arch }} (Clash Macaron)
     needs: [prepare-metadata]
     runs-on: windows-latest
     strategy:
@@ -120,13 +120,13 @@ jobs:
           workspaces: rust-gui
           key: win-${{ matrix.rust_target }}
 
-      - name: Build Clash Party Rust release binary (${{ matrix.rust_target }})
+      - name: Build Clash Macaron release binary (${{ matrix.rust_target }})
         shell: pwsh
         run: |
           cargo build --manifest-path rust-gui/Cargo.toml --locked --release --target "$env:RUST_TARGET" -p cp-app
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($env:TARGET_ARCH -ne 'arm64') {
-            & "rust-gui\target\$env:RUST_TARGET\release\clash-party.exe" --version
+            & "rust-gui\target\$env:RUST_TARGET\release\clash-macaron.exe" --version
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
@@ -145,7 +145,7 @@ jobs:
           New-Item -ItemType Directory -Path (Join-Path $stageDir 'resources\sidecar') -Force | Out-Null
           New-Item -ItemType Directory -Path (Join-Path $stageDir 'resources\files') -Force | Out-Null
 
-          Copy-Item "rust-gui\target\$rustTarget\release\clash-party.exe" -Destination (Join-Path $stageDir 'clash-party.exe') -Force
+          Copy-Item "rust-gui\target\$rustTarget\release\clash-macaron.exe" -Destination (Join-Path $stageDir 'clash-macaron.exe') -Force
           if (Test-Path 'LICENSE') {
             Copy-Item 'LICENSE' -Destination (Join-Path $stageDir 'LICENSE') -Force
           }
@@ -160,7 +160,7 @@ jobs:
           }
 
           $requiredStageFiles = @(
-            'clash-party.exe',
+            'clash-macaron.exe',
             'resources\sidecar\mihomo.exe',
             'resources\sidecar\mihomo-smart.exe',
             'resources\sidecar\mihomo-alpha.exe',
@@ -181,7 +181,7 @@ jobs:
           }
 
           # 1) Compile Windows NSIS Setup Installer (without PORTABLE marker)
-          $setupOut = Join-Path $distDir "clash-party-rust-windows-$version-$arch-setup.exe"
+          $setupOut = Join-Path $distDir "clash-macaron-windows-$version-$arch-setup.exe"
           $makensisCmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
           $makensisExe = if ($makensisCmd) { $makensisCmd.Source } else { 'C:\Program Files (x86)\NSIS\makensis.exe' }
           if (-not (Test-Path -LiteralPath $makensisExe)) {
@@ -203,7 +203,7 @@ jobs:
           # 2) Add empty PORTABLE marker and create Portable 7z archive
           $portableFlag = Join-Path $stageDir 'PORTABLE'
           [System.IO.File]::WriteAllBytes($portableFlag, [byte[]]@())
-          $portableOut = Join-Path $distDir "clash-party-rust-windows-$version-$arch-portable.7z"
+          $portableOut = Join-Path $distDir "clash-macaron-windows-$version-$arch-portable.7z"
           Push-Location $stageDir
           try {
             7z a -t7z -mx=9 $portableOut *
@@ -231,13 +231,13 @@ jobs:
         with:
           name: Rust-Windows-${{ matrix.arch }}
           path: |
-            dist/clash-party-rust-windows-*-setup.exe
-            dist/clash-party-rust-windows-*-portable.7z
+            dist/clash-macaron-windows-*-setup.exe
+            dist/clash-macaron-windows-*-portable.7z
             dist/*.sha256
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS arm64 & x64 (Rust Native)
+    name: Build macOS arm64 & x64 (Clash Macaron)
     needs: [prepare-metadata]
     # Use macos-26-intel x64 pool (uncongested queue; Universal Xcode SDK cross-compiles
     # and ad-hoc signs both aarch64-apple-darwin & x86_64-apple-darwin in ~5.5 min).
@@ -285,32 +285,34 @@ jobs:
               EXPECTED_MACHO="x86_64"
             fi
 
-            echo "=== Building Clash Party Rust macOS (${TARGET_ARCH} / ${RUST_TARGET}) ==="
+            echo "=== Building Clash Macaron macOS (${TARGET_ARCH} / ${RUST_TARGET}) ==="
             rm -rf resources/sidecar
             node scripts/prepare-rust-sidecar.mjs --platform darwin --arch "${TARGET_ARCH}"
 
             cargo build --manifest-path rust-gui/Cargo.toml --locked --release --target "${RUST_TARGET}" -p cp-app
-            BIN_INFO="$(file "./rust-gui/target/${RUST_TARGET}/release/clash-party")"
+            BIN_INFO="$(file "./rust-gui/target/${RUST_TARGET}/release/clash-macaron")"
             echo "${BIN_INFO}"
             if [[ "${BIN_INFO}" != *"${EXPECTED_MACHO}"* ]]; then
               echo "Unexpected Mach-O architecture for ${TARGET_ARCH}: ${BIN_INFO}" >&2
               exit 1
             fi
             if [[ ("${HOST_ARCH}" == "arm64" && "${TARGET_ARCH}" == "arm64") || ("${HOST_ARCH}" == "x86_64" && "${TARGET_ARCH}" == "x64") ]]; then
-              "./rust-gui/target/${RUST_TARGET}/release/clash-party" --version
+              "./rust-gui/target/${RUST_TARGET}/release/clash-macaron" --version
             fi
 
-            APP_NAME="Clash Party Rust.app"
+            APP_NAME="Clash Macaron.app"
             BUNDLE_STAGE="dist/stage-macos-${TARGET_ARCH}"
             APP_DIR="${BUNDLE_STAGE}/${APP_NAME}"
             mkdir -p "${APP_DIR}/Contents/MacOS" \
                      "${APP_DIR}/Contents/Resources/sidecar" \
                      "${APP_DIR}/Contents/Resources/files"
 
-            cp "rust-gui/target/${RUST_TARGET}/release/clash-party" "${APP_DIR}/Contents/MacOS/clash-party"
-            chmod 755 "${APP_DIR}/Contents/MacOS/clash-party"
+            cp "rust-gui/target/${RUST_TARGET}/release/clash-macaron" "${APP_DIR}/Contents/MacOS/clash-macaron"
+            chmod 755 "${APP_DIR}/Contents/MacOS/clash-macaron"
 
-            if [ -f build/icon.icns ]; then
+            if [ -f rust-gui/assets/icons/icon.icns ]; then
+              cp rust-gui/assets/icons/icon.icns "${APP_DIR}/Contents/Resources/icon.icns"
+            elif [ -f build/icon.icns ]; then
               cp build/icon.icns "${APP_DIR}/Contents/Resources/icon.icns"
             fi
             if [ -f LICENSE ]; then
@@ -345,11 +347,11 @@ jobs:
                 "<plist version=\"1.0\">",
                 "<dict>",
                 "  <key>CFBundleName</key>",
-                "  <string>Clash Party Rust</string>",
+                "  <string>Clash Macaron</string>",
                 "  <key>CFBundleDisplayName</key>",
-                "  <string>Clash Party Rust</string>",
+                "  <string>Clash Macaron</string>",
                 "  <key>CFBundleIdentifier</key>",
-                "  <string>org.mihomo-party.clash-party-rust</string>",
+                "  <string>org.nix18.clash-macaron</string>",
                 "  <key>CFBundleVersion</key>",
                 `  <string>${v}</string>`,
                 "  <key>CFBundleShortVersionString</key>",
@@ -357,7 +359,7 @@ jobs:
                 "  <key>CFBundlePackageType</key>",
                 "  <string>APPL</string>",
                 "  <key>CFBundleExecutable</key>",
-                "  <string>clash-party</string>",
+                "  <string>clash-macaron</string>",
                 "  <key>CFBundleIconFile</key>",
                 "  <string>icon.icns</string>",
                 "  <key>LSMinimumSystemVersion</key>",
@@ -368,7 +370,7 @@ jobs:
                 "  <array>",
                 "    <dict>",
                 "      <key>CFBundleURLName</key>",
-                "      <string>Clash Party Subscription Protocol</string>",
+                "      <string>Clash Macaron Subscription Protocol</string>",
                 "      <key>CFBundleURLSchemes</key>",
                 "      <array>",
                 "        <string>clash</string>",
@@ -387,12 +389,12 @@ jobs:
             for core_bin in mihomo mihomo-smart mihomo-alpha; do
               codesign --force --sign - "${APP_DIR}/Contents/Resources/sidecar/${core_bin}"
             done
-            codesign --force --sign - "${APP_DIR}/Contents/MacOS/clash-party"
+            codesign --force --sign - "${APP_DIR}/Contents/MacOS/clash-macaron"
             codesign --force --sign - "${APP_DIR}"
             codesign --verify --deep --strict "${APP_DIR}"
 
             # 1) Create .app.tar.gz archive
-            APP_TAR="dist/clash-party-rust-macos-${VERSION}-${TARGET_ARCH}.app.tar.gz"
+            APP_TAR="dist/clash-macaron-macos-${VERSION}-${TARGET_ARCH}.app.tar.gz"
             tar -C "${BUNDLE_STAGE}" -czf "${APP_TAR}" "${APP_NAME}"
 
             # 2) Create .dmg disk image with /Applications drag-and-drop symlink
@@ -400,8 +402,8 @@ jobs:
             mkdir -p "${DMG_STAGE}"
             cp -R "${APP_DIR}" "${DMG_STAGE}/${APP_NAME}"
             ln -s /Applications "${DMG_STAGE}/Applications"
-            DMG_OUT="dist/clash-party-rust-macos-${VERSION}-${TARGET_ARCH}.dmg"
-            DMG_VOLNAME="Clash Party Rust ${VERSION}"
+            DMG_OUT="dist/clash-macaron-macos-${VERSION}-${TARGET_ARCH}.dmg"
+            DMG_VOLNAME="Clash Macaron ${VERSION}"
             DMG_CREATED=0
             for attempt in 1 2 3 4 5; do
               rm -f "${DMG_OUT}"
@@ -445,13 +447,13 @@ jobs:
         with:
           name: Rust-macOS
           path: |
-            dist/clash-party-rust-macos-*.dmg
-            dist/clash-party-rust-macos-*.app.tar.gz
+            dist/clash-macaron-macos-*.dmg
+            dist/clash-macaron-macos-*.app.tar.gz
             dist/*.sha256
           if-no-files-found: error
 
   build-linux:
-    name: Build Linux ${{ matrix.deb_arch }} (Rust Native)
+    name: Build Linux ${{ matrix.deb_arch }} (Clash Macaron)
     needs: [prepare-metadata]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -520,11 +522,11 @@ jobs:
           workspaces: rust-gui
           key: linux-${{ matrix.rust_target }}
 
-      - name: Build Clash Party Rust release binary (${{ matrix.rust_target }})
+      - name: Build Clash Macaron release binary (${{ matrix.rust_target }})
         run: |
           set -euo pipefail
           cargo build --manifest-path rust-gui/Cargo.toml --locked --release --target "${RUST_TARGET}" -p cp-app
-          "./rust-gui/target/${RUST_TARGET}/release/clash-party" --version
+          "./rust-gui/target/${RUST_TARGET}/release/clash-macaron" --version
 
       - name: Package Linux .tar.gz, .deb, .rpm & .pkg.tar.zst (${{ matrix.deb_arch }})
         run: |
@@ -532,12 +534,12 @@ jobs:
           rm -rf dist
           mkdir -p dist
 
-          STAGE_NAME="clash-party-rust-linux-${VERSION}-${DEB_ARCH}"
+          STAGE_NAME="clash-macaron-linux-${VERSION}-${DEB_ARCH}"
           APP_PAYLOAD="dist/${STAGE_NAME}"
           mkdir -p "${APP_PAYLOAD}/resources/sidecar" "${APP_PAYLOAD}/resources/files"
 
-          cp "rust-gui/target/${RUST_TARGET}/release/clash-party" "${APP_PAYLOAD}/clash-party"
-          chmod 755 "${APP_PAYLOAD}/clash-party"
+          cp "rust-gui/target/${RUST_TARGET}/release/clash-macaron" "${APP_PAYLOAD}/clash-macaron"
+          chmod 755 "${APP_PAYLOAD}/clash-macaron"
           if [ -f LICENSE ]; then
             cp LICENSE "${APP_PAYLOAD}/LICENSE"
           fi
@@ -565,34 +567,36 @@ jobs:
           TAR_OUT="dist/${STAGE_NAME}.tar.gz"
           tar -C dist -czf "${TAR_OUT}" "${STAGE_NAME}"
 
-          # Prepare shared FHS tree (/opt/clash-party-rust + /usr/bin + .desktop + icon)
+          # Prepare shared FHS tree (/opt/clash-macaron + /usr/bin + .desktop + icon)
           FHS_ROOT="dist/fhs-${DEB_ARCH}"
-          mkdir -p "${FHS_ROOT}/opt/clash-party-rust" \
+          mkdir -p "${FHS_ROOT}/opt/clash-macaron" \
                    "${FHS_ROOT}/usr/bin" \
                    "${FHS_ROOT}/usr/share/applications" \
                    "${FHS_ROOT}/usr/share/icons/hicolor/512x512/apps"
 
-          cp -a "${APP_PAYLOAD}/." "${FHS_ROOT}/opt/clash-party-rust/"
-          ln -sf /opt/clash-party-rust/clash-party "${FHS_ROOT}/usr/bin/clash-party-rust"
-          if [ -f build/icon.png ]; then
-            cp build/icon.png "${FHS_ROOT}/usr/share/icons/hicolor/512x512/apps/clash-party-rust.png"
+          cp -a "${APP_PAYLOAD}/." "${FHS_ROOT}/opt/clash-macaron/"
+          ln -sf /opt/clash-macaron/clash-macaron "${FHS_ROOT}/usr/bin/clash-macaron"
+          if [ -f rust-gui/assets/icons/icon.png ]; then
+            cp rust-gui/assets/icons/icon.png "${FHS_ROOT}/usr/share/icons/hicolor/512x512/apps/clash-macaron.png"
+          elif [ -f build/icon.png ]; then
+            cp build/icon.png "${FHS_ROOT}/usr/share/icons/hicolor/512x512/apps/clash-macaron.png"
           elif [ -f resources/icon.png ]; then
-            cp resources/icon.png "${FHS_ROOT}/usr/share/icons/hicolor/512x512/apps/clash-party-rust.png"
+            cp resources/icon.png "${FHS_ROOT}/usr/share/icons/hicolor/512x512/apps/clash-macaron.png"
           fi
 
-          cat > "${FHS_ROOT}/usr/share/applications/clash-party-rust.desktop" <<'EOF'
+          cat > "${FHS_ROOT}/usr/share/applications/clash-macaron.desktop" <<'EOF'
           [Desktop Entry]
-          Name=Clash Party (Rust Native)
-          Comment=Pure Rust Native Mihomo / Smart Core Desktop Client
-          Exec=/opt/clash-party-rust/clash-party %U
-          Icon=clash-party-rust
+          Name=Clash Macaron
+          Comment=Clash Macaron — Pure Rust Native Mihomo / Smart Core Desktop Client
+          Exec=/opt/clash-macaron/clash-macaron %U
+          Icon=clash-macaron
           Terminal=false
           Type=Application
           Categories=Network;Utility;
           MimeType=x-scheme-handler/clash;x-scheme-handler/mihomo;
-          StartupWMClass=mihomo-party
+          StartupWMClass=clash-macaron
           EOF
-          chmod 644 "${FHS_ROOT}/usr/share/applications/clash-party-rust.desktop"
+          chmod 644 "${FHS_ROOT}/usr/share/applications/clash-macaron.desktop"
 
           # 2) Debian / Ubuntu .deb package
           DEB_ROOT="dist/deb-${DEB_ARCH}"
@@ -600,41 +604,41 @@ jobs:
           cp -a "${FHS_ROOT}/." "${DEB_ROOT}/"
           INSTALLED_KB=$(du -sk "${FHS_ROOT}" | awk '{print $1}')
           cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
-          Package: clash-party-rust
+          Package: clash-macaron
           Version: ${VERSION}
           Section: net
           Priority: optional
           Architecture: ${DEB_ARCH}
           Installed-Size: ${INSTALLED_KB}
           Depends: libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1
-          Maintainer: Clash Party Rust Contributors <noreply@github.com>
-          Homepage: https://github.com/nix18/clash-party
-          Description: Pure Rust Native GPU Edition of Clash Party
-           Ultra-lightweight Mihomo and Smart Core desktop client with 100% lossless Clash Party configuration compatibility.
+          Maintainer: Clash Macaron Contributors <noreply@github.com>
+          Homepage: https://github.com/nix18/clash-macaron
+          Description: Clash Macaron — Pure Rust Native Mihomo / Smart Core Desktop Client
+           Ultra-lightweight pure Rust native desktop client with soft Macaron aesthetics and 100% lossless Clash Party (mihomo-party) configuration compatibility.
           EOF
           chmod 755 "${DEB_ROOT}/DEBIAN"
-          DEB_OUT="dist/clash-party-rust-linux-${VERSION}-${DEB_ARCH}.deb"
+          DEB_OUT="dist/clash-macaron-linux-${VERSION}-${DEB_ARCH}.deb"
           dpkg-deb --build --root-owner-group -Zxz "${DEB_ROOT}" "${DEB_OUT}"
 
           # 3) Fedora / RHEL / openSUSE .rpm package
           RPM_TOP="${PWD}/dist/rpmbuild-${RPM_ARCH}"
           mkdir -p "${RPM_TOP}/BUILD" "${RPM_TOP}/RPMS" "${RPM_TOP}/SOURCES" "${RPM_TOP}/SPECS" "${RPM_TOP}/SRPMS"
           FHS_ABS="$(cd "${FHS_ROOT}" && pwd)"
-          cat > "${RPM_TOP}/SPECS/clash-party-rust.spec" <<EOF
+          cat > "${RPM_TOP}/SPECS/clash-macaron.spec" <<EOF
           %global __strip /bin/true
           %global __os_install_post %{nil}
           %global debug_package %{nil}
-          Name: clash-party-rust
+          Name: clash-macaron
           Version: ${VERSION}
           Release: 1
-          Summary: Pure Rust Native GPU Edition of Clash Party
+          Summary: Clash Macaron — Pure Rust Native Mihomo / Smart Core Desktop Client
           License: GPL-3.0-only
-          URL: https://github.com/nix18/clash-party
+          URL: https://github.com/nix18/clash-macaron
           AutoReqProv: no
           Requires: gtk3
 
           %description
-          Ultra-lightweight pure Rust native Mihomo and Smart Core desktop GUI client.
+          Ultra-lightweight pure Rust native Mihomo and Smart Core desktop GUI client with soft Macaron aesthetics and 100% lossless Clash Party (mihomo-party) configuration compatibility.
 
           %install
           rm -rf %{buildroot}
@@ -642,24 +646,24 @@ jobs:
           cp -a "${FHS_ABS}/." %{buildroot}/
 
           %files
-          /opt/clash-party-rust
-          /usr/bin/clash-party-rust
-          /usr/share/applications/clash-party-rust.desktop
-          /usr/share/icons/hicolor/512x512/apps/clash-party-rust.png
+          /opt/clash-macaron
+          /usr/bin/clash-macaron
+          /usr/share/applications/clash-macaron.desktop
+          /usr/share/icons/hicolor/512x512/apps/clash-macaron.png
           EOF
 
           rpmbuild \
             --define "_topdir ${RPM_TOP}" \
             --define "_build_id_links none" \
             --target "${RPM_ARCH}" \
-            -bb "${RPM_TOP}/SPECS/clash-party-rust.spec"
+            -bb "${RPM_TOP}/SPECS/clash-macaron.spec"
 
           BUILT_RPM="$(find "${RPM_TOP}/RPMS" -name '*.rpm' -type f | head -n 1)"
           if [ -z "${BUILT_RPM}" ]; then
             echo "rpmbuild failed to produce an .rpm artifact" >&2
             exit 1
           fi
-          RPM_OUT="dist/clash-party-rust-linux-${VERSION}-${RPM_ARCH}.rpm"
+          RPM_OUT="dist/clash-macaron-linux-${VERSION}-${RPM_ARCH}.rpm"
           cp "${BUILT_RPM}" "${RPM_OUT}"
 
           # 4) Arch Linux / Manjaro .pkg.tar.zst package
@@ -669,13 +673,13 @@ jobs:
           INSTALLED_BYTES=$(du -sb "${FHS_ROOT}" | awk '{print $1}')
           BUILD_DATE=$(date +%s)
           cat > "${ARCH_STAGE}/.PKGINFO" <<EOF
-          pkgname = clash-party-rust
-          pkgbase = clash-party-rust
+          pkgname = clash-macaron
+          pkgbase = clash-macaron
           pkgver = ${VERSION}-1
-          pkgdesc = Pure Rust Native GPU Edition of Clash Party
-          url = https://github.com/nix18/clash-party
+          pkgdesc = Clash Macaron — Pure Rust Native Mihomo / Smart Core Desktop Client
+          url = https://github.com/nix18/clash-macaron
           builddate = ${BUILD_DATE}
-          packager = Clash Party Rust CI <noreply@github.com>
+          packager = Clash Macaron CI <noreply@github.com>
           size = ${INSTALLED_BYTES}
           arch = ${RPM_ARCH}
           license = GPL-3.0-only
@@ -683,7 +687,7 @@ jobs:
           depend = libayatana-appindicator
           EOF
 
-          ARCH_OUT="${PWD}/dist/clash-party-rust-linux-${VERSION}-${RPM_ARCH}.pkg.tar.zst"
+          ARCH_OUT="${PWD}/dist/clash-macaron-linux-${VERSION}-${RPM_ARCH}.pkg.tar.zst"
           (
             cd "${ARCH_STAGE}"
             bsdtar --uid 0 --gid 0 -cf - .PKGINFO opt usr | zstd -q -19 -T0 -o "${ARCH_OUT}"
@@ -710,10 +714,10 @@ jobs:
         with:
           name: Rust-Linux-${{ matrix.deb_arch }}
           path: |
-            dist/clash-party-rust-linux-*.tar.gz
-            dist/clash-party-rust-linux-*.deb
-            dist/clash-party-rust-linux-*.rpm
-            dist/clash-party-rust-linux-*.pkg.tar.zst
+            dist/clash-macaron-linux-*.tar.gz
+            dist/clash-macaron-linux-*.deb
+            dist/clash-macaron-linux-*.rpm
+            dist/clash-macaron-linux-*.pkg.tar.zst
             dist/*.sha256
           if-no-files-found: error
 
@@ -755,26 +759,26 @@ jobs:
 
             const expectedPackages = [
               // Windows (x64 / arm64 / ia32)
-              `clash-party-rust-windows-${v}-x64-setup.exe`,
-              `clash-party-rust-windows-${v}-x64-portable.7z`,
-              `clash-party-rust-windows-${v}-arm64-setup.exe`,
-              `clash-party-rust-windows-${v}-arm64-portable.7z`,
-              `clash-party-rust-windows-${v}-ia32-setup.exe`,
-              `clash-party-rust-windows-${v}-ia32-portable.7z`,
+              `clash-macaron-windows-${v}-x64-setup.exe`,
+              `clash-macaron-windows-${v}-x64-portable.7z`,
+              `clash-macaron-windows-${v}-arm64-setup.exe`,
+              `clash-macaron-windows-${v}-arm64-portable.7z`,
+              `clash-macaron-windows-${v}-ia32-setup.exe`,
+              `clash-macaron-windows-${v}-ia32-portable.7z`,
               // macOS (arm64 / x64)
-              `clash-party-rust-macos-${v}-arm64.dmg`,
-              `clash-party-rust-macos-${v}-arm64.app.tar.gz`,
-              `clash-party-rust-macos-${v}-x64.dmg`,
-              `clash-party-rust-macos-${v}-x64.app.tar.gz`,
+              `clash-macaron-macos-${v}-arm64.dmg`,
+              `clash-macaron-macos-${v}-arm64.app.tar.gz`,
+              `clash-macaron-macos-${v}-x64.dmg`,
+              `clash-macaron-macos-${v}-x64.app.tar.gz`,
               // Linux (amd64 / arm64 across deb / rpm / pkg.tar.zst / tar.gz)
-              `clash-party-rust-linux-${v}-amd64.deb`,
-              `clash-party-rust-linux-${v}-x86_64.rpm`,
-              `clash-party-rust-linux-${v}-x86_64.pkg.tar.zst`,
-              `clash-party-rust-linux-${v}-amd64.tar.gz`,
-              `clash-party-rust-linux-${v}-arm64.deb`,
-              `clash-party-rust-linux-${v}-aarch64.rpm`,
-              `clash-party-rust-linux-${v}-aarch64.pkg.tar.zst`,
-              `clash-party-rust-linux-${v}-arm64.tar.gz`
+              `clash-macaron-linux-${v}-amd64.deb`,
+              `clash-macaron-linux-${v}-x86_64.rpm`,
+              `clash-macaron-linux-${v}-x86_64.pkg.tar.zst`,
+              `clash-macaron-linux-${v}-amd64.tar.gz`,
+              `clash-macaron-linux-${v}-arm64.deb`,
+              `clash-macaron-linux-${v}-aarch64.rpm`,
+              `clash-macaron-linux-${v}-aarch64.pkg.tar.zst`,
+              `clash-macaron-linux-${v}-arm64.tar.gz`
             ];
 
             for (const expected of expectedPackages) {
@@ -823,31 +827,31 @@ jobs:
             fs.writeFileSync(path.join(distDir, "latest-rust.yml"), latestYaml, "utf8");
 
             const notes = [
-              `## Clash Party — Rust Native Edition \`v${meta.releaseVersion}\``,
+              `## Clash Macaron \`v${meta.releaseVersion}\``,
               "",
-              "> 纯 Rust 原生全平台桌面客户端重构版（`egui/eframe` + `glow` + `tokio`），零 Chromium/Electron 运行时开销，100% 兼容上游配置文件与 `mihomo` / `mihomo-alpha` / `mihomo-smart` 三内核。",
+              "> 基于 [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) 的纯 Rust 原生马卡龙美学桌面客户端（`egui/eframe` + `glow` + `tokio`），零 Chromium/Electron 运行时开销，100% 兼容 Clash Party (`mihomo-party`) 配置目录与 `mihomo` / `mihomo-alpha` / `mihomo-smart` 三内核。",
               "",
               "### 全平台多架构产物矩阵 / Supported Platforms & Package Formats",
               "",
-              "- **Windows 10/11 (`x64` / `arm64` / `ia32`)**: NSIS 安装包 (`*-setup.exe`) + 便携包 (`*-portable.7z`)",
-              "- **macOS 11+ (`arm64` Apple Silicon / `x64` Intel)**: 磁盘映像 (`*.dmg`) + 应用归档 (`*.app.tar.gz`)",
+              "- **Windows 10/11 (`x64` / `arm64` / `ia32`)**: NSIS 安装包 (`clash-macaron-windows-*-setup.exe`) + 便携包 (`clash-macaron-windows-*-portable.7z`)",
+              "- **macOS 11+ (`arm64` Apple Silicon / `x64` Intel)**: 磁盘映像 (`clash-macaron-macos-*.dmg`) + 应用归档 (`clash-macaron-macos-*.app.tar.gz`)",
               "- **Linux (`amd64` / `arm64`)**: Debian/Ubuntu (`*.deb`)、Fedora/RHEL/openSUSE (`*.rpm`)、Arch Linux (`*.pkg.tar.zst`)、通用便携包 (`*.tar.gz`)",
               "",
               "### 版本基线映射 / Version Baseline Mapping",
               "",
-              `- **Rust 原生版四段版本号**: \`v${meta.releaseVersion}\` (Cargo SemVer: \`${meta.cargoVersion}\`)`,
-              `- **对应官方 \`smart_core\` 基线版本**: \`v${meta.upstreamBase}\` (同步基线提交: \`${meta.lastSyncedUpstreamCommit}\`)`,
-              "- **配置与数据目录互操作**: 默认共享原版 `mihomo-party` 用户配置目录，无损保留全部扩展 YAML 字段，支持原版与 Rust 版双向无缝切换；便携版内置 `PORTABLE` 标记自动隔离至 `./data`。",
+              `- **Clash Macaron 四段版本号**: \`v${meta.releaseVersion}\` (Cargo SemVer: \`${meta.cargoVersion}\`)`,
+              `- **对应上游 Clash Party \`smart_core\` 基线版本**: \`v${meta.upstreamBase}\` (同步基线提交: \`${meta.lastSyncedUpstreamCommit}\`)`,
+              "- **配置与数据目录互操作**: 默认 100% 兼容并共享 Clash Party 的 `mihomo-party` 用户配置目录（Windows `%APPDATA%\\mihomo-party` / macOS `~/Library/Application Support/mihomo-party` / Linux `~/.config/mihomo-party`），无损保留全部扩展 YAML 字段，支持与原版双向无缝切换；便携版内置 `PORTABLE` 标记自动隔离至 `./data`。",
               "",
               "### 核心架构特性与资源占用对比 / Resource Optimization",
               "",
-              "| 维度 | 原版 Electron | Rust 原生版 (`v" + meta.releaseVersion + "`) |",
+              "| 维度 | 原版 Electron | Clash Macaron (`v" + meta.releaseVersion + "`) |",
               "| :--- | :--- | :--- |",
               "| GUI 核心可执行文件 | ~239 MB + 96 MB `app.asar` | **~8.8 MB 单文件原生二进制** |",
               "| 前台活跃内存占用 | ~250–450 MB (多进程) | **~18–32 MB (单进程 60 FPS 即时渲染)** |",
-              "| 托盘静默驻留内存 | ~249 MB WorkingSet / 621 MB Private | **~8–12 MB (0 Hz 真零重绘休眠)** |",
+              "| 托盘静默驻留内存 | ~249 MB WorkingSet / 621 MB Private | **~4–6 MB (关闭休眠延迟工作集裁剪)** |",
               "| 冷启动耗时 | ~1,200–2,800 ms | **< 80 ms 瞬时直启** |",
-              "| 悬浮流量窗 | 额外派生 `TrafficMonitor.exe` 进程 | **零额外子进程内置悬浮胶囊** |",
+              "| 悬浮流量窗 | 额外派生 `TrafficMonitor.exe` 进程 | **零额外子进程内置 `196×48` 代理状态悬浮胶囊** |",
               "",
               "### 构建产物与 SHA-256 校验摘要 / Checksums",
               "",
@@ -878,7 +882,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: rust-dev
-          name: Clash Party Rust Dev Preview (v${{ env.VERSION }})
+          name: Clash Macaron Dev Preview (v${{ env.VERSION }})
           prerelease: true
           draft: false
           body_path: /tmp/RELEASE_NOTES.md
@@ -891,7 +895,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.VERSION }}
-          name: Clash Party Rust v${{ env.VERSION }}
+          name: Clash Macaron v${{ env.VERSION }}
           prerelease: false
           draft: false
           body_path: /tmp/RELEASE_NOTES.md

@@ -13,10 +13,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
-pub const DEFAULT_RELEASE_REPO: &str = "nix18/clash-party";
+pub const DEFAULT_RELEASE_REPO: &str = "nix18/clash-macaron";
 pub const GITHUB_PROXIES: &[&str] = &["", "https://gh-proxy.org/", "https://ghfast.top/"];
 
-const USER_AGENT: &str = "clash-party-rust";
+const USER_AGENT: &str = "clash-macaron";
 const MIHOMO_STABLE_VERSION_URL: &str =
     "https://github.com/MetaCubeX/mihomo/releases/latest/download/version.txt";
 const MIHOMO_ALPHA_VERSION_URL: &str =
@@ -1265,34 +1265,34 @@ cargoVersion: 2.0.5+4
 tag: v2.0.5.4
 releaseDate: "2026-12-17T08:00:00.000Z"
 files:
-  - url: clash-party-rust-windows-2.0.5.4-x64-setup.exe
+  - url: clash-macaron-windows-2.0.5.4-x64-setup.exe
     sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     size: 12000000
-  - url: clash-party-rust-windows-2.0.5.4-x64-portable.7z
+  - url: clash-macaron-windows-2.0.5.4-x64-portable.7z
     sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
     size: 10000000
-  - url: clash-party-rust-windows-2.0.5.4-arm64-setup.exe
+  - url: clash-macaron-windows-2.0.5.4-arm64-setup.exe
     sha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
     size: 11800000
-  - url: clash-party-rust-windows-2.0.5.4-arm64-portable.zip
+  - url: clash-macaron-windows-2.0.5.4-arm64-portable.zip
     sha256: dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
     size: 10500000
-  - url: clash-party-rust-macos-2.0.5.4-arm64.dmg
+  - url: clash-macaron-macos-2.0.5.4-arm64.dmg
     sha256: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
     size: 14000000
-  - url: clash-party-rust-macos-2.0.5.4-x64.dmg
+  - url: clash-macaron-macos-2.0.5.4-x64.dmg
     sha256: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
     size: 14200000
-  - url: clash-party-rust-linux-2.0.5.4-amd64.deb
+  - url: clash-macaron-linux-2.0.5.4-amd64.deb
     sha256: 1111111111111111111111111111111111111111111111111111111111111111
     size: 11000000
-  - url: clash-party-rust-linux-2.0.5.4-x86_64.rpm
+  - url: clash-macaron-linux-2.0.5.4-x86_64.rpm
     sha256: 2222222222222222222222222222222222222222222222222222222222222222
     size: 11200000
-  - url: clash-party-rust-linux-2.0.5.4-arm64.AppImage
+  - url: clash-macaron-linux-2.0.5.4-arm64.AppImage
     sha256: 3333333333333333333333333333333333333333333333333333333333333333
     size: 11500000
-  - url: clash-party-rust-linux-2.0.5.4-arm64.deb
+  - url: clash-macaron-linux-2.0.5.4-arm64.deb
     sha256: 4444444444444444444444444444444444444444444444444444444444444444
     size: 10900000
 "#;
@@ -1324,37 +1324,60 @@ files:
         assert_eq!(
             select_platform_asset(&manifest.files, "windows", "x86_64", false)
                 .map(|f| f.url.as_str()),
-            Some("clash-party-rust-windows-2.0.5.4-x64-setup.exe")
+            Some("clash-macaron-windows-2.0.5.4-x64-setup.exe")
         );
         assert_eq!(
             select_platform_asset(&manifest.files, "windows", "x86_64", true)
                 .map(|f| f.url.as_str()),
-            Some("clash-party-rust-windows-2.0.5.4-x64-portable.7z")
+            Some("clash-macaron-windows-2.0.5.4-x64-portable.7z")
         );
         assert_eq!(
             select_platform_asset(&manifest.files, "windows", "aarch64", true)
                 .map(|f| f.url.as_str()),
-            Some("clash-party-rust-windows-2.0.5.4-arm64-portable.zip")
+            Some("clash-macaron-windows-2.0.5.4-arm64-portable.zip")
         );
         assert_eq!(
             select_platform_asset(&manifest.files, "macos", "aarch64", false)
                 .map(|f| f.url.as_str()),
-            Some("clash-party-rust-macos-2.0.5.4-arm64.dmg")
+            Some("clash-macaron-macos-2.0.5.4-arm64.dmg")
         );
         assert_eq!(
             select_platform_asset(&manifest.files, "macos", "x86_64", false)
                 .map(|f| f.url.as_str()),
-            Some("clash-party-rust-macos-2.0.5.4-x64.dmg")
+            Some("clash-macaron-macos-2.0.5.4-x64.dmg")
         );
         assert_eq!(
             select_platform_asset(&manifest.files, "linux", "x86_64", false)
                 .map(|f| f.url.as_str()),
-            Some("clash-party-rust-linux-2.0.5.4-amd64.deb")
+            Some("clash-macaron-linux-2.0.5.4-amd64.deb")
         );
         assert_eq!(
             select_platform_asset(&manifest.files, "linux", "aarch64", false)
                 .map(|f| f.url.as_str()),
-            Some("clash-party-rust-linux-2.0.5.4-arm64.AppImage")
+            Some("clash-macaron-linux-2.0.5.4-arm64.AppImage")
+        );
+
+        // Backward compatibility: legacy `clash-party-rust-*` artifact prefixes still match cleanly
+        let legacy_files = vec![
+            ReleaseManifestFile {
+                url: "clash-party-rust-windows-2.0.5.5-x64-setup.exe".to_string(),
+                sha256: "a".repeat(64),
+                size: 12_000_000,
+            },
+            ReleaseManifestFile {
+                url: "clash-party-rust-macos-2.0.5.5-arm64.dmg".to_string(),
+                sha256: "b".repeat(64),
+                size: 14_000_000,
+            },
+        ];
+        assert_eq!(
+            select_platform_asset(&legacy_files, "windows", "x86_64", false)
+                .map(|f| f.url.as_str()),
+            Some("clash-party-rust-windows-2.0.5.5-x64-setup.exe")
+        );
+        assert_eq!(
+            select_platform_asset(&legacy_files, "macos", "aarch64", false).map(|f| f.url.as_str()),
+            Some("clash-party-rust-macos-2.0.5.5-arm64.dmg")
         );
     }
 
@@ -1362,14 +1385,14 @@ files:
     fn triple_sha256_verification_accepts_match_and_rejects_tampered_manifest_or_sidecar() {
         let dir = make_temp_dir("sha256");
         let payload_path = dir.join("installer.bin");
-        fs::write(&payload_path, b"clash-party-rust-verified-payload").unwrap();
+        fs::write(&payload_path, b"clash-macaron-verified-payload").unwrap();
 
         let computed = compute_file_sha256_hex(&payload_path).unwrap();
         assert_eq!(computed.len(), 64);
 
         // Matching sidecar with sha256sum filename suffix + uppercase manifest digest
         let parsed_sidecar =
-            parse_sha256_sidecar(&format!("{computed}  clash-party-rust-setup.exe\n")).unwrap();
+            parse_sha256_sidecar(&format!("{computed}  clash-macaron-setup.exe\n")).unwrap();
         assert!(verify_triple_sha256(&computed, &computed.to_uppercase(), &parsed_sidecar).is_ok());
 
         // Tampered manifest SHA-256 must fail
@@ -1387,7 +1410,7 @@ files:
 
     #[test]
     fn github_url_candidates_prioritize_custom_proxy_then_builtin_mirrors() {
-        let raw = "https://github.com/nix18/clash-party/releases/latest/download/latest-rust.yml";
+        let raw = "https://github.com/nix18/clash-macaron/releases/latest/download/latest-rust.yml";
         let with_custom = build_github_url_candidates(raw, "https://mirror.example.org");
         assert_eq!(
             with_custom,
@@ -1506,7 +1529,7 @@ files:
             "",
         ] {
             assert!(
-                build_asset_download_url("nix18/clash-party", "v2.0.5.4", bad_asset).is_err(),
+                build_asset_download_url("nix18/clash-macaron", "v2.0.5.4", bad_asset).is_err(),
                 "expected malicious asset.url '{bad_asset}' to be rejected"
             );
         }
@@ -1514,12 +1537,12 @@ files:
         // Valid bare artifact filename always resolves strictly under `https://github.com/{safe_repo}/releases/download/{safe_tag}/{safe_filename}`
         assert_eq!(
             build_asset_download_url(
-                "nix18/clash-party",
+                "nix18/clash-macaron",
                 "v2.0.5.4",
-                "clash-party-rust-windows-2.0.5.4-x64-setup.exe"
+                "clash-macaron-windows-2.0.5.4-x64-setup.exe"
             )
             .unwrap(),
-            "https://github.com/nix18/clash-party/releases/download/v2.0.5.4/clash-party-rust-windows-2.0.5.4-x64-setup.exe"
+            "https://github.com/nix18/clash-macaron/releases/download/v2.0.5.4/clash-macaron-windows-2.0.5.4-x64-setup.exe"
         );
 
         // Invalid `manifest.tag` values MUST be rejected
@@ -1540,12 +1563,12 @@ files:
                 "expected invalid tag '{bad_tag}' to be rejected"
             );
             assert!(
-                build_asset_download_url("nix18/clash-party", bad_tag, "setup.exe").is_err(),
+                build_asset_download_url("nix18/clash-macaron", bad_tag, "setup.exe").is_err(),
                 "expected build_asset_download_url to reject invalid tag '{bad_tag}'"
             );
             assert_eq!(
-                build_release_page_url("nix18/clash-party", Some(bad_tag)),
-                "https://github.com/nix18/clash-party/releases/latest",
+                build_release_page_url("nix18/clash-macaron", Some(bad_tag)),
+                "https://github.com/nix18/clash-macaron/releases/latest",
                 "build_release_page_url must fall back to /releases/latest on invalid tag '{bad_tag}'"
             );
         }

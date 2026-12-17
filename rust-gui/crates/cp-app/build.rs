@@ -73,7 +73,7 @@ fn fallback_from_cargo_pkg_version() -> ResolvedVersion {
         fork_patch,
         upstream_base,
         release_version,
-        release_repo: "nix18/clash-party".to_string(),
+        release_repo: "nix18/clash-macaron".to_string(),
     }
 }
 
@@ -159,8 +159,10 @@ fn inject_windows_pe_resources(manifest_dir: &Path, ver: &ResolvedVersion) {
         | (ver.fork_patch as u64);
 
     let mut res = winresource::WindowsResource::new();
-    let icon_path = manifest_dir.join("../../../build/icon.ico");
+    let icon_path = manifest_dir.join("../../assets/icons/icon.ico");
     if icon_path.is_file() {
+        res.set_icon("../../assets/icons/icon.ico");
+    } else if manifest_dir.join("../../../build/icon.ico").is_file() {
         res.set_icon("../../../build/icon.ico");
     }
 
@@ -168,9 +170,9 @@ fn inject_windows_pe_resources(manifest_dir: &Path, ver: &ResolvedVersion) {
         .set_version_info(winresource::VersionInfo::PRODUCTVERSION, packed_version)
         .set("FileVersion", &ver.release_version)
         .set("ProductVersion", &ver.release_version)
-        .set("ProductName", "Clash Party")
-        .set("FileDescription", "Clash Party Desktop Client")
-        .set("OriginalFilename", "clash-party.exe");
+        .set("ProductName", "Clash Macaron")
+        .set("FileDescription", "Clash Macaron Desktop Client")
+        .set("OriginalFilename", "clash-macaron.exe");
 
     res.compile()
         .expect("failed to compile Windows PE resources for cp-app");
@@ -178,7 +180,7 @@ fn inject_windows_pe_resources(manifest_dir: &Path, ver: &ResolvedVersion) {
 
 fn main() {
     println!("cargo:rerun-if-changed=../../../rust-version.json");
-    println!("cargo:rerun-if-changed=../../../build/icon.ico");
+    println!("cargo:rerun-if-changed=../../assets/icons/icon.ico");
 
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string()));

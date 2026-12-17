@@ -908,6 +908,9 @@ pub fn reset_windows_firewall_for_cores(data_dir: &Path) -> Result<()> {
             "mihomo-specific.exe",
         ];
 
+        const WIN_FIREWALL_RULE_NAME: &str = "Clash Macaron Core";
+        const LEGACY_WIN_FIREWALL_RULE_NAME: &str = "Clash Party Core";
+
         if !is_process_elevated() {
             anyhow::bail!("重置 Windows 防火墙规则需要管理员权限，请先以管理员身份重启应用");
         }
@@ -918,7 +921,7 @@ pub fn reset_windows_firewall_for_cores(data_dir: &Path) -> Result<()> {
         let search_dirs =
             crate::manager::collect_sidecar_candidate_dirs(exe_dir, cwd.as_deref(), data_dir);
 
-        let mut target_binaries: Vec<(String, std::path::PathBuf)> = Vec::new();
+        let mut target_binaries: Vec<std::path::PathBuf> = Vec::new();
         for dir in search_dirs {
             for &exe_name in CORE_EXE_NAMES {
                 let candidate = dir.join(exe_name);
@@ -932,9 +935,8 @@ pub fn reset_windows_firewall_for_cores(data_dir: &Path) -> Result<()> {
                     .unwrap_or(&resolved_lossy)
                     .to_string();
                 let clean_path = std::path::PathBuf::from(&clean_str);
-                if !target_binaries.iter().any(|(_, p)| p == &clean_path) {
-                    let stem = exe_name.trim_end_matches(".exe");
-                    target_binaries.push((stem.to_string(), clean_path));
+                if !target_binaries.contains(&clean_path) {
+                    target_binaries.push(clean_path);
                 }
             }
         }
@@ -948,7 +950,8 @@ pub fn reset_windows_firewall_for_cores(data_dir: &Path) -> Result<()> {
             "mihomo-smart",
             "mihomo-alpha",
             "mihomo-specific",
-            "Clash Party Core",
+            LEGACY_WIN_FIREWALL_RULE_NAME,
+            WIN_FIREWALL_RULE_NAME,
         ] {
             let _ = std::process::Command::new("netsh")
                 .creation_flags(CREATE_NO_WINDOW)
@@ -962,9 +965,9 @@ pub fn reset_windows_firewall_for_cores(data_dir: &Path) -> Result<()> {
                 .output();
         }
 
-        for (stem, bin_path) in &target_binaries {
+        let rule_name = format!("name={WIN_FIREWALL_RULE_NAME}");
+        for bin_path in &target_binaries {
             let prog_arg = format!("program={}", bin_path.display());
-            let rule_name = format!("name={stem}");
 
             let _ = std::process::Command::new("netsh")
                 .creation_flags(CREATE_NO_WINDOW)
@@ -1395,7 +1398,7 @@ pub fn build_windows_autostart_task_xml(
     )
 }
 
-/// Builds a macOS `LaunchAgents` property list (`org.mihomo.party.rust`) for login auto-start.
+/// Builds a macOS `LaunchAgents` property list (`org.nix18.clash-macaron`) for login auto-start.
 pub fn build_macos_launch_agent_plist(exe_path: &Path, silent_start: bool) -> String {
     let escaped_exe = xml_escape(&exe_path.to_string_lossy());
     let silent_arg = if silent_start {
@@ -1409,7 +1412,7 @@ pub fn build_macos_launch_agent_plist(exe_path: &Path, silent_start: bool) -> St
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>org.mihomo.party.rust</string>
+  <string>org.nix18.clash-macaron</string>
   <key>ProgramArguments</key>
   <array>
     <string>{escaped_exe}</string>{silent_arg}
@@ -1469,16 +1472,58 @@ pub fn build_linux_autostart_desktop(exe_path: &Path, silent_start: bool) -> Str
         format!("Exec=\"{escaped_exe}\"")
     };
     format!(
-        "[Desktop Entry]\nType=Application\nName=Clash Party\nComment=Clash Party (Rust Native)\n{exec_line}\nTerminal=false\nIcon=clash-party-rust\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName=Clash Macaron\nComment=Clash Macaron (Rust Native)\n{exec_line}\nTerminal=false\nIcon=clash-macaron\nX-GNOME-Autostart-enabled=true\n"
     )
 }
 
 #[cfg(windows)]
-const WIN_AUTOSTART_NAME: &str = "ClashPartyRust";
+const WIN_AUTOSTART_NAME: &str = "ClashMacaron";
+#[cfg(windows)]
+const LEGACY_WIN_AUTOSTART_NAME: &str = "ClashPartyRust";
 #[cfg(windows)]
 const WIN_RUN_REG_PATH: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
 const WIN_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+fn check_windows_autostart_name(schtasks: &Path, reg_exe: &Path, name: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+
+    let task_exists = std::process::Command::new(schtasks)
+        .creation_flags(WIN_CREATE_NO_WINDOW)
+        .args(["/query", "/tn", name])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if task_exists {
+        return true;
+    }
+
+    std::process::Command::new(reg_exe)
+        .creation_flags(WIN_CREATE_NO_WINDOW)
+        .args(["query", WIN_RUN_REG_PATH, "/v", name])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+#[cfg(windows)]
+fn cleanup_legacy_windows_autostart(schtasks: &Path, reg_exe: &Path) {
+    use std::os::windows::process::CommandExt;
+
+    let _ = std::process::Command::new(schtasks)
+        .creation_flags(WIN_CREATE_NO_WINDOW)
+        .args(["/delete", "/tn", LEGACY_WIN_AUTOSTART_NAME, "/f"])
+        .output();
+    let _ = std::process::Command::new(reg_exe)
+        .creation_flags(WIN_CREATE_NO_WINDOW)
+        .args([
+            "delete",
+            WIN_RUN_REG_PATH,
+            "/v",
+            LEGACY_WIN_AUTOSTART_NAME,
+            "/f",
+        ])
+        .output();
+}
 
 #[cfg(windows)]
 fn win_sys32_exe(exe_name: &str) -> std::path::PathBuf {
@@ -1514,6 +1559,15 @@ fn macos_launch_agent_plist_path() -> Option<std::path::PathBuf> {
     ::dirs::home_dir().map(|home| {
         home.join("Library")
             .join("LaunchAgents")
+            .join("org.nix18.clash-macaron.plist")
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn legacy_macos_launch_agent_plist_path() -> Option<std::path::PathBuf> {
+    ::dirs::home_dir().map(|home| {
+        home.join("Library")
+            .join("LaunchAgents")
             .join("org.mihomo.party.rust.plist")
     })
 }
@@ -1523,39 +1577,38 @@ fn linux_autostart_desktop_path() -> Option<std::path::PathBuf> {
     let xdg = std::env::var_os("XDG_CONFIG_HOME");
     let home = ::dirs::home_dir();
     dirs::resolve_xdg_config_base(xdg.as_deref(), home.as_deref())
+        .map(|cfg| cfg.join("autostart").join("clash-macaron.desktop"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn legacy_linux_autostart_desktop_path() -> Option<std::path::PathBuf> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let home = ::dirs::home_dir();
+    dirs::resolve_xdg_config_base(xdg.as_deref(), home.as_deref())
         .map(|cfg| cfg.join("autostart").join("clash-party-rust.desktop"))
 }
 
-/// Checks whether launch-at-login is currently configured for the Rust Clash Party executable.
+/// Checks whether launch-at-login is currently configured for the Clash Macaron executable
+/// (including legacy Clash Party Rust entries for seamless upgrade migration).
 pub fn check_auto_launch() -> bool {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-
-        let task_exists = std::process::Command::new(win_sys32_exe("schtasks.exe"))
-            .creation_flags(WIN_CREATE_NO_WINDOW)
-            .args(["/query", "/tn", WIN_AUTOSTART_NAME])
-            .output()
-            .is_ok_and(|out| out.status.success());
-        if task_exists {
-            return true;
-        }
-
-        std::process::Command::new(win_sys32_exe("reg.exe"))
-            .creation_flags(WIN_CREATE_NO_WINDOW)
-            .args(["query", WIN_RUN_REG_PATH, "/v", WIN_AUTOSTART_NAME])
-            .output()
-            .is_ok_and(|out| out.status.success())
+        let schtasks = win_sys32_exe("schtasks.exe");
+        let reg_exe = win_sys32_exe("reg.exe");
+        check_windows_autostart_name(&schtasks, &reg_exe, WIN_AUTOSTART_NAME)
+            || check_windows_autostart_name(&schtasks, &reg_exe, LEGACY_WIN_AUTOSTART_NAME)
     }
 
     #[cfg(target_os = "macos")]
     {
         macos_launch_agent_plist_path().is_some_and(|path| path.is_file())
+            || legacy_macos_launch_agent_plist_path().is_some_and(|path| path.is_file())
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         linux_autostart_desktop_path().is_some_and(|path| path.is_file())
+            || legacy_linux_autostart_desktop_path().is_some_and(|path| path.is_file())
     }
 
     #[cfg(not(any(windows, unix)))]
@@ -1604,7 +1657,7 @@ pub fn set_auto_launch(enable: bool, silent_start: bool) -> Result<()> {
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
                 let candidate = temp_dir.join(format!(
-                    "clash-party-rust-autostart-{pid}-{nanos}-{attempt}.xml"
+                    "clash-macaron-autostart-{pid}-{nanos}-{attempt}.xml"
                 ));
                 match std::fs::OpenOptions::new()
                     .write(true)
@@ -1641,6 +1694,7 @@ pub fn set_auto_launch(enable: bool, silent_start: bool) -> Result<()> {
                             match out {
                                 Ok(output) if output.status.success() => {
                                     let _ = std::fs::remove_file(&xml_path);
+                                    cleanup_legacy_windows_autostart(&schtasks, &reg_exe);
                                     return Ok(());
                                 }
                                 Ok(output) => format_win_cmd_failure(&output),
@@ -1686,7 +1740,10 @@ pub fn set_auto_launch(enable: bool, silent_start: bool) -> Result<()> {
                 .output();
 
             match reg_out {
-                Ok(output) if output.status.success() => Ok(()),
+                Ok(output) if output.status.success() => {
+                    cleanup_legacy_windows_autostart(&schtasks, &reg_exe);
+                    Ok(())
+                }
                 Ok(output) => anyhow::bail!(
                     "创建开机自启失败 (任务计划: {}; 注册表: {})",
                     schtasks_err,
@@ -1707,16 +1764,38 @@ pub fn set_auto_launch(enable: bool, silent_start: bool) -> Result<()> {
                 .creation_flags(WIN_CREATE_NO_WINDOW)
                 .args(["delete", WIN_RUN_REG_PATH, "/v", WIN_AUTOSTART_NAME, "/f"])
                 .output();
+            let legacy_task_del = std::process::Command::new(&schtasks)
+                .creation_flags(WIN_CREATE_NO_WINDOW)
+                .args(["/delete", "/tn", LEGACY_WIN_AUTOSTART_NAME, "/f"])
+                .output();
+            let legacy_reg_del = std::process::Command::new(&reg_exe)
+                .creation_flags(WIN_CREATE_NO_WINDOW)
+                .args([
+                    "delete",
+                    WIN_RUN_REG_PATH,
+                    "/v",
+                    LEGACY_WIN_AUTOSTART_NAME,
+                    "/f",
+                ])
+                .output();
 
-            if !check_auto_launch() {
+            let new_still_exists =
+                check_windows_autostart_name(&schtasks, &reg_exe, WIN_AUTOSTART_NAME);
+            let legacy_still_exists =
+                check_windows_autostart_name(&schtasks, &reg_exe, LEGACY_WIN_AUTOSTART_NAME);
+            let (chosen_task_del, chosen_reg_del) = if new_still_exists {
+                (task_del, reg_del)
+            } else if legacy_still_exists {
+                (legacy_task_del, legacy_reg_del)
+            } else {
                 return Ok(());
-            }
+            };
 
-            let task_detail = match task_del {
+            let task_detail = match chosen_task_del {
                 Ok(out) => format_win_cmd_failure(&out),
                 Err(err) => err.to_string(),
             };
-            let reg_detail = match reg_del {
+            let reg_detail = match chosen_reg_del {
                 Ok(out) => format_win_cmd_failure(&out),
                 Err(err) => err.to_string(),
             };
@@ -1738,15 +1817,26 @@ pub fn set_auto_launch(enable: bool, silent_start: bool) -> Result<()> {
             dirs::atomic_write_str(&plist_path, &content).with_context(|| {
                 format!("写入 macOS LaunchAgent 配置失败: {}", plist_path.display())
             })?;
+            if let Some(legacy_path) = legacy_macos_launch_agent_plist_path() {
+                let _ = std::fs::remove_file(legacy_path);
+            }
             Ok(())
         } else {
-            match std::fs::remove_file(&plist_path) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(err).with_context(|| {
-                    format!("删除 macOS LaunchAgent 配置失败: {}", plist_path.display())
-                }),
+            for path in [Some(plist_path), legacy_macos_launch_agent_plist_path()]
+                .into_iter()
+                .flatten()
+            {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("删除 macOS LaunchAgent 配置失败: {}", path.display())
+                        });
+                    }
+                }
             }
+            Ok(())
         }
     }
 
@@ -1760,9 +1850,18 @@ pub fn set_auto_launch(enable: bool, silent_start: bool) -> Result<()> {
             dirs::atomic_write_str(&desktop_path, &content).with_context(|| {
                 format!("写入 XDG autostart 配置失败: {}", desktop_path.display())
             })?;
+            if let Some(legacy_path) = legacy_linux_autostart_desktop_path() {
+                let _ = std::fs::remove_file(legacy_path);
+            }
             Ok(())
         } else {
-            if let Some(desktop_path) = linux_autostart_desktop_path() {
+            for desktop_path in [
+                linux_autostart_desktop_path(),
+                legacy_linux_autostart_desktop_path(),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 match std::fs::remove_file(&desktop_path) {
                     Ok(()) => {}
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
