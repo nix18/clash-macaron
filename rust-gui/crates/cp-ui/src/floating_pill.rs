@@ -298,7 +298,7 @@ fn render_pill_contents(
     cmd_tx: &UnboundedSender<CoreCommand>,
     is_standalone_viewport: bool,
 ) -> FloatingPillAction {
-    let vp_ctx = ui.ctx();
+    let vp_ctx = ui.ctx().clone();
     let mut action = FloatingPillAction::default();
     let desired = vec2(PILL_WIDTH, PILL_HEIGHT);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click_and_drag());
