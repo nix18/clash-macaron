@@ -1,17 +1,19 @@
 use crate::dirs;
 use crate::factory;
+use crate::geoip;
 use crate::ipc::{
     apply_connection_snapshot_with_tracker, push_log_entry_bounded,
-    spawn_realtime_streams_with_tracker, ConnectionTracker, MihomoClient, RealtimeStreamsGuard,
+    spawn_realtime_streams_with_hibernation, ConnectionTracker, MihomoClient, RealtimeStreamsGuard,
 };
 use crate::manager::CoreProcessManager;
 use crate::platform;
 use crate::profile;
+use crate::updater;
 use anyhow::{Context, Result};
 use cp_types::{
-    AppConfig, ControledMihomoConfig, CoreCommand, CoreVariant, IpGeoInfo, IpProviderKind,
-    LogEntry, LogLevel, MihomoDnsAnswer, NetworkLatencyTarget, OpenDirTarget, OutboundMode,
-    OverrideConfig, OverrideItem, ProfileConfig, ProfileCustomRules, ProxyGroupView,
+    AppConfig, AppUpdateStatus, ControledMihomoConfig, CoreCommand, CoreVariant, IpGeoInfo,
+    IpProviderKind, LogEntry, LogLevel, MihomoDnsAnswer, NetworkLatencyTarget, OpenDirTarget,
+    OutboundMode, OverrideConfig, OverrideItem, ProfileConfig, ProfileCustomRules, ProxyGroupView,
     ResourceMetrics, RoutePreviewOutcome, RoutePreviewQuery, RuleExtraInfo, RuleItem,
     SysProxyConfig, ToastLevel, ToastMessage, UiSnapshot,
 };
@@ -20,7 +22,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -28,6 +30,8 @@ use tokio::sync::{mpsc, watch};
 static NEXT_TOAST_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_ACTIVE_TOASTS: usize = 6;
 const TOAST_TTL_MS: u64 = 6_000;
+const DELAY_BATCH_MAX_ITEMS: usize = 6;
+const DELAY_BATCH_FLUSH_MS: u64 = 40;
 
 macro_rules! abort_on_shutdown {
     ($rx:expr, $fut:expr) => {{
@@ -49,12 +53,37 @@ macro_rules! abort_on_shutdown {
 /// Options passed by `cp-app` at process entry to initialize `cp-core`.
 #[derive(Debug, Clone)]
 pub struct CoreInitOptions {
+    /// Four-part display version (e.g. `"2.0.5.4"`).
     pub display_version: String,
+    /// Upstream three-part base version (e.g. `"2.0.5"`).
     pub upstream_version: String,
+    /// GitHub `owner/repo` slug used for application self-updates (default `"nix18/clash-party"`).
+    pub release_repo: String,
+    /// Force portable data directory (`<exe_dir>/data`) regardless of sibling `PORTABLE` file.
     pub force_portable: bool,
+    /// Process entry instant used to compute cold startup latency metrics.
     pub startup_instant: Instant,
+    /// Optional explicit data directory override (preserved across elevated restarts).
     pub data_dir_override: Option<PathBuf>,
+    /// Allow attaching to an already-running external Mihomo instance on startup.
     pub allow_external_attach: bool,
+    /// Shared flag set `true` while the main UI window is hidden/hibernating in the system tray.
+    pub ui_hibernating: Arc<AtomicBool>,
+}
+
+impl Default for CoreInitOptions {
+    fn default() -> Self {
+        Self {
+            display_version: "2.0.5.4".to_string(),
+            upstream_version: "2.0.5".to_string(),
+            release_repo: updater::DEFAULT_RELEASE_REPO.to_string(),
+            force_portable: false,
+            startup_instant: Instant::now(),
+            data_dir_override: None,
+            allow_external_attach: true,
+            ui_hibernating: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +183,20 @@ enum InternalEvent {
         id: String,
         result: Result<(String, String, bool)>,
     },
+    CoreUpgradeFinished(Result<()>),
+    SpecificCoreStaged {
+        tag: String,
+        result: Result<updater::StagedSpecificCore>,
+    },
+    AppUpdateChecked {
+        manual: bool,
+        result: Result<updater::CheckedAppUpdate>,
+    },
+    AppUpdateDownloaded {
+        path: PathBuf,
+        is_windows_nsis: bool,
+    },
+    AppUpdateDownloadFailed(String),
 }
 
 /// Pure Rust IPv4/IPv6 CIDR containment test (`"192.168.0.0/16"`, `"1.1.1.1/32,no-resolve"`, `"2001:db8::/32"`).
@@ -372,6 +415,953 @@ pub fn normalize_route_preview_target(
     Some((unbracketed.to_string(), default_port))
 }
 
+/// Normalizes Mihomo rule type names across YAML (`DOMAIN-SUFFIX`, `IP-CIDR`, `RULE-SET`)
+/// and `/rules` API CamelCase (`DomainSuffix`, `IPCIDR`, `RuleSet`) into a canonical uppercase key.
+pub fn normalize_rule_type(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-' && *c != '_')
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+fn wildcard_pattern_matches(text: &str, pattern: &str) -> bool {
+    let t = text.as_bytes();
+    let p = pattern.as_bytes();
+    let n = t.len();
+    let m = p.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+
+    for i in 0..m {
+        let mut next = vec![false; n + 1];
+        match p[i] {
+            b'*' => {
+                let standalone_label =
+                    (i == 0 || p[i - 1] == b'.') && (i + 1 == m || p[i + 1] == b'.');
+                if standalone_label {
+                    for j in 0..n {
+                        if t[j] != b'.' {
+                            next[j + 1] = dp[j] || next[j];
+                        }
+                    }
+                } else {
+                    next[0] = dp[0];
+                    for j in 0..n {
+                        next[j + 1] = dp[j + 1] || (t[j] != b'.' && next[j]);
+                    }
+                }
+            }
+            b'+' => {
+                for j in 0..n {
+                    next[j + 1] = dp[j] || next[j];
+                }
+            }
+            b'?' => {
+                for j in 0..n {
+                    if dp[j] && t[j] != b'.' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            lit => {
+                for j in 0..n {
+                    if dp[j] && t[j] == lit {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+
+    dp[n]
+}
+
+/// Checks whether `domain` matches a Clash / Mihomo `DOMAIN-WILDCARD` pattern:
+/// - `*` matches within a single domain label (does not cross `.`)
+/// - `+` matches one or more labels (may cross `.`)
+/// - `+.example.com` matches both `example.com` and any subdomain
+/// - `.example.com` matches subdomains of `example.com` only
+/// - `?` matches a single non-`.` character
+pub fn domain_wildcard_matches(domain: &str, pattern: &str) -> bool {
+    let dom = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    if dom.is_empty() || pat.is_empty() {
+        return false;
+    }
+    if let Some(rest) = pat.strip_prefix("+.") {
+        if rest.is_empty() {
+            return false;
+        }
+        if wildcard_pattern_matches(&dom, rest) {
+            return true;
+        }
+        for (idx, b) in dom.bytes().enumerate() {
+            if b == b'.'
+                && idx > 0
+                && idx + 1 < dom.len()
+                && wildcard_pattern_matches(&dom[idx + 1..], rest)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    if let Some(rest) = pat.strip_prefix('.') {
+        if rest.is_empty() {
+            return false;
+        }
+        for (idx, b) in dom.bytes().enumerate() {
+            if b == b'.'
+                && idx > 0
+                && idx + 1 < dom.len()
+                && wildcard_pattern_matches(&dom[idx + 1..], rest)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    wildcard_pattern_matches(&dom, &pat)
+}
+
+#[derive(Debug, Clone)]
+enum MiniClassAtom {
+    Range(char, char),
+    Digit,
+    NonDigit,
+    Word,
+    NonWord,
+    Space,
+    NonSpace,
+}
+
+impl MiniClassAtom {
+    fn matches(&self, ch: char, case_insensitive: bool) -> bool {
+        match *self {
+            Self::Range(lo, hi) => {
+                if (lo..=hi).contains(&ch) {
+                    return true;
+                }
+                if case_insensitive {
+                    (lo..=hi).contains(&ch.to_ascii_lowercase())
+                        || (lo..=hi).contains(&ch.to_ascii_uppercase())
+                } else {
+                    false
+                }
+            }
+            Self::Digit => ch.is_ascii_digit(),
+            Self::NonDigit => !ch.is_ascii_digit(),
+            Self::Word => ch.is_ascii_alphanumeric() || ch == '_',
+            Self::NonWord => !(ch.is_ascii_alphanumeric() || ch == '_'),
+            Self::Space => ch.is_ascii_whitespace(),
+            Self::NonSpace => !ch.is_ascii_whitespace(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum MiniRegexNode {
+    Empty,
+    AnchorStart,
+    AnchorEnd,
+    Any,
+    Char(char),
+    Class {
+        negated: bool,
+        atoms: Vec<MiniClassAtom>,
+    },
+    Seq(Vec<MiniRegexNode>),
+    Alt(Vec<MiniRegexNode>),
+    ZeroOrOne(Box<MiniRegexNode>),
+    ZeroOrMore(Box<MiniRegexNode>),
+    OneOrMore(Box<MiniRegexNode>),
+}
+
+#[derive(Debug, Clone)]
+enum MiniRegexInst {
+    Match,
+    AnchorStart,
+    AnchorEnd,
+    Any,
+    Char(char),
+    Class {
+        negated: bool,
+        atoms: Vec<MiniClassAtom>,
+    },
+    Split(usize, usize),
+    Jmp(usize),
+}
+
+struct MiniRegexParser<'a> {
+    chars: &'a [char],
+    pos: usize,
+    depth: u8,
+}
+
+impl<'a> MiniRegexParser<'a> {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let ch = self.chars.get(self.pos).copied()?;
+        self.pos += 1;
+        Some(ch)
+    }
+
+    fn parse_expr(&mut self) -> Option<MiniRegexNode> {
+        if self.depth > 32 {
+            return None;
+        }
+        let mut branches = vec![self.parse_branch()?];
+        while self.peek() == Some('|') {
+            self.next();
+            branches.push(self.parse_branch()?);
+        }
+        if branches.len() == 1 {
+            branches.pop()
+        } else {
+            Some(MiniRegexNode::Alt(branches))
+        }
+    }
+
+    fn parse_branch(&mut self) -> Option<MiniRegexNode> {
+        let mut pieces = Vec::new();
+        while let Some(ch) = self.peek() {
+            if ch == ')' || ch == '|' {
+                break;
+            }
+            pieces.push(self.parse_piece()?);
+        }
+        if pieces.is_empty() {
+            Some(MiniRegexNode::Empty)
+        } else if pieces.len() == 1 {
+            pieces.pop()
+        } else {
+            Some(MiniRegexNode::Seq(pieces))
+        }
+    }
+
+    fn parse_piece(&mut self) -> Option<MiniRegexNode> {
+        let atom = self.parse_atom()?;
+        let node = match self.peek() {
+            Some('*') => {
+                self.next();
+                MiniRegexNode::ZeroOrMore(Box::new(atom))
+            }
+            Some('+') => {
+                self.next();
+                MiniRegexNode::OneOrMore(Box::new(atom))
+            }
+            Some('?') => {
+                self.next();
+                MiniRegexNode::ZeroOrOne(Box::new(atom))
+            }
+            Some('{') => self.parse_repeat_brace(atom)?,
+            _ => return Some(atom),
+        };
+        // Ignore optional lazy quantifier suffix (`*?`, `+?`, `??`, `{n,m}?`).
+        if self.peek() == Some('?') {
+            self.next();
+        }
+        Some(node)
+    }
+
+    fn parse_repeat_brace(&mut self, atom: MiniRegexNode) -> Option<MiniRegexNode> {
+        self.next(); // consume '{'
+        let min = self.parse_small_usize()?;
+        let max_opt = match self.peek() {
+            Some('}') => {
+                self.next();
+                Some(min)
+            }
+            Some(',') => {
+                self.next();
+                if self.peek() == Some('}') {
+                    self.next();
+                    None
+                } else {
+                    let max = self.parse_small_usize()?;
+                    if self.next() != Some('}') || max < min {
+                        return None;
+                    }
+                    Some(max)
+                }
+            }
+            _ => return None,
+        };
+
+        const MAX_REPEAT_EXPANSION: usize = 32;
+        if min > MAX_REPEAT_EXPANSION || max_opt.is_some_and(|m| m > MAX_REPEAT_EXPANSION) {
+            return None;
+        }
+        let mut seq = Vec::new();
+        for _ in 0..min {
+            seq.push(atom.clone());
+        }
+        match max_opt {
+            Some(max) => {
+                for _ in min..max {
+                    seq.push(MiniRegexNode::ZeroOrOne(Box::new(atom.clone())));
+                }
+            }
+            None => {
+                seq.push(MiniRegexNode::ZeroOrMore(Box::new(atom)));
+            }
+        }
+        if seq.is_empty() {
+            Some(MiniRegexNode::Empty)
+        } else {
+            Some(MiniRegexNode::Seq(seq))
+        }
+    }
+
+    fn parse_small_usize(&mut self) -> Option<usize> {
+        let start = self.pos;
+        let mut val = 0usize;
+        while let Some(c) = self.peek().filter(|c| c.is_ascii_digit()) {
+            self.next();
+            val = val
+                .checked_mul(10)?
+                .checked_add((c as u8 - b'0') as usize)?;
+        }
+        if self.pos == start {
+            None
+        } else {
+            Some(val)
+        }
+    }
+
+    fn parse_atom(&mut self) -> Option<MiniRegexNode> {
+        let ch = self.next()?;
+        match ch {
+            '^' => Some(MiniRegexNode::AnchorStart),
+            '$' => Some(MiniRegexNode::AnchorEnd),
+            '.' => Some(MiniRegexNode::Any),
+            '(' => {
+                self.depth += 1;
+                if self.peek() == Some('?') {
+                    self.next();
+                    match self.peek() {
+                        Some(':') => {
+                            self.next();
+                        }
+                        Some('i') => {
+                            self.next();
+                            if self.peek() == Some(':') {
+                                self.next();
+                            } else if self.peek() == Some(')') {
+                                self.next();
+                                self.depth -= 1;
+                                return Some(MiniRegexNode::Empty);
+                            } else {
+                                return None;
+                            }
+                        }
+                        // Reject lookarounds / unsupported group constructs safely.
+                        _ => return None,
+                    }
+                }
+                let inner = self.parse_expr()?;
+                if self.next() != Some(')') {
+                    return None;
+                }
+                self.depth -= 1;
+                Some(inner)
+            }
+            '[' => self.parse_char_class(),
+            '\\' => self.parse_escape_atom(),
+            '*' | '+' | '?' | ')' | '|' => None,
+            lit => Some(MiniRegexNode::Char(lit)),
+        }
+    }
+
+    fn parse_escape_atom(&mut self) -> Option<MiniRegexNode> {
+        let esc = self.next()?;
+        match esc {
+            'd' => Some(MiniRegexNode::Class {
+                negated: false,
+                atoms: vec![MiniClassAtom::Digit],
+            }),
+            'D' => Some(MiniRegexNode::Class {
+                negated: false,
+                atoms: vec![MiniClassAtom::NonDigit],
+            }),
+            'w' => Some(MiniRegexNode::Class {
+                negated: false,
+                atoms: vec![MiniClassAtom::Word],
+            }),
+            'W' => Some(MiniRegexNode::Class {
+                negated: false,
+                atoms: vec![MiniClassAtom::NonWord],
+            }),
+            's' => Some(MiniRegexNode::Class {
+                negated: false,
+                atoms: vec![MiniClassAtom::Space],
+            }),
+            'S' => Some(MiniRegexNode::Class {
+                negated: false,
+                atoms: vec![MiniClassAtom::NonSpace],
+            }),
+            '0'..='9' => None, // Reject backreferences safely.
+            other => Some(MiniRegexNode::Char(other)),
+        }
+    }
+
+    fn parse_char_class(&mut self) -> Option<MiniRegexNode> {
+        let negated = if self.peek() == Some('^') {
+            self.next();
+            true
+        } else {
+            false
+        };
+        let mut atoms = Vec::new();
+        let mut first = true;
+        while let Some(ch) = self.next() {
+            if ch == ']' && !first {
+                return Some(MiniRegexNode::Class { negated, atoms });
+            }
+            first = false;
+            if ch == '\\' {
+                let esc = self.next()?;
+                let atom = match esc {
+                    'd' => MiniClassAtom::Digit,
+                    'D' => MiniClassAtom::NonDigit,
+                    'w' => MiniClassAtom::Word,
+                    'W' => MiniClassAtom::NonWord,
+                    's' => MiniClassAtom::Space,
+                    'S' => MiniClassAtom::NonSpace,
+                    other => MiniClassAtom::Range(other, other),
+                };
+                atoms.push(atom);
+                continue;
+            }
+            if self.peek() == Some('-') && self.chars.get(self.pos + 1).copied() != Some(']') {
+                self.next(); // consume '-'
+                let end_raw = self.next()?;
+                let end_ch = if end_raw == '\\' {
+                    self.next()?
+                } else {
+                    end_raw
+                };
+                if end_ch < ch {
+                    return None;
+                }
+                atoms.push(MiniClassAtom::Range(ch, end_ch));
+            } else {
+                atoms.push(MiniClassAtom::Range(ch, ch));
+            }
+        }
+        None
+    }
+}
+
+fn emit_mini_regex(node: &MiniRegexNode, insts: &mut Vec<MiniRegexInst>) -> Option<()> {
+    const MAX_NFA_INSTS: usize = 1024;
+    if insts.len() >= MAX_NFA_INSTS {
+        return None;
+    }
+    match node {
+        MiniRegexNode::Empty => {}
+        MiniRegexNode::AnchorStart => insts.push(MiniRegexInst::AnchorStart),
+        MiniRegexNode::AnchorEnd => insts.push(MiniRegexInst::AnchorEnd),
+        MiniRegexNode::Any => insts.push(MiniRegexInst::Any),
+        MiniRegexNode::Char(c) => insts.push(MiniRegexInst::Char(*c)),
+        MiniRegexNode::Class { negated, atoms } => insts.push(MiniRegexInst::Class {
+            negated: *negated,
+            atoms: atoms.clone(),
+        }),
+        MiniRegexNode::Seq(items) => {
+            for item in items {
+                emit_mini_regex(item, insts)?;
+            }
+        }
+        MiniRegexNode::Alt(branches) => {
+            if branches.is_empty() {
+                return Some(());
+            }
+            let mut jmps = Vec::with_capacity(branches.len().saturating_sub(1));
+            for (idx, branch) in branches.iter().enumerate() {
+                if idx + 1 < branches.len() {
+                    let split_idx = insts.len();
+                    insts.push(MiniRegexInst::Split(0, 0));
+                    let b_start = insts.len();
+                    emit_mini_regex(branch, insts)?;
+                    let jmp_idx = insts.len();
+                    insts.push(MiniRegexInst::Jmp(0));
+                    let next_start = insts.len();
+                    insts[split_idx] = MiniRegexInst::Split(b_start, next_start);
+                    jmps.push(jmp_idx);
+                } else {
+                    emit_mini_regex(branch, insts)?;
+                }
+            }
+            let end = insts.len();
+            for j in jmps {
+                insts[j] = MiniRegexInst::Jmp(end);
+            }
+        }
+        MiniRegexNode::ZeroOrOne(sub) => {
+            let split_idx = insts.len();
+            insts.push(MiniRegexInst::Split(0, 0));
+            let sub_start = insts.len();
+            emit_mini_regex(sub, insts)?;
+            let end = insts.len();
+            insts[split_idx] = MiniRegexInst::Split(sub_start, end);
+        }
+        MiniRegexNode::ZeroOrMore(sub) => {
+            let split_idx = insts.len();
+            insts.push(MiniRegexInst::Split(0, 0));
+            let sub_start = insts.len();
+            emit_mini_regex(sub, insts)?;
+            insts.push(MiniRegexInst::Jmp(split_idx));
+            let end = insts.len();
+            insts[split_idx] = MiniRegexInst::Split(sub_start, end);
+        }
+        MiniRegexNode::OneOrMore(sub) => {
+            let sub_start = insts.len();
+            emit_mini_regex(sub, insts)?;
+            let end = insts.len() + 1;
+            insts.push(MiniRegexInst::Split(sub_start, end));
+        }
+    }
+    if insts.len() > MAX_NFA_INSTS {
+        None
+    } else {
+        Some(())
+    }
+}
+
+fn add_nfa_closure(
+    insts: &[MiniRegexInst],
+    start_pc: usize,
+    pos: usize,
+    text_len: usize,
+    out: &mut Vec<usize>,
+    visited: &mut [bool],
+) {
+    let mut stack = vec![start_pc];
+    while let Some(pc) = stack.pop() {
+        if pc >= insts.len() || visited[pc] {
+            continue;
+        }
+        visited[pc] = true;
+        match insts[pc] {
+            MiniRegexInst::Jmp(target) => stack.push(target),
+            MiniRegexInst::Split(a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            MiniRegexInst::AnchorStart => {
+                if pos == 0 {
+                    stack.push(pc + 1);
+                }
+            }
+            MiniRegexInst::AnchorEnd => {
+                if pos == text_len {
+                    stack.push(pc + 1);
+                }
+            }
+            _ => out.push(pc),
+        }
+    }
+}
+
+/// Pure-Rust, polynomial-time NFA matcher for `DOMAIN-REGEX` rules (supports anchors `^`/`$`,
+/// character classes `[...]`, escapes `\d`/`\w`/`\.`, grouping `(...)`/`(?:...)`, alternation `|`,
+/// and quantifiers `*`/`+`/`?`/`{n,m}` without external crates or ReDoS risk).
+pub fn domain_regex_matches(domain: &str, pattern: &str) -> bool {
+    let dom = domain.trim().trim_end_matches('.');
+    let pat = pattern.trim();
+    if dom.is_empty() || pat.is_empty() {
+        return false;
+    }
+
+    let chars: Vec<char> = pat.chars().collect();
+    let mut parser = MiniRegexParser {
+        chars: &chars,
+        pos: 0,
+        depth: 0,
+    };
+    let Some(ast) = parser.parse_expr() else {
+        return false;
+    };
+    if parser.pos != chars.len() {
+        return false;
+    }
+    let mut insts = Vec::new();
+    if emit_mini_regex(&ast, &mut insts).is_none() {
+        return false;
+    }
+    insts.push(MiniRegexInst::Match);
+
+    let dom_chars: Vec<char> = dom.chars().collect();
+    let text_len = dom_chars.len();
+    let mut curr = Vec::new();
+    let mut next = Vec::new();
+    let mut visited = vec![false; insts.len()];
+
+    for pos in 0..=text_len {
+        visited.fill(false);
+        for &pc in &curr {
+            visited[pc] = true;
+        }
+        add_nfa_closure(&insts, 0, pos, text_len, &mut curr, &mut visited);
+
+        if curr
+            .iter()
+            .any(|&pc| matches!(insts[pc], MiniRegexInst::Match))
+        {
+            return true;
+        }
+        let Some(&ch) = dom_chars.get(pos) else {
+            break;
+        };
+        next.clear();
+        visited.fill(false);
+        for &pc in &curr {
+            let matched = match &insts[pc] {
+                MiniRegexInst::Any => true,
+                MiniRegexInst::Char(c) => ch.eq_ignore_ascii_case(c),
+                MiniRegexInst::Class { negated, atoms } => {
+                    let any = atoms.iter().any(|a| a.matches(ch, true));
+                    if *negated {
+                        !any
+                    } else {
+                        any
+                    }
+                }
+                _ => false,
+            };
+            if matched {
+                add_nfa_closure(&insts, pc + 1, pos + 1, text_len, &mut next, &mut visited);
+            }
+        }
+        std::mem::swap(&mut curr, &mut next);
+    }
+
+    false
+}
+
+fn split_payload_no_resolve(payload: &str) -> (&str, bool) {
+    let trimmed = payload.trim();
+    let Some((first, rest)) = trimmed.split_once(',') else {
+        return (trimmed, false);
+    };
+    let no_resolve = rest
+        .split(',')
+        .any(|opt| opt.trim().eq_ignore_ascii_case("no-resolve"));
+    (first.trim(), no_resolve)
+}
+
+fn is_wrapped_in_matching_parens(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 && idx + 1 < bytes.len() {
+                return false;
+            }
+        }
+    }
+    depth == 0
+}
+
+fn split_rule_expr(expr: &str) -> Option<(String, String)> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (rtype, payload) = trimmed
+        .split_once(',')
+        .map(|(t, p)| (t.trim().to_string(), p.trim().to_string()))
+        .unwrap_or_else(|| (trimmed.to_string(), String::new()));
+    if rtype.is_empty() {
+        None
+    } else {
+        Some((rtype, payload))
+    }
+}
+
+fn parse_logic_subrules(payload: &str) -> Option<Vec<(String, String)>> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let inner = if is_wrapped_in_matching_parens(trimmed) {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    };
+    if inner.is_empty() {
+        return None;
+    }
+
+    if !inner.starts_with('(') {
+        return split_rule_expr(inner).map(|pair| vec![pair]);
+    }
+
+    let mut subrules = Vec::new();
+    let mut depth = 0usize;
+    let mut part_start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                let segment = inner[part_start..idx].trim();
+                let unwrapped = if is_wrapped_in_matching_parens(segment) {
+                    &segment[1..segment.len() - 1]
+                } else {
+                    segment
+                };
+                subrules.push(split_rule_expr(unwrapped)?);
+                part_start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let tail = inner[part_start..].trim();
+    if !tail.is_empty() {
+        let unwrapped = if is_wrapped_in_matching_parens(tail) {
+            &tail[1..tail.len() - 1]
+        } else {
+            tail
+        };
+        subrules.push(split_rule_expr(unwrapped)?);
+    }
+
+    if subrules.is_empty() {
+        None
+    } else {
+        Some(subrules)
+    }
+}
+
+/// Optional filesystem / metadata context used by [`evaluate_route_preview_with_context`]
+/// to evaluate `GEOIP` (via MMDB/MetaDB), cached `RULE-SET` providers, and `SRC-PORT`.
+#[derive(Debug, Clone, Default)]
+pub struct RouteMatchContext {
+    pub data_dir: Option<PathBuf>,
+    pub mmdb_override: Option<Arc<geoip::MmdbReader>>,
+    pub rule_provider_behaviors: HashMap<String, String>,
+    pub src_port: Option<u16>,
+}
+
+impl RouteMatchContext {
+    pub fn for_data_dir(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir: Some(data_dir),
+            ..Self::default()
+        }
+    }
+
+    fn ip_matches_geoip_code(&self, ip: IpAddr, code: &str) -> bool {
+        let upper = code.trim().to_ascii_uppercase();
+        if upper.is_empty() {
+            return false;
+        }
+        if (upper == "LAN" || upper == "PRIVATE") && geoip::is_lan_or_private_ip(ip) {
+            return true;
+        }
+        if let Some(ref reader) = self.mmdb_override {
+            return reader.lookup_country_codes(ip).iter().any(|c| c == &upper);
+        }
+        if let Some(ref dir) = self.data_dir {
+            return geoip::lookup_ip_matches_geoip_code(dir, ip, &upper);
+        }
+        false
+    }
+}
+
+struct RuleEvalInput<'a> {
+    domain_opt: Option<&'a str>,
+    domain_lower: Option<String>,
+    parsed_ips: &'a [IpAddr],
+    effective_port: u16,
+    effective_network: &'a str,
+    process_name: &'a str,
+    ctx: &'a RouteMatchContext,
+}
+
+const MAX_RULE_EVAL_DEPTH: u8 = 8;
+
+fn eval_single_rule(
+    raw_type: &str,
+    raw_payload: &str,
+    input: &RuleEvalInput<'_>,
+    resolved_so_far: &mut bool,
+    force_no_resolve: bool,
+    depth: u8,
+) -> bool {
+    if depth >= MAX_RULE_EVAL_DEPTH {
+        return false;
+    }
+
+    let rtype = normalize_rule_type(raw_type);
+    let payload = raw_payload.trim();
+
+    match rtype.as_str() {
+        "DOMAIN" => input.domain_opt.is_some_and(|dom| {
+            dom.trim()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(payload.trim_end_matches('.'))
+        }),
+        "DOMAINSUFFIX" => input
+            .domain_opt
+            .is_some_and(|dom| domain_suffix_matches(dom, payload)),
+        "DOMAINKEYWORD" => input.domain_lower.as_deref().is_some_and(|dom_lower| {
+            let kw = payload.to_ascii_lowercase();
+            !kw.is_empty() && dom_lower.contains(&kw)
+        }),
+        "DOMAINWILDCARD" => input
+            .domain_opt
+            .is_some_and(|dom| domain_wildcard_matches(dom, payload)),
+        "DOMAINREGEX" => input
+            .domain_opt
+            .is_some_and(|dom| domain_regex_matches(dom, payload)),
+        "IPCIDR" | "IPCIDR6" => {
+            let (cidr_part, rule_no_resolve) = split_payload_no_resolve(payload);
+            let effective_no_resolve = force_no_resolve || rule_no_resolve;
+            if effective_no_resolve && !*resolved_so_far {
+                return false;
+            }
+            if !effective_no_resolve {
+                *resolved_so_far = true;
+            }
+            input
+                .parsed_ips
+                .iter()
+                .any(|&cand_ip| ip_cidr_contains(cidr_part, cand_ip))
+        }
+        "GEOIP" => {
+            let (code_part, rule_no_resolve) = split_payload_no_resolve(payload);
+            let effective_no_resolve = force_no_resolve || rule_no_resolve;
+            if effective_no_resolve && !*resolved_so_far {
+                return false;
+            }
+            if !effective_no_resolve {
+                *resolved_so_far = true;
+            }
+            if code_part.is_empty() || input.parsed_ips.is_empty() {
+                return false;
+            }
+            input
+                .parsed_ips
+                .iter()
+                .any(|&ip| input.ctx.ip_matches_geoip_code(ip, code_part))
+        }
+        "RULESET" => {
+            let (provider_name, rule_no_resolve) = split_payload_no_resolve(payload);
+            let effective_no_resolve = force_no_resolve || rule_no_resolve;
+            let Some(ref data_dir) = input.ctx.data_dir else {
+                return false;
+            };
+            let behavior_hint = input
+                .ctx
+                .rule_provider_behaviors
+                .get(provider_name)
+                .map(String::as_str);
+            let Some(provider) =
+                geoip::load_cached_rule_provider(data_dir, provider_name, behavior_hint)
+            else {
+                return false;
+            };
+
+            if let Some(dom_lower) = input.domain_lower.as_deref() {
+                if provider.matches_domain_indexed(dom_lower) {
+                    return true;
+                }
+                if provider
+                    .wildcard_domains
+                    .iter()
+                    .any(|pat| domain_wildcard_matches(dom_lower, pat))
+                {
+                    return true;
+                }
+            }
+
+            if !provider.ip_cidrs.is_empty() && (!effective_no_resolve || *resolved_so_far) {
+                if !effective_no_resolve {
+                    *resolved_so_far = true;
+                }
+                if provider.ip_cidrs.iter().any(|cidr| {
+                    input
+                        .parsed_ips
+                        .iter()
+                        .any(|&cand_ip| ip_cidr_contains(cidr, cand_ip))
+                }) {
+                    return true;
+                }
+            }
+
+            for (sub_type, sub_payload) in &provider.classical {
+                if eval_single_rule(
+                    sub_type,
+                    sub_payload,
+                    input,
+                    resolved_so_far,
+                    effective_no_resolve,
+                    depth + 1,
+                ) {
+                    return true;
+                }
+            }
+
+            false
+        }
+        "DSTPORT" => port_rule_matches(payload, input.effective_port),
+        "SRCPORT" => input
+            .ctx
+            .src_port
+            .is_some_and(|sp| port_rule_matches(payload, sp)),
+        "PROCESSNAME" => process_name_matches(input.process_name, payload),
+        "PROCESSPATH" => process_path_matches(input.process_name, payload),
+        "NETWORK" => input.effective_network.eq_ignore_ascii_case(payload),
+        "AND" => {
+            let Some(subrules) = parse_logic_subrules(payload) else {
+                return false;
+            };
+            subrules.iter().all(|(st, sp)| {
+                eval_single_rule(st, sp, input, resolved_so_far, force_no_resolve, depth + 1)
+            })
+        }
+        "OR" => {
+            let Some(subrules) = parse_logic_subrules(payload) else {
+                return false;
+            };
+            subrules.iter().any(|(st, sp)| {
+                eval_single_rule(st, sp, input, resolved_so_far, force_no_resolve, depth + 1)
+            })
+        }
+        "NOT" => {
+            let Some(subrules) = parse_logic_subrules(payload) else {
+                return false;
+            };
+            !subrules.iter().any(|(st, sp)| {
+                eval_single_rule(st, sp, input, resolved_so_far, force_no_resolve, depth + 1)
+            })
+        }
+        "MATCH" | "FINAL" => true,
+        _ => false,
+    }
+}
+
 /// Pure deterministic route-matching simulation engine over `OutboundMode`, `rules`, and `groups`.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_route_preview(
@@ -384,6 +1374,35 @@ pub fn evaluate_route_preview(
     dns_answers: Vec<MihomoDnsAnswer>,
     resolved_ips: Vec<String>,
     dns_error: Option<String>,
+) -> RoutePreviewOutcome {
+    evaluate_route_preview_with_context(
+        query,
+        clean_target,
+        effective_port,
+        outbound_mode,
+        rules,
+        groups,
+        dns_answers,
+        resolved_ips,
+        dns_error,
+        &RouteMatchContext::default(),
+    )
+}
+
+/// Context-aware route-matching simulation engine supporting GeoIP MMDB/MetaDB lookup,
+/// cached `RULE-SET` evaluation, composite `AND`/`OR`/`NOT` rules, wildcards, and regexes.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_route_preview_with_context(
+    query: &RoutePreviewQuery,
+    clean_target: &str,
+    effective_port: u16,
+    outbound_mode: OutboundMode,
+    rules: &[RuleItem],
+    groups: &[ProxyGroupView],
+    dns_answers: Vec<MihomoDnsAnswer>,
+    resolved_ips: Vec<String>,
+    dns_error: Option<String>,
+    ctx: &RouteMatchContext,
 ) -> RoutePreviewOutcome {
     let effective_network = if query.network.trim().is_empty() {
         "tcp".to_string()
@@ -428,42 +1447,44 @@ pub fn evaluate_route_preview(
         OutboundMode::Rule => {}
     }
 
-    let is_ip_literal = clean_target.parse::<IpAddr>().is_ok();
+    let parsed_literal_ip = clean_target.parse::<IpAddr>().ok();
+    let is_ip_literal = parsed_literal_ip.is_some();
     let domain_opt = (!is_ip_literal).then_some(clean_target);
-    let parsed_ips: Vec<IpAddr> = resolved_ips
+    let domain_lower = domain_opt.map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
+    let mut parsed_ips: Vec<IpAddr> = resolved_ips
         .iter()
         .filter_map(|s| s.trim().parse::<IpAddr>().ok())
         .collect();
+    if let Some(lit_ip) = parsed_literal_ip {
+        if !parsed_ips.contains(&lit_ip) {
+            parsed_ips.insert(0, lit_ip);
+        }
+    }
+
+    let eval_input = RuleEvalInput {
+        domain_opt,
+        domain_lower,
+        parsed_ips: &parsed_ips,
+        effective_port,
+        effective_network: &effective_network,
+        process_name: &query.process_name,
+        ctx,
+    };
+    let mut resolved_so_far = is_ip_literal;
 
     for rule in rules {
         if rule.extra.as_ref().is_some_and(|e| e.disabled) {
             continue;
         }
-        let rtype = rule.rule_type.trim().to_ascii_uppercase();
-        let payload = rule.payload.trim();
 
-        let matched = match rtype.as_str() {
-            "DOMAIN" => domain_opt.is_some_and(|dom| {
-                dom.trim_end_matches('.')
-                    .eq_ignore_ascii_case(payload.trim_end_matches('.'))
-            }),
-            "DOMAIN-SUFFIX" => domain_opt.is_some_and(|dom| domain_suffix_matches(dom, payload)),
-            "DOMAIN-KEYWORD" => domain_opt.is_some_and(|dom| {
-                let kw = payload.to_ascii_lowercase();
-                !kw.is_empty() && dom.to_ascii_lowercase().contains(&kw)
-            }),
-            "IP-CIDR" | "IP-CIDR6" => parsed_ips
-                .iter()
-                .any(|&cand_ip| ip_cidr_contains(payload, cand_ip)),
-            "DST-PORT" => port_rule_matches(payload, effective_port),
-            "PROCESS-NAME" => process_name_matches(&query.process_name, payload),
-            "PROCESS-PATH" => process_path_matches(&query.process_name, payload),
-            "NETWORK" => effective_network.eq_ignore_ascii_case(payload),
-            "MATCH" | "FINAL" => true,
-            _ => false,
-        };
-
-        if matched {
+        if eval_single_rule(
+            &rule.rule_type,
+            &rule.payload,
+            &eval_input,
+            &mut resolved_so_far,
+            false,
+            0,
+        ) {
             let (chain, final_exit) = resolve_outbound_chain(&rule.proxy, groups);
             return RoutePreviewOutcome {
                 query_target: clean_target.to_string(),
@@ -914,7 +1935,9 @@ pub(crate) struct ControllerState {
     data_dir: PathBuf,
     display_version: String,
     upstream_version: String,
+    release_repo: String,
     allow_external_attach: bool,
+    ui_hibernating: Arc<AtomicBool>,
     app_cfg: AppConfig,
     mihomo_cfg: ControledMihomoConfig,
     live_listener_ports: Option<(u16, u16, u16)>,
@@ -940,6 +1963,36 @@ pub(crate) struct ControllerState {
     route_preview_seq: Arc<AtomicU64>,
     exit_ip_probe_seq: Arc<AtomicU64>,
     latency_probe_seq: Arc<AtomicU64>,
+    pending_app_update: Option<updater::CheckedAppUpdate>,
+}
+
+/// Returns `true` when the refreshed proxy group list's visible structure `(group.name, group.hidden)`
+/// differs from the previous list (ignoring per-node selection or delay updates).
+pub(crate) fn groups_visible_structure_changed(
+    prev: &[ProxyGroupView],
+    next: &[ProxyGroupView],
+) -> bool {
+    if prev.len() != next.len() {
+        return true;
+    }
+    prev.iter()
+        .zip(next.iter())
+        .any(|(a, b)| a.name != b.name || a.hidden != b.hidden)
+}
+
+/// Replaces `snap.groups` and bumps `snap.groups_structure_epoch` ONLY when `force_epoch_bump` is
+/// set or when the group list's visible structure `(name, hidden)` changed.
+pub(crate) fn apply_refreshed_groups(
+    snap: &mut UiSnapshot,
+    new_groups: Vec<ProxyGroupView>,
+    force_epoch_bump: bool,
+) {
+    let structure_changed =
+        force_epoch_bump || groups_visible_structure_changed(&snap.groups, &new_groups);
+    snap.groups = Arc::new(new_groups);
+    if structure_changed {
+        snap.groups_structure_epoch = snap.groups_structure_epoch.wrapping_add(1);
+    }
 }
 
 pub(crate) fn try_commit_latency_probe_result(
@@ -954,6 +2007,151 @@ pub(crate) fn try_commit_latency_probe_result(
     snap.network_probe.latency_results = results;
     snap.network_probe.latency_testing = false;
     true
+}
+
+pub(crate) fn try_commit_single_latency_probe_result(
+    snap: &mut UiSnapshot,
+    seq_counter: &AtomicU64,
+    my_seq: u64,
+    url: String,
+    ms_opt: Option<u32>,
+) -> bool {
+    if seq_counter.load(Ordering::Acquire) != my_seq {
+        return false;
+    }
+    snap.network_probe.latency_results.insert(url, ms_opt);
+    true
+}
+
+pub(crate) fn try_finish_latency_probe(
+    snap: &mut UiSnapshot,
+    seq_counter: &AtomicU64,
+    my_seq: u64,
+) -> bool {
+    if seq_counter.load(Ordering::Acquire) != my_seq {
+        return false;
+    }
+    snap.network_probe.latency_testing = false;
+    true
+}
+
+/// Consumes a streaming delay-test `mpsc` receiver using a 40ms / 6-item micro-batch coalescer,
+/// updating matching `ProxyNodeView.delay_ms`/`alive`, `group.tested_count`, and `snap.delay_update_seq`.
+/// Never modifies `snap.groups_structure_epoch`.
+async fn consume_streaming_group_delays(
+    group: &str,
+    mut rx: mpsc::UnboundedReceiver<(String, Option<u32>)>,
+    snapshot: &Arc<RwLock<UiSnapshot>>,
+    repaint_notify: &Arc<dyn Fn() + Send + Sync>,
+) -> (usize, usize, Option<(String, u32)>) {
+    let mut total_done = 0usize;
+    let mut ok_count = 0usize;
+    let mut best: Option<(String, u32)> = None;
+    let mut pending: Vec<(String, Option<u32>)> = Vec::with_capacity(DELAY_BATCH_MAX_ITEMS);
+    let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+    let flush_batch = |batch: &mut Vec<(String, Option<u32>)>, finish: bool| {
+        if batch.is_empty() && !finish {
+            return;
+        }
+        let batch_len = batch.len();
+        {
+            let mut snap = snapshot.write();
+            if batch_len > 0 {
+                snap.delay_update_seq = snap.delay_update_seq.wrapping_add(1);
+            }
+            for g in Arc::make_mut(&mut snap.groups).iter_mut() {
+                if g.name == group {
+                    g.tested_count = g.tested_count.saturating_add(batch_len);
+                    if finish {
+                        g.testing = false;
+                    }
+                }
+                if batch_len > 0 {
+                    for (node_name, delay_opt) in batch.iter() {
+                        for node in &mut g.all {
+                            if node.name == *node_name {
+                                node.delay_ms = *delay_opt;
+                                node.alive = delay_opt.is_some();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        batch.clear();
+        repaint_notify();
+    };
+
+    loop {
+        let next_item = if let Some(deadline) = flush_deadline {
+            tokio::select! {
+                biased;
+                item = rx.recv() => Some(item),
+                _ = tokio::time::sleep_until(deadline) => {
+                    flush_batch(&mut pending, false);
+                    flush_deadline = None;
+                    None
+                }
+            }
+        } else {
+            Some(rx.recv().await)
+        };
+
+        let Some(maybe_item) = next_item else {
+            continue;
+        };
+
+        match maybe_item {
+            Some((name, delay_opt)) => {
+                total_done += 1;
+                if let Some(d) = delay_opt.filter(|&ms| ms > 0) {
+                    ok_count += 1;
+                    if best.as_ref().is_none_or(|(_, b)| d < *b) {
+                        best = Some((name.clone(), d));
+                    }
+                }
+                pending.push((name, delay_opt));
+                if pending.len() >= DELAY_BATCH_MAX_ITEMS {
+                    flush_batch(&mut pending, false);
+                    flush_deadline = None;
+                } else if flush_deadline.is_none() {
+                    flush_deadline = Some(
+                        tokio::time::Instant::now() + Duration::from_millis(DELAY_BATCH_FLUSH_MS),
+                    );
+                }
+            }
+            None => {
+                flush_batch(&mut pending, true);
+                break;
+            }
+        }
+    }
+
+    (total_done, ok_count, best)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_group_delay_results(
+    client: MihomoClient,
+    group: &str,
+    nodes: Vec<(String, Option<String>)>,
+    test_url: String,
+    timeout_ms: u32,
+    concurrency: usize,
+    snapshot: &Arc<RwLock<UiSnapshot>>,
+    repaint_notify: &Arc<dyn Fn() + Send + Sync>,
+) -> (usize, usize, Option<(String, u32)>) {
+    let (tx, rx) = mpsc::unbounded_channel::<(String, Option<u32>)>();
+    let producer = tokio::spawn(async move {
+        client
+            .test_group_nodes_with_providers_stream(nodes, test_url, timeout_ms, concurrency, tx)
+            .await;
+    });
+
+    let outcome = consume_streaming_group_delays(group, rx, snapshot, repaint_notify).await;
+    let _ = producer.await;
+    outcome
 }
 
 pub(crate) fn try_commit_exit_ip_probe_result(
@@ -1412,16 +2610,24 @@ impl ControllerState {
         }
     }
 
+    fn updater_network_config(&self) -> updater::UpdaterNetworkConfig {
+        updater::UpdaterNetworkConfig {
+            mixed_port: self.effective_probe_proxy_port(),
+            github_proxy: self.app_cfg.github_proxy.clone(),
+        }
+    }
+
     fn restart_realtime_streams(&mut self, client: &MihomoClient) {
         if let Some(old) = self.streams_guard.take() {
             old.stop();
         }
         self.conn_tracker.lock().reset();
-        let guard = spawn_realtime_streams_with_tracker(
+        let guard = spawn_realtime_streams_with_hibernation(
             client.clone(),
             self.mihomo_cfg.log_level.clone(),
             Arc::clone(&self.snapshot),
             Arc::clone(&self.conn_tracker),
+            Arc::clone(&self.ui_hibernating),
             Arc::clone(&self.repaint_notify),
         );
         self.streams_guard = Some(guard);
@@ -1585,7 +2791,7 @@ impl ControllerState {
                 snap.metrics.ipc_endpoint = client.endpoint().display_name();
             }
             if let Ok(groups) = proxies_res {
-                snap.groups = Arc::new(groups);
+                apply_refreshed_groups(&mut snap, groups, false);
             }
             if let Ok(proxy_provs) = proxy_provs_res {
                 snap.proxy_providers = Arc::new(proxy_provs);
@@ -1705,7 +2911,7 @@ impl ControllerState {
         }
     }
 
-    async fn handle_internal_event(&mut self, event: InternalEvent) {
+    async fn handle_internal_event(&mut self, event: InternalEvent) -> bool {
         match event {
             InternalEvent::RemoteAdd { name, url, result } => match result {
                 Ok(fetched) => {
@@ -1717,7 +2923,7 @@ impl ControllerState {
                             ToastLevel::Error,
                             format!("远程订阅配置未通过内核校验，已拒绝导入: {err:#}"),
                         );
-                        return;
+                        return true;
                     }
                     let prev_current = self.profile_cfg.current.clone();
                     match profile::persist_added_remote_profile(
@@ -1748,7 +2954,7 @@ impl ControllerState {
                                         ToastLevel::Error,
                                         format!("新订阅热重载未通过，已回滚导入: {err:#}"),
                                     );
-                                    return;
+                                    return true;
                                 }
                             }
                             self.reconcile_profile_auto_updaters(false);
@@ -1781,7 +2987,7 @@ impl ControllerState {
                             if !silent {
                                 self.toast(ToastLevel::Error, format!("非法订阅 ID: {err:#}"));
                             }
-                            return;
+                            return true;
                         }
                     };
                     if let Err(err) = self
@@ -1800,7 +3006,7 @@ impl ControllerState {
                                 format!("更新后的订阅未通过内核校验，已保留原订阅文件: {err:#}"),
                             );
                         }
-                        return;
+                        return true;
                     }
 
                     let profile_path = dirs::profile_file_path(&self.data_dir, &safe_id);
@@ -1829,7 +3035,7 @@ impl ControllerState {
                                         format!("保存订阅更新信息失败: {err:#}"),
                                     );
                                 }
-                                return;
+                                return true;
                             }
                             if self.profile_cfg.current.as_deref() == Some(safe_id.as_str())
                                 && self.process_mgr.client().is_some()
@@ -1859,7 +3065,7 @@ impl ControllerState {
                                             ),
                                         );
                                     }
-                                    return;
+                                    return true;
                                 }
                             }
                             self.reconcile_profile_auto_updaters(false);
@@ -2026,7 +3232,7 @@ impl ControllerState {
 
             InternalEvent::ScheduledTick { id } => {
                 if self.is_shutdown_requested() {
-                    return;
+                    return true;
                 }
                 let is_auto_enabled = self
                     .profile_cfg
@@ -2035,7 +3241,7 @@ impl ControllerState {
                     .find(|p| p.id == id)
                     .is_some_and(|p| p.auto_update_enabled());
                 if !is_auto_enabled {
-                    return;
+                    return true;
                 }
                 let global_ua = self
                     .app_cfg
@@ -2045,14 +3251,14 @@ impl ControllerState {
                 let Ok(target) =
                     profile::resolve_remote_fetch_target(&self.profile_cfg, global_ua, &id)
                 else {
-                    return;
+                    return true;
                 };
                 if !self
                     .inflight_scheduled_updates
                     .lock()
                     .insert(target.id.clone())
                 {
-                    return;
+                    return true;
                 }
 
                 let upstream_ver = self.upstream_version.clone();
@@ -2113,7 +3319,7 @@ impl ControllerState {
                     let path = dirs::override_file_path(&self.data_dir, &id, &ext);
                     if let Err(err) = dirs::atomic_write_str(&path, &content) {
                         self.toast(ToastLevel::Error, format!("写入远程覆写文件失败: {err:#}"));
-                        return;
+                        return true;
                     }
                     let item = OverrideItem {
                         id,
@@ -2129,7 +3335,7 @@ impl ControllerState {
                     if let Err(err) = dirs::save_override_config(&self.data_dir, &self.override_cfg)
                     {
                         self.toast(ToastLevel::Error, format!("保存覆写列表失败: {err:#}"));
-                        return;
+                        return true;
                     }
                     self.sync_configs_to_snapshot();
                     let route_tag = if via_proxy {
@@ -2150,7 +3356,7 @@ impl ControllerState {
             InternalEvent::RemoteOverrideUpdate { id, result } => match result {
                 Ok((content, ext, via_proxy)) => {
                     let Ok(safe_id) = dirs::validate_safe_id(&id).map(str::to_string) else {
-                        return;
+                        return true;
                     };
                     let Some(idx) = self
                         .override_cfg
@@ -2159,7 +3365,7 @@ impl ControllerState {
                         .position(|item| item.id == safe_id)
                     else {
                         self.toast(ToastLevel::Warning, "待更新的远程覆写项已不存在");
-                        return;
+                        return true;
                     };
                     let effective_ext = if self.override_cfg.items[idx].ext.trim().is_empty() {
                         ext
@@ -2174,7 +3380,7 @@ impl ControllerState {
                     let prev_content = fs::read_to_string(&path).ok();
                     if let Err(err) = dirs::atomic_write_str(&path, &content) {
                         self.toast(ToastLevel::Error, format!("写入远程覆写更新失败: {err:#}"));
-                        return;
+                        return true;
                     }
                     self.override_cfg.items[idx].updated = Some(profile::now_unix_ms());
                     let item_name = self.override_cfg.items[idx].name.clone();
@@ -2193,7 +3399,7 @@ impl ControllerState {
                                         "远程覆写「{item_name}」热重载失败，已回滚原文件: {err:#}"
                                     ),
                                 );
-                                return;
+                                return true;
                             }
                         } else {
                             let _ = self.compile_work_config();
@@ -2223,7 +3429,326 @@ impl ControllerState {
                     self.toast(ToastLevel::Error, format!("更新远程覆写失败: {err:#}"));
                 }
             },
+
+            InternalEvent::CoreUpgradeFinished(res) => match res {
+                Ok(()) => {
+                    if let Some(client) = self.process_mgr.client().cloned() {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        if client.get_version().await.is_ok() {
+                            self.refresh_core_views(&client).await;
+                        } else if !self.process_mgr.is_attached_external() {
+                            let _ = self.apply_compiled_config(true).await;
+                        }
+                    }
+                    let ver = self.snapshot.read().core_version.clone();
+                    {
+                        let mut snap = self.snapshot.write();
+                        snap.core_update.upgrading = false;
+                        snap.core_update.last_error = None;
+                        snap.core_update.status_message = Some(format!("当前内核已升级 ({ver})"));
+                    }
+                    self.toast(
+                        ToastLevel::Success,
+                        format!("Mihomo 内核在线升级完成 ({ver})"),
+                    );
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    {
+                        let mut snap = self.snapshot.write();
+                        snap.core_update.upgrading = false;
+                        snap.core_update.last_error = Some(msg.clone());
+                        snap.core_update.status_message = None;
+                    }
+                    self.toast(ToastLevel::Error, format!("Mihomo 内核在线升级失败: {msg}"));
+                }
+            },
+
+            InternalEvent::SpecificCoreStaged { tag, result } => match result {
+                Ok(staged) => {
+                    let prev_core = self.app_cfg.core;
+                    let prev_smart = self.app_cfg.enable_smart_core;
+                    let prev_specific = self.app_cfg.specific_core_version.clone();
+
+                    // Stop managed core first so Windows releases file locks on `mihomo-specific.exe`
+                    if !self.process_mgr.is_attached_external() {
+                        if let Some(guard) = self.streams_guard.take() {
+                            guard.stop();
+                        }
+                        self.process_mgr.stop_managed().await;
+                    }
+
+                    let had_backup = match updater::commit_staged_core_binary(&staged) {
+                        Ok(had_bak) => had_bak,
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.core_update.installing_tag = None;
+                                snap.core_update.last_error = Some(msg.clone());
+                                snap.core_update.status_message = None;
+                            }
+                            let _ = self.apply_compiled_config(true).await;
+                            self.toast(
+                                ToastLevel::Error,
+                                format!("安装指定内核 {tag} 失败: {msg}"),
+                            );
+                            return true;
+                        }
+                    };
+
+                    self.app_cfg.specific_core_version = Some(tag.clone());
+                    self.app_cfg.core = CoreVariant::MihomoSpecific;
+                    self.app_cfg.enable_smart_core = false;
+                    if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
+                        if had_backup {
+                            updater::rollback_core_binary_backup(&staged);
+                        }
+                        self.app_cfg.core = prev_core;
+                        self.app_cfg.enable_smart_core = prev_smart;
+                        self.app_cfg.specific_core_version = prev_specific;
+                        let msg = format!("{err:#}");
+                        {
+                            let mut snap = self.snapshot.write();
+                            snap.core_update.installing_tag = None;
+                            snap.core_update.last_error = Some(msg.clone());
+                        }
+                        self.toast(ToastLevel::Error, format!("保存指定内核配置失败: {msg}"));
+                        return true;
+                    }
+                    self.sync_configs_to_snapshot();
+
+                    match self.apply_compiled_config(true).await {
+                        Ok(()) => {
+                            updater::cleanup_core_binary_backup(&staged);
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.core_update.installing_tag = None;
+                                snap.core_update.specific_version = Some(tag.clone());
+                                snap.core_update.last_error = None;
+                                snap.core_update.status_message = Some(format!(
+                                    "已切换至指定版本 {tag} ({})",
+                                    staged.smoke_version
+                                ));
+                            }
+                            self.toast(
+                                ToastLevel::Success,
+                                format!("已安装并切换至 Mihomo {tag} (mihomo-specific)"),
+                            );
+                        }
+                        Err(err) => {
+                            if had_backup {
+                                updater::rollback_core_binary_backup(&staged);
+                            }
+                            self.app_cfg.core = prev_core;
+                            self.app_cfg.enable_smart_core = prev_smart;
+                            self.app_cfg.specific_core_version = prev_specific;
+                            let _ = dirs::save_app_config(&self.data_dir, &self.app_cfg);
+                            self.sync_configs_to_snapshot();
+                            let _ = self.apply_compiled_config(true).await;
+
+                            let msg = format!("{err:#}");
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.core_update.installing_tag = None;
+                                snap.core_update.last_error = Some(msg.clone());
+                                snap.core_update.status_message = None;
+                            }
+                            self.toast(
+                                ToastLevel::Error,
+                                format!("启动 Mihomo {tag} 失败，已自动回滚旧内核: {msg}"),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    {
+                        let mut snap = self.snapshot.write();
+                        snap.core_update.installing_tag = None;
+                        snap.core_update.last_error = Some(msg.clone());
+                        snap.core_update.status_message = None;
+                    }
+                    self.toast(
+                        ToastLevel::Error,
+                        format!("下载或验证 Mihomo {tag} 失败: {msg}"),
+                    );
+                }
+            },
+
+            InternalEvent::AppUpdateChecked { manual, result } => match result {
+                Ok(checked) => {
+                    let latest_ver = checked.manifest.version.clone();
+                    let is_newer = checked.is_newer;
+                    let has_asset = checked.asset.is_some();
+                    {
+                        let mut snap = self.snapshot.write();
+                        snap.app_update.latest_version = Some(latest_ver.clone());
+                        snap.app_update.release_tag = Some(checked.release_tag.clone());
+                        snap.app_update.release_date = checked.manifest.release_date.clone();
+                        snap.app_update.release_url = Some(checked.release_url.clone());
+                        snap.app_update.asset_name = checked.asset.as_ref().map(|a| a.url.clone());
+                        snap.app_update.asset_size =
+                            checked.asset.as_ref().map(|a| a.size).unwrap_or(0);
+                        snap.app_update.downloaded_bytes = 0;
+                        snap.app_update.downloaded_path = None;
+                        snap.app_update.sha256_verified = false;
+                        snap.app_update.last_error = None;
+                        if is_newer {
+                            snap.app_update.status = AppUpdateStatus::Available;
+                            snap.app_update.status_message = Some(if has_asset {
+                                format!("发现新版本 v{latest_ver}，可一键下载校验更新")
+                            } else {
+                                format!("发现新版本 v{latest_ver}，请前往发布页下载")
+                            });
+                        } else {
+                            snap.app_update.status = AppUpdateStatus::UpToDate;
+                            snap.app_update.status_message =
+                                Some(format!("当前已是最新版本 v{}", self.display_version));
+                        }
+                    }
+                    self.pending_app_update = Some(checked);
+                    (self.repaint_notify)();
+
+                    if is_newer && manual {
+                        self.toast(
+                            ToastLevel::Info,
+                            format!("发现新版本 Clash Party Rust v{latest_ver}"),
+                        );
+                    } else if !is_newer && manual {
+                        self.toast(
+                            ToastLevel::Success,
+                            format!("当前已是最新版本 v{}", self.display_version),
+                        );
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if manual {
+                        {
+                            let mut snap = self.snapshot.write();
+                            snap.app_update.status = AppUpdateStatus::Error;
+                            snap.app_update.last_error = Some(msg.clone());
+                            snap.app_update.status_message = None;
+                        }
+                        self.toast(ToastLevel::Error, format!("检查应用更新失败: {msg}"));
+                    } else {
+                        tracing::debug!(error = %msg, "quiet startup app update check failed");
+                        {
+                            let mut snap = self.snapshot.write();
+                            if snap.app_update.status == AppUpdateStatus::Checking {
+                                snap.app_update.status = AppUpdateStatus::Idle;
+                                snap.app_update.status_message = None;
+                            }
+                        }
+                        (self.repaint_notify)();
+                    }
+                }
+            },
+
+            InternalEvent::AppUpdateDownloaded {
+                path,
+                is_windows_nsis,
+            } => {
+                #[cfg(windows)]
+                if is_windows_nsis {
+                    {
+                        let mut snap = self.snapshot.write();
+                        snap.app_update.status = AppUpdateStatus::Installing;
+                        snap.app_update.downloaded_path = Some(path.clone());
+                        snap.app_update.sha256_verified = true;
+                        snap.app_update.last_error = None;
+                        snap.app_update.status_message =
+                            Some("三方 SHA-256 校验通过，正在请求授权并静默升级...".to_string());
+                    }
+                    (self.repaint_notify)();
+
+                    let installer_path = path.clone();
+                    let launch_res = tokio::task::spawn_blocking(move || {
+                        updater::launch_windows_nsis_installer(&installer_path)
+                    })
+                    .await;
+
+                    match launch_res {
+                        Ok(Ok(())) => {
+                            if let Some(guard) = self.streams_guard.take() {
+                                guard.stop();
+                            }
+                            self.process_mgr.stop_managed().await;
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.core_running = false;
+                                snap.quit_requested = true;
+                            }
+                            (self.repaint_notify)();
+                            return false;
+                        }
+                        Ok(Err(err)) => {
+                            let msg = format!("{err:#}");
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.app_update.status = AppUpdateStatus::ReadyManual;
+                                snap.app_update.last_error = Some(msg.clone());
+                                snap.app_update.status_message = Some(
+                                    "无法自动启动安装程序，请点击「打开安装包」手动升级"
+                                        .to_string(),
+                                );
+                            }
+                            self.toast(ToastLevel::Warning, msg);
+                            return true;
+                        }
+                        Err(join_err) => {
+                            let msg = format!("启动更新安装程序后台任务异常: {join_err}");
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.app_update.status = AppUpdateStatus::ReadyManual;
+                                snap.app_update.last_error = Some(msg.clone());
+                                snap.app_update.status_message = Some(
+                                    "无法自动启动安装程序，请点击「打开安装包」手动升级"
+                                        .to_string(),
+                                );
+                            }
+                            self.toast(ToastLevel::Warning, msg);
+                            return true;
+                        }
+                    }
+                }
+
+                #[cfg(not(windows))]
+                let _ = is_windows_nsis;
+
+                {
+                    let mut snap = self.snapshot.write();
+                    snap.app_update.status = AppUpdateStatus::ReadyManual;
+                    snap.app_update.downloaded_path = Some(path.clone());
+                    snap.app_update.sha256_verified = true;
+                    snap.app_update.last_error = None;
+                    snap.app_update.status_message =
+                        Some("更新包已通过三方 SHA-256 校验，请打开安装包完成替换升级".to_string());
+                }
+                self.toast(
+                    ToastLevel::Success,
+                    format!(
+                        "更新包已下载并校验通过: {}",
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("installer")
+                    ),
+                );
+            }
+
+            InternalEvent::AppUpdateDownloadFailed(msg) => {
+                {
+                    let mut snap = self.snapshot.write();
+                    snap.app_update.status = AppUpdateStatus::Error;
+                    snap.app_update.sha256_verified = false;
+                    snap.app_update.last_error = Some(msg.clone());
+                    snap.app_update.status_message = None;
+                }
+                self.toast(ToastLevel::Error, format!("下载或校验更新包失败: {msg}"));
+            }
         }
+        true
     }
 
     async fn handle_command(&mut self, cmd: CoreCommand) -> bool {
@@ -2400,11 +3925,19 @@ impl ControllerState {
                         if g.testing {
                             return true;
                         }
-                        g.testing = true;
-                        g.all
+                        let mut seen = HashSet::new();
+                        let unique_nodes: Vec<(String, Option<String>)> = g
+                            .all
                             .iter()
+                            .filter(|n| seen.insert(n.name.clone()))
                             .map(|n| (n.name.clone(), n.provider_name.clone()))
-                            .collect()
+                            .collect();
+                        if !unique_nodes.is_empty() {
+                            g.testing = true;
+                            g.tested_count = 0;
+                            g.total_test_count = unique_nodes.len();
+                        }
+                        unique_nodes
                     } else {
                         Vec::new()
                     }
@@ -2426,37 +3959,20 @@ impl ControllerState {
                 let notify_clone = Arc::clone(&self.repaint_notify);
 
                 tokio::spawn(async move {
-                    let results = client
-                        .test_group_nodes_concurrent(nodes, &test_url, timeout_ms, concurrency)
-                        .await;
-                    let mut ok_count = 0usize;
-                    let mut best: Option<(String, u32)> = None;
-                    for (name, delay_opt) in &results {
-                        if let Some(d) = *delay_opt {
-                            ok_count += 1;
-                            if best.as_ref().is_none_or(|(_, b)| d < *b) {
-                                best = Some((name.clone(), d));
-                            }
-                        }
-                    }
-                    {
-                        let mut snap = snap_clone.write();
-                        for g in Arc::make_mut(&mut snap.groups).iter_mut() {
-                            if g.name == group {
-                                g.testing = false;
-                            }
-                            for node in &mut g.all {
-                                if let Some(measured) = results.get(&node.name) {
-                                    node.delay_ms = *measured;
-                                    node.alive = measured.is_some();
-                                }
-                            }
-                        }
-                    }
+                    let (total_done, ok_count, best) = stream_group_delay_results(
+                        client,
+                        &group,
+                        nodes,
+                        test_url,
+                        timeout_ms,
+                        concurrency,
+                        &snap_clone,
+                        &notify_clone,
+                    )
+                    .await;
                     let summary = match best {
                         Some((best_name, best_ms)) => format!(
-                            "[{group}] 测速完成: {ok_count}/{} 可用，最快 {best_name} ({best_ms} ms)",
-                            results.len()
+                            "[{group}] 测速完成: {ok_count}/{total_done} 可用，最快 {best_name} ({best_ms} ms)"
                         ),
                         None => format!("[{group}] 测速完成: 所有节点均超时或不可达"),
                     };
@@ -2488,13 +4004,20 @@ impl ControllerState {
                                 n.delay_ms.filter(|&d| d > 0).map(|d| (n.name.clone(), d))
                             })
                             .min_by_key(|(_, d)| *d);
+                        if best.is_none() && g.testing {
+                            return true;
+                        }
+                        let mut seen = HashSet::new();
                         let node_pairs: Vec<(String, Option<String>)> = g
                             .all
                             .iter()
+                            .filter(|n| seen.insert(n.name.clone()))
                             .map(|n| (n.name.clone(), n.provider_name.clone()))
                             .collect();
-                        if best.is_none() {
+                        if best.is_none() && !node_pairs.is_empty() {
                             g.testing = true;
+                            g.tested_count = 0;
+                            g.total_test_count = node_pairs.len();
                         }
                         (best, node_pairs)
                     } else {
@@ -2515,6 +4038,8 @@ impl ControllerState {
                 let timeout_ms = self.app_cfg.delay_test_timeout;
                 let concurrency = self.app_cfg.delay_test_concurrency;
                 let auto_close = self.app_cfg.auto_close_connection;
+                let group_order = configured_group_order_from_work_config(&self.data_dir);
+                let mode = self.snapshot.read().mihomo_config.mode;
                 let snap_clone = Arc::clone(&self.snapshot);
                 let notify_clone = Arc::clone(&self.repaint_notify);
 
@@ -2522,27 +4047,18 @@ impl ControllerState {
                     let chosen = if let Some(pair) = existing_best {
                         Some(pair)
                     } else {
-                        let results = client
-                            .test_group_nodes_concurrent(nodes, &test_url, timeout_ms, concurrency)
-                            .await;
-                        {
-                            let mut snap = snap_clone.write();
-                            for g in Arc::make_mut(&mut snap.groups).iter_mut() {
-                                if g.name == group {
-                                    g.testing = false;
-                                }
-                                for node in &mut g.all {
-                                    if let Some(measured) = results.get(&node.name) {
-                                        node.delay_ms = *measured;
-                                        node.alive = measured.is_some();
-                                    }
-                                }
-                            }
-                        }
-                        results
-                            .into_iter()
-                            .filter_map(|(k, v)| v.filter(|&d| d > 0).map(|d| (k, d)))
-                            .min_by_key(|(_, d)| *d)
+                        let (_total, _ok, best) = stream_group_delay_results(
+                            client.clone(),
+                            &group,
+                            nodes,
+                            test_url,
+                            timeout_ms,
+                            concurrency,
+                            &snap_clone,
+                            &notify_clone,
+                        )
+                        .await;
+                        best
                     };
 
                     match chosen {
@@ -2552,7 +4068,12 @@ impl ControllerState {
                                     if auto_close {
                                         let _ = client.close_all_connections().await;
                                     }
+                                    if let Ok(fresh_groups) =
+                                        client.get_proxies_with_context(mode, &group_order).await
                                     {
+                                        let mut snap = snap_clone.write();
+                                        apply_refreshed_groups(&mut snap, fresh_groups, false);
+                                    } else {
                                         let mut snap = snap_clone.write();
                                         if let Some(g) = Arc::make_mut(&mut snap.groups)
                                             .iter_mut()
@@ -2627,6 +4148,7 @@ impl ControllerState {
                         Ok(ms) => {
                             {
                                 let mut snap = snap_clone.write();
+                                snap.delay_update_seq = snap.delay_update_seq.wrapping_add(1);
                                 for g in Arc::make_mut(&mut snap.groups).iter_mut() {
                                     for node in &mut g.all {
                                         if node.name == proxy {
@@ -2646,6 +4168,7 @@ impl ControllerState {
                         Err(err) => {
                             {
                                 let mut snap = snap_clone.write();
+                                snap.delay_update_seq = snap.delay_update_seq.wrapping_add(1);
                                 for g in Arc::make_mut(&mut snap.groups).iter_mut() {
                                     for node in &mut g.all {
                                         if node.name == proxy {
@@ -2942,6 +4465,427 @@ impl ControllerState {
                 }
             }
 
+            CoreCommand::CheckCoreVersions => {
+                {
+                    let mut snap = self.snapshot.write();
+                    if snap.core_update.checking {
+                        return true;
+                    }
+                    snap.core_update.checking = true;
+                    snap.core_update.last_error = None;
+                    snap.core_update.status_message =
+                        Some("正在检查官方最新内核版本...".to_string());
+                }
+                (self.repaint_notify)();
+
+                let net = self.updater_network_config();
+                let snap_clone = Arc::clone(&self.snapshot);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+                tokio::spawn(async move {
+                    let latest = updater::check_latest_core_versions(&net).await;
+                    let any_ok =
+                        latest.stable.is_some() || latest.alpha.is_some() || latest.smart.is_some();
+                    let err_summary = if !latest.errors.is_empty() {
+                        Some(latest.errors.join("; "))
+                    } else {
+                        None
+                    };
+                    {
+                        let mut snap = snap_clone.write();
+                        snap.core_update.checking = false;
+                        if latest.stable.is_some() {
+                            snap.core_update.latest_stable = latest.stable.clone();
+                        }
+                        if latest.alpha.is_some() {
+                            snap.core_update.latest_alpha = latest.alpha.clone();
+                        }
+                        if latest.smart.is_some() {
+                            snap.core_update.latest_smart = latest.smart.clone();
+                        }
+                        if any_ok {
+                            snap.core_update.last_error = None;
+                            snap.core_update.status_message = Some(format!(
+                                "Stable: {} / Alpha: {} / Smart: {}",
+                                snap.core_update.latest_stable.as_deref().unwrap_or("-"),
+                                snap.core_update.latest_alpha.as_deref().unwrap_or("-"),
+                                snap.core_update.latest_smart.as_deref().unwrap_or("-"),
+                            ));
+                        } else {
+                            snap.core_update.last_error = err_summary.clone();
+                            snap.core_update.status_message = None;
+                        }
+                    }
+
+                    if any_ok {
+                        push_toast_and_notify(
+                            &snap_clone,
+                            &notify_clone,
+                            ToastLevel::Success,
+                            "已获取最新 Mihomo 内核版本信息",
+                        );
+                    } else {
+                        push_toast_and_notify(
+                            &snap_clone,
+                            &notify_clone,
+                            ToastLevel::Warning,
+                            format!(
+                                "检查内核版本失败: {}",
+                                err_summary.unwrap_or_else(|| "网络不可达".to_string())
+                            ),
+                        );
+                    }
+                });
+            }
+
+            CoreCommand::UpgradeActiveCore => {
+                let Some(client) = self.process_mgr.client().cloned() else {
+                    self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法执行在线升级");
+                    return true;
+                };
+                {
+                    let mut snap = self.snapshot.write();
+                    if snap.core_update.upgrading {
+                        return true;
+                    }
+                    snap.core_update.upgrading = true;
+                    snap.core_update.last_error = None;
+                    snap.core_update.status_message =
+                        Some("正在在线升级当前运行内核 (POST /upgrade)...".to_string());
+                }
+                (self.repaint_notify)();
+                self.toast(ToastLevel::Info, "已发起 Mihomo 内核在线升级，请稍候...");
+
+                let tx = self.internal_tx.clone();
+                tokio::spawn(async move {
+                    let res = client.upgrade_core().await;
+                    let _ = tx.send(InternalEvent::CoreUpgradeFinished(res));
+                });
+            }
+
+            CoreCommand::FetchMihomoTags => {
+                {
+                    let mut snap = self.snapshot.write();
+                    if snap.core_update.tags_loading {
+                        return true;
+                    }
+                    snap.core_update.tags_loading = true;
+                    snap.core_update.last_error = None;
+                }
+                (self.repaint_notify)();
+
+                let net = self.updater_network_config();
+                let snap_clone = Arc::clone(&self.snapshot);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+                tokio::spawn(async move {
+                    match updater::fetch_mihomo_tags(&net, false).await {
+                        Ok(tags) => {
+                            let count = tags.len();
+                            {
+                                let mut snap = snap_clone.write();
+                                snap.core_update.tags_loading = false;
+                                snap.core_update.available_tags = tags;
+                                snap.core_update.last_error = None;
+                                snap.core_update.status_message =
+                                    Some(format!("已加载 {count} 个 MetaCubeX/mihomo 历史版本"));
+                            }
+                            notify_clone();
+                        }
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            {
+                                let mut snap = snap_clone.write();
+                                snap.core_update.tags_loading = false;
+                                snap.core_update.last_error = Some(msg.clone());
+                            }
+                            push_toast_and_notify(
+                                &snap_clone,
+                                &notify_clone,
+                                ToastLevel::Warning,
+                                format!("拉取 Mihomo 历史版本标签失败: {msg}"),
+                            );
+                        }
+                    }
+                });
+            }
+
+            CoreCommand::InstallSpecificCore { tag } => {
+                let clean_tag = match updater::validate_mihomo_tag(&tag) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        self.toast(ToastLevel::Error, format!("{err:#}"));
+                        return true;
+                    }
+                };
+                {
+                    let mut snap = self.snapshot.write();
+                    if snap.core_update.installing_tag.is_some() {
+                        return true;
+                    }
+                    snap.core_update.installing_tag = Some(clean_tag.clone());
+                    snap.core_update.last_error = None;
+                    snap.core_update.status_message =
+                        Some(format!("正在下载、解压并验证 Mihomo {clean_tag}..."));
+                }
+                (self.repaint_notify)();
+                self.toast(
+                    ToastLevel::Info,
+                    format!("开始下载 Mihomo {clean_tag} 并执行冒烟校验..."),
+                );
+
+                let data_dir = self.data_dir.clone();
+                let net = self.updater_network_config();
+                let tx = self.internal_tx.clone();
+                tokio::spawn(async move {
+                    let result = updater::stage_specific_core(&clean_tag, &data_dir, &net).await;
+                    let _ = tx.send(InternalEvent::SpecificCoreStaged {
+                        tag: clean_tag,
+                        result,
+                    });
+                });
+            }
+
+            CoreCommand::CheckAppUpdate { manual } => {
+                {
+                    let mut snap = self.snapshot.write();
+                    if matches!(
+                        snap.app_update.status,
+                        AppUpdateStatus::Checking
+                            | AppUpdateStatus::Downloading
+                            | AppUpdateStatus::Verifying
+                            | AppUpdateStatus::Installing
+                    ) {
+                        return true;
+                    }
+                    snap.app_update.status = AppUpdateStatus::Checking;
+                    snap.app_update.last_error = None;
+                    if manual {
+                        snap.app_update.status_message = Some("正在检查应用更新...".to_string());
+                    }
+                }
+                (self.repaint_notify)();
+
+                let release_repo = self.release_repo.clone();
+                let display_ver = self.display_version.clone();
+                let is_portable = self.snapshot.read().metrics.is_portable;
+                let net = self.updater_network_config();
+                let tx = self.internal_tx.clone();
+                tokio::spawn(async move {
+                    let result =
+                        updater::check_app_update(&release_repo, &display_ver, is_portable, &net)
+                            .await;
+                    let _ = tx.send(InternalEvent::AppUpdateChecked { manual, result });
+                });
+            }
+
+            CoreCommand::DownloadAndInstallAppUpdate => {
+                {
+                    let mut snap = self.snapshot.write();
+                    if matches!(
+                        snap.app_update.status,
+                        AppUpdateStatus::Downloading
+                            | AppUpdateStatus::Verifying
+                            | AppUpdateStatus::Installing
+                    ) {
+                        return true;
+                    }
+                    snap.app_update.status = AppUpdateStatus::Downloading;
+                    snap.app_update.downloaded_bytes = 0;
+                    snap.app_update.sha256_verified = false;
+                    snap.app_update.last_error = None;
+                    snap.app_update.status_message = Some("正在下载应用更新包...".to_string());
+                }
+                (self.repaint_notify)();
+
+                let cached_check = self.pending_app_update.clone();
+                let release_repo = self.release_repo.clone();
+                let display_ver = self.display_version.clone();
+                let is_portable = self.snapshot.read().metrics.is_portable;
+                let data_dir = self.data_dir.clone();
+                let net = self.updater_network_config();
+                let snap_clone = Arc::clone(&self.snapshot);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+                let tx = self.internal_tx.clone();
+
+                tokio::spawn(async move {
+                    let checked = match cached_check {
+                        Some(c) if c.is_newer => c,
+                        _ => match updater::check_app_update(
+                            &release_repo,
+                            &display_ver,
+                            is_portable,
+                            &net,
+                        )
+                        .await
+                        {
+                            Ok(c) if c.is_newer => {
+                                {
+                                    let mut snap = snap_clone.write();
+                                    snap.app_update.latest_version =
+                                        Some(c.manifest.version.clone());
+                                    snap.app_update.release_tag = Some(c.release_tag.clone());
+                                    snap.app_update.release_date = c.manifest.release_date.clone();
+                                    snap.app_update.release_url = Some(c.release_url.clone());
+                                    snap.app_update.asset_name =
+                                        c.asset.as_ref().map(|a| a.url.clone());
+                                    snap.app_update.asset_size =
+                                        c.asset.as_ref().map(|a| a.size).unwrap_or(0);
+                                }
+                                notify_clone();
+                                c
+                            }
+                            Ok(_) => {
+                                let _ = tx.send(InternalEvent::AppUpdateDownloadFailed(
+                                    "当前已是最新版本，无需更新".to_string(),
+                                ));
+                                return;
+                            }
+                            Err(err) => {
+                                let _ = tx.send(InternalEvent::AppUpdateDownloadFailed(format!(
+                                    "{err:#}"
+                                )));
+                                return;
+                            }
+                        },
+                    };
+
+                    let snap_prog = Arc::clone(&snap_clone);
+                    let notify_prog = Arc::clone(&notify_clone);
+                    let snap_verify = Arc::clone(&snap_clone);
+                    let notify_verify = Arc::clone(&notify_clone);
+
+                    let download_res = updater::download_and_verify_app_update(
+                        &checked,
+                        &data_dir,
+                        &net,
+                        move |downloaded, total_opt| {
+                            {
+                                let mut snap = snap_prog.write();
+                                snap.app_update.downloaded_bytes = downloaded;
+                                if let Some(total) = total_opt.filter(|&t| t > 0) {
+                                    if snap.app_update.asset_size == 0 {
+                                        snap.app_update.asset_size = total;
+                                    }
+                                }
+                            }
+                            notify_prog();
+                        },
+                        move || {
+                            {
+                                let mut snap = snap_verify.write();
+                                snap.app_update.status = AppUpdateStatus::Verifying;
+                                snap.app_update.status_message =
+                                    Some("正在执行三方 SHA-256 完整性校验...".to_string());
+                            }
+                            notify_verify();
+                        },
+                    )
+                    .await;
+
+                    match download_res {
+                        Ok(path) => {
+                            let is_windows_nsis = cfg!(windows)
+                                && !is_portable
+                                && path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                            let _ = tx.send(InternalEvent::AppUpdateDownloaded {
+                                path,
+                                is_windows_nsis,
+                            });
+                        }
+                        Err(err) => {
+                            let _ =
+                                tx.send(InternalEvent::AppUpdateDownloadFailed(format!("{err:#}")));
+                        }
+                    }
+                });
+            }
+
+            CoreCommand::OpenReleasePage => {
+                let url = {
+                    let snap = self.snapshot.read();
+                    snap.app_update.release_url.clone().unwrap_or_else(|| {
+                        updater::build_release_page_url(
+                            &self.release_repo,
+                            snap.app_update.release_tag.as_deref(),
+                        )
+                    })
+                };
+                if !url.starts_with("https://github.com/")
+                    || url.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    self.toast(
+                        ToastLevel::Error,
+                        format!("拒绝打开非 GitHub 发布页链接: {url}"),
+                    );
+                    return true;
+                }
+                let snap_clone = Arc::clone(&self.snapshot);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+                tokio::task::spawn_blocking(move || match open::that(&url) {
+                    Ok(()) => push_toast_and_notify(
+                        &snap_clone,
+                        &notify_clone,
+                        ToastLevel::Info,
+                        format!("已在浏览器打开版本发布页: {url}"),
+                    ),
+                    Err(err) => push_toast_and_notify(
+                        &snap_clone,
+                        &notify_clone,
+                        ToastLevel::Error,
+                        format!("打开发布页失败: {err}"),
+                    ),
+                });
+            }
+
+            CoreCommand::OpenDownloadedInstaller => {
+                let target_opt = self
+                    .snapshot
+                    .read()
+                    .app_update
+                    .downloaded_path
+                    .clone()
+                    .filter(|p| p.exists())
+                    .or_else(|| {
+                        let dir = self.data_dir.join("updates");
+                        dir.is_dir().then_some(dir)
+                    });
+                let Some(target) = target_opt else {
+                    self.toast(ToastLevel::Warning, "尚未下载任何更新安装包");
+                    return true;
+                };
+                let snap_clone = Arc::clone(&self.snapshot);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+                tokio::task::spawn_blocking(move || match open::that(&target) {
+                    Ok(()) => push_toast_and_notify(
+                        &snap_clone,
+                        &notify_clone,
+                        ToastLevel::Info,
+                        format!("已打开更新文件: {}", target.display()),
+                    ),
+                    Err(err) => {
+                        if let Some(parent) = target.parent() {
+                            if open::that(parent).is_ok() {
+                                push_toast_and_notify(
+                                    &snap_clone,
+                                    &notify_clone,
+                                    ToastLevel::Info,
+                                    format!("已打开更新目录: {}", parent.display()),
+                                );
+                                return;
+                            }
+                        }
+                        push_toast_and_notify(
+                            &snap_clone,
+                            &notify_clone,
+                            ToastLevel::Error,
+                            format!("打开更新安装包失败: {err}"),
+                        );
+                    }
+                });
+            }
+
             CoreCommand::FlushSmartCache => {
                 let Some(client) = self.process_mgr.client().cloned() else {
                     self.toast(
@@ -3105,8 +5049,17 @@ impl ControllerState {
                 self.sync_configs_to_snapshot();
 
                 if self.process_mgr.client().is_some() {
+                    let prev_epoch = self.snapshot.read().groups_structure_epoch;
                     match self.apply_compiled_config(false).await {
                         Ok(()) => {
+                            {
+                                let mut snap = self.snapshot.write();
+                                if snap.groups_structure_epoch == prev_epoch {
+                                    snap.groups_structure_epoch =
+                                        snap.groups_structure_epoch.wrapping_add(1);
+                                }
+                            }
+                            (self.repaint_notify)();
                             if self.app_cfg.auto_close_connection {
                                 if let Some(cli) = self.process_mgr.client() {
                                     let _ = cli.close_all_connections().await;
@@ -3131,6 +5084,12 @@ impl ControllerState {
                 } else {
                     match self.compile_work_config() {
                         Ok(_) => {
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.groups_structure_epoch =
+                                    snap.groups_structure_epoch.wrapping_add(1);
+                            }
+                            (self.repaint_notify)();
                             self.toast(
                                 ToastLevel::Success,
                                 format!("已设为当前订阅「{profile_name}」"),
@@ -3867,6 +5826,7 @@ impl ControllerState {
                     let mut snap = self.snapshot.write();
                     let seq = self.latency_probe_seq.fetch_add(1, Ordering::AcqRel) + 1;
                     snap.network_probe.latency_testing = true;
+                    snap.network_probe.latency_results.clear();
                     seq
                 };
                 (self.repaint_notify)();
@@ -3884,14 +5844,13 @@ impl ControllerState {
                         None => builder.no_proxy().build(),
                     };
 
-                    let mut results = BTreeMap::new();
                     match client_res {
                         Ok(http_cli) => {
-                            let mut handles = Vec::with_capacity(targets.len());
+                            let mut set = tokio::task::JoinSet::new();
                             for target in targets {
                                 let cli = http_cli.clone();
                                 let url = target.url.clone();
-                                handles.push(tokio::spawn(async move {
+                                set.spawn(async move {
                                     let started = Instant::now();
                                     let elapsed_opt = match cli.get(&url).send().await {
                                         Ok(resp)
@@ -3902,28 +5861,53 @@ impl ControllerState {
                                         _ => None,
                                     };
                                     (url, elapsed_opt)
-                                }));
+                                });
                             }
-                            for h in handles {
-                                if let Ok((u, ms_opt)) = h.await {
-                                    results.insert(u, ms_opt);
+
+                            while let Some(joined) = set.join_next().await {
+                                if seq_clone.load(Ordering::Acquire) != my_seq {
+                                    set.abort_all();
+                                    return;
                                 }
+                                if let Ok((url, ms_opt)) = joined {
+                                    let committed = {
+                                        let mut snap = snap_clone.write();
+                                        try_commit_single_latency_probe_result(
+                                            &mut snap, &seq_clone, my_seq, url, ms_opt,
+                                        )
+                                    };
+                                    if !committed {
+                                        set.abort_all();
+                                        return;
+                                    }
+                                    notify_clone();
+                                }
+                            }
+
+                            let finished = {
+                                let mut snap = snap_clone.write();
+                                try_finish_latency_probe(&mut snap, &seq_clone, my_seq)
+                            };
+                            if finished {
+                                notify_clone();
                             }
                         }
                         Err(err) => {
-                            for target in targets {
-                                results.insert(target.url, None);
-                            }
                             tracing::warn!(error = %err, "failed to build network latency probe client");
+                            let mut failed = BTreeMap::new();
+                            for target in targets {
+                                failed.insert(target.url, None);
+                            }
+                            let committed = {
+                                let mut snap = snap_clone.write();
+                                try_commit_latency_probe_result(
+                                    &mut snap, &seq_clone, my_seq, failed,
+                                )
+                            };
+                            if committed {
+                                notify_clone();
+                            }
                         }
-                    }
-
-                    let committed = {
-                        let mut snap = snap_clone.write();
-                        try_commit_latency_probe_result(&mut snap, &seq_clone, my_seq, results)
-                    };
-                    if committed {
-                        notify_clone();
                     }
                 });
             }
@@ -4024,6 +6008,7 @@ impl ControllerState {
                 let snap_clone = Arc::clone(&self.snapshot);
                 let seq_clone = Arc::clone(&self.route_preview_seq);
                 let notify_clone = Arc::clone(&self.repaint_notify);
+                let data_dir = self.data_dir.clone();
 
                 tokio::spawn(async move {
                     let mut dns_answers = Vec::new();
@@ -4061,16 +6046,28 @@ impl ControllerState {
                         }
                     }
 
-                    let (mode, rules_arc, groups_arc) = {
+                    let (mode, rules_arc, groups_arc, rule_providers_arc) = {
                         let snap = snap_clone.read();
                         (
                             snap.mihomo_config.mode,
                             Arc::clone(&snap.rules),
                             Arc::clone(&snap.groups),
+                            Arc::clone(&snap.rule_providers),
                         )
                     };
 
-                    let outcome = evaluate_route_preview(
+                    let rule_provider_behaviors: HashMap<String, String> = rule_providers_arc
+                        .iter()
+                        .map(|rp| (rp.name.clone(), rp.behavior.clone()))
+                        .collect();
+                    let match_ctx = RouteMatchContext {
+                        data_dir: Some(data_dir),
+                        mmdb_override: None,
+                        rule_provider_behaviors,
+                        src_port: None,
+                    };
+
+                    let outcome = evaluate_route_preview_with_context(
                         &query,
                         &clean_target,
                         effective_port,
@@ -4080,6 +6077,7 @@ impl ControllerState {
                         dns_answers,
                         resolved_ips,
                         dns_error,
+                        &match_ctx,
                     );
 
                     let committed = {
@@ -4494,7 +6492,7 @@ impl ControllerState {
                             p.updating = false;
                         }
                         if let Ok(groups) = groups_res {
-                            snap.groups = Arc::new(groups);
+                            apply_refreshed_groups(&mut snap, groups, false);
                         }
                     }
                     match upd_res {
@@ -4575,7 +6573,7 @@ impl ControllerState {
                             }
                         }
                         if let Ok(groups) = groups_res {
-                            snap.groups = Arc::new(groups);
+                            apply_refreshed_groups(&mut snap, groups, false);
                         }
                     }
                     if err_cnt == 0 {
@@ -5086,9 +7084,14 @@ impl ControllerState {
             CoreCommand::UpdateAppPreferences {
                 theme,
                 language,
+                use_window_frame,
                 show_floating_window,
+                spin_floating_icon,
                 release_window_on_close,
                 hide_unavailable_proxies,
+                disable_animations,
+                auto_check_update,
+                github_proxy,
                 enable_smart_override,
                 smart_use_light_gbm,
                 smart_collect_data,
@@ -5104,9 +7107,14 @@ impl ControllerState {
 
                 self.app_cfg.app_theme = theme;
                 self.app_cfg.language = language;
+                self.app_cfg.use_window_frame = use_window_frame;
                 self.app_cfg.show_floating_window = show_floating_window;
+                self.app_cfg.spin_floating_icon = spin_floating_icon;
                 self.app_cfg.release_window_on_close = release_window_on_close;
                 self.app_cfg.hide_unavailable_proxies = hide_unavailable_proxies;
+                self.app_cfg.disable_animations = disable_animations;
+                self.app_cfg.auto_check_update = auto_check_update;
+                self.app_cfg.github_proxy = github_proxy.trim().to_string();
                 self.app_cfg.enable_smart_override = enable_smart_override;
                 self.app_cfg.smart_core_use_light_gbm = smart_use_light_gbm;
                 self.app_cfg.smart_core_collect_data = smart_collect_data;
@@ -5341,10 +7349,17 @@ pub async fn start_core_runtime(
     let gui_rss_bytes = platform::current_process_rss_bytes();
     let gui_private_bytes = platform::current_process_private_bytes();
     let startup_ms = opts.startup_instant.elapsed().as_millis() as u64;
+    let release_repo = if opts.release_repo.trim().is_empty() {
+        updater::DEFAULT_RELEASE_REPO.to_string()
+    } else {
+        opts.release_repo.trim().to_string()
+    };
+    let ui_hibernating = opts.ui_hibernating;
 
-    let initial_snapshot = UiSnapshot {
+    let mut initial_snapshot = UiSnapshot {
         display_version: opts.display_version.clone(),
         upstream_version: opts.upstream_version.clone(),
+        release_repo: release_repo.clone(),
         core_version: String::new(),
         core_running: false,
         data_dir: data_dir.clone(),
@@ -5363,6 +7378,7 @@ pub async fn start_core_runtime(
         },
         ..UiSnapshot::default()
     };
+    initial_snapshot.core_update.specific_version = app_cfg.specific_core_version.clone();
 
     let snapshot = Arc::new(RwLock::new(initial_snapshot));
     for warn_msg in init_warnings {
@@ -5407,15 +7423,20 @@ pub async fn start_core_runtime(
     }
 
     // 2-second GUI process RSS + Private Working Set sampler & expired toast sweeper
+    // (completely skipped while `ui_hibernating` is true to keep background RAM minimal)
     {
         let snap_metrics = Arc::clone(&snapshot);
         let notify_metrics = Arc::clone(&repaint_notify);
+        let hibernating_metrics = Arc::clone(&ui_hibernating);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
+                        if hibernating_metrics.load(Ordering::Relaxed) {
+                            continue;
+                        }
                         let rss = platform::current_process_rss_bytes();
                         let private_bytes = platform::current_process_private_bytes();
                         let now_ms = profile::now_unix_ms();
@@ -5443,6 +7464,20 @@ pub async fn start_core_runtime(
         });
     }
 
+    // Quiet one-shot startup app update check 8 seconds after runtime initialization
+    if app_cfg.auto_check_update {
+        let cmd_tx_upd = cmd_tx.clone();
+        let mut shutdown_upd_rx = shutdown_req_rx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(8)) => {
+                    let _ = cmd_tx_upd.send(CoreCommand::CheckAppUpdate { manual: false });
+                }
+                _ = shutdown_upd_rx.wait_for(|&req| req) => {}
+            }
+        });
+    }
+
     // Main controller event loop
     {
         let snap_loop = Arc::clone(&snapshot);
@@ -5451,7 +7486,9 @@ pub async fn start_core_runtime(
             data_dir,
             display_version: opts.display_version,
             upstream_version: opts.upstream_version,
+            release_repo,
             allow_external_attach: opts.allow_external_attach,
+            ui_hibernating,
             app_cfg,
             mihomo_cfg,
             live_listener_ports: None,
@@ -5477,6 +7514,7 @@ pub async fn start_core_runtime(
             route_preview_seq: Arc::new(AtomicU64::new(0)),
             exit_ip_probe_seq: Arc::new(AtomicU64::new(0)),
             latency_probe_seq: Arc::new(AtomicU64::new(0)),
+            pending_app_update: None,
         };
 
         tokio::spawn(async move {
@@ -5506,7 +7544,9 @@ pub async fn start_core_runtime(
                     }
                     ev_opt = internal_rx.recv() => {
                         if let Some(ev) = ev_opt {
-                            state.handle_internal_event(ev).await;
+                            if !state.handle_internal_event(ev).await {
+                                break;
+                            }
                         }
                     }
                 }
@@ -5523,4 +7563,211 @@ pub async fn start_core_runtime(
         shutdown_done_rx,
         emergency_cleanup,
     })
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use cp_types::ProxyNodeView;
+
+    fn sample_group(name: &str, hidden: bool, now: &str, delay: Option<u32>) -> ProxyGroupView {
+        ProxyGroupView {
+            name: name.to_string(),
+            group_type: "Selector".to_string(),
+            now: now.to_string(),
+            all: vec![ProxyNodeView {
+                name: "HK-01".to_string(),
+                proxy_type: "Shadowsocks".to_string(),
+                alive: delay.is_some(),
+                delay_ms: delay,
+                udp: true,
+                smart_weight: None,
+                provider_name: None,
+            }],
+            hidden,
+            testing: false,
+            tested_count: 0,
+            total_test_count: 0,
+        }
+    }
+
+    #[test]
+    fn groups_structure_epoch_ignores_delay_and_selection_but_bumps_on_structure_change() {
+        let mut snap = UiSnapshot::default();
+        assert_eq!(snap.groups_structure_epoch, 0);
+
+        // Initial non-empty population changes structure (len 0 -> 2)
+        apply_refreshed_groups(
+            &mut snap,
+            vec![
+                sample_group("Proxy", false, "HK-01", None),
+                sample_group("GLOBAL", true, "Proxy", None),
+            ],
+            false,
+        );
+        assert_eq!(snap.groups_structure_epoch, 1);
+
+        // Delay update or proxy selection (`now` change) MUST NOT bump epoch
+        apply_refreshed_groups(
+            &mut snap,
+            vec![
+                sample_group("Proxy", false, "JP-01", Some(48)),
+                sample_group("GLOBAL", true, "Proxy", Some(48)),
+            ],
+            false,
+        );
+        assert_eq!(snap.groups_structure_epoch, 1);
+
+        // Visibility flip (`hidden` true -> false) MUST bump epoch
+        apply_refreshed_groups(
+            &mut snap,
+            vec![
+                sample_group("Proxy", false, "JP-01", Some(48)),
+                sample_group("GLOBAL", false, "Proxy", Some(48)),
+            ],
+            false,
+        );
+        assert_eq!(snap.groups_structure_epoch, 2);
+
+        // Group rename MUST bump epoch
+        apply_refreshed_groups(
+            &mut snap,
+            vec![
+                sample_group("AutoSelect", false, "JP-01", Some(48)),
+                sample_group("GLOBAL", false, "AutoSelect", Some(48)),
+            ],
+            false,
+        );
+        assert_eq!(snap.groups_structure_epoch, 3);
+
+        // Explicit force bump (e.g. profile activation with identical group names) MUST bump epoch
+        apply_refreshed_groups(
+            &mut snap,
+            vec![
+                sample_group("AutoSelect", false, "JP-01", Some(48)),
+                sample_group("GLOBAL", false, "AutoSelect", Some(48)),
+            ],
+            true,
+        );
+        assert_eq!(snap.groups_structure_epoch, 4);
+    }
+
+    #[tokio::test]
+    async fn streaming_delay_coalescer_updates_counts_and_keeps_structure_epoch_stable() {
+        let mut initial = UiSnapshot::default();
+        let nodes: Vec<ProxyNodeView> = (0..8)
+            .map(|i| ProxyNodeView {
+                name: format!("N-{i}"),
+                proxy_type: "VMess".to_string(),
+                alive: true,
+                delay_ms: None,
+                udp: true,
+                smart_weight: None,
+                provider_name: None,
+            })
+            .collect();
+        apply_refreshed_groups(
+            &mut initial,
+            vec![ProxyGroupView {
+                name: "Proxy".to_string(),
+                group_type: "Selector".to_string(),
+                now: "N-0".to_string(),
+                all: nodes,
+                hidden: false,
+                testing: true,
+                tested_count: 0,
+                total_test_count: 8,
+            }],
+            false,
+        );
+        let initial_epoch = initial.groups_structure_epoch;
+        let snap = Arc::new(RwLock::new(initial));
+        let repaints = Arc::new(AtomicU64::new(0));
+        let repaints_c = Arc::clone(&repaints);
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            repaints_c.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        // Push 6 items (triggers immediate 6-item micro-batch flush) then 2 more after a short delay
+        let sender = tokio::spawn(async move {
+            for i in 0..6u32 {
+                tx.send((format!("N-{i}"), Some(20 + i * 10))).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            tx.send(("N-6".to_string(), None)).unwrap();
+            tx.send(("N-7".to_string(), Some(15))).unwrap();
+        });
+
+        let (total, ok, best) = consume_streaming_group_delays("Proxy", rx, &snap, &notify).await;
+        sender.await.unwrap();
+
+        assert_eq!(total, 8);
+        assert_eq!(ok, 7);
+        assert_eq!(best, Some(("N-7".to_string(), 15)));
+        assert!(repaints.load(Ordering::Relaxed) >= 2);
+
+        let guard = snap.read();
+        assert_eq!(guard.groups_structure_epoch, initial_epoch);
+        assert!(guard.delay_update_seq >= 2);
+        let g = &guard.groups[0];
+        assert!(!g.testing);
+        assert_eq!(g.tested_count, 8);
+        assert_eq!(g.total_test_count, 8);
+        assert_eq!(g.all[6].delay_ms, None);
+        assert!(!g.all[6].alive);
+        assert_eq!(g.all[7].delay_ms, Some(15));
+        assert!(g.all[7].alive);
+    }
+
+    #[test]
+    fn streaming_network_latency_probe_discards_stale_generation_items() {
+        let mut snap = UiSnapshot::default();
+        let seq = AtomicU64::new(0);
+        let run1 = seq.fetch_add(1, Ordering::AcqRel) + 1;
+        snap.network_probe.latency_testing = true;
+
+        assert!(try_commit_single_latency_probe_result(
+            &mut snap,
+            &seq,
+            run1,
+            "https://fast.test".to_string(),
+            Some(25),
+        ));
+        assert_eq!(
+            snap.network_probe.latency_results.get("https://fast.test"),
+            Some(&Some(25))
+        );
+        assert!(snap.network_probe.latency_testing);
+
+        // Start newer run2; late results & finish from run1 must be ignored
+        let run2 = seq.fetch_add(1, Ordering::AcqRel) + 1;
+        assert!(!try_commit_single_latency_probe_result(
+            &mut snap,
+            &seq,
+            run1,
+            "https://slow.test".to_string(),
+            Some(999),
+        ));
+        assert!(!try_finish_latency_probe(&mut snap, &seq, run1));
+        assert!(snap.network_probe.latency_testing);
+        assert!(!snap
+            .network_probe
+            .latency_results
+            .contains_key("https://slow.test"));
+
+        assert!(try_commit_single_latency_probe_result(
+            &mut snap,
+            &seq,
+            run2,
+            "https://slow.test".to_string(),
+            Some(64),
+        ));
+        assert!(try_finish_latency_probe(&mut snap, &seq, run2));
+        assert!(!snap.network_probe.latency_testing);
+        assert_eq!(
+            snap.network_probe.latency_results.get("https://slow.test"),
+            Some(&Some(64))
+        );
+    }
 }

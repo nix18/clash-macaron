@@ -1,11 +1,14 @@
 use crate::i18n::{I18n, TextKey};
-use crate::icons::{icon_primary_button, neutral_tag, status_dot_badge, VectorIcon};
-use crate::primitives::{split_row, text_input_box, vector_search_capsule};
-use crate::theme::{ThemePalette, CONTROL_HEIGHT, FONT_CAPTION, FONT_MICRO};
-use crate::views::toggle_switch;
+use crate::icons::{icon_primary_button, neutral_tag, VectorIcon};
+use crate::macaron_art::paint_cloud_network_spot;
+use crate::primitives::{macaron_pill_badge, split_row, text_input_box, vector_search_capsule};
+use crate::theme::{
+    MacaronTriad, ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_MICRO,
+};
+use crate::views::{measure_macaron_pill_width, toggle_switch};
 use cp_types::{CoreCommand, RuleItem, UiSnapshot};
 use egui::{
-    pos2, vec2, Align, ComboBox, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText,
+    pos2, vec2, Align, ComboBox, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense,
     Stroke, TextStyle, TextWrapMode, Ui, WidgetText,
 };
 use egui_extras::{Column, TableBuilder};
@@ -65,17 +68,7 @@ impl RulesViewState {
                 format_usize_commas(snap.rules.len())
             )
         };
-        let count_w = ui.fonts(|f| {
-            f.layout_no_wrap(
-                count_txt.clone(),
-                FontId::monospace(FONT_CAPTION),
-                palette.text_secondary,
-            )
-            .size()
-            .x
-            .ceil()
-                + 6.0
-        });
+        let count_w = measure_macaron_pill_width(ui, &count_txt);
 
         split_row(
             ui,
@@ -93,12 +86,7 @@ impl RulesViewState {
                 );
             },
             |ui| {
-                ui.label(
-                    RichText::new(&count_txt)
-                        .size(FONT_CAPTION)
-                        .monospace()
-                        .color(palette.text_secondary),
-                );
+                macaron_pill_badge(ui, &count_txt, palette.lavender);
             },
         );
 
@@ -112,13 +100,41 @@ impl RulesViewState {
         // 6-Column High-Signal Virtual-Scrolling Rules Table
         Frame::new()
             .fill(palette.bg_card)
-            .stroke(Stroke::new(1.0_f32, palette.border))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 6))
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let avail_h = ui.available_height().max(180.0);
                 ui.set_min_height(avail_h);
+
+                if filtered.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(((avail_h - 140.0) * 0.38).max(20.0));
+                        let (spot_rect, _) =
+                            ui.allocate_exact_size(vec2(190.0, 95.0), Sense::hover());
+                        paint_cloud_network_spot(ui.painter(), spot_rect, palette);
+                        ui.add_space(10.0);
+                        let empty_msg = if q_lower.is_empty() {
+                            if i18n.is_zh() {
+                                "暂无分流规则"
+                            } else {
+                                "No routing rules loaded"
+                            }
+                        } else if i18n.is_zh() {
+                            "未找到匹配的分流规则"
+                        } else {
+                            "No matching rules found"
+                        };
+                        ui.label(
+                            RichText::new(empty_msg)
+                                .size(FONT_BODY)
+                                .color(palette.text_secondary),
+                        );
+                    });
+                    return;
+                }
+
                 ui.spacing_mut().item_spacing.x = 6.0;
 
                 let table_left = ui.cursor().min.x;
@@ -126,22 +142,22 @@ impl RulesViewState {
 
                 TableBuilder::new(ui)
                     .id_salt("cp_rules_virtual_table_v3")
-                    .striped(false)
+                    .striped(true)
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .cell_layout(Layout::left_to_right(Align::Center))
                     .column(Column::exact(48.0))
                     .column(Column::exact(48.0))
                     .column(
-                        Column::initial(132.0)
-                            .at_least(96.0)
+                        Column::initial(152.0)
+                            .at_least(116.0)
                             .clip(true)
                             .resizable(true),
                     )
                     .column(Column::remainder().at_least(124.0).clip(true))
                     .column(
-                        Column::initial(136.0)
-                            .at_least(96.0)
+                        Column::initial(156.0)
+                            .at_least(116.0)
                             .clip(true)
                             .resizable(true),
                     )
@@ -178,7 +194,7 @@ impl RulesViewState {
                         }
                     })
                     .body(|body| {
-                        body.rows(34.0, filtered.len(), |mut row| {
+                        body.rows(36.0, filtered.len(), |mut row| {
                             let (orig_idx, rule) = filtered[row.index()];
                             let disabled = rule.extra.as_ref().is_some_and(|e| e.disabled);
 
@@ -213,9 +229,17 @@ impl RulesViewState {
                                 }
                             });
 
-                            // Col 2: Rule Type (quiet neutral micro-tag — zero cyan pill noise)
+                            // Col 2: Rule Type mapped cleanly to Macaron semantic triads
                             row.col(|ui| {
-                                neutral_tag(ui, None, &rule.rule_type, palette);
+                                if disabled {
+                                    neutral_tag(ui, None, &rule.rule_type, palette);
+                                } else {
+                                    macaron_pill_badge(
+                                        ui,
+                                        &rule.rule_type,
+                                        rule_type_triad(&rule.rule_type, palette),
+                                    );
+                                }
                             });
 
                             // Col 3: Payload
@@ -242,19 +266,17 @@ impl RulesViewState {
                                 .on_hover_text(payload_txt);
                             });
 
-                            // Col 4: Target Policy (status_dot_badge on quiet neutral surface)
+                            // Col 4: High-contrast Target Policy badge
                             row.col(|ui| {
-                                let upper = rule.proxy.to_ascii_uppercase();
-                                let dot_col = if disabled {
-                                    palette.text_muted
-                                } else if upper == "DIRECT" {
-                                    palette.success
-                                } else if upper.contains("REJECT") || upper.contains("DROP") {
-                                    palette.danger
+                                if disabled {
+                                    neutral_tag(ui, None, &rule.proxy, palette);
                                 } else {
-                                    palette.accent
-                                };
-                                status_dot_badge(ui, &rule.proxy, dot_col, palette);
+                                    macaron_pill_badge(
+                                        ui,
+                                        &rule.proxy,
+                                        policy_target_triad(&rule.proxy, palette),
+                                    );
+                                }
                             });
 
                             // Col 5: Hit Statistics (tabular monospace number: >0 text_primary, 0 text_muted)
@@ -445,6 +467,53 @@ impl RulesViewState {
     }
 }
 
+fn rule_type_triad(rule_type: &str, palette: &ThemePalette) -> MacaronTriad {
+    let upper = rule_type.trim().to_ascii_uppercase();
+    if upper.contains("DOMAIN") || upper.contains("HOST") {
+        palette.sky
+    } else if upper.contains("GEOIP")
+        || upper.contains("GEOSITE")
+        || upper.contains("RULE-SET")
+        || upper.contains("RULESET")
+    {
+        palette.lavender
+    } else if upper.contains("IP-CIDR")
+        || upper.contains("IPCIDR")
+        || upper.contains("SRC-IP")
+        || upper.contains("DST-PORT")
+        || upper.contains("SRC-PORT")
+        || upper.contains("NETWORK")
+        || upper.contains("IP-ASN")
+    {
+        palette.peach
+    } else if upper.contains("PROCESS")
+        || upper.contains("UID")
+        || upper.contains("IN-NAME")
+        || upper.contains("IN-TYPE")
+    {
+        palette.mint
+    } else if upper == "MATCH" || upper == "FINAL" {
+        palette.sakura
+    } else {
+        palette.lavender
+    }
+}
+
+fn policy_target_triad(proxy: &str, palette: &ThemePalette) -> MacaronTriad {
+    let upper = proxy.trim().to_ascii_uppercase();
+    if upper == "DIRECT" {
+        palette.mint
+    } else if upper.contains("REJECT") || upper.contains("DROP") {
+        palette.sakura
+    } else {
+        MacaronTriad {
+            ink: palette.accent_primary_fg,
+            border: palette.accent_primary,
+            wash: palette.accent_primary,
+        }
+    }
+}
+
 fn measure_primary_btn_width(ui: &Ui, has_icon: bool, label: &str) -> f32 {
     let galley = WidgetText::from(RichText::new(label).size(FONT_CAPTION).strong()).into_galley(
         ui,
@@ -496,6 +565,138 @@ mod tests {
         }
         assert_eq!(format_usize_commas(3501), "3,501");
         assert_eq!(format_usize_commas(1234567), "1,234,567");
+
+        let p = ThemePalette::studio_cream_light();
+        assert_eq!(rule_type_triad("DOMAIN-SUFFIX", &p), p.sky);
+        assert_eq!(rule_type_triad("GEOIP", &p), p.lavender);
+        assert_eq!(rule_type_triad("GEOSITE", &p), p.lavender);
+        assert_eq!(rule_type_triad("IP-CIDR", &p), p.peach);
+        assert_eq!(rule_type_triad("PROCESS-NAME", &p), p.mint);
+        assert_eq!(rule_type_triad("MATCH", &p), p.sakura);
+    }
+
+    fn collect_text_shapes<'a>(
+        clip_rect: Rect,
+        shape: &'a egui::Shape,
+        out: &mut Vec<(Rect, &'a egui::epaint::TextShape)>,
+    ) {
+        match shape {
+            egui::Shape::Vec(children) => {
+                for ch in children {
+                    collect_text_shapes(clip_rect, ch, out);
+                }
+            }
+            egui::Shape::Text(ts) => out.push((clip_rect, ts)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn clipped_table_badges_paint_full_untruncated_labels() {
+        use crate::icons::{icon_pill_badge, status_dot_badge};
+        use crate::theme::apply_theme;
+        use cp_types::ThemeMode;
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let ctx = egui::Context::default();
+            let palette = apply_theme(&ctx, mode);
+
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(860.0, 320.0))),
+                ..Default::default()
+            };
+
+            let out = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    TableBuilder::new(ui)
+                        .id_salt(("cp_test_clipped_badges", palette.is_dark))
+                        .auto_shrink([false, false])
+                        .cell_layout(Layout::left_to_right(Align::Center))
+                        .column(Column::initial(152.0).at_least(116.0).clip(true))
+                        .column(Column::initial(152.0).at_least(116.0).clip(true))
+                        .column(Column::initial(156.0).at_least(116.0).clip(true))
+                        .column(Column::initial(156.0).at_least(116.0).clip(true))
+                        .body(|body| {
+                            body.rows(36.0, 1, |mut row| {
+                                row.col(|ui| {
+                                    macaron_pill_badge(ui, "DomainSuffix", palette.sky);
+                                });
+                                row.col(|ui| {
+                                    neutral_tag(ui, None, "DomainSuffix", &palette);
+                                });
+                                row.col(|ui| {
+                                    status_dot_badge(
+                                        ui,
+                                        "Fallback",
+                                        palette.accent_warning,
+                                        &palette,
+                                    );
+                                });
+                                row.col(|ui| {
+                                    icon_pill_badge(
+                                        ui,
+                                        Some(VectorIcon::Send),
+                                        "DIRECT",
+                                        palette.mint.ink,
+                                        palette.mint.wash,
+                                    );
+                                });
+                            });
+                        });
+                });
+            });
+
+            let mut text_shapes = Vec::new();
+            for clipped in &out.shapes {
+                collect_text_shapes(clipped.clip_rect, &clipped.shape, &mut text_shapes);
+            }
+
+            let mut rendered_glyphs = Vec::new();
+            for (clip_rect, ts) in &text_shapes {
+                let glyphs: String = ts
+                    .galley
+                    .rows
+                    .iter()
+                    .flat_map(|r| r.glyphs.iter())
+                    .map(|g| g.chr)
+                    .collect();
+                assert!(
+                    !ts.galley.elided,
+                    "badge galley must not be elided inside clipped TableBuilder column: input={:?}, glyphs={:?}",
+                    ts.galley.text(),
+                    glyphs
+                );
+                let text_right = ts.pos.x + ts.galley.size().x;
+                assert!(
+                    text_right <= clip_rect.max.x + 1.0,
+                    "badge glyphs must fit inside column clip_rect for {:?}: text_right={text_right} > clip_max_x={}",
+                    glyphs,
+                    clip_rect.max.x
+                );
+                assert!(
+                    glyphs != ".." && glyphs != "..." && !glyphs.contains('\u{2026}'),
+                    "badge label must not truncate inside clipped TableBuilder column: {glyphs:?}"
+                );
+                rendered_glyphs.push(glyphs);
+            }
+
+            let domain_suffix_count = rendered_glyphs
+                .iter()
+                .filter(|t| t.as_str() == "DomainSuffix")
+                .count();
+            assert_eq!(
+                domain_suffix_count, 2,
+                "expected both macaron_pill_badge and neutral_tag to lay out exact 'DomainSuffix' glyphs, got {rendered_glyphs:?}"
+            );
+            assert!(
+                rendered_glyphs.iter().any(|t| t == "Fallback"),
+                "expected status_dot_badge to lay out exact 'Fallback' glyphs, got {rendered_glyphs:?}"
+            );
+            assert!(
+                rendered_glyphs.iter().any(|t| t == "DIRECT"),
+                "expected icon_pill_badge to lay out exact 'DIRECT' glyphs, got {rendered_glyphs:?}"
+            );
+        }
     }
 
     #[test]

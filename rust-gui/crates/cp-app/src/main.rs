@@ -8,13 +8,18 @@ use cp_types::{CoreCommand, WindowController, WindowSavedState};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DISPLAY_VERSION: &str = env!("CP_DISPLAY_VERSION");
 const UPSTREAM_VERSION: &str = env!("CP_UPSTREAM_VERSION");
-const RELEASE_REPO: &str = env!("CP_RELEASE_REPO");
+const RELEASE_REPO: &str = match option_env!("CP_RELEASE_REPO") {
+    Some(v) if !v.is_empty() => v,
+    _ => "nix18/clash-party",
+};
+const DELAYED_TRIM_FIRST_MS: u64 = 450;
+const DELAYED_TRIM_SECOND_DELTA_MS: u64 = 1_550;
 
 #[derive(Debug, Default)]
 struct CliOptions {
@@ -374,14 +379,118 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn should_execute_delayed_trim(
+    trim_generation: &AtomicU64,
+    ui_hibernating: &AtomicBool,
+    expected_gen: u64,
+) -> bool {
+    trim_generation.load(Ordering::Acquire) == expected_gen
+        && ui_hibernating.load(Ordering::Acquire)
+}
+
+async fn run_delayed_trim_sequence<F: FnMut() + Send>(
+    trim_generation: Arc<AtomicU64>,
+    ui_hibernating: Arc<AtomicBool>,
+    expected_gen: u64,
+    first_delay: Duration,
+    second_delay: Duration,
+    mut trim_fn: F,
+) {
+    tokio::time::sleep(first_delay).await;
+    if !should_execute_delayed_trim(&trim_generation, &ui_hibernating, expected_gen) {
+        return;
+    }
+    trim_fn();
+
+    tokio::time::sleep(second_delay).await;
+    if !should_execute_delayed_trim(&trim_generation, &ui_hibernating, expected_gen) {
+        return;
+    }
+    trim_fn();
+}
+
+#[cfg(windows)]
+fn apply_win11_rounded_corners(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryW,
+    };
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    const DWMAPI_DLL_W: &[u16] = &[
+        b'd' as u16,
+        b'w' as u16,
+        b'm' as u16,
+        b'a' as u16,
+        b'p' as u16,
+        b'i' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    const PROC_NAME: &[u8] = b"DwmSetWindowAttribute\0";
+
+    type DwmSetWindowAttributeFn = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+
+    static DWM_SET_WINDOW_ATTRIBUTE: OnceLock<Option<DwmSetWindowAttributeFn>> = OnceLock::new();
+
+    let func = *DWM_SET_WINDOW_ATTRIBUTE.get_or_init(|| {
+        // SAFETY: Dynamically resolves `DwmSetWindowAttribute` from `dwmapi.dll` once per
+        // process so Windows 10 or older systems degrade cleanly without extra crate dependencies.
+        unsafe {
+            let mut module = GetModuleHandleW(DWMAPI_DLL_W.as_ptr());
+            if module.is_null() {
+                module = LoadLibraryW(DWMAPI_DLL_W.as_ptr());
+            }
+            if module.is_null() {
+                return None;
+            }
+            let proc_addr = GetProcAddress(module, PROC_NAME.as_ptr())?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                DwmSetWindowAttributeFn,
+            >(proc_addr))
+        }
+    });
+
+    if let Some(dwm_set_window_attribute) = func {
+        let preference = DWMWCP_ROUND;
+        // SAFETY: `hwnd_raw` is the live Win32 main window handle; `preference` is a 4-byte `u32`
+        // (`DWMWCP_ROUND = 2`) matching `DWMWA_WINDOW_CORNER_PREFERENCE` (`33`). Errors on
+        // Windows 10 or older are silently ignored.
+        unsafe {
+            let _ = dwm_set_window_attribute(
+                hwnd_raw as HWND,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&preference as *const u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
 /// Thread-safe native OS window & clipboard bridge solving Win32 hidden-window `WM_PAINT`
 /// wake deadlocks, close-from-tray hangs, working-set hibernation, and cross-thread clipboard copy.
 struct NativeWindowWaker {
     hwnd_raw: AtomicIsize,
     egui_ctx: Mutex<Option<egui::Context>>,
     visible_flag: AtomicBool,
+    main_window_hidden: AtomicBool,
     last_show_ms: AtomicU64,
     ui_hibernating: Arc<AtomicBool>,
+    trim_generation: Arc<AtomicU64>,
+    cached_system_theme: AtomicU8,
+    #[cfg(not(any(windows, target_os = "linux")))]
+    tray_sync_pending: AtomicBool,
+    rt_handle: Option<tokio::runtime::Handle>,
     snapshot: cp_ui::tray::SharedUiSnapshot,
 }
 
@@ -390,22 +499,43 @@ impl NativeWindowWaker {
         initial_visible: bool,
         ui_hibernating: Arc<AtomicBool>,
         snapshot: cp_ui::tray::SharedUiSnapshot,
+        rt_handle: Option<tokio::runtime::Handle>,
     ) -> Self {
         Self {
             hwnd_raw: AtomicIsize::new(0),
             egui_ctx: Mutex::new(None),
             visible_flag: AtomicBool::new(initial_visible),
+            main_window_hidden: AtomicBool::new(!initial_visible),
             last_show_ms: AtomicU64::new(if initial_visible { now_unix_ms() } else { 0 }),
             ui_hibernating,
+            trim_generation: Arc::new(AtomicU64::new(0)),
+            cached_system_theme: AtomicU8::new(0),
+            #[cfg(not(any(windows, target_os = "linux")))]
+            tray_sync_pending: AtomicBool::new(false),
+            rt_handle,
             snapshot,
         }
     }
 
+    fn is_main_window_hidden(&self) -> bool {
+        self.main_window_hidden.load(Ordering::Acquire)
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn clear_tray_sync_pending(&self) {
+        self.tray_sync_pending.store(false, Ordering::Release);
+    }
+
     fn set_hwnd(&self, hwnd: isize) {
         self.hwnd_raw.store(hwnd, Ordering::Release);
+        #[cfg(windows)]
+        apply_win11_rounded_corners(hwnd);
     }
 
     fn set_egui_ctx(&self, ctx: egui::Context) {
+        self.cache_system_theme(ctx.system_theme());
+        #[cfg(not(any(windows, target_os = "linux")))]
+        self.tray_sync_pending.store(false, Ordering::Release);
         if let Ok(mut guard) = self.egui_ctx.lock() {
             *guard = Some(ctx);
         }
@@ -417,18 +547,78 @@ impl NativeWindowWaker {
         }
     }
 
+    fn cache_system_theme(&self, theme: Option<egui::Theme>) {
+        let encoded = match theme {
+            Some(egui::Theme::Light) => 1,
+            Some(egui::Theme::Dark) => 2,
+            None => 0,
+        };
+        self.cached_system_theme.store(encoded, Ordering::Release);
+    }
+
     fn current_system_theme(&self) -> Option<egui::Theme> {
-        self.egui_ctx
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().and_then(egui::Context::system_theme))
+        if !self.ui_hibernating.load(Ordering::Acquire) {
+            let live = self
+                .egui_ctx
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(egui::Context::system_theme));
+            self.cache_system_theme(live);
+            return live;
+        }
+        match self.cached_system_theme.load(Ordering::Acquire) {
+            1 => Some(egui::Theme::Light),
+            2 => Some(egui::Theme::Dark),
+            _ => None,
+        }
+    }
+
+    fn schedule_delayed_trim(&self, expected_gen: u64) {
+        let trim_gen = Arc::clone(&self.trim_generation);
+        let hibernating = Arc::clone(&self.ui_hibernating);
+
+        let rt = self
+            .rt_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+
+        if let Some(handle) = rt {
+            handle.spawn(run_delayed_trim_sequence(
+                trim_gen,
+                hibernating,
+                expected_gen,
+                Duration::from_millis(DELAYED_TRIM_FIRST_MS),
+                Duration::from_millis(DELAYED_TRIM_SECOND_DELTA_MS),
+                cp_core::platform::trim_current_process_working_set,
+            ));
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("cp-ws-trim".to_string())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(DELAYED_TRIM_FIRST_MS));
+                    if !should_execute_delayed_trim(&trim_gen, &hibernating, expected_gen) {
+                        return;
+                    }
+                    cp_core::platform::trim_current_process_working_set();
+
+                    std::thread::sleep(Duration::from_millis(DELAYED_TRIM_SECOND_DELTA_MS));
+                    if !should_execute_delayed_trim(&trim_gen, &hibernating, expected_gen) {
+                        return;
+                    }
+                    cp_core::platform::trim_current_process_working_set();
+                });
+        }
     }
 }
 
 impl WindowController for NativeWindowWaker {
     fn show_and_focus(&self) {
         self.ui_hibernating.store(false, Ordering::Release);
+        self.trim_generation.fetch_add(1, Ordering::AcqRel);
         self.visible_flag.store(true, Ordering::Release);
+        self.main_window_hidden.store(false, Ordering::Release);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        self.tray_sync_pending.store(false, Ordering::Release);
         self.last_show_ms.store(now_unix_ms(), Ordering::Release);
         {
             let mut w = self.snapshot.write();
@@ -485,14 +675,18 @@ impl WindowController for NativeWindowWaker {
 
     fn hide_to_tray(&self, trim_working_set: bool) {
         self.visible_flag.store(false, Ordering::Release);
+        self.main_window_hidden.store(true, Ordering::Release);
         self.last_show_ms.store(0, Ordering::Release);
-        self.ui_hibernating.store(true, Ordering::Release);
-        {
+        let should_hibernate = {
             let mut w = self.snapshot.write();
             w.show_window_requested = false;
             w.open_command_palette_requested = false;
             w.hide_window_requested = true;
-        }
+            cfg!(windows) || !w.app_config.show_floating_window
+        };
+        self.ui_hibernating
+            .store(should_hibernate, Ordering::Release);
+        let trim_gen = self.trim_generation.fetch_add(1, Ordering::AcqRel) + 1;
 
         #[cfg(windows)]
         {
@@ -518,7 +712,7 @@ impl WindowController for NativeWindowWaker {
         }
 
         if trim_working_set {
-            cp_core::platform::trim_current_process_working_set();
+            self.schedule_delayed_trim(trim_gen);
         }
     }
 
@@ -558,17 +752,24 @@ impl WindowController for NativeWindowWaker {
         let (should_force_wake, needs_fallback_pill) = {
             let s = self.snapshot.read();
             (
-                s.show_window_requested
-                    || s.hide_window_requested
-                    || s.open_command_palette_requested
-                    || s.quit_requested,
+                s.show_window_requested || s.open_command_palette_requested || s.quit_requested,
                 !cfg!(windows) && s.app_config.show_floating_window,
             )
         };
         if should_force_wake {
             self.ui_hibernating.store(false, Ordering::Release);
+            self.trim_generation.fetch_add(1, Ordering::AcqRel);
         }
-        if should_force_wake || needs_fallback_pill || !self.ui_hibernating.load(Ordering::Acquire)
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let tray_sync_wake = self.ui_hibernating.load(Ordering::Acquire)
+            && !self.tray_sync_pending.swap(true, Ordering::AcqRel);
+        #[cfg(any(windows, target_os = "linux"))]
+        let tray_sync_wake = false;
+
+        if should_force_wake
+            || needs_fallback_pill
+            || tray_sync_wake
+            || !self.ui_hibernating.load(Ordering::Acquire)
         {
             if let Ok(guard) = self.egui_ctx.lock() {
                 if let Some(ctx) = guard.as_ref() {
@@ -580,6 +781,7 @@ impl WindowController for NativeWindowWaker {
 
     fn request_close(&self) {
         self.ui_hibernating.store(false, Ordering::Release);
+        self.trim_generation.fetch_add(1, Ordering::AcqRel);
         self.snapshot.write().quit_requested = true;
 
         #[cfg(windows)]
@@ -752,7 +954,7 @@ struct ClashPartyAppShell {
     core: cp_core::CoreHandle,
     tray: ShellTraySlot,
     floating_capsule: cp_ui::floating_pill::FloatingCapsuleController,
-    win_ctrl: Arc<dyn WindowController>,
+    win_waker: Arc<NativeWindowWaker>,
     data_dir: PathBuf,
     last_window_state: WindowSavedState,
     ui_hibernating: Arc<AtomicBool>,
@@ -838,16 +1040,24 @@ impl eframe::App for ClashPartyAppShell {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         eframe::App::update(&mut self.inner, ctx, frame);
 
-        if !self.ui_hibernating.load(Ordering::Acquire) {
+        let is_hibernating = self.ui_hibernating.load(Ordering::Acquire);
+        if !is_hibernating && !self.win_waker.is_main_window_hidden() {
             self.capture_viewport_geometry(ctx);
         }
+
+        #[cfg(not(any(windows, target_os = "linux")))]
+        self.win_waker.clear_tray_sync_pending();
 
         let (quit_requested, show_floating, theme_mode, wake_pending, release_on_close) = {
             let snap = self.core.snapshot.read();
             #[cfg(any(windows, target_os = "linux"))]
             if let Ok(mut guard) = self.tray.lock() {
                 if let Some(tray) = guard.as_mut() {
-                    tray.sync_from_snapshot(&snap);
+                    if is_hibernating {
+                        tray.notify_background_sync();
+                    } else {
+                        tray.sync_from_snapshot(&snap);
+                    }
                 }
             }
             #[cfg(not(any(windows, target_os = "linux")))]
@@ -868,13 +1078,12 @@ impl eframe::App for ClashPartyAppShell {
         self.floating_capsule.sync(show_floating, is_dark);
 
         // Suppress eframe's automatic first-frame `window.set_visible(true)` when launched with
-        // `--minimized` / `--silent` / `silentStart: true`, and trim working set on the final
-        // guard frame when `release_window_on_close` is enabled.
+        // `--minimized` / `--silent` / `silentStart: true`, and reschedule the delayed working-set
+        // trim cleanly (superseding earlier trim generations via `trim_generation`).
         if self.initial_hide_guard_frames > 0 {
             self.initial_hide_guard_frames -= 1;
-            if self.ui_hibernating.load(Ordering::Acquire) && !wake_pending && !quit_requested {
-                let trim_now = self.initial_hide_guard_frames == 0 && release_on_close;
-                self.win_ctrl.hide_to_tray(trim_now);
+            if self.win_waker.is_main_window_hidden() && !wake_pending && !quit_requested {
+                self.win_waker.hide_to_tray(release_on_close);
             } else {
                 self.initial_hide_guard_frames = 0;
             }
@@ -882,7 +1091,7 @@ impl eframe::App for ClashPartyAppShell {
 
         if quit_requested && !self.quit_dispatched {
             self.quit_dispatched = true;
-            self.win_ctrl.request_close();
+            self.win_waker.request_close();
         }
     }
 
@@ -977,10 +1186,12 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     let core_opts = cp_core::CoreInitOptions {
         display_version: DISPLAY_VERSION.to_string(),
         upstream_version: UPSTREAM_VERSION.to_string(),
+        release_repo: RELEASE_REPO.to_string(),
         force_portable: is_portable,
         startup_instant,
         data_dir_override: Some(data_dir.clone()),
         allow_external_attach: true,
+        ui_hibernating: Arc::clone(&ui_hibernating),
     };
 
     let core = rt
@@ -996,12 +1207,14 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     let disable_tray = app_cfg.disable_tray;
     let force_silent = cli.force_silent;
     let initial_visible = !(force_silent || (app_cfg.silent_start && !disable_tray));
-    ui_hibernating.store(!initial_visible, Ordering::Release);
+    let initial_hibernating = !initial_visible && (cfg!(windows) || !app_cfg.show_floating_window);
+    ui_hibernating.store(initial_hibernating, Ordering::Release);
 
     let win_waker = Arc::new(NativeWindowWaker::new(
         initial_visible,
         Arc::clone(&ui_hibernating),
         Arc::clone(&core.snapshot),
+        Some(rt.handle().clone()),
     ));
     let win_ctrl_dyn: Arc<dyn WindowController> = win_waker.clone();
 
@@ -1053,7 +1266,9 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 waker_ref.request_close();
             } else if show_req || palette_req {
                 waker_ref.show_and_focus();
-            } else if !hibernating_ref.load(Ordering::Acquire) {
+            } else if !hibernating_ref.load(Ordering::Acquire)
+                || !cfg!(any(windows, target_os = "linux"))
+            {
                 waker_ref.request_repaint();
             }
         })
@@ -1085,19 +1300,39 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         .context("failed to start single-instance handoff server")?;
 
     // Lightweight background heartbeat while hidden in tray so direct snapshot mutations
-    // (such as toggling floating capsule from tray while core is offline/idle) sync promptly.
+    // (such as toggling floating capsule from tray while core is offline/idle) sync promptly
+    // without touching egui pages, cloning UiSnapshot, or waking tray threads when idle.
     {
         let bg_watchdog = Arc::clone(&background_sync);
         let hib_watchdog = Arc::clone(&ui_hibernating);
+        let snap_watchdog = Arc::clone(&core.snapshot);
         let mut done_rx = core.shutdown_done_rx.clone();
+        let initial_watchdog_state = (app_cfg.show_floating_window, app_cfg.app_theme);
         rt.spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(500));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_state = initial_watchdog_state;
             loop {
                 tokio::select! {
                     _ = done_rx.wait_for(|&done| done) => break,
                     _ = ticker.tick() => {
-                        if hib_watchdog.load(Ordering::Acquire) {
+                        if !hib_watchdog.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let (show_req, palette_req, quit_req, show_floating, theme_mode) = {
+                            let s = snap_watchdog.read();
+                            (
+                                s.show_window_requested,
+                                s.open_command_palette_requested,
+                                s.quit_requested,
+                                s.app_config.show_floating_window,
+                                s.app_config.app_theme,
+                            )
+                        };
+                        let cur_state = (show_floating, theme_mode);
+                        let state_changed = cur_state != last_state;
+                        last_state = cur_state;
+                        if show_req || palette_req || quit_req || state_changed {
                             bg_watchdog();
                         }
                     }
@@ -1118,6 +1353,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("Clash Party v{DISPLAY_VERSION}"))
         .with_app_id("mihomo-party")
+        .with_decorations(app_cfg.use_window_frame)
         .with_visible(initial_visible)
         .with_inner_size([init_width, init_height])
         .with_min_inner_size([840.0, 560.0])
@@ -1199,9 +1435,13 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 win_ctrl_for_creator.show_and_focus();
             }
 
-            let (init_floating, init_theme) = {
+            let (init_floating, init_theme, init_release_on_close) = {
                 let s = core.snapshot.read();
-                (s.app_config.show_floating_window, s.app_config.app_theme)
+                (
+                    s.app_config.show_floating_window,
+                    s.app_config.app_theme,
+                    s.app_config.release_window_on_close,
+                )
             };
             let init_dark = cp_ui::theme::resolve_is_dark(init_theme, cc.egui_ctx.system_theme());
             capsule_for_creator.sync(init_floating, init_dark);
@@ -1233,7 +1473,8 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 0
             };
             if initial_hide_guard_frames > 0 {
-                win_ctrl_for_creator.hide_to_tray(true);
+                hibernating_for_creator.store(cfg!(windows) || !init_floating, Ordering::Release);
+                win_ctrl_for_creator.hide_to_tray(init_release_on_close);
             }
 
             Ok(Box::new(ClashPartyAppShell {
@@ -1241,7 +1482,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 core,
                 tray: shell_tray,
                 floating_capsule: capsule_for_creator,
-                win_ctrl: win_ctrl_for_creator,
+                win_waker: waker_for_creator,
                 data_dir,
                 last_window_state: saved_win,
                 ui_hibernating: hibernating_for_creator,
@@ -1377,6 +1618,176 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn trim_generation_cancels_pending_delayed_trim_on_show_and_rehide() {
+        use std::sync::atomic::AtomicUsize;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("build lightweight tokio runtime");
+        let snap = cp_ui::tray::SharedUiSnapshot::default();
+        let hib = Arc::new(AtomicBool::new(false));
+        let waker = Arc::new(NativeWindowWaker::new(
+            true,
+            Arc::clone(&hib),
+            Arc::clone(&snap),
+            Some(rt.handle().clone()),
+        ));
+
+        assert_eq!(waker.trim_generation.load(Ordering::Acquire), 0);
+        assert!(!waker.is_main_window_hidden());
+
+        // Hide schedules generation 1 and enters hibernation
+        waker.hide_to_tray(false);
+        let gen1 = waker.trim_generation.load(Ordering::Acquire);
+        assert_eq!(gen1, 1);
+        assert!(hib.load(Ordering::Acquire));
+        assert!(waker.is_main_window_hidden());
+        assert!(should_execute_delayed_trim(
+            &waker.trim_generation,
+            &hib,
+            gen1
+        ));
+
+        // 1. Genuinely drive the async 2-pass delayed trim while hibernating -> 2 passes execute
+        let executed_passes = Arc::new(AtomicUsize::new(0));
+        rt.block_on({
+            let passes = Arc::clone(&executed_passes);
+            let trim_gen = Arc::clone(&waker.trim_generation);
+            let hib_ref = Arc::clone(&hib);
+            async move {
+                run_delayed_trim_sequence(
+                    trim_gen,
+                    hib_ref,
+                    gen1,
+                    Duration::from_millis(10),
+                    Duration::from_millis(20),
+                    move || {
+                        passes.fetch_add(1, Ordering::AcqRel);
+                    },
+                )
+                .await;
+            }
+        });
+        assert_eq!(
+            executed_passes.load(Ordering::Acquire),
+            2,
+            "delayed trim sequence must execute both trim passes while hibernating"
+        );
+
+        // 2. Wake before first pass fires -> 0 passes execute (clean cancellation)
+        waker.hide_to_tray(false);
+        let gen2 = waker.trim_generation.load(Ordering::Acquire);
+        assert_eq!(gen2, 2);
+        let cancelled_passes = Arc::new(AtomicUsize::new(0));
+        rt.block_on({
+            let passes = Arc::clone(&cancelled_passes);
+            let waker_ref = Arc::clone(&waker);
+            let trim_gen = Arc::clone(&waker.trim_generation);
+            let hib_ref = Arc::clone(&hib);
+            async move {
+                let handle = tokio::spawn(run_delayed_trim_sequence(
+                    trim_gen,
+                    hib_ref,
+                    gen2,
+                    Duration::from_millis(20),
+                    Duration::from_millis(20),
+                    move || {
+                        passes.fetch_add(1, Ordering::AcqRel);
+                    },
+                ));
+                tokio::task::yield_now().await;
+                waker_ref.show_and_focus();
+                handle.await.expect("cancelled delayed trim task");
+            }
+        });
+        assert_eq!(
+            cancelled_passes.load(Ordering::Acquire),
+            0,
+            "waking before first delay must cancel both delayed trim passes"
+        );
+        assert!(!waker.is_main_window_hidden());
+        assert!(!hib.load(Ordering::Acquire));
+        assert!(!should_execute_delayed_trim(
+            &waker.trim_generation,
+            &hib,
+            gen2
+        ));
+
+        // 3. Subsequent hide + wake between pass 1 and pass 2 -> exactly 1 pass executes
+        waker.hide_to_tray(false);
+        let gen_between = waker.trim_generation.load(Ordering::Acquire);
+        let partial_passes = Arc::new(AtomicUsize::new(0));
+        rt.block_on({
+            let passes = Arc::clone(&partial_passes);
+            let waker_ref = Arc::clone(&waker);
+            let trim_gen = Arc::clone(&waker.trim_generation);
+            let hib_ref = Arc::clone(&hib);
+            async move {
+                run_delayed_trim_sequence(
+                    trim_gen,
+                    hib_ref,
+                    gen_between,
+                    Duration::from_millis(10),
+                    Duration::from_millis(20),
+                    move || {
+                        passes.fetch_add(1, Ordering::AcqRel);
+                        waker_ref.show_and_focus();
+                    },
+                )
+                .await;
+            }
+        });
+        assert_eq!(
+            partial_passes.load(Ordering::Acquire),
+            1,
+            "waking between pass 1 and pass 2 must cancel pass 2"
+        );
+
+        // 4. Stale generations remain cancelled on re-hide and request_close
+        waker.hide_to_tray(false);
+        let gen_rehide = waker.trim_generation.load(Ordering::Acquire);
+        assert!(hib.load(Ordering::Acquire));
+        assert!(waker.is_main_window_hidden());
+        assert!(!should_execute_delayed_trim(
+            &waker.trim_generation,
+            &hib,
+            gen1
+        ));
+        assert!(should_execute_delayed_trim(
+            &waker.trim_generation,
+            &hib,
+            gen_rehide
+        ));
+
+        waker.request_close();
+        assert!(!hib.load(Ordering::Acquire));
+        assert!(!should_execute_delayed_trim(
+            &waker.trim_generation,
+            &hib,
+            gen_rehide
+        ));
+    }
+
+    #[test]
+    fn main_window_hidden_tracks_silent_start_independently_of_floating_pill() {
+        let snap = cp_ui::tray::SharedUiSnapshot::default();
+        snap.write().app_config.show_floating_window = true;
+        let hib = Arc::new(AtomicBool::new(cfg!(windows)));
+        let waker = NativeWindowWaker::new(false, Arc::clone(&hib), Arc::clone(&snap), None);
+
+        assert!(waker.is_main_window_hidden());
+
+        waker.hide_to_tray(false);
+        assert!(waker.is_main_window_hidden());
+        assert_eq!(hib.load(Ordering::Acquire), cfg!(windows));
+
+        waker.show_and_focus();
+        assert!(!waker.is_main_window_hidden());
+        assert!(!hib.load(Ordering::Acquire));
+    }
+
     #[cfg(windows)]
     #[test]
     fn win32_native_window_waker_show_hide_and_cross_thread_toggle_round_trip() {
@@ -1450,6 +1861,7 @@ mod tests {
             false,
             Arc::clone(&hib),
             Arc::clone(&snap),
+            None,
         ));
         waker.set_hwnd(hwnd as isize);
 

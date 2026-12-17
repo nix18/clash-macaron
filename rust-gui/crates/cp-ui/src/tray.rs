@@ -1,14 +1,14 @@
 use crate::i18n::{I18n, TextKey};
-use crate::views::{
-    is_group_visible_for_mode, is_manual_selectable_group, prefs_command_from_config,
-};
+use crate::views::{is_group_visible_for_mode, is_manual_selectable_group};
 use anyhow::Context as _;
 use cp_types::{
-    format_speed, AppLanguage, CoreCommand, OpenDirTarget, OutboundMode, ShellEnvKind, UiSnapshot,
-    WindowController,
+    format_speed, AppConfig, AppLanguage, CoreCommand, OpenDirTarget, OutboundMode, ShellEnvKind,
+    UiSnapshot, WindowController,
 };
+#[cfg(not(windows))]
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use parking_lot::RwLock;
+#[cfg(not(windows))]
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,6 +17,14 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 /// Type alias for shared UI snapshot handle (`Arc<parking_lot::RwLock<UiSnapshot>>`).
 pub type SharedUiSnapshot = Arc<RwLock<UiSnapshot>>;
+
+/// Strict upper bound for local 1-based 16-bit Win32 `WM_COMMAND` / `TPM_RETURNCMD` IDs.
+/// Keeps every menu command well below `u16::MAX` (65535) regardless of proxy count or uptime.
+pub const MAX_NATIVE_MENU_COMMANDS: usize = 65_000;
+
+/// Reserved command-ID budget so core footer controls (Profiles, Open Dir, Copy Env, Restart, Exit)
+/// always receive valid command IDs even with huge proxy lists.
+const FOOTER_COMMAND_RESERVE: usize = 128;
 
 const ICON_DEFAULT_PNG: &[u8] = include_bytes!("../../../../resources/icon.png");
 const ICON_BLUE_PNG: &[u8] = include_bytes!("../../../../resources/icon_blue.png");
@@ -111,8 +119,31 @@ fn escape_mnemonic(raw: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
-enum TrayAction {
+fn build_update_prefs_cmd(cfg: &AppConfig) -> CoreCommand {
+    CoreCommand::UpdateAppPreferences {
+        theme: cfg.app_theme,
+        language: cfg.language,
+        use_window_frame: cfg.use_window_frame,
+        show_floating_window: cfg.show_floating_window,
+        spin_floating_icon: cfg.spin_floating_icon,
+        release_window_on_close: cfg.release_window_on_close,
+        hide_unavailable_proxies: cfg.hide_unavailable_proxies,
+        disable_animations: cfg.disable_animations,
+        auto_check_update: cfg.auto_check_update,
+        github_proxy: cfg.github_proxy.clone(),
+        enable_smart_override: cfg.enable_smart_override,
+        smart_use_light_gbm: cfg.smart_core_use_light_gbm,
+        smart_collect_data: cfg.smart_core_collect_data,
+        smart_strategy: cfg.smart_core_strategy,
+        delay_test_url: cfg.delay_test_url.clone(),
+        delay_test_timeout: cfg.delay_test_timeout,
+        delay_test_concurrency: cfg.delay_test_concurrency,
+    }
+}
+
+/// Deterministic action dispatched when a tray menu item is activated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayAction {
     ToggleOrShowWindow,
     ToggleFloatingCapsule,
     OpenCommandPalette,
@@ -132,35 +163,93 @@ enum TrayAction {
     QuitApp,
 }
 
+/// Platform-agnostic pure-Rust descriptor for an item in the system tray popup menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TrayGroupSig {
-    name: String,
-    group_type: String,
-    now: String,
-    testing: bool,
-    nodes: Vec<(String, bool, Option<u32>)>,
+pub enum MenuEntry {
+    Item {
+        /// 1-based local command ID (`1..=MAX_NATIVE_MENU_COMMANDS`), or `None` for non-actionable labels.
+        command_id: Option<u16>,
+        label: String,
+        enabled: bool,
+        /// `None` for standard item, `Some(false)` for unchecked toggle, `Some(true)` for checked toggle.
+        check_state: Option<bool>,
+    },
+    Separator,
+    Submenu {
+        label: String,
+        enabled: bool,
+        children: Vec<MenuEntry>,
+    },
+}
+
+/// Supported layout styles for Proxy Groups in the tray menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayProxyGroupStyle {
+    /// Each visible policy group appears as a submenu directly in the tray root.
+    Default,
+    /// All visible policy group submenus are nested inside a single "Proxy Groups" submenu.
+    Submenu,
+    /// Policy groups and their nodes are flattened inline with disabled group headers.
+    Flat,
+}
+
+impl TrayProxyGroupStyle {
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("submenu") {
+            Self::Submenu
+        } else if trimmed.eq_ignore_ascii_case("flat") {
+            Self::Flat
+        } else {
+            Self::Default
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TrayDynamicSignature {
-    lang: AppLanguage,
-    window_visible: bool,
-    mode: OutboundMode,
-    sys_proxy: bool,
-    tun: bool,
-    floating: bool,
-    is_elevated: bool,
-    proxy_in_tray: bool,
-    show_current_proxy_in_tray: bool,
-    tray_group_style_submenu: bool,
-    hide_unavailable_proxies: bool,
-    current_profile: Option<String>,
-    profiles: Vec<(String, String)>,
-    groups: Vec<TrayGroupSig>,
+pub struct TrayNodeData {
+    pub name: String,
+    pub alive: bool,
+    pub delay_ms: Option<u32>,
 }
 
-impl TrayDynamicSignature {
-    fn from_snapshot(snap: &UiSnapshot, window_visible: bool) -> Self {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayGroupData {
+    pub name: String,
+    pub group_type: String,
+    pub now: String,
+    pub testing: bool,
+    pub nodes: Vec<TrayNodeData>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayProfileData {
+    pub id: String,
+    pub name: String,
+}
+
+/// Lightweight pure-Rust cached menu state extracted from [`UiSnapshot`].
+/// Holds zero OS handles (`HMENU` / `muda::Menu`) while idle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayMenuData {
+    pub display_version: String,
+    pub lang: AppLanguage,
+    pub window_visible: bool,
+    pub mode: OutboundMode,
+    pub sys_proxy: bool,
+    pub tun: bool,
+    pub floating: bool,
+    pub is_elevated: bool,
+    pub proxy_in_tray: bool,
+    pub show_current_proxy_in_tray: bool,
+    pub proxy_group_style: TrayProxyGroupStyle,
+    pub current_profile: Option<String>,
+    pub profiles: Vec<TrayProfileData>,
+    pub groups: Vec<TrayGroupData>,
+}
+
+impl TrayMenuData {
+    pub fn from_snapshot(snap: &UiSnapshot, window_visible: bool) -> Self {
         let mode = snap.mihomo_config.mode;
         let hide_unavail = snap.app_config.hide_unavailable_proxies;
         let groups = if snap.app_config.proxy_in_tray && mode != OutboundMode::Direct {
@@ -172,9 +261,13 @@ impl TrayDynamicSignature {
                         .all
                         .iter()
                         .filter(|n| !hide_unavail || n.alive || n.name == g.now)
-                        .map(|n| (n.name.clone(), n.alive, n.delay_ms))
+                        .map(|n| TrayNodeData {
+                            name: n.name.clone(),
+                            alive: n.alive,
+                            delay_ms: n.delay_ms,
+                        })
                         .collect();
-                    TrayGroupSig {
+                    TrayGroupData {
                         name: g.name.clone(),
                         group_type: g.group_type.clone(),
                         now: g.now.clone(),
@@ -191,10 +284,14 @@ impl TrayDynamicSignature {
             .profiles
             .items
             .iter()
-            .map(|p| (p.id.clone(), p.name.clone()))
+            .map(|p| TrayProfileData {
+                id: p.id.clone(),
+                name: p.name.clone(),
+            })
             .collect();
 
         Self {
+            display_version: snap.display_version.clone(),
             lang: snap.app_config.language,
             window_visible,
             mode,
@@ -204,17 +301,518 @@ impl TrayDynamicSignature {
             is_elevated: snap.metrics.is_elevated,
             proxy_in_tray: snap.app_config.proxy_in_tray,
             show_current_proxy_in_tray: snap.app_config.show_current_proxy_in_tray,
-            tray_group_style_submenu: snap
-                .app_config
-                .tray_proxy_group_style
-                .trim()
-                .eq_ignore_ascii_case("submenu"),
-            hide_unavailable_proxies: hide_unavail,
+            proxy_group_style: TrayProxyGroupStyle::parse(&snap.app_config.tray_proxy_group_style),
             current_profile: snap.profiles.current.clone(),
             profiles,
             groups,
         }
     }
+}
+
+fn alloc_command_id(actions: &mut Vec<TrayAction>, action: TrayAction, cap: usize) -> Option<u16> {
+    let hard_cap = cap.min(MAX_NATIVE_MENU_COMMANDS);
+    if actions.len() >= hard_cap {
+        return None;
+    }
+    actions.push(action);
+    u16::try_from(actions.len()).ok()
+}
+
+fn format_group_title(group: &TrayGroupData, show_current: bool) -> String {
+    let now_trimmed = group.now.trim();
+    if show_current && !now_trimmed.is_empty() {
+        format!(
+            "{}  [{}]",
+            escape_mnemonic(&group.name),
+            escape_mnemonic(now_trimmed)
+        )
+    } else {
+        escape_mnemonic(&group.name)
+    }
+}
+
+fn format_node_label(node: &TrayNodeData, zh: bool) -> String {
+    match (node.alive, node.delay_ms) {
+        (true, Some(ms)) if ms > 0 => format!("{}  ({ms}ms)", escape_mnemonic(&node.name)),
+        (false, _) => format!(
+            "{}  ({})",
+            escape_mnemonic(&node.name),
+            if zh { "超时" } else { "Timeout" }
+        ),
+        _ => escape_mnemonic(&node.name),
+    }
+}
+
+/// Builds a pure-Rust tray menu plan with deterministic local 1-based `u16` command IDs (`1..=actions.len()`).
+///
+/// Every invocation starts IDs fresh at `1` and enforces `<= MAX_NATIVE_MENU_COMMANDS` (65,000),
+/// permanently eliminating Win32 16-bit `WM_COMMAND` overflow regardless of rebuild count or proxy count.
+pub fn build_native_menu_plan(data: &TrayMenuData) -> (Vec<MenuEntry>, Vec<TrayAction>) {
+    let i18n = I18n::new(data.lang);
+    let zh = i18n.is_zh();
+    let dynamic_cap = MAX_NATIVE_MENU_COMMANDS.saturating_sub(FOOTER_COMMAND_RESERVE);
+
+    let mut entries = Vec::with_capacity(32);
+    let mut actions = Vec::with_capacity(64);
+
+    // 0. Disabled version header
+    let version_str = if data.display_version.trim().is_empty() {
+        "Clash Party".to_string()
+    } else {
+        format!("Clash Party v{}", data.display_version.trim())
+    };
+    entries.push(MenuEntry::Item {
+        command_id: None,
+        label: version_str,
+        enabled: false,
+        check_state: None,
+    });
+    entries.push(MenuEntry::Separator);
+
+    // 1. Show / Hide Main Window
+    let win_label = if data.window_visible {
+        if zh {
+            "隐藏主窗口"
+        } else {
+            "Hide Main Window"
+        }
+    } else {
+        i18n.tr(TextKey::TrayShowWindow)
+    };
+    let show_hide_id = alloc_command_id(
+        &mut actions,
+        TrayAction::ToggleOrShowWindow,
+        MAX_NATIVE_MENU_COMMANDS,
+    );
+    entries.push(MenuEntry::Item {
+        command_id: show_hide_id,
+        label: win_label.to_string(),
+        enabled: show_hide_id.is_some(),
+        check_state: None,
+    });
+
+    // 2. Show / Hide Floating Window
+    let floating_id = alloc_command_id(
+        &mut actions,
+        TrayAction::ToggleFloatingCapsule,
+        MAX_NATIVE_MENU_COMMANDS,
+    );
+    entries.push(MenuEntry::Item {
+        command_id: floating_id,
+        label: if zh {
+            "显示悬浮窗"
+        } else {
+            "Show Floating Window"
+        }
+        .to_string(),
+        enabled: floating_id.is_some(),
+        check_state: Some(data.floating),
+    });
+
+    // 3. Command Palette (Ctrl+K)
+    let palette_id = alloc_command_id(
+        &mut actions,
+        TrayAction::OpenCommandPalette,
+        MAX_NATIVE_MENU_COMMANDS,
+    );
+    entries.push(MenuEntry::Item {
+        command_id: palette_id,
+        label: i18n.tr(TextKey::TrayCommandPalette).to_string(),
+        enabled: palette_id.is_some(),
+        check_state: None,
+    });
+
+    // 4. Separator
+    entries.push(MenuEntry::Separator);
+
+    // 5. Outbound Modes (Rule / Global / Direct)
+    let mode_specs = [
+        (
+            OutboundMode::Rule,
+            if zh { "规则模式" } else { "Rule Mode" },
+        ),
+        (
+            OutboundMode::Global,
+            if zh { "全局模式" } else { "Global Mode" },
+        ),
+        (
+            OutboundMode::Direct,
+            if zh { "直连模式" } else { "Direct Mode" },
+        ),
+    ];
+    for (target_mode, label) in mode_specs {
+        let id = alloc_command_id(
+            &mut actions,
+            TrayAction::SetMode(target_mode),
+            MAX_NATIVE_MENU_COMMANDS,
+        );
+        entries.push(MenuEntry::Item {
+            command_id: id,
+            label: label.to_string(),
+            enabled: id.is_some(),
+            check_state: Some(data.mode == target_mode),
+        });
+    }
+
+    // 6. Separator
+    entries.push(MenuEntry::Separator);
+
+    // 7. System Proxy & TUN Virtual NIC
+    let sys_id = alloc_command_id(
+        &mut actions,
+        TrayAction::ToggleSysProxy,
+        MAX_NATIVE_MENU_COMMANDS,
+    );
+    entries.push(MenuEntry::Item {
+        command_id: sys_id,
+        label: i18n.tr(TextKey::SysProxy).to_string(),
+        enabled: sys_id.is_some(),
+        check_state: Some(data.sys_proxy),
+    });
+
+    let tun_id = alloc_command_id(
+        &mut actions,
+        TrayAction::ToggleTun,
+        MAX_NATIVE_MENU_COMMANDS,
+    );
+    entries.push(MenuEntry::Item {
+        command_id: tun_id,
+        label: if zh {
+            "TUN 虚拟网卡"
+        } else {
+            "TUN Virtual NIC"
+        }
+        .to_string(),
+        enabled: tun_id.is_some(),
+        check_state: Some(data.tun),
+    });
+
+    // 8. Separator
+    entries.push(MenuEntry::Separator);
+
+    // 9. Dynamic Policy Groups & Proxy Nodes Switcher
+    if data.proxy_in_tray && data.mode != OutboundMode::Direct && !data.groups.is_empty() {
+        match data.proxy_group_style {
+            TrayProxyGroupStyle::Flat => {
+                for (group_idx, group) in data.groups.iter().enumerate() {
+                    if group_idx > 0 {
+                        entries.push(MenuEntry::Separator);
+                    }
+                    entries.push(MenuEntry::Item {
+                        command_id: None,
+                        label: format_group_title(group, data.show_current_proxy_in_tray),
+                        enabled: false,
+                        check_state: None,
+                    });
+
+                    let selectable = is_manual_selectable_group(&group.group_type);
+                    for node in &group.nodes {
+                        let is_now = node.name == group.now;
+                        let node_cmd = if selectable {
+                            alloc_command_id(
+                                &mut actions,
+                                TrayAction::SelectProxy {
+                                    group: group.name.clone(),
+                                    proxy: node.name.clone(),
+                                },
+                                dynamic_cap,
+                            )
+                        } else {
+                            None
+                        };
+                        entries.push(MenuEntry::Item {
+                            command_id: node_cmd,
+                            label: format_node_label(node, zh),
+                            enabled: selectable && node_cmd.is_some(),
+                            check_state: Some(is_now),
+                        });
+                    }
+                }
+            }
+            TrayProxyGroupStyle::Default | TrayProxyGroupStyle::Submenu => {
+                let mut group_submenus = Vec::with_capacity(data.groups.len());
+                for group in &data.groups {
+                    let mut children = Vec::with_capacity(group.nodes.len() + 2);
+                    let bench_label = if group.testing {
+                        if zh {
+                            "测速中..."
+                        } else {
+                            "Testing..."
+                        }
+                    } else if zh {
+                        "延迟测试"
+                    } else {
+                        "Latency Test"
+                    };
+                    let bench_cmd = if group.testing {
+                        None
+                    } else {
+                        alloc_command_id(
+                            &mut actions,
+                            TrayAction::TestGroupDelay {
+                                group: group.name.clone(),
+                            },
+                            dynamic_cap,
+                        )
+                    };
+                    children.push(MenuEntry::Item {
+                        command_id: bench_cmd,
+                        label: bench_label.to_string(),
+                        enabled: !group.testing && bench_cmd.is_some(),
+                        check_state: None,
+                    });
+                    children.push(MenuEntry::Separator);
+
+                    let selectable = is_manual_selectable_group(&group.group_type);
+                    for node in &group.nodes {
+                        let is_now = node.name == group.now;
+                        let node_cmd = if selectable {
+                            alloc_command_id(
+                                &mut actions,
+                                TrayAction::SelectProxy {
+                                    group: group.name.clone(),
+                                    proxy: node.name.clone(),
+                                },
+                                dynamic_cap,
+                            )
+                        } else {
+                            None
+                        };
+                        children.push(MenuEntry::Item {
+                            command_id: node_cmd,
+                            label: format_node_label(node, zh),
+                            enabled: selectable && node_cmd.is_some(),
+                            check_state: Some(is_now),
+                        });
+                    }
+
+                    group_submenus.push(MenuEntry::Submenu {
+                        label: format_group_title(group, data.show_current_proxy_in_tray),
+                        enabled: true,
+                        children,
+                    });
+                }
+
+                if data.proxy_group_style == TrayProxyGroupStyle::Submenu {
+                    entries.push(MenuEntry::Submenu {
+                        label: if zh { "代理分组" } else { "Proxy Groups" }.to_string(),
+                        enabled: true,
+                        children: group_submenus,
+                    });
+                } else {
+                    entries.extend(group_submenus);
+                }
+            }
+        }
+
+        entries.push(MenuEntry::Separator);
+    }
+
+    // 10. Profiles Submenu
+    let mut profile_children = Vec::new();
+    if data.profiles.is_empty() {
+        profile_children.push(MenuEntry::Item {
+            command_id: None,
+            label: if zh {
+                "暂无订阅配置"
+            } else {
+                "No Profiles"
+            }
+            .to_string(),
+            enabled: false,
+            check_state: None,
+        });
+    } else {
+        for prof in &data.profiles {
+            let is_current = data.current_profile.as_deref() == Some(prof.id.as_str());
+            let disp_name = if prof.name.trim().is_empty() {
+                prof.id.as_str()
+            } else {
+                prof.name.trim()
+            };
+            let prof_cmd = alloc_command_id(
+                &mut actions,
+                TrayAction::ActivateProfile {
+                    id: prof.id.clone(),
+                },
+                dynamic_cap,
+            );
+            profile_children.push(MenuEntry::Item {
+                command_id: prof_cmd,
+                label: escape_mnemonic(disp_name),
+                enabled: prof_cmd.is_some(),
+                check_state: Some(is_current),
+            });
+        }
+        profile_children.push(MenuEntry::Separator);
+        let upd_cmd = alloc_command_id(
+            &mut actions,
+            TrayAction::UpdateAllProfiles,
+            MAX_NATIVE_MENU_COMMANDS,
+        );
+        profile_children.push(MenuEntry::Item {
+            command_id: upd_cmd,
+            label: if zh {
+                "更新全部订阅"
+            } else {
+                "Update All Profiles"
+            }
+            .to_string(),
+            enabled: upd_cmd.is_some(),
+            check_state: None,
+        });
+    }
+    entries.push(MenuEntry::Submenu {
+        label: if zh { "订阅配置" } else { "Profiles" }.to_string(),
+        enabled: true,
+        children: profile_children,
+    });
+
+    // 11. Separator
+    entries.push(MenuEntry::Separator);
+
+    // 12. Open Directory Submenu
+    let dir_entries: &[(&str, &str, OpenDirTarget)] = &[
+        ("应用数据目录", "App Data Directory", OpenDirTarget::Data),
+        (
+            "工作目录 (work)",
+            "Work Directory (work)",
+            OpenDirTarget::Work,
+        ),
+        (
+            "内核目录 (cores)",
+            "Core Directory (cores)",
+            OpenDirTarget::Core,
+        ),
+        (
+            "日志目录 (logs)",
+            "Logs Directory (logs)",
+            OpenDirTarget::Logs,
+        ),
+    ];
+    let mut dir_children = Vec::with_capacity(dir_entries.len());
+    for &(zh_lbl, en_lbl, target) in dir_entries {
+        let dir_cmd = alloc_command_id(
+            &mut actions,
+            TrayAction::OpenDir(target),
+            MAX_NATIVE_MENU_COMMANDS,
+        );
+        dir_children.push(MenuEntry::Item {
+            command_id: dir_cmd,
+            label: if zh { zh_lbl } else { en_lbl }.to_string(),
+            enabled: dir_cmd.is_some(),
+            check_state: None,
+        });
+    }
+    entries.push(MenuEntry::Submenu {
+        label: if zh { "打开目录" } else { "Open Directory" }.to_string(),
+        enabled: true,
+        children: dir_children,
+    });
+
+    // 13. Copy Proxy Env Submenu
+    let mut env_children = Vec::with_capacity(ShellEnvKind::ALL.len());
+    for kind in ShellEnvKind::ALL {
+        let env_cmd = alloc_command_id(
+            &mut actions,
+            TrayAction::CopyProxyEnv(kind),
+            MAX_NATIVE_MENU_COMMANDS,
+        );
+        env_children.push(MenuEntry::Item {
+            command_id: env_cmd,
+            label: kind.display_name().to_string(),
+            enabled: env_cmd.is_some(),
+            check_state: None,
+        });
+    }
+    entries.push(MenuEntry::Submenu {
+        label: if zh {
+            "复制环境变量"
+        } else {
+            "Copy Proxy Env"
+        }
+        .to_string(),
+        enabled: true,
+        children: env_children,
+    });
+
+    // 14. Separator
+    entries.push(MenuEntry::Separator);
+
+    // 15. Restart Core
+    let reload_cmd = alloc_command_id(
+        &mut actions,
+        TrayAction::ReloadCore,
+        MAX_NATIVE_MENU_COMMANDS,
+    );
+    entries.push(MenuEntry::Item {
+        command_id: reload_cmd,
+        label: if zh { "重载内核" } else { "Restart Core" }.to_string(),
+        enabled: reload_cmd.is_some(),
+        check_state: None,
+    });
+
+    // 16. Quit Without Core (Lightweight Mode)
+    let lw_cmd = alloc_command_id(
+        &mut actions,
+        TrayAction::LightweightMode,
+        MAX_NATIVE_MENU_COMMANDS,
+    );
+    entries.push(MenuEntry::Item {
+        command_id: lw_cmd,
+        label: if zh {
+            "轻量模式 (退出界面保留内核)"
+        } else {
+            "Quit Without Core"
+        }
+        .to_string(),
+        enabled: lw_cmd.is_some(),
+        check_state: None,
+    });
+
+    // 17. Restart as Administrator (shown only when not elevated)
+    if !data.is_elevated {
+        let admin_cmd = alloc_command_id(
+            &mut actions,
+            TrayAction::RestartAsAdmin,
+            MAX_NATIVE_MENU_COMMANDS,
+        );
+        entries.push(MenuEntry::Item {
+            command_id: admin_cmd,
+            label: if zh {
+                "以管理员身份重启"
+            } else {
+                "Restart as Administrator"
+            }
+            .to_string(),
+            enabled: admin_cmd.is_some(),
+            check_state: None,
+        });
+    }
+
+    // 18. Restart Application
+    let restart_cmd = alloc_command_id(
+        &mut actions,
+        TrayAction::RestartApp,
+        MAX_NATIVE_MENU_COMMANDS,
+    );
+    entries.push(MenuEntry::Item {
+        command_id: restart_cmd,
+        label: if zh { "重启应用" } else { "Restart App" }.to_string(),
+        enabled: restart_cmd.is_some(),
+        check_state: None,
+    });
+
+    // 19. Exit
+    let quit_cmd = alloc_command_id(&mut actions, TrayAction::QuitApp, MAX_NATIVE_MENU_COMMANDS);
+    entries.push(MenuEntry::Item {
+        command_id: quit_cmd,
+        label: if zh { "退出应用" } else { "Exit" }.to_string(),
+        enabled: quit_cmd.is_some(),
+        check_state: None,
+    });
+
+    (entries, actions)
 }
 
 struct PreloadedTrayIcons {
@@ -244,479 +842,6 @@ impl PreloadedTrayIcons {
     }
 }
 
-fn build_dynamic_tray_menu(
-    snap: &UiSnapshot,
-    window_visible: bool,
-) -> anyhow::Result<(Menu, HashMap<MenuId, TrayAction>)> {
-    let i18n = I18n::new(snap.app_config.language);
-    let zh = i18n.is_zh();
-    let mode = snap.mihomo_config.mode;
-
-    let menu = Menu::new();
-    let mut actions = HashMap::with_capacity(64);
-
-    // 1. Show / Hide Main Window
-    let win_label = if window_visible {
-        if zh {
-            "隐藏主窗口"
-        } else {
-            "Hide Main Window"
-        }
-    } else {
-        i18n.tr(TextKey::TrayShowWindow)
-    };
-    let item_show_hide = MenuItem::new(win_label, true, None);
-    actions.insert(item_show_hide.id().clone(), TrayAction::ToggleOrShowWindow);
-    menu.append(&item_show_hide)?;
-
-    // 2. Show Floating Window
-    let item_floating = CheckMenuItem::new(
-        if zh {
-            "显示悬浮窗"
-        } else {
-            "Show Floating Window"
-        },
-        true,
-        snap.app_config.show_floating_window,
-        None,
-    );
-    actions.insert(
-        item_floating.id().clone(),
-        TrayAction::ToggleFloatingCapsule,
-    );
-    menu.append(&item_floating)?;
-
-    // 3. Command Palette (Ctrl+K)
-    let item_palette = MenuItem::new(i18n.tr(TextKey::TrayCommandPalette), true, None);
-    actions.insert(item_palette.id().clone(), TrayAction::OpenCommandPalette);
-    menu.append(&item_palette)?;
-
-    // 4. Separator
-    menu.append(&PredefinedMenuItem::separator())?;
-
-    // 5. Rule / Global / Direct Modes
-    let item_mode_rule = CheckMenuItem::new(
-        if zh { "规则模式" } else { "Rule Mode" },
-        true,
-        mode == OutboundMode::Rule,
-        None,
-    );
-    actions.insert(
-        item_mode_rule.id().clone(),
-        TrayAction::SetMode(OutboundMode::Rule),
-    );
-    let item_mode_global = CheckMenuItem::new(
-        if zh { "全局模式" } else { "Global Mode" },
-        true,
-        mode == OutboundMode::Global,
-        None,
-    );
-    actions.insert(
-        item_mode_global.id().clone(),
-        TrayAction::SetMode(OutboundMode::Global),
-    );
-    let item_mode_direct = CheckMenuItem::new(
-        if zh { "直连模式" } else { "Direct Mode" },
-        true,
-        mode == OutboundMode::Direct,
-        None,
-    );
-    actions.insert(
-        item_mode_direct.id().clone(),
-        TrayAction::SetMode(OutboundMode::Direct),
-    );
-    menu.append_items(&[&item_mode_rule, &item_mode_global, &item_mode_direct])?;
-
-    // 6. Separator
-    menu.append(&PredefinedMenuItem::separator())?;
-
-    // 7. System Proxy
-    let item_sys_proxy = CheckMenuItem::new(
-        i18n.tr(TextKey::SysProxy),
-        true,
-        snap.app_config.sys_proxy.enable,
-        None,
-    );
-    actions.insert(item_sys_proxy.id().clone(), TrayAction::ToggleSysProxy);
-
-    // 8. TUN Virtual NIC
-    let item_tun = CheckMenuItem::new(
-        if zh {
-            "TUN 虚拟网卡"
-        } else {
-            "TUN Virtual NIC"
-        },
-        true,
-        snap.mihomo_config.tun.enable,
-        None,
-    );
-    actions.insert(item_tun.id().clone(), TrayAction::ToggleTun);
-    menu.append_items(&[&item_sys_proxy, &item_tun])?;
-
-    // 9. Separator
-    menu.append(&PredefinedMenuItem::separator())?;
-
-    // 10. Dynamic Policy Groups & Proxy Nodes Switcher
-    if snap.app_config.proxy_in_tray && mode != OutboundMode::Direct {
-        let visible_groups: Vec<_> = snap
-            .groups
-            .iter()
-            .filter(|g| is_group_visible_for_mode(g, mode))
-            .collect();
-
-        if !visible_groups.is_empty() {
-            let mut group_submenus = Vec::with_capacity(visible_groups.len());
-            for group in visible_groups {
-                let now_trimmed = group.now.trim();
-                let title = if snap.app_config.show_current_proxy_in_tray && !now_trimmed.is_empty()
-                {
-                    format!(
-                        "{}  [{}]",
-                        escape_mnemonic(&group.name),
-                        escape_mnemonic(now_trimmed)
-                    )
-                } else {
-                    escape_mnemonic(&group.name)
-                };
-
-                let group_sub = Submenu::new(title, true);
-                let bench_label = if group.testing {
-                    if zh {
-                        "测速中..."
-                    } else {
-                        "Testing..."
-                    }
-                } else if zh {
-                    "延迟测试"
-                } else {
-                    "Latency Test"
-                };
-                let item_bench = MenuItem::new(bench_label, !group.testing, None);
-                actions.insert(
-                    item_bench.id().clone(),
-                    TrayAction::TestGroupDelay {
-                        group: group.name.clone(),
-                    },
-                );
-                group_sub.append(&item_bench)?;
-                group_sub.append(&PredefinedMenuItem::separator())?;
-
-                let selectable = is_manual_selectable_group(&group.group_type);
-                for node in &group.all {
-                    if snap.app_config.hide_unavailable_proxies
-                        && !node.alive
-                        && node.name != group.now
-                    {
-                        continue;
-                    }
-                    let is_now = node.name == group.now;
-                    let node_label = match (node.alive, node.delay_ms) {
-                        (true, Some(ms)) if ms > 0 => {
-                            format!("{}  ({ms}ms)", escape_mnemonic(&node.name))
-                        }
-                        (false, _) => format!(
-                            "{}  ({})",
-                            escape_mnemonic(&node.name),
-                            if zh { "超时" } else { "Timeout" }
-                        ),
-                        _ => escape_mnemonic(&node.name),
-                    };
-                    let item_node = CheckMenuItem::new(node_label, selectable, is_now, None);
-                    if selectable {
-                        actions.insert(
-                            item_node.id().clone(),
-                            TrayAction::SelectProxy {
-                                group: group.name.clone(),
-                                proxy: node.name.clone(),
-                            },
-                        );
-                    }
-                    group_sub.append(&item_node)?;
-                }
-
-                group_submenus.push(group_sub);
-            }
-
-            if snap
-                .app_config
-                .tray_proxy_group_style
-                .trim()
-                .eq_ignore_ascii_case("submenu")
-            {
-                let wrapper = Submenu::new(if zh { "代理分组" } else { "Proxy Groups" }, true);
-                for sub in &group_submenus {
-                    wrapper.append(sub)?;
-                }
-                menu.append(&wrapper)?;
-            } else {
-                for sub in &group_submenus {
-                    menu.append(sub)?;
-                }
-            }
-
-            menu.append(&PredefinedMenuItem::separator())?;
-        }
-    }
-
-    // 11. Profiles Submenu
-    let profiles_sub = Submenu::new(if zh { "订阅配置" } else { "Profiles" }, true);
-    if snap.profiles.items.is_empty() {
-        let empty = MenuItem::new(
-            if zh {
-                "暂无订阅配置"
-            } else {
-                "No Profiles"
-            },
-            false,
-            None,
-        );
-        profiles_sub.append(&empty)?;
-    } else {
-        for prof in &snap.profiles.items {
-            let is_current = snap.profiles.current.as_deref() == Some(prof.id.as_str());
-            let disp_name = if prof.name.trim().is_empty() {
-                prof.id.as_str()
-            } else {
-                prof.name.trim()
-            };
-            let p_item = CheckMenuItem::new(escape_mnemonic(disp_name), true, is_current, None);
-            actions.insert(
-                p_item.id().clone(),
-                TrayAction::ActivateProfile {
-                    id: prof.id.clone(),
-                },
-            );
-            profiles_sub.append(&p_item)?;
-        }
-        profiles_sub.append(&PredefinedMenuItem::separator())?;
-        let item_upd_all = MenuItem::new(
-            if zh {
-                "更新全部订阅"
-            } else {
-                "Update All Profiles"
-            },
-            true,
-            None,
-        );
-        actions.insert(item_upd_all.id().clone(), TrayAction::UpdateAllProfiles);
-        profiles_sub.append(&item_upd_all)?;
-    }
-    menu.append(&profiles_sub)?;
-
-    // 12. Separator
-    menu.append(&PredefinedMenuItem::separator())?;
-
-    // 13. Open Directory Submenu
-    let dirs_sub = Submenu::new(if zh { "打开目录" } else { "Open Directory" }, true);
-    let dir_entries: &[(&str, &str, OpenDirTarget)] = &[
-        ("应用数据目录", "App Data Directory", OpenDirTarget::Data),
-        (
-            "工作目录 (work)",
-            "Work Directory (work)",
-            OpenDirTarget::Work,
-        ),
-        (
-            "内核目录 (cores)",
-            "Core Directory (cores)",
-            OpenDirTarget::Core,
-        ),
-        (
-            "日志目录 (logs)",
-            "Logs Directory (logs)",
-            OpenDirTarget::Logs,
-        ),
-    ];
-    for &(zh_lbl, en_lbl, target) in dir_entries {
-        let d_item = MenuItem::new(if zh { zh_lbl } else { en_lbl }, true, None);
-        actions.insert(d_item.id().clone(), TrayAction::OpenDir(target));
-        dirs_sub.append(&d_item)?;
-    }
-    menu.append(&dirs_sub)?;
-
-    // 14. Copy Proxy Env Submenu
-    let env_sub = Submenu::new(
-        if zh {
-            "复制环境变量"
-        } else {
-            "Copy Proxy Env"
-        },
-        true,
-    );
-    for kind in ShellEnvKind::ALL {
-        let e_item = MenuItem::new(kind.display_name(), true, None);
-        actions.insert(e_item.id().clone(), TrayAction::CopyProxyEnv(kind));
-        env_sub.append(&e_item)?;
-    }
-    menu.append(&env_sub)?;
-
-    // 15. Separator
-    menu.append(&PredefinedMenuItem::separator())?;
-
-    // 16. Reload Core
-    let item_reload = MenuItem::new(if zh { "重载内核" } else { "Reload Core" }, true, None);
-    actions.insert(item_reload.id().clone(), TrayAction::ReloadCore);
-
-    // 17. Lightweight Mode (Exit UI, Keep Core)
-    let item_lightweight = MenuItem::new(
-        if zh {
-            "轻量模式 (退出界面保留内核)"
-        } else {
-            "Lightweight Mode (Keep Core)"
-        },
-        true,
-        None,
-    );
-    actions.insert(item_lightweight.id().clone(), TrayAction::LightweightMode);
-    menu.append_items(&[&item_reload, &item_lightweight])?;
-
-    // 18. Restart as Administrator (shown only when not elevated)
-    if !snap.metrics.is_elevated {
-        let item_admin = MenuItem::new(
-            if zh {
-                "以管理员身份重启"
-            } else {
-                "Restart as Administrator"
-            },
-            true,
-            None,
-        );
-        actions.insert(item_admin.id().clone(), TrayAction::RestartAsAdmin);
-        menu.append(&item_admin)?;
-    }
-
-    // 19. Restart Application
-    let item_restart_app = MenuItem::new(
-        if zh {
-            "重启应用"
-        } else {
-            "Restart Application"
-        },
-        true,
-        None,
-    );
-    actions.insert(item_restart_app.id().clone(), TrayAction::RestartApp);
-
-    // 20. Quit Application
-    let item_quit = MenuItem::new(
-        if zh {
-            "退出应用"
-        } else {
-            "Quit Application"
-        },
-        true,
-        None,
-    );
-    actions.insert(item_quit.id().clone(), TrayAction::QuitApp);
-    menu.append_items(&[&item_restart_app, &item_quit])?;
-
-    Ok((menu, actions))
-}
-
-struct TrayCoreState {
-    tray_icon: TrayIcon,
-    icons: PreloadedTrayIcons,
-    _menu: Menu,
-    actions: Arc<RwLock<HashMap<MenuId, TrayAction>>>,
-    win_ctrl: Arc<dyn WindowController>,
-    menu_dirty: Arc<AtomicBool>,
-    last_visual_state: TrayVisualState,
-    last_visible: bool,
-    last_signature: TrayDynamicSignature,
-    last_tooltip: String,
-}
-
-impl TrayCoreState {
-    fn new(
-        initial_snap: &UiSnapshot,
-        actions: Arc<RwLock<HashMap<MenuId, TrayAction>>>,
-        win_ctrl: Arc<dyn WindowController>,
-        menu_dirty: Arc<AtomicBool>,
-    ) -> anyhow::Result<(Self, tray_icon::TrayIconId)> {
-        let icons = PreloadedTrayIcons::load_all()?;
-        let visual_state = resolve_tray_visual_state(
-            initial_snap.app_config.sys_proxy.enable,
-            initial_snap.mihomo_config.tun.enable,
-        );
-        let initial_tooltip = format_tray_tooltip(initial_snap);
-        let initial_visible = !initial_snap.app_config.disable_tray;
-        let win_visible = win_ctrl.is_visible();
-
-        let (menu, initial_actions) = build_dynamic_tray_menu(initial_snap, win_visible)
-            .context("failed to assemble dynamic system tray menu")?;
-        *actions.write() = initial_actions;
-
-        let initial_sig = TrayDynamicSignature::from_snapshot(initial_snap, win_visible);
-
-        let tray_icon = TrayIconBuilder::new()
-            .with_menu(Box::new(menu.clone()))
-            .with_menu_on_left_click(false)
-            .with_tooltip(&initial_tooltip)
-            .with_icon(icons.get(visual_state))
-            .build()
-            .context("failed to create native OS tray icon")?;
-
-        if !initial_visible {
-            let _ = tray_icon.set_visible(false);
-        }
-
-        let tray_id = tray_icon.id().clone();
-        Ok((
-            Self {
-                tray_icon,
-                icons,
-                _menu: menu,
-                actions,
-                win_ctrl,
-                menu_dirty,
-                last_visual_state: visual_state,
-                last_visible: initial_visible,
-                last_signature: initial_sig,
-                last_tooltip: initial_tooltip,
-            },
-            tray_id,
-        ))
-    }
-
-    fn sync(&mut self, snap: &UiSnapshot) {
-        let visible = !snap.app_config.disable_tray;
-        if visible != self.last_visible {
-            let _ = self.tray_icon.set_visible(visible);
-            self.last_visible = visible;
-        }
-        if !visible {
-            return;
-        }
-
-        let next_visual = resolve_tray_visual_state(
-            snap.app_config.sys_proxy.enable,
-            snap.mihomo_config.tun.enable,
-        );
-        if next_visual != self.last_visual_state {
-            let _ = self.tray_icon.set_icon(Some(self.icons.get(next_visual)));
-            self.last_visual_state = next_visual;
-        }
-
-        let dirty = self.menu_dirty.swap(false, Ordering::AcqRel);
-        let win_visible = self.win_ctrl.is_visible();
-        let next_sig = TrayDynamicSignature::from_snapshot(snap, win_visible);
-
-        if dirty || next_sig != self.last_signature {
-            if let Ok((new_menu, new_actions)) = build_dynamic_tray_menu(snap, win_visible) {
-                *self.actions.write() = new_actions;
-                self.tray_icon.set_menu(Some(Box::new(new_menu.clone())));
-                self._menu = new_menu;
-                self.last_signature = next_sig;
-            }
-        }
-
-        let tooltip = format_tray_tooltip(snap);
-        if tooltip != self.last_tooltip {
-            let _ = self.tray_icon.set_tooltip(Some(&tooltip));
-            self.last_tooltip = tooltip;
-        }
-    }
-}
-
 fn dispatch_tray_action(
     action: TrayAction,
     snapshot: &Arc<RwLock<UiSnapshot>>,
@@ -726,10 +851,10 @@ fn dispatch_tray_action(
     match action {
         TrayAction::ToggleOrShowWindow => {
             let release_on_close = snapshot.read().app_config.release_window_on_close;
-            if win_ctrl.is_visible() {
-                win_ctrl.hide_to_tray(release_on_close);
-            } else {
-                win_ctrl.show_and_focus();
+            let was_visible = win_ctrl.is_visible();
+            win_ctrl.toggle_visibility(release_on_close);
+            if !was_visible {
+                let _ = cmd_tx.send(CoreCommand::RefreshAll);
             }
         }
         TrayAction::ToggleFloatingCapsule => {
@@ -738,7 +863,11 @@ fn dispatch_tray_action(
                 w.app_config.show_floating_window = !w.app_config.show_floating_window;
                 w.app_config.clone()
             };
-            let _ = cmd_tx.send(prefs_command_from_config(&cfg));
+            let _ = cmd_tx.send(build_update_prefs_cmd(&cfg));
+            crate::floating_pill::notify_floating_visibility_changed(
+                cfg.show_floating_window,
+                cfg.app_theme,
+            );
             win_ctrl.request_repaint();
         }
         TrayAction::OpenCommandPalette => {
@@ -821,22 +950,12 @@ fn dispatch_tray_action(
     }
 }
 
-fn process_menu_action_id(
-    id: &MenuId,
-    actions: &RwLock<HashMap<MenuId, TrayAction>>,
-    snapshot: &Arc<RwLock<UiSnapshot>>,
-    cmd_tx: &UnboundedSender<CoreCommand>,
-    win_ctrl: &Arc<dyn WindowController>,
-    menu_dirty: &AtomicBool,
-) -> bool {
-    let matched = actions.read().get(id).cloned();
-    if let Some(action) = matched {
-        menu_dirty.store(true, Ordering::Release);
-        dispatch_tray_action(action, snapshot, cmd_tx, win_ctrl);
-        true
-    } else {
-        false
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayIconEventOutcome {
+    Ignored,
+    Handled,
+    #[cfg(windows)]
+    OpenContextMenu,
 }
 
 fn process_tray_icon_event(
@@ -844,10 +963,9 @@ fn process_tray_icon_event(
     expected_tray_id: &tray_icon::TrayIconId,
     snapshot: &Arc<RwLock<UiSnapshot>>,
     win_ctrl: &Arc<dyn WindowController>,
-    menu_dirty: &AtomicBool,
-) -> bool {
+) -> TrayIconEventOutcome {
     if event.id() != expected_tray_id {
-        return false;
+        return TrayIconEventOutcome::Ignored;
     }
     match event {
         TrayIconEvent::Click {
@@ -870,8 +988,7 @@ fn process_tray_icon_event(
             } else {
                 win_ctrl.show_and_focus();
             }
-            menu_dirty.store(true, Ordering::Release);
-            true
+            TrayIconEventOutcome::Handled
         }
         TrayIconEvent::DoubleClick {
             button: MouseButton::Left,
@@ -885,16 +1002,224 @@ fn process_tray_icon_event(
                 .eq_ignore_ascii_case("toggle");
             if !is_toggle {
                 win_ctrl.show_and_focus();
-                menu_dirty.store(true, Ordering::Release);
-                return true;
+                return TrayIconEventOutcome::Handled;
             }
-            false
+            TrayIconEventOutcome::Ignored
         }
-        _ => false,
+        #[cfg(windows)]
+        TrayIconEvent::Click {
+            button: MouseButton::Right,
+            button_state: MouseButtonState::Up,
+            ..
+        } => TrayIconEventOutcome::OpenContextMenu,
+        _ => TrayIconEventOutcome::Ignored,
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(not(windows))]
+enum MudaContainer<'a> {
+    Root(&'a Menu),
+    Sub(&'a Submenu),
+}
+
+#[cfg(not(windows))]
+impl MudaContainer<'_> {
+    fn append(&self, item: &dyn muda::IsMenuItem) -> muda::Result<()> {
+        match self {
+            Self::Root(m) => m.append(item),
+            Self::Sub(s) => s.append(item),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn append_muda_entries(
+    container: MudaContainer<'_>,
+    entries: &[MenuEntry],
+    actions: &[TrayAction],
+    id_map: &mut HashMap<MenuId, TrayAction>,
+) -> anyhow::Result<()> {
+    for entry in entries {
+        match entry {
+            MenuEntry::Separator => {
+                container.append(&PredefinedMenuItem::separator())?;
+            }
+            MenuEntry::Item {
+                command_id,
+                label,
+                enabled,
+                check_state,
+            } => {
+                let action =
+                    command_id.and_then(|id| actions.get((id as usize).saturating_sub(1)).cloned());
+                match check_state {
+                    Some(checked) => {
+                        let item = CheckMenuItem::new(label, *enabled, *checked, None);
+                        if let Some(act) = action {
+                            id_map.insert(item.id().clone(), act);
+                        }
+                        container.append(&item)?;
+                    }
+                    None => {
+                        let item = MenuItem::new(label, *enabled, None);
+                        if let Some(act) = action {
+                            id_map.insert(item.id().clone(), act);
+                        }
+                        container.append(&item)?;
+                    }
+                }
+            }
+            MenuEntry::Submenu {
+                label,
+                enabled,
+                children,
+            } => {
+                let sub = Submenu::new(label, *enabled);
+                append_muda_entries(MudaContainer::Sub(&sub), children, actions, id_map)?;
+                container.append(&sub)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn build_dynamic_tray_menu(
+    data: &TrayMenuData,
+) -> anyhow::Result<(Menu, HashMap<MenuId, TrayAction>)> {
+    let (entries, actions) = build_native_menu_plan(data);
+    let menu = Menu::new();
+    let mut id_map = HashMap::with_capacity(actions.len());
+    append_muda_entries(MudaContainer::Root(&menu), &entries, &actions, &mut id_map)?;
+    Ok((menu, id_map))
+}
+
+#[cfg(not(windows))]
+struct TrayCoreState {
+    tray_icon: TrayIcon,
+    icons: PreloadedTrayIcons,
+    _menu: Menu,
+    actions: Arc<RwLock<HashMap<MenuId, TrayAction>>>,
+    win_ctrl: Arc<dyn WindowController>,
+    menu_dirty: Arc<AtomicBool>,
+    last_visual_state: TrayVisualState,
+    last_visible: bool,
+    last_menu_data: TrayMenuData,
+    last_tooltip: String,
+}
+
+#[cfg(not(windows))]
+impl TrayCoreState {
+    fn new(
+        initial_snap: &UiSnapshot,
+        actions: Arc<RwLock<HashMap<MenuId, TrayAction>>>,
+        win_ctrl: Arc<dyn WindowController>,
+        menu_dirty: Arc<AtomicBool>,
+    ) -> anyhow::Result<(Self, tray_icon::TrayIconId)> {
+        let icons = PreloadedTrayIcons::load_all()?;
+        let visual_state = resolve_tray_visual_state(
+            initial_snap.app_config.sys_proxy.enable,
+            initial_snap.mihomo_config.tun.enable,
+        );
+        let initial_tooltip = format_tray_tooltip(initial_snap);
+        let initial_visible = !initial_snap.app_config.disable_tray;
+        let win_visible = win_ctrl.is_visible();
+
+        let initial_data = TrayMenuData::from_snapshot(initial_snap, win_visible);
+        let (menu, initial_actions) = build_dynamic_tray_menu(&initial_data)
+            .context("failed to assemble dynamic system tray menu")?;
+        *actions.write() = initial_actions;
+
+        let tray_icon = TrayIconBuilder::new()
+            .with_menu(Box::new(menu.clone()))
+            .with_menu_on_left_click(false)
+            .with_tooltip(&initial_tooltip)
+            .with_icon(icons.get(visual_state))
+            .build()
+            .context("failed to create native OS tray icon")?;
+
+        if !initial_visible {
+            let _ = tray_icon.set_visible(false);
+        }
+
+        let tray_id = tray_icon.id().clone();
+        Ok((
+            Self {
+                tray_icon,
+                icons,
+                _menu: menu,
+                actions,
+                win_ctrl,
+                menu_dirty,
+                last_visual_state: visual_state,
+                last_visible: initial_visible,
+                last_menu_data: initial_data,
+                last_tooltip: initial_tooltip,
+            },
+            tray_id,
+        ))
+    }
+
+    fn sync(&mut self, snap: &UiSnapshot) {
+        let visible = !snap.app_config.disable_tray;
+        if visible != self.last_visible {
+            let _ = self.tray_icon.set_visible(visible);
+            self.last_visible = visible;
+        }
+        if !visible {
+            return;
+        }
+
+        let next_visual = resolve_tray_visual_state(
+            snap.app_config.sys_proxy.enable,
+            snap.mihomo_config.tun.enable,
+        );
+        if next_visual != self.last_visual_state {
+            let _ = self.tray_icon.set_icon(Some(self.icons.get(next_visual)));
+            self.last_visual_state = next_visual;
+        }
+
+        let dirty = self.menu_dirty.swap(false, Ordering::AcqRel);
+        let win_visible = self.win_ctrl.is_visible();
+        let next_data = TrayMenuData::from_snapshot(snap, win_visible);
+
+        if dirty || next_data != self.last_menu_data {
+            if let Ok((new_menu, new_actions)) = build_dynamic_tray_menu(&next_data) {
+                *self.actions.write() = new_actions;
+                self.tray_icon.set_menu(Some(Box::new(new_menu.clone())));
+                self._menu = new_menu;
+                self.last_menu_data = next_data;
+            }
+        }
+
+        let tooltip = format_tray_tooltip(snap);
+        if tooltip != self.last_tooltip {
+            let _ = self.tray_icon.set_tooltip(Some(&tooltip));
+            self.last_tooltip = tooltip;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn process_menu_action_id(
+    id: &MenuId,
+    actions: &RwLock<HashMap<MenuId, TrayAction>>,
+    snapshot: &Arc<RwLock<UiSnapshot>>,
+    cmd_tx: &UnboundedSender<CoreCommand>,
+    win_ctrl: &Arc<dyn WindowController>,
+    menu_dirty: &AtomicBool,
+) -> bool {
+    let matched = actions.read().get(id).cloned();
+    if let Some(action) = matched {
+        menu_dirty.store(true, Ordering::Release);
+        dispatch_tray_action(action, snapshot, cmd_tx, win_ctrl);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn drain_queued_tray_events(
     expected_tray_id: &tray_icon::TrayIconId,
     actions: &RwLock<HashMap<MenuId, TrayAction>>,
@@ -910,7 +1235,10 @@ fn drain_queued_tray_events(
         }
     }
     while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-        if process_tray_icon_event(&event, expected_tray_id, snapshot, win_ctrl, menu_dirty) {
+        if process_tray_icon_event(&event, expected_tray_id, snapshot, win_ctrl)
+            != TrayIconEventOutcome::Ignored
+        {
+            menu_dirty.store(true, Ordering::Release);
             handled = true;
         }
     }
@@ -971,13 +1299,10 @@ fn spawn_tray_click_listener(
                 if !alive.load(Ordering::Acquire) {
                     break;
                 }
-                if process_tray_icon_event(
-                    &event,
-                    &expected_tray_id,
-                    &snapshot,
-                    &win_ctrl,
-                    &menu_dirty,
-                ) {
+                if process_tray_icon_event(&event, &expected_tray_id, &snapshot, &win_ctrl)
+                    != TrayIconEventOutcome::Ignored
+                {
+                    menu_dirty.store(true, Ordering::Release);
                     if let Some(ref wake) = tray_sync_wake {
                         wake();
                     }
@@ -991,18 +1316,100 @@ mod win32_tray_runner {
     use super::*;
     use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EndMenu, GetMessageW,
-        PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage,
-        GWLP_USERDATA, HWND_MESSAGE, MSG, PM_REMOVE, WM_APP, WM_QUIT, WNDCLASSEXW,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+        DispatchMessageW, EndMenu, GetCursorPos, GetMessageW, PeekMessageW, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
+        GWLP_USERDATA, HMENU, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+        MF_STRING, MSG, PM_REMOVE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WM_APP, WM_NULL, WM_QUIT, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     pub(super) const WM_APP_TRAY_SYNC: u32 = WM_APP + 0x41;
     pub(super) const WM_APP_TRAY_QUIT: u32 = WM_APP + 0x42;
 
     static BRIDGE_CLASS_ATOM: OnceLock<u16> = OnceLock::new();
+
+    /// Windows tray core state: owns `TrayIcon` without any persistent `muda::Menu` or Win32 `HMENU`.
+    /// Native popup menus are built on-demand on right-click and immediately destroyed on dismiss.
+    struct Win32TrayCoreState {
+        tray_icon: TrayIcon,
+        icons: PreloadedTrayIcons,
+        cached_menu_data: TrayMenuData,
+        last_visual_state: TrayVisualState,
+        last_visible: bool,
+        last_tooltip: String,
+    }
+
+    impl Win32TrayCoreState {
+        fn new(
+            initial_snap: &UiSnapshot,
+            win_visible: bool,
+        ) -> anyhow::Result<(Self, tray_icon::TrayIconId)> {
+            let icons = PreloadedTrayIcons::load_all()?;
+            let visual_state = resolve_tray_visual_state(
+                initial_snap.app_config.sys_proxy.enable,
+                initial_snap.mihomo_config.tun.enable,
+            );
+            let initial_tooltip = format_tray_tooltip(initial_snap);
+            let initial_visible = !initial_snap.app_config.disable_tray;
+            let cached_menu_data = TrayMenuData::from_snapshot(initial_snap, win_visible);
+
+            // Build `TrayIcon` WITHOUT `.with_menu(...)` so `muda` never creates global 32-bit IDs
+            // or holds resident Win32 `HMENU` objects while idle.
+            let tray_icon = TrayIconBuilder::new()
+                .with_menu_on_left_click(false)
+                .with_tooltip(&initial_tooltip)
+                .with_icon(icons.get(visual_state))
+                .build()
+                .context("failed to create native Win32 tray icon")?;
+
+            if !initial_visible {
+                let _ = tray_icon.set_visible(false);
+            }
+
+            let tray_id = tray_icon.id().clone();
+            Ok((
+                Self {
+                    tray_icon,
+                    icons,
+                    cached_menu_data,
+                    last_visual_state: visual_state,
+                    last_visible: initial_visible,
+                    last_tooltip: initial_tooltip,
+                },
+                tray_id,
+            ))
+        }
+
+        fn sync(&mut self, snap: &UiSnapshot) {
+            let visible = !snap.app_config.disable_tray;
+            if visible != self.last_visible {
+                let _ = self.tray_icon.set_visible(visible);
+                self.last_visible = visible;
+            }
+            if !visible {
+                return;
+            }
+
+            let next_visual = resolve_tray_visual_state(
+                snap.app_config.sys_proxy.enable,
+                snap.mihomo_config.tun.enable,
+            );
+            if next_visual != self.last_visual_state {
+                let _ = self.tray_icon.set_icon(Some(self.icons.get(next_visual)));
+                self.last_visual_state = next_visual;
+            }
+
+            let tooltip = format_tray_tooltip(snap);
+            if tooltip != self.last_tooltip {
+                let _ = self.tray_icon.set_tooltip(Some(&tooltip));
+                self.last_tooltip = tooltip;
+            }
+        }
+    }
 
     #[inline]
     unsafe fn get_bridge_userdata<T>(hwnd: HWND) -> *const T {
@@ -1062,7 +1469,7 @@ mod win32_tray_runner {
     fn ensure_bridge_class() -> u16 {
         *BRIDGE_CLASS_ATOM.get_or_init(|| {
             let class_name: Vec<u16> = "ClashPartyTraySyncBridge\0".encode_utf16().collect();
-            // SAFETY: Registers a lightweight message-only Win32 window class once per process.
+            // SAFETY: Registers a lightweight hidden helper Win32 window class once per process.
             unsafe {
                 let hinst = GetModuleHandleW(null());
                 let wc = WNDCLASSEXW {
@@ -1084,9 +1491,99 @@ mod win32_tray_runner {
         })
     }
 
+    unsafe fn append_native_menu_entries(hmenu: HMENU, entries: &[MenuEntry]) -> bool {
+        for entry in entries {
+            match entry {
+                MenuEntry::Separator => {
+                    if AppendMenuW(hmenu, MF_SEPARATOR, 0, null()) == 0 {
+                        return false;
+                    }
+                }
+                MenuEntry::Item {
+                    command_id,
+                    label,
+                    enabled,
+                    check_state,
+                } => {
+                    let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                    let mut flags = MF_STRING;
+                    if !enabled || command_id.is_none() {
+                        flags |= MF_GRAYED | MF_DISABLED;
+                    }
+                    if matches!(check_state, Some(true)) {
+                        flags |= MF_CHECKED;
+                    }
+                    let id = command_id.map(usize::from).unwrap_or(0);
+                    if AppendMenuW(hmenu, flags, id, wide.as_ptr()) == 0 {
+                        return false;
+                    }
+                }
+                MenuEntry::Submenu {
+                    label,
+                    enabled,
+                    children,
+                } => {
+                    let sub_hmenu = CreatePopupMenu();
+                    if sub_hmenu.is_null() {
+                        return false;
+                    }
+                    if !append_native_menu_entries(sub_hmenu, children) {
+                        let _ = DestroyMenu(sub_hmenu);
+                        return false;
+                    }
+                    let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                    let mut flags = MF_POPUP | MF_STRING;
+                    if !enabled {
+                        flags |= MF_GRAYED | MF_DISABLED;
+                    }
+                    if AppendMenuW(hmenu, flags, sub_hmenu as usize, wide.as_ptr()) == 0 {
+                        let _ = DestroyMenu(sub_hmenu);
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Constructs a fresh Win32 popup `HMENU`, displays it at the cursor using `TPM_RETURNCMD`,
+    /// posts `WM_NULL` per Microsoft KB Q135788, and immediately destroys the entire menu tree.
+    unsafe fn show_native_win32_popup_menu(menu_hwnd: HWND, entries: &[MenuEntry]) -> Option<u16> {
+        let hmenu = CreatePopupMenu();
+        if hmenu.is_null() {
+            return None;
+        }
+
+        if !append_native_menu_entries(hmenu, entries) {
+            let _ = DestroyMenu(hmenu);
+            return None;
+        }
+
+        let mut pt = POINT { x: 0, y: 0 };
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(menu_hwnd);
+        let chosen = TrackPopupMenu(
+            hmenu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            menu_hwnd,
+            null(),
+        ) as u32;
+        let _ = PostMessageW(menu_hwnd, WM_NULL, 0, 0);
+        let _ = DestroyMenu(hmenu);
+
+        if chosen > 0 {
+            u16::try_from(chosen).ok()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn post_bridge_message(wake_hwnd_raw: isize, msg: u32) {
         if wake_hwnd_raw != 0 {
-            // SAFETY: `PostMessageW` is thread-safe and non-blocking on a message-only `HWND`.
+            // SAFETY: `PostMessageW` is thread-safe and non-blocking on our tray helper `HWND`.
             unsafe {
                 let _ = PostMessageW(wake_hwnd_raw as HWND, msg, 0, 0);
             }
@@ -1112,93 +1609,85 @@ mod win32_tray_runner {
                 let _ = ensure_bridge_class();
                 let class_name: Vec<u16> = "ClashPartyTraySyncBridge\0".encode_utf16().collect();
 
-                // SAFETY: Creates a thread-local `HWND_MESSAGE` window used strictly to wake
-                // `GetMessageW` for lock-free tray icon & menu synchronization.
-                let wake_hwnd = unsafe {
+                // SAFETY: Creates an invisible top-level `WS_EX_TOOLWINDOW` popup owner HWND
+                // (never shown, zero taskbar/Alt+Tab presence) so both cross-thread `PostMessageW`
+                // wakeups AND `SetForegroundWindow` + `TrackPopupMenu` outside-click dismissal work
+                // reliably on Windows 10/11 (unlike `HWND_MESSAGE` which rejects `SetForegroundWindow`).
+                let bridge_hwnd = unsafe {
                     let hinst = GetModuleHandleW(null());
                     CreateWindowExW(
-                        0,
+                        WS_EX_TOOLWINDOW,
                         class_name.as_ptr(),
                         null(),
+                        WS_POPUP,
                         0,
                         0,
                         0,
                         0,
-                        0,
-                        HWND_MESSAGE,
+                        null_mut(),
                         null_mut(),
                         hinst,
                         null(),
                     )
                 };
 
-                if wake_hwnd.is_null() {
+                if bridge_hwnd.is_null() {
                     let _ = init_tx.send(Err(anyhow::anyhow!(
-                        "failed to create Win32 tray message bridge window"
+                        "failed to create Win32 tray popup owner window"
                     )));
                     return;
                 }
 
                 // Point `GWLP_USERDATA` to `sync_thread` (`Arc<AtomicBool>` kept alive across the loop)
-                // so `WM_APP_TRAY_SYNC` dispatched inside `TrackPopupMenu` modal loops defers menu
-                // replacement safely until the popup closes and queued `WM_COMMAND` is dispatched.
+                // so `WM_APP_TRAY_SYNC` dispatched inside `TrackPopupMenu` modal loops defers cleanly.
                 let sync_flag_ptr = Arc::as_ptr(&sync_thread) as isize;
                 unsafe {
-                    set_bridge_userdata(wake_hwnd, sync_flag_ptr);
+                    set_bridge_userdata(bridge_hwnd, sync_flag_ptr);
                 }
 
-                let actions = Arc::new(RwLock::new(HashMap::new()));
-                let menu_dirty = Arc::new(AtomicBool::new(false));
                 let initial_snap = snapshot.read().clone();
-
-                let (mut core, tray_id) = match TrayCoreState::new(
-                    &initial_snap,
-                    Arc::clone(&actions),
-                    Arc::clone(&win_ctrl),
-                    Arc::clone(&menu_dirty),
-                ) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        unsafe {
-                            let _ = DestroyWindow(wake_hwnd);
+                let (mut core, tray_id) =
+                    match Win32TrayCoreState::new(&initial_snap, win_ctrl.is_visible()) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            unsafe {
+                                set_bridge_userdata(bridge_hwnd, 0);
+                                let _ = DestroyWindow(bridge_hwnd);
+                            }
+                            let _ = init_tx.send(Err(err));
+                            return;
                         }
-                        let _ = init_tx.send(Err(err));
-                        return;
-                    }
-                };
+                    };
 
-                let wake_raw = wake_hwnd as isize;
-                let _ = init_tx.send(Ok(wake_raw));
+                let bridge_raw = bridge_hwnd as isize;
+                let _ = init_tx.send(Ok(bridge_raw));
 
-                // SAFETY: Standard Win32 message pump driving `TrayIcon` and `muda::Menu` on the
-                // owning thread, completely decoupled from main window `WS_VISIBLE` hibernation.
+                // SAFETY: Standard Win32 message pump driving `TrayIcon` and on-demand Win32 popup
+                // menus on the owning thread, completely decoupled from main window hibernation.
                 unsafe {
                     let mut msg: MSG = std::mem::zeroed();
                     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                         let mut should_quit = false;
                         let mut need_sync = false;
 
-                        if msg.hwnd == wake_hwnd && msg.message == WM_APP_TRAY_QUIT {
+                        if msg.hwnd == bridge_hwnd && msg.message == WM_APP_TRAY_QUIT {
                             should_quit = true;
-                        } else if msg.hwnd == wake_hwnd && msg.message == WM_APP_TRAY_SYNC {
+                        } else if msg.hwnd == bridge_hwnd && msg.message == WM_APP_TRAY_SYNC {
                             need_sync = true;
                         } else {
                             let _ = TranslateMessage(&msg);
                             let _ = DispatchMessageW(&msg);
                         }
 
-                        // Drain ALL queued Win32 messages (crucially `WM_COMMAND` posted by
-                        // `TrackPopupMenu` on menu click!) BEFORE `core.sync` rebuilds `muda::Menu`
-                        // or overwrites `actions`.
                         while !should_quit
                             && PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0
                         {
                             if msg.message == WM_QUIT
-                                || (msg.hwnd == wake_hwnd && msg.message == WM_APP_TRAY_QUIT)
+                                || (msg.hwnd == bridge_hwnd && msg.message == WM_APP_TRAY_QUIT)
                             {
                                 should_quit = true;
                                 break;
-                            } else if msg.hwnd == wake_hwnd && msg.message == WM_APP_TRAY_SYNC {
+                            } else if msg.hwnd == bridge_hwnd && msg.message == WM_APP_TRAY_SYNC {
                                 need_sync = true;
                             } else {
                                 let _ = TranslateMessage(&msg);
@@ -1206,25 +1695,42 @@ mod win32_tray_runner {
                             }
                         }
 
-                        if drain_queued_tray_events(
-                            &tray_id,
-                            &actions,
-                            &snapshot,
-                            &cmd_tx,
-                            &win_ctrl,
-                            &menu_dirty,
-                        ) {
-                            need_sync = true;
+                        let mut open_context_menu = false;
+                        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+                            match process_tray_icon_event(&event, &tray_id, &snapshot, &win_ctrl) {
+                                TrayIconEventOutcome::Ignored => {}
+                                TrayIconEventOutcome::Handled => {
+                                    need_sync = true;
+                                }
+                                TrayIconEventOutcome::OpenContextMenu => {
+                                    open_context_menu = true;
+                                }
+                            }
                         }
 
                         if should_quit || !alive_thread.load(Ordering::Acquire) {
                             break;
                         }
 
-                        if need_sync
-                            || sync_thread.swap(false, Ordering::AcqRel)
-                            || menu_dirty.load(Ordering::Acquire)
-                        {
+                        if open_context_menu {
+                            let fresh_snap = snapshot.read().clone();
+                            core.cached_menu_data =
+                                TrayMenuData::from_snapshot(&fresh_snap, win_ctrl.is_visible());
+                            let (entries, actions) = build_native_menu_plan(&core.cached_menu_data);
+                            if let Some(action) =
+                                show_native_win32_popup_menu(bridge_hwnd, &entries).and_then(|id| {
+                                    actions.get((id as usize).saturating_sub(1)).cloned()
+                                })
+                            {
+                                dispatch_tray_action(action, &snapshot, &cmd_tx, &win_ctrl);
+                                need_sync = true;
+                            }
+                            if !alive_thread.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+
+                        if need_sync || sync_thread.swap(false, Ordering::AcqRel) {
                             let explicit = pending_thread.write().take();
                             if let Some(ref s) = explicit {
                                 core.sync(s);
@@ -1236,8 +1742,8 @@ mod win32_tray_runner {
                     }
 
                     drop(core);
-                    set_bridge_userdata(wake_hwnd, 0);
-                    let _ = DestroyWindow(wake_hwnd);
+                    set_bridge_userdata(bridge_hwnd, 0);
+                    let _ = DestroyWindow(bridge_hwnd);
                 }
             })
             .context("failed to spawn Win32 system tray thread")?;
@@ -1380,7 +1886,10 @@ mod linux_gtk_tray_runner {
     }
 }
 
-/// Native OS system tray controller managing dynamic 4-color state icons and full-featured `muda` context menu.
+/// Native OS system tray controller managing dynamic 4-color state icons and context menus.
+///
+/// On Windows, uses an on-demand native Win32 `HMENU` (`CreatePopupMenu` + `TPM_RETURNCMD` +
+/// `DestroyMenu`) to guarantee zero idle menu RAM and permanently eliminate 16-bit ID overflow.
 #[cfg(windows)]
 pub struct SystemTrayController {
     wake_hwnd: isize,
@@ -1519,8 +2028,8 @@ pub fn init_system_tray(
 }
 
 impl SystemTrayController {
-    /// Differentially synchronizes tray icon color, dynamic submenus, check states, localized labels,
-    /// and throughput tooltip summary without redundant per-frame OS calls.
+    /// Differentially synchronizes tray icon color, visibility, and throughput tooltip summary
+    /// without redundant per-frame OS calls (and on non-Windows, updates `muda` dynamic menus).
     pub fn sync_from_snapshot(&mut self, snap: &UiSnapshot) {
         #[cfg(windows)]
         {
@@ -1574,11 +2083,14 @@ impl SystemTrayController {
 mod tests {
     use super::*;
     use cp_types::{ProxyGroupView, ProxyNodeView};
+    use std::sync::Mutex;
 
     struct MockWinCtrl {
         visible: AtomicBool,
         show_calls: std::sync::atomic::AtomicUsize,
         hide_calls: std::sync::atomic::AtomicUsize,
+        close_calls: std::sync::atomic::AtomicUsize,
+        clipboard: Mutex<Option<String>>,
     }
 
     impl MockWinCtrl {
@@ -1587,6 +2099,8 @@ mod tests {
                 visible: AtomicBool::new(initial_visible),
                 show_calls: std::sync::atomic::AtomicUsize::new(0),
                 hide_calls: std::sync::atomic::AtomicUsize::new(0),
+                close_calls: std::sync::atomic::AtomicUsize::new(0),
+                clipboard: Mutex::new(None),
             }
         }
     }
@@ -1594,14 +2108,12 @@ mod tests {
     impl WindowController for MockWinCtrl {
         fn show_and_focus(&self) {
             self.visible.store(true, Ordering::Release);
-            self.show_calls
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.show_calls.fetch_add(1, Ordering::AcqRel);
         }
 
         fn hide_to_tray(&self, _trim_working_set: bool) {
             self.visible.store(false, Ordering::Release);
-            self.hide_calls
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.hide_calls.fetch_add(1, Ordering::AcqRel);
         }
 
         fn toggle_visibility(&self, trim_working_set: bool) {
@@ -1617,17 +2129,52 @@ mod tests {
         }
 
         fn request_repaint(&self) {}
-        fn request_close(&self) {}
-        fn copy_to_clipboard(&self, _text: &str) -> bool {
-            true
+
+        fn request_close(&self) {
+            self.close_calls.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn copy_to_clipboard(&self, text: &str) -> bool {
+            if let Ok(mut guard) = self.clipboard.lock() {
+                *guard = Some(text.to_string());
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    fn collect_command_ids(entries: &[MenuEntry], out: &mut Vec<(u16, String, Option<bool>)>) {
+        for entry in entries {
+            match entry {
+                MenuEntry::Item {
+                    command_id: Some(id),
+                    label,
+                    check_state,
+                    ..
+                } => out.push((*id, label.clone(), *check_state)),
+                MenuEntry::Submenu { children, .. } => collect_command_ids(children, out),
+                _ => {}
+            }
         }
     }
 
     #[test]
-    fn tray_menu_show_hide_action_round_trip_and_proxy_title_respect_flags() {
-        let mut snap = UiSnapshot::default();
+    fn tray_menu_plan_maps_show_hide_floating_and_all_actions_with_valid_1based_ids() {
+        let mut snap = UiSnapshot {
+            display_version: "2.0.5.4".to_string(),
+            ..UiSnapshot::default()
+        };
         snap.app_config.proxy_in_tray = true;
-        snap.app_config.show_current_proxy_in_tray = false;
+        snap.app_config.show_current_proxy_in_tray = true;
+        snap.app_config.use_window_frame = true;
+        snap.app_config.spin_floating_icon = false;
+        snap.app_config.disable_animations = true;
+        snap.app_config.auto_check_update = false;
+        snap.app_config.github_proxy = "https://gh-proxy.test".to_string();
+        snap.app_config.show_floating_window = false;
+        snap.mihomo_config.mixed_port = 7897;
+
         Arc::make_mut(&mut snap.groups).push(ProxyGroupView {
             name: "Proxy".to_string(),
             group_type: "Selector".to_string(),
@@ -1643,71 +2190,280 @@ mod tests {
             }],
             hidden: false,
             testing: false,
+            tested_count: 0,
+            total_test_count: 0,
         });
 
-        let sig_hidden = TrayDynamicSignature::from_snapshot(&snap, false);
-        let sig_visible = TrayDynamicSignature::from_snapshot(&snap, true);
+        let data_hidden = TrayMenuData::from_snapshot(&snap, false);
+        let data_visible = TrayMenuData::from_snapshot(&snap, true);
         assert_ne!(
-            sig_hidden, sig_visible,
-            "window visibility change must invalidate tray dynamic signature"
+            data_hidden, data_visible,
+            "window visibility change must invalidate tray menu data"
         );
 
+        let (entries, actions) = build_native_menu_plan(&data_visible);
+        // Version header must be first and non-actionable
+        assert!(matches!(
+            &entries[0],
+            MenuEntry::Item {
+                command_id: None,
+                label,
+                enabled: false,
+                ..
+            } if label.contains("2.0.5.4")
+        ));
+
+        let mut cmd_entries = Vec::new();
+        collect_command_ids(&entries, &mut cmd_entries);
+        assert_eq!(cmd_entries.len(), actions.len());
+        assert!(actions.len() <= MAX_NATIVE_MENU_COMMANDS);
+
+        for (idx, (id, _, _)) in cmd_entries.iter().enumerate() {
+            assert_eq!(
+                *id as usize,
+                idx + 1,
+                "command IDs must be contiguous 1..=N"
+            );
+        }
+
+        // Verify Show/Hide Main Window & Show/Hide Floating Window are present with valid 1-based IDs
+        let main_id = cmd_entries
+            .iter()
+            .find_map(|(id, _, _)| {
+                (actions[(*id - 1) as usize] == TrayAction::ToggleOrShowWindow).then_some(*id)
+            })
+            .expect("ToggleOrShowWindow must exist");
+        let float_id = cmd_entries
+            .iter()
+            .find_map(|(id, _, _)| {
+                (actions[(*id - 1) as usize] == TrayAction::ToggleFloatingCapsule).then_some(*id)
+            })
+            .expect("ToggleFloatingCapsule must exist");
+        assert!(main_id >= 1 && float_id >= 1);
+
+        // Verify core actions (modes, toggles, env copy, open dir, lifecycle) exist
+        assert!(actions.contains(&TrayAction::SetMode(OutboundMode::Rule)));
+        assert!(actions.contains(&TrayAction::SetMode(OutboundMode::Global)));
+        assert!(actions.contains(&TrayAction::SetMode(OutboundMode::Direct)));
+        assert!(actions.contains(&TrayAction::ToggleSysProxy));
+        assert!(actions.contains(&TrayAction::ToggleTun));
+        for shell in ShellEnvKind::ALL {
+            assert!(actions.contains(&TrayAction::CopyProxyEnv(shell)));
+        }
+        for dir in [
+            OpenDirTarget::Data,
+            OpenDirTarget::Work,
+            OpenDirTarget::Core,
+            OpenDirTarget::Logs,
+        ] {
+            assert!(actions.contains(&TrayAction::OpenDir(dir)));
+        }
+        assert!(actions.contains(&TrayAction::ReloadCore));
+        assert!(actions.contains(&TrayAction::LightweightMode));
+        assert!(actions.contains(&TrayAction::RestartApp));
+        assert!(actions.contains(&TrayAction::QuitApp));
+
+        // Dispatch round-trip: Show/Hide main window, Floating toggle preserving ALL fields, Copy Env
         let snapshot = Arc::new(RwLock::new(snap.clone()));
-        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let mock_ctrl = Arc::new(MockWinCtrl::new(true));
         let win_ctrl: Arc<dyn WindowController> = mock_ctrl.clone();
-        let menu_dirty = AtomicBool::new(false);
 
-        // 1. Build menu while window is visible -> click Show/Hide item -> must hide window
-        let (_menu_vis, actions_vis) =
-            build_dynamic_tray_menu(&snap, win_ctrl.is_visible()).expect("build visible tray menu");
-        let show_hide_id_vis = actions_vis
-            .iter()
-            .find_map(|(id, act)| matches!(act, TrayAction::ToggleOrShowWindow).then(|| id.clone()))
-            .expect("ToggleOrShowWindow action in visible menu");
-        let actions_lock = RwLock::new(actions_vis);
-
-        assert!(process_menu_action_id(
-            &show_hide_id_vis,
-            &actions_lock,
+        // Hide main window
+        dispatch_tray_action(
+            actions[(main_id - 1) as usize].clone(),
             &snapshot,
             &cmd_tx,
             &win_ctrl,
-            &menu_dirty,
-        ));
-        assert!(menu_dirty.swap(false, Ordering::AcqRel));
+        );
         assert!(!win_ctrl.is_visible());
-        assert_eq!(
-            mock_ctrl
-                .hide_calls
-                .load(std::sync::atomic::Ordering::Acquire),
-            1
-        );
+        assert_eq!(mock_ctrl.hide_calls.load(Ordering::Acquire), 1);
 
-        // 2. Rebuild menu while window is hidden -> click Show/Hide item -> must show & focus window
-        let (_menu_hid, actions_hid) =
-            build_dynamic_tray_menu(&snap, win_ctrl.is_visible()).expect("build hidden tray menu");
-        let show_hide_id_hid = actions_hid
-            .iter()
-            .find_map(|(id, act)| matches!(act, TrayAction::ToggleOrShowWindow).then(|| id.clone()))
-            .expect("ToggleOrShowWindow action in hidden menu");
-        *actions_lock.write() = actions_hid;
-
-        assert!(process_menu_action_id(
-            &show_hide_id_hid,
-            &actions_lock,
+        // Show main window -> must call show_and_focus + emit RefreshAll
+        dispatch_tray_action(
+            actions[(main_id - 1) as usize].clone(),
             &snapshot,
             &cmd_tx,
             &win_ctrl,
-            &menu_dirty,
-        ));
-        assert!(menu_dirty.load(Ordering::Acquire));
-        assert!(win_ctrl.is_visible());
-        assert_eq!(
-            mock_ctrl
-                .show_calls
-                .load(std::sync::atomic::Ordering::Acquire),
-            1
         );
+        assert!(win_ctrl.is_visible());
+        assert_eq!(mock_ctrl.show_calls.load(Ordering::Acquire), 1);
+        assert!(matches!(cmd_rx.try_recv(), Ok(CoreCommand::RefreshAll)));
+
+        // Toggle floating window -> must emit UpdateAppPreferences preserving all new AppConfig fields
+        dispatch_tray_action(
+            actions[(float_id - 1) as usize].clone(),
+            &snapshot,
+            &cmd_tx,
+            &win_ctrl,
+        );
+        assert!(snapshot.read().app_config.show_floating_window);
+        match cmd_rx.try_recv().expect("UpdateAppPreferences emitted") {
+            CoreCommand::UpdateAppPreferences {
+                use_window_frame,
+                show_floating_window,
+                spin_floating_icon,
+                disable_animations,
+                auto_check_update,
+                github_proxy,
+                ..
+            } => {
+                assert!(use_window_frame);
+                assert!(show_floating_window);
+                assert!(!spin_floating_icon);
+                assert!(disable_animations);
+                assert!(!auto_check_update);
+                assert_eq!(github_proxy, "https://gh-proxy.test");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Copy proxy env -> formats snippet with mixed_port and copies via WindowController
+        dispatch_tray_action(
+            TrayAction::CopyProxyEnv(ShellEnvKind::PowerShell),
+            &snapshot,
+            &cmd_tx,
+            &win_ctrl,
+        );
+        let copied = mock_ctrl
+            .clipboard
+            .lock()
+            .expect("clipboard lock")
+            .clone()
+            .expect("clipboard content");
+        assert!(copied.contains("7897"));
+        assert!(copied.contains("$env:HTTP_PROXY"));
+    }
+
+    #[test]
+    fn tray_menu_plan_handles_500_plus_proxies_across_20_groups_in_default_and_flat_styles() {
+        let mut snap = UiSnapshot::default();
+        snap.app_config.proxy_in_tray = true;
+        snap.app_config.show_current_proxy_in_tray = true;
+
+        let groups = Arc::make_mut(&mut snap.groups);
+        for g_idx in 0..20 {
+            let mut nodes = Vec::with_capacity(28);
+            for n_idx in 0..28 {
+                nodes.push(ProxyNodeView {
+                    name: format!("Node-{g_idx:02}-{n_idx:02}"),
+                    proxy_type: "VLESS".to_string(),
+                    alive: true,
+                    delay_ms: Some(25 + (n_idx as u32) * 3),
+                    udp: true,
+                    smart_weight: None,
+                    provider_name: None,
+                });
+            }
+            groups.push(ProxyGroupView {
+                name: format!("Group-{g_idx:02}"),
+                group_type: "Selector".to_string(),
+                now: format!("Node-{g_idx:02}-00"),
+                all: nodes,
+                hidden: false,
+                testing: false,
+                tested_count: 0,
+                total_test_count: 0,
+            });
+        }
+
+        for style in ["default", "flat", "submenu"] {
+            snap.app_config.tray_proxy_group_style = style.to_string();
+            let data = TrayMenuData::from_snapshot(&snap, false);
+            let (entries, actions) = build_native_menu_plan(&data);
+
+            let mut cmd_entries = Vec::new();
+            collect_command_ids(&entries, &mut cmd_entries);
+
+            // 20 groups * 28 nodes = 560 proxy select items + static controls
+            assert!(
+                actions.len() >= 560,
+                "style={style} expected >= 560 actions, got {}",
+                actions.len()
+            );
+            assert!(
+                actions.len() <= MAX_NATIVE_MENU_COMMANDS,
+                "style={style} exceeded MAX_NATIVE_MENU_COMMANDS"
+            );
+            assert_eq!(cmd_entries.len(), actions.len());
+            assert_eq!(cmd_entries.first().map(|e| e.0), Some(1));
+            assert_eq!(
+                cmd_entries.last().map(|e| e.0 as usize),
+                Some(actions.len())
+            );
+
+            // Spot-check delay ms formatting next to node name
+            assert!(
+                cmd_entries
+                    .iter()
+                    .any(|(_, lbl, checked)| lbl.contains("Node-00-00")
+                        && lbl.contains("(25ms)")
+                        && *checked == Some(true)),
+                "style={style} missing formatted active node with delay ms"
+            );
+
+            // Core footer items must still be present with valid 1-based IDs
+            assert!(actions.contains(&TrayAction::ToggleOrShowWindow));
+            assert!(actions.contains(&TrayAction::ToggleFloatingCapsule));
+            assert!(actions.contains(&TrayAction::QuitApp));
+        }
+    }
+
+    #[test]
+    fn tray_menu_plan_100k_rebuilds_always_start_at_1_and_never_overflow_u16() {
+        let mut snap = UiSnapshot::default();
+        snap.app_config.proxy_in_tray = true;
+        Arc::make_mut(&mut snap.groups).push(ProxyGroupView {
+            name: "Main".to_string(),
+            group_type: "Selector".to_string(),
+            now: "Tokyo-01".to_string(),
+            all: (0..8)
+                .map(|i| ProxyNodeView {
+                    name: format!("Tokyo-{i:02}"),
+                    proxy_type: "Trojan".to_string(),
+                    alive: true,
+                    delay_ms: Some(30 + i),
+                    udp: true,
+                    smart_weight: None,
+                    provider_name: None,
+                })
+                .collect(),
+            hidden: false,
+            testing: false,
+            tested_count: 0,
+            total_test_count: 0,
+        });
+
+        let data = TrayMenuData::from_snapshot(&snap, true);
+        let mut max_seen_id: u16 = 0;
+
+        // 100,000 rebuilds would allocate >3,000,000 menu items in `muda`, overflowing Win32
+        // 16-bit WM_COMMAND ~45x over. Our on-demand local 1..=N planner never overflows.
+        for iter in 0..100_000_usize {
+            let (entries, actions) = build_native_menu_plan(&data);
+            assert!(
+                !actions.is_empty() && actions.len() <= MAX_NATIVE_MENU_COMMANDS,
+                "rebuild {iter} exceeded safe u16 command cap"
+            );
+
+            // First actionable entry is right after version header & separator (index 2)
+            let first_id = match &entries[2] {
+                MenuEntry::Item {
+                    command_id: Some(id),
+                    ..
+                } => *id,
+                other => panic!("rebuild {iter}: unexpected first actionable item {other:?}"),
+            };
+            assert_eq!(
+                first_id, 1,
+                "rebuild {iter} must always start command IDs at 1"
+            );
+
+            let last_id = u16::try_from(actions.len()).expect("fits in u16");
+            assert!(last_id < u16::MAX);
+            max_seen_id = max_seen_id.max(last_id);
+        }
+
+        assert!(max_seen_id > 10 && (max_seen_id as usize) <= MAX_NATIVE_MENU_COMMANDS);
     }
 }

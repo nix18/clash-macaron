@@ -13,9 +13,12 @@ use crate::icons::{
     icon_secondary_button,
 };
 use crate::primitives::{segmented_control, vector_search_capsule};
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, FONT_MICRO};
 use cp_types::{AppConfig, CoreCommand, OutboundMode, ProxyGroupView};
-use egui::{pos2, vec2, Color32, CornerRadius, Response, Sense, Stroke, StrokeKind, Ui};
+use egui::{
+    pos2, vec2, Color32, CornerRadius, Response, RichText, Sense, Stroke, StrokeKind, TextStyle,
+    TextWrapMode, Ui, WidgetText,
+};
 
 /// Smooth animated desktop pill toggle switch (`36 x 20 px`).
 pub fn toggle_switch(ui: &mut Ui, on: &mut bool, palette: &ThemePalette) -> Response {
@@ -29,11 +32,11 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool, palette: &ThemePalette) -> Resp
     let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
     if ui.is_rect_visible(rect) {
         let bg_off = if palette.is_dark {
-            Color32::from_rgb(0x27, 0x2E, 0x3F)
+            Color32::from_rgb(0x3D, 0x35, 0x50)
         } else {
-            Color32::from_rgb(0xCB, 0xD5, 0xE1)
+            Color32::from_rgb(0xDC, 0xCF, 0xC1)
         };
-        let bg = lerp_color(bg_off, palette.accent, how_on);
+        let bg = lerp_color(bg_off, palette.accent_primary, how_on);
         let radius = (rect.height() * 0.5).round() as u8;
         let stroke_col = if response.hovered() {
             palette.border_strong
@@ -53,8 +56,11 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool, palette: &ThemePalette) -> Resp
         let left_x = rect.left() + rect.height() * 0.5;
         let right_x = rect.right() - rect.height() * 0.5;
         let center_x = egui::lerp(left_x..=right_x, how_on);
-        ui.painter()
-            .circle_filled(pos2(center_x, rect.center().y), circle_r, Color32::WHITE);
+        ui.painter().circle_filled(
+            pos2(center_x, rect.center().y),
+            circle_r,
+            palette.accent_primary_fg,
+        );
     }
     response
 }
@@ -138,14 +144,30 @@ pub fn outbound_mode_segmented(
     segmented_control(ui, current, &options, palette)
 }
 
-/// Builds `CoreCommand::UpdateAppPreferences` from an `AppConfig` snapshot.
+/// Measures the exact horizontal pixel width of [`crate::primitives::macaron_pill_badge`].
+pub(crate) fn measure_macaron_pill_width(ui: &Ui, text: &str) -> f32 {
+    let galley = WidgetText::from(RichText::new(text).size(FONT_MICRO).strong()).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Small,
+    );
+    (18.0 + galley.size().x).ceil() + 2.0
+}
+
+/// Builds `CoreCommand::UpdateAppPreferences` from an `AppConfig` snapshot (forwarding all 17 fields).
 pub fn prefs_command_from_config(cfg: &AppConfig) -> CoreCommand {
     CoreCommand::UpdateAppPreferences {
         theme: cfg.app_theme,
         language: cfg.language,
+        use_window_frame: cfg.use_window_frame,
         show_floating_window: cfg.show_floating_window,
+        spin_floating_icon: cfg.spin_floating_icon,
         release_window_on_close: cfg.release_window_on_close,
         hide_unavailable_proxies: cfg.hide_unavailable_proxies,
+        disable_animations: cfg.disable_animations,
+        auto_check_update: cfg.auto_check_update,
+        github_proxy: cfg.github_proxy.clone(),
         enable_smart_override: cfg.enable_smart_override,
         smart_use_light_gbm: cfg.smart_core_use_light_gbm,
         smart_collect_data: cfg.smart_core_collect_data,
@@ -182,4 +204,75 @@ pub fn is_unfixable_group(group_type: &str) -> bool {
         || gt.contains("urltest")
         || gt.contains("url-test")
         || gt.contains("fallback")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cp_types::{AppLanguage, SmartCoreStrategy, ThemeMode};
+
+    #[test]
+    fn prefs_command_from_config_forwards_all_17_fields() {
+        let cfg = AppConfig {
+            app_theme: ThemeMode::Light,
+            language: AppLanguage::EnUs,
+            use_window_frame: true,
+            show_floating_window: true,
+            spin_floating_icon: false,
+            release_window_on_close: false,
+            hide_unavailable_proxies: true,
+            disable_animations: true,
+            auto_check_update: false,
+            github_proxy: "https://gh-proxy.org/".to_string(),
+            enable_smart_override: false,
+            smart_core_use_light_gbm: false,
+            smart_core_collect_data: true,
+            smart_core_strategy: SmartCoreStrategy::RoundRobin,
+            delay_test_url: "https://cp.cloudflare.com/generate_204".to_string(),
+            delay_test_timeout: 3200,
+            delay_test_concurrency: 16,
+            ..Default::default()
+        };
+
+        match prefs_command_from_config(&cfg) {
+            CoreCommand::UpdateAppPreferences {
+                theme,
+                language,
+                use_window_frame,
+                show_floating_window,
+                spin_floating_icon,
+                release_window_on_close,
+                hide_unavailable_proxies,
+                disable_animations,
+                auto_check_update,
+                github_proxy,
+                enable_smart_override,
+                smart_use_light_gbm,
+                smart_collect_data,
+                smart_strategy,
+                delay_test_url,
+                delay_test_timeout,
+                delay_test_concurrency,
+            } => {
+                assert_eq!(theme, ThemeMode::Light);
+                assert_eq!(language, AppLanguage::EnUs);
+                assert!(use_window_frame);
+                assert!(show_floating_window);
+                assert!(!spin_floating_icon);
+                assert!(!release_window_on_close);
+                assert!(hide_unavailable_proxies);
+                assert!(disable_animations);
+                assert!(!auto_check_update);
+                assert_eq!(github_proxy, "https://gh-proxy.org/");
+                assert!(!enable_smart_override);
+                assert!(!smart_use_light_gbm);
+                assert!(smart_collect_data);
+                assert_eq!(smart_strategy, SmartCoreStrategy::RoundRobin);
+                assert_eq!(delay_test_url, "https://cp.cloudflare.com/generate_204");
+                assert_eq!(delay_test_timeout, 3200);
+                assert_eq!(delay_test_concurrency, 16);
+            }
+            other => panic!("expected UpdateAppPreferences, got {other:?}"),
+        }
+    }
 }

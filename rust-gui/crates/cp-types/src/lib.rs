@@ -860,6 +860,16 @@ pub struct AppConfig {
     pub auto_close_connection_only_group: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub disable_app_log: bool,
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    pub auto_check_update: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub github_proxy: String,
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    pub spin_floating_icon: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specific_core_version: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub disable_animations: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -1005,6 +1015,11 @@ impl Default for AppConfig {
             control_sniff: true,
             auto_close_connection_only_group: true,
             disable_app_log: false,
+            auto_check_update: true,
+            github_proxy: String::new(),
+            spin_floating_icon: true,
+            specific_core_version: None,
+            disable_animations: false,
             extra: BTreeMap::new(),
         }
     }
@@ -1654,10 +1669,10 @@ pub struct FloatingWindowSavedState {
 }
 
 const fn default_pill_width() -> u32 {
-    170
+    148
 }
 const fn default_pill_height() -> u32 {
-    52
+    44
 }
 
 impl Default for FloatingWindowSavedState {
@@ -1713,6 +1728,55 @@ pub struct ProxyGroupView {
     pub all: Vec<ProxyNodeView>,
     pub hidden: bool,
     pub testing: bool,
+    #[serde(default)]
+    pub tested_count: usize,
+    #[serde(default)]
+    pub total_test_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoreUpdateSnapshot {
+    pub checking: bool,
+    pub upgrading: bool,
+    pub latest_stable: Option<String>,
+    pub latest_alpha: Option<String>,
+    pub latest_smart: Option<String>,
+    pub tags_loading: bool,
+    pub available_tags: Vec<String>,
+    pub installing_tag: Option<String>,
+    pub specific_version: Option<String>,
+    pub status_message: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AppUpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Verifying,
+    Installing,
+    ReadyManual,
+    Error,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppUpdateSnapshot {
+    pub status: AppUpdateStatus,
+    pub latest_version: Option<String>,
+    pub release_tag: Option<String>,
+    pub release_date: Option<String>,
+    pub release_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_size: u64,
+    pub downloaded_bytes: u64,
+    pub downloaded_path: Option<PathBuf>,
+    pub sha256_verified: bool,
+    pub status_message: Option<String>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -2062,6 +2126,18 @@ pub enum CoreCommand {
     ToggleTun(bool),
     RequestAdminRestart,
     SwitchCoreVariant(CoreVariant),
+    CheckCoreVersions,
+    UpgradeActiveCore,
+    FetchMihomoTags,
+    InstallSpecificCore {
+        tag: String,
+    },
+    CheckAppUpdate {
+        manual: bool,
+    },
+    DownloadAndInstallAppUpdate,
+    OpenReleasePage,
+    OpenDownloadedInstaller,
     FlushSmartCache,
     AddRemoteProfile {
         name: String,
@@ -2189,9 +2265,14 @@ pub enum CoreCommand {
     UpdateAppPreferences {
         theme: ThemeMode,
         language: AppLanguage,
+        use_window_frame: bool,
         show_floating_window: bool,
+        spin_floating_icon: bool,
         release_window_on_close: bool,
         hide_unavailable_proxies: bool,
+        disable_animations: bool,
+        auto_check_update: bool,
+        github_proxy: String,
         enable_smart_override: bool,
         smart_use_light_gbm: bool,
         smart_collect_data: bool,
@@ -2215,6 +2296,7 @@ pub enum CoreCommand {
 pub struct UiSnapshot {
     pub display_version: String,
     pub upstream_version: String,
+    pub release_repo: String,
     pub core_version: String,
     pub core_running: bool,
     pub data_dir: PathBuf,
@@ -2223,6 +2305,8 @@ pub struct UiSnapshot {
     pub profiles: ProfileConfig,
     pub overrides: OverrideConfig,
     pub groups: Arc<Vec<ProxyGroupView>>,
+    pub groups_structure_epoch: u64,
+    pub delay_update_seq: u64,
     pub proxy_providers: Arc<Vec<ProxyProviderView>>,
     pub rule_providers: Arc<Vec<RuleProviderView>>,
     pub connections: Arc<ConnectionSnapshot>,
@@ -2233,6 +2317,8 @@ pub struct UiSnapshot {
     pub logs: Arc<VecDeque<LogEntry>>,
     pub metrics: ResourceMetrics,
     pub network_probe: NetworkProbeSnapshot,
+    pub core_update: CoreUpdateSnapshot,
+    pub app_update: AppUpdateSnapshot,
     pub editing_profile_id: Option<String>,
     pub editing_profile_yaml: Arc<String>,
     pub editing_profile_revision: u64,
@@ -2260,8 +2346,9 @@ pub struct UiSnapshot {
 impl Default for UiSnapshot {
     fn default() -> Self {
         Self {
-            display_version: "2.0.5.3".to_string(),
+            display_version: "2.0.5.4".to_string(),
             upstream_version: "2.0.5".to_string(),
+            release_repo: "nix18/clash-party".to_string(),
             core_version: String::new(),
             core_running: false,
             data_dir: PathBuf::new(),
@@ -2270,6 +2357,8 @@ impl Default for UiSnapshot {
             profiles: ProfileConfig::default(),
             overrides: OverrideConfig::default(),
             groups: Arc::new(Vec::new()),
+            groups_structure_epoch: 0,
+            delay_update_seq: 0,
             proxy_providers: Arc::new(Vec::new()),
             rule_providers: Arc::new(Vec::new()),
             connections: Arc::new(ConnectionSnapshot::default()),
@@ -2280,6 +2369,8 @@ impl Default for UiSnapshot {
             logs: Arc::new(VecDeque::with_capacity(512)),
             metrics: ResourceMetrics::default(),
             network_probe: NetworkProbeSnapshot::default(),
+            core_update: CoreUpdateSnapshot::default(),
+            app_update: AppUpdateSnapshot::default(),
             editing_profile_id: None,
             editing_profile_yaml: Arc::new(String::new()),
             editing_profile_revision: 0,

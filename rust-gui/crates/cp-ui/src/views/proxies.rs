@@ -4,7 +4,10 @@ use crate::icons::{
     compact_ghost_button, compact_secondary_button, icon_ghost_button, icon_secondary_button,
     neutral_tag, paint_icon, VectorIcon,
 };
-use crate::primitives::{segmented_control, split_row, vector_search_capsule};
+use crate::macaron_art::{paint_cloud_network_spot, smooth_step_01};
+use crate::primitives::{
+    macaron_pill_badge, segmented_control, split_row, vector_search_capsule, wavy_divider,
+};
 use crate::theme::{
     classify_delay, LatencyTier, ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_MICRO,
     FONT_TITLE,
@@ -15,11 +18,14 @@ use crate::views::{
 };
 use cp_types::{CoreCommand, OutboundMode, ProxyGroupView, ProxyNodeView, UiSnapshot};
 use egui::{
-    pos2, vec2, Align, ComboBox, CornerRadius, FontId, Label, Layout, Rect, RichText, ScrollArea,
-    Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
+    pos2, vec2, Align, Color32, ComboBox, CornerRadius, CursorIcon, FontId, Label, Layout, Rect,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
+
+const DELAY_HIGHLIGHT_SECS: f64 = 0.28;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProxySortOrder {
@@ -36,10 +42,92 @@ pub struct ProxiesViewState {
     pub sort_order: ProxySortOrder,
     pub active_group_tab: Option<String>,
     pub groups_expanded: bool,
-    pub collapsed_groups: HashSet<String>,
+    pub expanded_groups: HashSet<String>,
+    pub collapse_initialized: bool,
+    pub last_structure_epoch: u64,
+    pub last_outbound_mode: Option<OutboundMode>,
+    delay_tracking_initialized: bool,
+    last_delay_seq: u64,
+    last_seen_delays: HashMap<(String, String), Option<u32>>,
+    highlight_until: HashMap<(String, String), f64>,
 }
 
 impl ProxiesViewState {
+    fn reconcile_group_collapse(&mut self, visible_group_names: &[String], snap: &UiSnapshot) {
+        if !visible_group_names.is_empty()
+            && (!self.collapse_initialized
+                || self.last_structure_epoch != snap.groups_structure_epoch
+                || self.last_outbound_mode != Some(snap.mihomo_config.mode))
+        {
+            self.expanded_groups.clear();
+            self.expanded_groups.insert(visible_group_names[0].clone());
+            self.collapse_initialized = true;
+            self.last_structure_epoch = snap.groups_structure_epoch;
+            self.last_outbound_mode = Some(snap.mihomo_config.mode);
+            self.seed_delay_baseline(snap);
+        }
+    }
+
+    fn seed_delay_baseline(&mut self, snap: &UiSnapshot) {
+        self.last_seen_delays.clear();
+        self.highlight_until.clear();
+        for g in snap.groups.iter() {
+            for n in &g.all {
+                self.last_seen_delays
+                    .insert((g.name.clone(), n.name.clone()), n.delay_ms);
+            }
+        }
+        self.last_delay_seq = snap.delay_update_seq;
+        self.delay_tracking_initialized = true;
+    }
+
+    fn sync_delay_highlights(&mut self, snap: &UiSnapshot, now: f64) {
+        if snap.app_config.disable_animations {
+            if !self.highlight_until.is_empty() {
+                self.highlight_until.clear();
+            }
+            if !self.delay_tracking_initialized || snap.delay_update_seq != self.last_delay_seq {
+                self.seed_delay_baseline(snap);
+            }
+            return;
+        }
+
+        if !self.delay_tracking_initialized {
+            self.seed_delay_baseline(snap);
+            return;
+        }
+
+        if snap.delay_update_seq != self.last_delay_seq {
+            self.last_delay_seq = snap.delay_update_seq;
+            for g in snap.groups.iter() {
+                for n in &g.all {
+                    let key = (g.name.clone(), n.name.clone());
+                    let changed = match self.last_seen_delays.entry(key.clone()) {
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            if *entry.get() != n.delay_ms {
+                                entry.insert(n.delay_ms);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(n.delay_ms);
+                            n.delay_ms.is_some()
+                        }
+                    };
+                    if changed {
+                        self.highlight_until.insert(key, now + DELAY_HIGHLIGHT_SECS);
+                    }
+                }
+            }
+        }
+
+        if !self.highlight_until.is_empty() {
+            self.highlight_until.retain(|_, end| *end > now);
+        }
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -60,21 +148,31 @@ impl ProxiesViewState {
             .filter(|g| is_group_visible_for_mode(g, snap.mihomo_config.mode))
             .collect();
 
+        let visible_group_names: Vec<String> =
+            visible_groups.iter().map(|g| g.name.clone()).collect();
+        self.reconcile_group_collapse(&visible_group_names, snap);
+
         if visible_groups.is_empty() {
             palette.card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
-                    ui.add_space(32.0);
+                    ui.add_space(24.0);
+                    let (art_rect, _) = ui.allocate_exact_size(vec2(220.0, 110.0), Sense::hover());
+                    paint_cloud_network_spot(ui.painter(), art_rect, palette);
+                    ui.add_space(10.0);
                     ui.label(
                         RichText::new(i18n.tr(TextKey::NoProxyGroups))
                             .size(FONT_BODY)
                             .color(palette.text_secondary),
                     );
-                    ui.add_space(32.0);
+                    ui.add_space(24.0);
                 });
             });
             return;
         }
+
+        let now = ui.input(|i| i.time);
+        self.sync_delay_highlights(snap, now);
 
         // Validate active group tab
         if let Some(ref tab) = self.active_group_tab {
@@ -88,7 +186,9 @@ impl ProxiesViewState {
 
         ui.add_space(10.0);
 
-        // Groups & adaptive Zashboard 54px 2-row node grid
+        let mut any_active_highlight = false;
+
+        // Groups & adaptive 54px 2-row node grid
         ScrollArea::vertical()
             .id_salt("cp_proxies_main_scroll")
             .drag_to_scroll(false)
@@ -101,10 +201,23 @@ impl ProxiesViewState {
                             continue;
                         }
                     }
-                    self.render_group_card(ui, group, snap, palette, i18n, cmd_tx);
+                    self.render_group_card(
+                        ui,
+                        group,
+                        snap,
+                        palette,
+                        i18n,
+                        cmd_tx,
+                        now,
+                        &mut any_active_highlight,
+                    );
                     ui.add_space(10.0);
                 }
             });
+
+        if any_active_highlight && !snap.app_config.disable_animations {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
     }
 
     fn render_flat_top_bar(
@@ -242,22 +355,26 @@ impl ProxiesViewState {
     ) {
         let total = visible_groups.len();
         let has_many = total > 10;
-        let all_cards_collapsed = visible_groups
+        let all_cards_expanded = visible_groups
             .iter()
-            .all(|g| self.collapsed_groups.contains(&g.name));
+            .all(|g| self.expanded_groups.contains(&g.name));
+        let any_cards_expanded = visible_groups
+            .iter()
+            .any(|g| self.expanded_groups.contains(&g.name));
 
         let filter_w = 156.0;
         let combo_w = 152.0;
         let right_w = filter_w + 8.0 + combo_w + 2.0;
+        let stack_below_w = if has_many { 690.0 } else { 600.0 };
 
         split_row(
             ui,
             "cp_proxies_group_nav_header",
             CONTROL_HEIGHT,
             right_w,
-            560.0,
+            stack_below_w,
             |ui, _left_w| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
 
                 if has_many {
                     let (pill_icon, pill_lbl) = if self.groups_expanded {
@@ -284,39 +401,38 @@ impl ProxiesViewState {
                     }
                 }
 
-                let (fold_icon, fold_lbl) = if all_cards_collapsed {
-                    (
-                        VectorIcon::ChevronDown,
-                        if i18n.is_zh() {
-                            "展开全部"
-                        } else {
-                            "Expand All"
-                        },
-                    )
+                let expand_lbl = if i18n.is_zh() {
+                    "全部展开"
                 } else {
-                    (
-                        VectorIcon::ChevronUp,
-                        if i18n.is_zh() {
-                            "折叠全部"
-                        } else {
-                            "Collapse All"
-                        },
+                    "Expand All"
+                };
+                ui.add_enabled_ui(!all_cards_expanded, |ui| {
+                    if compact_secondary_button(
+                        ui,
+                        Some(VectorIcon::ChevronDown),
+                        expand_lbl,
+                        palette,
                     )
-                };
-                let fold_clicked = if has_many {
-                    compact_ghost_button(ui, Some(fold_icon), fold_lbl, palette).clicked()
-                } else {
-                    compact_secondary_button(ui, Some(fold_icon), fold_lbl, palette).clicked()
-                };
-                if fold_clicked {
-                    if all_cards_collapsed {
-                        self.collapsed_groups.clear();
-                    } else {
+                    .clicked()
+                    {
                         for g in visible_groups {
-                            self.collapsed_groups.insert(g.name.clone());
+                            self.expanded_groups.insert(g.name.clone());
                         }
                     }
-                }
+                });
+
+                let collapse_lbl = if i18n.is_zh() {
+                    "全部折叠"
+                } else {
+                    "Collapse All"
+                };
+                ui.add_enabled_ui(any_cards_expanded, |ui| {
+                    if compact_ghost_button(ui, Some(VectorIcon::ChevronUp), collapse_lbl, palette)
+                        .clicked()
+                    {
+                        self.expanded_groups.clear();
+                    }
+                });
 
                 let stats_txt = if i18n.is_zh() {
                     format!("{total} 个策略组")
@@ -462,6 +578,7 @@ impl ProxiesViewState {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_group_card(
         &mut self,
         ui: &mut Ui,
@@ -470,9 +587,12 @@ impl ProxiesViewState {
         palette: &ThemePalette,
         i18n: I18n,
         cmd_tx: &UnboundedSender<CoreCommand>,
+        now: f64,
+        any_active_highlight: &mut bool,
     ) {
-        let is_collapsed = self.collapsed_groups.contains(&group.name);
         let query = self.search_query.trim();
+        let force_expanded = self.active_group_tab.is_some() || !query.is_empty();
+        let is_expanded_initial = force_expanded || self.expanded_groups.contains(&group.name);
         let hide_offline = snap.app_config.hide_unavailable_proxies;
 
         let mut filtered_nodes: Vec<(&ProxyNodeView, i32)> = group
@@ -554,16 +674,26 @@ impl ProxiesViewState {
                 |ui, _left_w| {
                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                    let chevron = if is_collapsed {
-                        VectorIcon::ChevronRight
-                    } else {
+                    let chevron = if is_expanded_initial {
                         VectorIcon::ChevronDown
+                    } else {
+                        VectorIcon::ChevronRight
                     };
                     if render_group_collapse_trigger(ui, chevron, &group.name, palette).clicked() {
                         toggle_collapse = true;
                     }
 
                     neutral_tag(ui, None, &group.group_type, palette);
+
+                    if group.testing && group.total_test_count > 0 {
+                        let progress_txt = format!(
+                            "{} {}/{}",
+                            if i18n.is_zh() { "测速" } else { "Testing" },
+                            group.tested_count,
+                            group.total_test_count
+                        );
+                        macaron_pill_badge(ui, &progress_txt, palette.sky);
+                    }
 
                     let count_w = measure_mono_width(ui, &count_txt, FONT_MICRO) + 6.0;
                     if !group.now.is_empty() {
@@ -628,19 +758,22 @@ impl ProxiesViewState {
                 },
             );
 
-            if toggle_collapse {
-                if is_collapsed {
-                    self.collapsed_groups.remove(&group.name);
+            if toggle_collapse && !force_expanded {
+                if self.expanded_groups.contains(&group.name) {
+                    self.expanded_groups.remove(&group.name);
                 } else {
-                    self.collapsed_groups.insert(group.name.clone());
+                    self.expanded_groups.insert(group.name.clone());
                 }
             }
 
-            if self.collapsed_groups.contains(&group.name) {
+            let is_expanded = force_expanded || self.expanded_groups.contains(&group.name);
+            if !is_expanded {
                 return;
             }
 
-            ui.add_space(10.0);
+            ui.add_space(4.0);
+            wavy_divider(ui, palette);
+            ui.add_space(6.0);
 
             let avail_w = ui.available_width().max(200.0);
             let gap = 10.0;
@@ -657,8 +790,28 @@ impl ProxiesViewState {
                     ui.spacing_mut().item_spacing.x = gap;
                     for (offset, (node, _)) in chunk.iter().enumerate() {
                         let node_idx = chunk_idx * cols + offset;
+                        let highlight_t = if self.highlight_until.is_empty() {
+                            0.0_f32
+                        } else {
+                            let key = (group.name.clone(), node.name.clone());
+                            match self.highlight_until.get(&key) {
+                                Some(&end) if end > now => {
+                                    *any_active_highlight = true;
+                                    smooth_step_01(((end - now) / DELAY_HIGHLIGHT_SECS) as f32)
+                                }
+                                _ => 0.0_f32,
+                            }
+                        };
                         render_proxy_node_card(
-                            ui, group, node, node_idx, card_w, palette, i18n, cmd_tx,
+                            ui,
+                            group,
+                            node,
+                            node_idx,
+                            card_w,
+                            highlight_t,
+                            palette,
+                            i18n,
+                            cmd_tx,
                         );
                     }
                 });
@@ -751,8 +904,8 @@ fn render_group_tab_pill(
     if ui.is_rect_visible(rect) {
         let (fill, stroke, fg) = if selected {
             (
-                palette.bg_active,
-                Stroke::new(1.0_f32, palette.accent_border),
+                palette.bg_card_selected,
+                Stroke::new(1.0_f32, palette.mint.border),
                 palette.text_primary,
             )
         } else if resp.hovered() {
@@ -771,7 +924,7 @@ fn render_group_tab_pill(
 
         ui.painter().rect(
             rect,
-            CornerRadius::same(6),
+            CornerRadius::same(10),
             fill,
             stroke,
             StrokeKind::Inside,
@@ -779,8 +932,11 @@ fn render_group_tab_pill(
 
         let mut cursor_x = rect.left() + pad_x;
         if selected {
-            ui.painter()
-                .circle_filled(pos2(cursor_x + 2.5, rect.center().y), 2.5, palette.accent);
+            ui.painter().circle_filled(
+                pos2(cursor_x + 2.5, rect.center().y),
+                2.5,
+                palette.mint.ink,
+            );
             cursor_x += dot_w;
         }
         let text_pos = pos2(cursor_x, rect.center().y - galley.size().y * 0.5);
@@ -801,6 +957,7 @@ fn render_proxy_node_card(
     node: &ProxyNodeView,
     node_idx: usize,
     card_w: f32,
+    highlight_t: f32,
     palette: &ThemePalette,
     i18n: I18n,
     cmd_tx: &UnboundedSender<CoreCommand>,
@@ -813,16 +970,18 @@ fn render_proxy_node_card(
     let card_id = ui.make_persistent_id(("node_card", &group.name, node_idx, &node.name));
     let resp = ui.interact(rect, card_id, Sense::click());
 
-    // Compute latency string & color (no colored pill background at rest)
-    let delay_fg = match classify_delay(node.alive, node.delay_ms) {
-        LatencyTier::Fast => palette.success,
-        LatencyTier::Medium => palette.warning,
-        LatencyTier::Slow => palette.danger,
+    // Compute Macaron latency pill styling (`delay_badge_colors` + tier hairline)
+    let tier = classify_delay(node.alive, node.delay_ms);
+    let (delay_fg, delay_bg) = palette.delay_badge_colors(node.alive, node.delay_ms);
+    let delay_border = match tier {
+        LatencyTier::Fast => palette.mint.border,
+        LatencyTier::Medium => palette.peach.border,
+        LatencyTier::Slow => palette.sakura.border,
         LatencyTier::Unavailable => {
             if node.alive {
-                palette.text_muted
+                palette.border_subtle
             } else {
-                palette.danger
+                palette.sakura.border
             }
         }
     };
@@ -831,13 +990,23 @@ fn render_proxy_node_card(
         (true, Some(ms)) if ms > 0 => format!("{ms} ms"),
         _ => "--".to_string(),
     };
-    let delay_galley = WidgetText::from(
+    let delay_rt = if matches!(
+        tier,
+        LatencyTier::Fast | LatencyTier::Medium | LatencyTier::Slow
+    ) || !node.alive
+    {
         RichText::new(&delay_str)
             .size(FONT_MICRO)
             .monospace()
-            .color(delay_fg),
-    )
-    .into_galley(
+            .strong()
+            .color(delay_fg)
+    } else {
+        RichText::new(&delay_str)
+            .size(FONT_MICRO)
+            .monospace()
+            .color(delay_fg)
+    };
+    let delay_galley = WidgetText::from(delay_rt).into_galley(
         ui,
         Some(TextWrapMode::Extend),
         f32::INFINITY,
@@ -845,12 +1014,12 @@ fn render_proxy_node_card(
     );
 
     let row1_y = rect.top() + 18.0;
-    let row2_y = rect.top() + 37.5;
+    let row2_y = rect.top() + 38.0;
 
-    let hit_w = (delay_galley.size().x + 10.0).ceil().max(30.0);
+    let hit_w = (delay_galley.size().x + 12.0).ceil().max(32.0);
     let delay_hit_rect = Rect::from_min_size(
-        pos2(rect.right() - hit_w - 6.0, row1_y - 10.0),
-        vec2(hit_w, 20.0),
+        pos2(rect.right() - hit_w - 8.0, row1_y - 9.0),
+        vec2(hit_w, 18.0),
     );
     let delay_resp = ui
         .interact(
@@ -860,54 +1029,72 @@ fn render_proxy_node_card(
         )
         .on_hover_text(i18n.tr(TextKey::TestNodeDelay));
 
+    if delay_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
     let is_card_hovered = (resp.hovered() || delay_resp.hovered()) && !is_selected;
-    let (bg, border_col) = if is_selected {
-        (palette.bg_active, palette.accent_border)
+    let (mut bg, mut border_col) = if is_selected {
+        (palette.bg_card_selected, palette.mint.border)
     } else if is_card_hovered {
         (palette.bg_card_hover, palette.border_strong)
     } else {
         (palette.bg_panel, palette.border_subtle)
     };
+    let mut stroke_w = 1.0_f32;
+    if highlight_t > 0.0 {
+        let hl_triad = if tier == LatencyTier::Fast {
+            palette.mint
+        } else {
+            palette.sky
+        };
+        bg = lerp_color32(bg, hl_triad.wash, highlight_t * 0.42);
+        border_col = lerp_color32(border_col, hl_triad.ink, highlight_t * 0.78);
+        stroke_w = 1.0 + 0.65 * highlight_t;
+    }
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
         painter.rect(
             rect,
-            CornerRadius::same(8),
+            CornerRadius::same(10),
             bg,
-            Stroke::new(1.0_f32, border_col),
+            Stroke::new(stroke_w, border_col),
             StrokeKind::Inside,
         );
 
-        // Selected state: inset 3.0px vertical rounded accent indicator bar on the left
+        // Selected state: inset 3.0px vertical rounded Mint indicator bar on the left
         if is_selected {
             let bar = Rect::from_min_max(
                 pos2(rect.left() + 3.0, rect.top() + 10.0),
                 pos2(rect.left() + 6.0, rect.bottom() - 10.0),
             );
-            painter.rect_filled(bar, CornerRadius::same(2), palette.accent);
+            painter.rect_filled(bar, CornerRadius::same(2), palette.mint.ink);
         }
 
-        // Row 1 Right: Latency hotspot subtle neutral micro-frame on hover + crisp monospace text
-        if delay_resp.hovered() {
-            painter.rect(
-                delay_hit_rect,
-                CornerRadius::same(4),
-                palette.bg_control,
-                Stroke::new(1.0_f32, palette.border_strong),
-                StrokeKind::Inside,
-            );
-        }
+        // Row 1 Right: Macaron latency pill with crisp hover feedback
+        let pill_stroke = if delay_resp.hovered() {
+            Stroke::new(1.1_f32, delay_fg)
+        } else {
+            Stroke::new(1.0_f32, delay_border)
+        };
+        painter.rect(
+            delay_hit_rect,
+            CornerRadius::same(9),
+            delay_bg,
+            pill_stroke,
+            StrokeKind::Inside,
+        );
         let delay_pos = pos2(
-            delay_hit_rect.right() - 5.0 - delay_galley.size().x,
-            row1_y - delay_galley.size().y * 0.5,
+            delay_hit_rect.center().x - delay_galley.size().x * 0.5,
+            delay_hit_rect.center().y - delay_galley.size().y * 0.5,
         );
         painter.galley(delay_pos, delay_galley, delay_fg);
 
-        // Row 1 Left: Truncated node name using exact font metrics (zero overlap with latency)
+        // Row 1 Left: Truncated node name using exact font metrics (zero overlap with latency pill)
         let left_x = rect.left() + 12.0;
         let max_name_w = (delay_hit_rect.left() - 6.0 - left_x).max(24.0);
-        let name_fg = if node.alive {
+        let name_fg = if is_selected || node.alive {
             palette.text_primary
         } else {
             palette.text_muted
@@ -1096,6 +1283,14 @@ fn measure_icon_btn_width(
         .max(if label.is_empty() { height } else { 32.0 })
 }
 
+fn lerp_color32(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let [ar, ag, ab, aa] = a.to_array();
+    let [br, bg, bb, ba] = b.to_array();
+    let mix = |x: u8, y: u8| ((x as f32) + ((y as f32) - (x as f32)) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(mix(ar, br), mix(ag, bg), mix(ab, bb), mix(aa, ba))
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
     if count <= max_chars {
@@ -1167,11 +1362,13 @@ mod tests {
                 ],
                 hidden: false,
                 testing: false,
+                tested_count: 0,
+                total_test_count: 0,
             });
         }
 
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let palette = ThemePalette::obsidian_dark();
+        let palette = ThemePalette::twilight_cocoa_dark();
         let mut state = ProxiesViewState::default();
         let ctx = egui::Context::default();
 
@@ -1186,5 +1383,116 @@ mod tests {
                 });
             });
         }
+    }
+
+    fn make_sample_group(name: &str, hidden: bool, delay_ms: Option<u32>) -> ProxyGroupView {
+        ProxyGroupView {
+            name: name.to_string(),
+            group_type: "Selector".to_string(),
+            now: format!("{name}-NodeA"),
+            all: vec![ProxyNodeView {
+                name: format!("{name}-NodeA"),
+                proxy_type: "vless".to_string(),
+                alive: true,
+                delay_ms,
+                udp: true,
+                smart_weight: None,
+                provider_name: None,
+            }],
+            hidden,
+            testing: false,
+            tested_count: 0,
+            total_test_count: 0,
+        }
+    }
+
+    #[test]
+    fn default_collapsed_expands_only_first_visible_group_and_resets_only_on_structure_or_mode_change(
+    ) {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let palette = ThemePalette::studio_cream_light();
+        let mut state = ProxiesViewState::default();
+        let ctx = egui::Context::default();
+
+        let render_once = |state: &mut ProxiesViewState, snap: &UiSnapshot, time: f64| {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 720.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    state.show(ui, snap, &palette, I18n::new(AppLanguage::ZhCn), &tx);
+                });
+            })
+        };
+
+        // 1. Empty startup snapshot must NOT mark collapse_initialized = true.
+        let mut snap = UiSnapshot::default();
+        let _ = render_once(&mut state, &snap, 1.0);
+        assert!(!state.collapse_initialized);
+        assert!(state.expanded_groups.is_empty());
+
+        // 2. Groups arrive (with a leading hidden group that must be skipped).
+        *Arc::make_mut(&mut snap.groups) = vec![
+            make_sample_group("Hidden-Internal", true, Some(50)),
+            make_sample_group("Proxy-First", false, Some(48)),
+            make_sample_group("Streaming-Second", false, Some(92)),
+            make_sample_group("AI-Third", false, None),
+        ];
+        snap.groups_structure_epoch = 1;
+        let _ = render_once(&mut state, &snap, 1.1);
+
+        assert!(state.collapse_initialized);
+        assert_eq!(state.last_structure_epoch, 1);
+        assert_eq!(state.last_outbound_mode, Some(OutboundMode::Rule));
+        assert!(state.expanded_groups.contains("Proxy-First"));
+        assert!(!state.expanded_groups.contains("Streaming-Second"));
+        assert!(!state.expanded_groups.contains("AI-Third"));
+        assert!(!state.expanded_groups.contains("Hidden-Internal"));
+        assert!(state.highlight_until.is_empty());
+
+        // 3. User expands 2nd group manually; streaming delay update at same epoch must NOT reset collapse state.
+        state.expanded_groups.insert("Streaming-Second".to_string());
+        Arc::make_mut(&mut snap.groups)[1].testing = true;
+        Arc::make_mut(&mut snap.groups)[1].tested_count = 1;
+        Arc::make_mut(&mut snap.groups)[1].total_test_count = 4;
+        Arc::make_mut(&mut snap.groups)[1].all[0].delay_ms = Some(33);
+        snap.delay_update_seq = 1;
+        let _ = render_once(&mut state, &snap, 2.0);
+
+        assert!(state.expanded_groups.contains("Proxy-First"));
+        assert!(state.expanded_groups.contains("Streaming-Second"));
+        assert!(!state.expanded_groups.contains("AI-Third"));
+        // Newly changed delay triggers bounded 280ms arrival highlight.
+        assert!(state
+            .highlight_until
+            .contains_key(&("Proxy-First".to_string(), "Proxy-First-NodeA".to_string())));
+
+        // Once 0.30s elapses, expired highlights are pruned back to empty (0 Hz idle).
+        let _ = render_once(&mut state, &snap, 2.30);
+        assert!(state.highlight_until.is_empty());
+
+        // 4. Non-empty search query renders matching groups expanded without mutating saved expanded_groups.
+        state.search_query = "AI-Third".to_string();
+        let _ = render_once(&mut state, &snap, 2.40);
+        assert!(!state.expanded_groups.contains("AI-Third"));
+        state.search_query.clear();
+
+        // 5. Structure epoch increment resets cleanly so ONLY the 1st visible group is expanded.
+        snap.groups_structure_epoch = 2;
+        let _ = render_once(&mut state, &snap, 2.50);
+        assert_eq!(state.last_structure_epoch, 2);
+        assert_eq!(state.expanded_groups.len(), 1);
+        assert!(state.expanded_groups.contains("Proxy-First"));
+        assert!(!state.expanded_groups.contains("Streaming-Second"));
+
+        // 6. Outbound mode switch resets cleanly to 1st visible group of the new mode.
+        Arc::make_mut(&mut snap.groups).insert(0, make_sample_group("GLOBAL", true, Some(40)));
+        snap.mihomo_config.mode = OutboundMode::Global;
+        let _ = render_once(&mut state, &snap, 2.60);
+        assert_eq!(state.last_outbound_mode, Some(OutboundMode::Global));
+        assert_eq!(state.expanded_groups.len(), 1);
+        assert!(state.expanded_groups.contains("GLOBAL"));
     }
 }

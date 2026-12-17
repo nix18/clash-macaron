@@ -4,7 +4,8 @@ use crate::icons::{neutral_tag, paint_icon, VectorIcon};
 use crate::theme::{ThemePalette, FONT_BODY, FONT_MICRO};
 use crate::views::{is_group_visible_for_mode, is_manual_selectable_group};
 use cp_types::{
-    AppConfig, CoreCommand, FindProcessMode, NavPage, OutboundMode, ShellEnvKind, UiSnapshot,
+    AppConfig, AppUpdateStatus, CoreCommand, FindProcessMode, NavPage, OutboundMode, ShellEnvKind,
+    UiSnapshot,
 };
 use egui::{
     pos2, vec2, Align, Color32, Context, CornerRadius, FontFamily, FontId, Id, Key, Label, Layout,
@@ -19,6 +20,9 @@ pub enum PaletteAction {
     ToggleTun(bool),
     ToggleFloatingPill(bool),
     ToggleLightweightTrayMode(bool),
+    ToggleWindowFrame(bool),
+    CheckAppUpdate,
+    CheckCoreVersions,
     QuitWithoutCore,
     AutoSelectBestInAllGroups,
     RestartCore,
@@ -58,6 +62,10 @@ pub enum PaletteOutcome {
     None,
     DispatchCommand(Box<CoreCommand>),
     DispatchBatch(Vec<CoreCommand>),
+    DispatchAndNavigate {
+        command: Box<CoreCommand>,
+        page: NavPage,
+    },
     Navigate(NavPage),
     CopiedText(String),
 }
@@ -106,6 +114,9 @@ fn icon_for_palette_action(action: &PaletteAction) -> VectorIcon {
             }
         }
         PaletteAction::ToggleLightweightTrayMode(_) => VectorIcon::Sliders,
+        PaletteAction::ToggleWindowFrame(_) => VectorIcon::WindowMaximize,
+        PaletteAction::CheckAppUpdate => VectorIcon::Download,
+        PaletteAction::CheckCoreVersions => VectorIcon::CheckCircle,
         PaletteAction::QuitWithoutCore => VectorIcon::Server,
         PaletteAction::AutoSelectBestInAllGroups => VectorIcon::Zap,
         PaletteAction::RestartCore => VectorIcon::Refresh,
@@ -146,6 +157,7 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
     let tun_on = snap.mihomo_config.tun.enable;
     let pill_on = snap.app_config.show_floating_window;
     let light_close_on = snap.app_config.release_window_on_close;
+    let use_frame = snap.app_config.use_window_frame;
     let host = snap.app_config.sys_proxy.resolved_host().to_string();
     let port = snap.mihomo_config.mixed_port.max(7890);
 
@@ -272,6 +284,73 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
             light_close_on,
             "lightweight memory trim tray 内存 休眠 释放内存",
             PaletteAction::ToggleLightweightTrayMode(!light_close_on),
+        ),
+        RawCommandSpec::new(
+            if i18n.is_zh() {
+                format!(
+                    "{}系统原生窗口标题栏",
+                    if use_frame { "关闭" } else { "启用" }
+                )
+            } else {
+                format!(
+                    "{} Native Window Titlebar",
+                    if use_frame { "Disable" } else { "Enable" }
+                )
+            },
+            if i18n.is_zh() {
+                if use_frame {
+                    "当前使用系统原生窗口边框与标题栏".to_string()
+                } else {
+                    "当前使用无边框自定义标题栏".to_string()
+                }
+            } else if use_frame {
+                "Native OS window titlebar active".to_string()
+            } else {
+                "Frameless custom titlebar active".to_string()
+            },
+            Some(if use_frame { "ON" } else { "OFF" }),
+            use_frame,
+            "window frame titlebar frameless native decorations borderless 窗口 标题栏 原生 无边框",
+            PaletteAction::ToggleWindowFrame(!use_frame),
+        ),
+        RawCommandSpec::new(
+            if i18n.is_zh() {
+                "检查应用更新".to_string()
+            } else {
+                "Check App Update".to_string()
+            },
+            {
+                let ver = snap.display_version.trim().trim_start_matches('v');
+                if ver.is_empty() {
+                    snap.release_repo.clone()
+                } else {
+                    format!("v{ver} ({})", snap.release_repo)
+                }
+            },
+            Some("UPDATE"),
+            snap.app_update.status == AppUpdateStatus::Available,
+            "check app update release version upgrade github 检查 应用 更新 升级 版本",
+            PaletteAction::CheckAppUpdate,
+        ),
+        RawCommandSpec::new(
+            if i18n.is_zh() {
+                "检查 Mihomo 内核版本更新".to_string()
+            } else {
+                "Check Mihomo Core Versions".to_string()
+            },
+            if snap.core_version.trim().is_empty() {
+                snap.app_config.core.executable_stem().to_string()
+            } else {
+                format!(
+                    "{} ({})",
+                    snap.app_config.core.executable_stem(),
+                    snap.core_version.trim()
+                )
+            },
+            Some("CORE"),
+            false,
+            "check core version mihomo alpha smart upgrade 检查 内核 版本 更新 升级",
+            PaletteAction::CheckCoreVersions,
         ),
         RawCommandSpec::new(
             i18n.tr(TextKey::TrayReloadCore).to_string(),
@@ -536,17 +615,18 @@ pub fn bash_proxy_env_snippet(port: u16) -> String {
     )
 }
 
-fn build_update_prefs_cmd(
-    cfg: &AppConfig,
-    show_floating_window: bool,
-    release_window_on_close: bool,
-) -> CoreCommand {
+fn build_update_prefs_cmd(cfg: &AppConfig) -> CoreCommand {
     CoreCommand::UpdateAppPreferences {
         theme: cfg.app_theme,
         language: cfg.language,
-        show_floating_window,
-        release_window_on_close,
+        use_window_frame: cfg.use_window_frame,
+        show_floating_window: cfg.show_floating_window,
+        spin_floating_icon: cfg.spin_floating_icon,
+        release_window_on_close: cfg.release_window_on_close,
         hide_unavailable_proxies: cfg.hide_unavailable_proxies,
+        disable_animations: cfg.disable_animations,
+        auto_check_update: cfg.auto_check_update,
+        github_proxy: cfg.github_proxy.clone(),
         enable_smart_override: cfg.enable_smart_override,
         smart_use_light_gbm: cfg.smart_core_use_light_gbm,
         smart_collect_data: cfg.smart_core_collect_data,
@@ -629,22 +709,34 @@ impl CommandPaletteState {
         }
 
         let screen_rect = ctx.screen_rect();
+        let backdrop_col = if palette.is_dark {
+            Color32::from_rgba_unmultiplied(0x0A, 0x08, 0x12, 155)
+        } else {
+            Color32::from_rgba_unmultiplied(0x3A, 0x33, 0x46, 95)
+        };
         egui::Area::new(Id::new("cp_cmd_palette_backdrop"))
             .order(Order::Foreground)
             .fixed_pos(screen_rect.min)
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
                 ui.painter()
-                    .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(135));
+                    .rect_filled(rect, CornerRadius::ZERO, backdrop_col);
                 if resp.clicked() {
                     close_requested = true;
                 }
             });
 
-        let modal_width = (screen_rect.width() - 48.0).clamp(380.0, 620.0);
+        let max_modal_w = (screen_rect.width() - 32.0).max(160.0);
+        let modal_width = max_modal_w.min(620.0);
+        let max_modal_h = (screen_rect.height() - 48.0).max(160.0);
+        // Modal vertical chrome: 18px*2 frame margin + 30px search header + 14px separator spacing = 80px
+        let max_scroll_h = (max_modal_h - 84.0).clamp(80.0, 368.0);
+        let estimated_modal_h = (max_scroll_h + 80.0).min(max_modal_h);
+        let min_top_y = screen_rect.top() + 24.0;
+        let max_top_y = (screen_rect.bottom() - estimated_modal_h - 24.0).max(min_top_y);
         let modal_pos = egui::pos2(
-            screen_rect.center().x - modal_width * 0.5,
-            (screen_rect.height() * 0.14).max(36.0),
+            (screen_rect.center().x - modal_width * 0.5).max(screen_rect.left() + 16.0),
+            (screen_rect.top() + screen_rect.height() * 0.12).clamp(min_top_y, max_top_y),
         );
 
         let mut clicked_entry_idx: Option<usize> = None;
@@ -654,8 +746,9 @@ impl CommandPaletteState {
             .fixed_pos(modal_pos)
             .show(ctx, |ui| {
                 palette.modal_frame().show(ui, |ui| {
-                    let content_w = modal_width - 36.0;
+                    let content_w = (modal_width - 36.0).max(124.0);
                     ui.set_width(content_w);
+                    ui.set_max_height((max_modal_h - 36.0).max(124.0));
 
                     // Header search bar: pure left_to_right split with VectorIcon::Search & ESC badge
                     let header_h = 30.0;
@@ -746,7 +839,7 @@ impl CommandPaletteState {
 
                     ScrollArea::vertical()
                         .id_salt("cp_palette_results_scroll")
-                        .max_height(360.0)
+                        .max_height(max_scroll_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
@@ -804,7 +897,7 @@ fn render_entry_row(
     is_selected: bool,
     scroll_on_select: bool,
 ) -> egui::Response {
-    const ROW_H: f32 = 44.0;
+    const ROW_H: f32 = 46.0;
     let row_w = ui.available_width();
     let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, ROW_H), Sense::hover());
     let resp = ui.interact(
@@ -827,7 +920,7 @@ fn render_entry_row(
 
         ui.painter().rect(
             row_rect,
-            CornerRadius::same(6),
+            CornerRadius::same(10),
             fill,
             stroke,
             StrokeKind::Inside,
@@ -835,20 +928,22 @@ fn render_entry_row(
 
         if is_selected {
             let bar = Rect::from_min_max(
-                pos2(row_rect.left() + 3.0, row_rect.center().y - 9.0),
-                pos2(row_rect.left() + 6.0, row_rect.center().y + 9.0),
+                pos2(row_rect.left() + 3.5, row_rect.center().y - 10.0),
+                pos2(row_rect.left() + 6.5, row_rect.center().y + 10.0),
             );
             ui.painter()
-                .rect_filled(bar, CornerRadius::same(2), palette.accent);
+                .rect_filled(bar, CornerRadius::same(2), palette.mint.ink);
         }
 
-        let inner = row_rect.shrink2(vec2(12.0, 5.0));
+        let inner = row_rect.shrink2(vec2(12.0, 4.0));
         let icon_rect = Rect::from_min_size(
             pos2(inner.left() + 2.0, inner.center().y - 7.5),
             vec2(15.0, 15.0),
         );
-        let icon_col = if item.is_active || is_selected {
-            palette.accent
+        let icon_col = if is_selected {
+            palette.mint.ink
+        } else if item.is_active {
+            palette.accent_primary
         } else {
             palette.text_secondary
         };
@@ -878,10 +973,14 @@ fn render_entry_row(
                 .max_rect(left_rect)
                 .layout(Layout::top_down(Align::Min)),
         );
-        left_ui.set_clip_rect(ui.clip_rect().intersect(left_rect));
+        let left_clip = Rect::from_min_max(
+            pos2(left_rect.left(), row_rect.top() + 2.0),
+            pos2(left_rect.right(), row_rect.bottom() - 2.0),
+        );
+        left_ui.set_clip_rect(ui.clip_rect().intersect(left_clip));
         left_ui.spacing_mut().item_spacing.y = 2.0;
 
-        let title_row_h = 18.0;
+        let title_row_h = 18.5;
         let title_row_origin = left_ui.cursor().min;
         let dot_reserve = if item.is_active { 12.0 } else { 0.0 };
         let title_text_rect = Rect::from_min_size(
@@ -908,7 +1007,7 @@ fn render_entry_row(
             left_ui.painter().circle_filled(
                 pos2(dot_x, title_row_origin.y + title_row_h * 0.5),
                 2.75,
-                palette.success,
+                palette.mint.ink,
             );
         }
         left_ui.allocate_rect(
@@ -916,7 +1015,21 @@ fn render_entry_row(
             Sense::hover(),
         );
 
-        left_ui.add(
+        let sub_origin = left_ui.cursor().min;
+        let sub_rect = Rect::from_min_max(
+            sub_origin,
+            pos2(
+                left_rect.right(),
+                left_rect.bottom().max(sub_origin.y + 16.0),
+            ),
+        );
+        let mut sub_ui = left_ui.new_child(
+            UiBuilder::new()
+                .id_salt(("cp_palette_row_subtitle", idx))
+                .max_rect(sub_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        sub_ui.add(
             Label::new(
                 RichText::new(&item.subtitle)
                     .size(FONT_MICRO)
@@ -1031,15 +1144,28 @@ fn execute_palette_action(
             PaletteOutcome::DispatchCommand(Box::new(CoreCommand::ToggleTun(*on)))
         }
         PaletteAction::ToggleFloatingPill(on) => {
-            PaletteOutcome::DispatchCommand(Box::new(build_update_prefs_cmd(
-                &snap.app_config,
-                *on,
-                snap.app_config.release_window_on_close,
-            )))
+            let mut cfg = snap.app_config.clone();
+            cfg.show_floating_window = *on;
+            PaletteOutcome::DispatchCommand(Box::new(build_update_prefs_cmd(&cfg)))
         }
-        PaletteAction::ToggleLightweightTrayMode(on) => PaletteOutcome::DispatchCommand(Box::new(
-            build_update_prefs_cmd(&snap.app_config, snap.app_config.show_floating_window, *on),
-        )),
+        PaletteAction::ToggleLightweightTrayMode(on) => {
+            let mut cfg = snap.app_config.clone();
+            cfg.release_window_on_close = *on;
+            PaletteOutcome::DispatchCommand(Box::new(build_update_prefs_cmd(&cfg)))
+        }
+        PaletteAction::ToggleWindowFrame(on) => {
+            let mut cfg = snap.app_config.clone();
+            cfg.use_window_frame = *on;
+            PaletteOutcome::DispatchCommand(Box::new(build_update_prefs_cmd(&cfg)))
+        }
+        PaletteAction::CheckAppUpdate => PaletteOutcome::DispatchAndNavigate {
+            command: Box::new(CoreCommand::CheckAppUpdate { manual: true }),
+            page: NavPage::Settings,
+        },
+        PaletteAction::CheckCoreVersions => PaletteOutcome::DispatchAndNavigate {
+            command: Box::new(CoreCommand::CheckCoreVersions),
+            page: NavPage::Settings,
+        },
         PaletteAction::QuitWithoutCore => {
             PaletteOutcome::DispatchCommand(Box::new(CoreCommand::QuitWithoutCore))
         }
@@ -1092,6 +1218,102 @@ fn execute_palette_action(
                 group: group.clone(),
                 proxy: proxy.clone(),
             }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::apply_theme;
+    use cp_types::{AppLanguage, ThemeMode};
+
+    #[test]
+    fn quick_palette_actions_include_updates_and_titlebar_and_preserve_all_17_prefs() {
+        let mut snap = UiSnapshot::default();
+        snap.app_config.use_window_frame = false;
+        snap.app_config.spin_floating_icon = false;
+        snap.app_config.disable_animations = true;
+        snap.app_config.auto_check_update = false;
+        snap.app_config.github_proxy = "https://ghproxy.example/".to_string();
+
+        let entries = build_palette_entries(&snap, ">", I18n::new(AppLanguage::ZhCn));
+        assert!(entries
+            .iter()
+            .any(|e| e.action == PaletteAction::CheckAppUpdate));
+        assert!(entries
+            .iter()
+            .any(|e| e.action == PaletteAction::CheckCoreVersions));
+        assert!(entries
+            .iter()
+            .any(|e| e.action == PaletteAction::ToggleWindowFrame(true)));
+
+        let ctx = Context::default();
+
+        match execute_palette_action(&ctx, &PaletteAction::CheckAppUpdate, &snap) {
+            PaletteOutcome::DispatchAndNavigate { command, page } => {
+                assert!(matches!(
+                    *command,
+                    CoreCommand::CheckAppUpdate { manual: true }
+                ));
+                assert_eq!(page, NavPage::Settings);
+            }
+            _ => panic!("CheckAppUpdate must dispatch manual check and navigate to Settings"),
+        }
+
+        match execute_palette_action(&ctx, &PaletteAction::CheckCoreVersions, &snap) {
+            PaletteOutcome::DispatchAndNavigate { command, page } => {
+                assert!(matches!(*command, CoreCommand::CheckCoreVersions));
+                assert_eq!(page, NavPage::Settings);
+            }
+            _ => panic!("CheckCoreVersions must dispatch version check and navigate to Settings"),
+        }
+
+        match execute_palette_action(&ctx, &PaletteAction::ToggleWindowFrame(true), &snap) {
+            PaletteOutcome::DispatchCommand(cmd) => match *cmd {
+                CoreCommand::UpdateAppPreferences {
+                    use_window_frame,
+                    spin_floating_icon,
+                    disable_animations,
+                    auto_check_update,
+                    github_proxy,
+                    ..
+                } => {
+                    assert!(use_window_frame);
+                    assert!(!spin_floating_icon);
+                    assert!(disable_animations);
+                    assert!(!auto_check_update);
+                    assert_eq!(github_proxy, "https://ghproxy.example/");
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            _ => panic!("ToggleWindowFrame must dispatch UpdateAppPreferences"),
+        }
+    }
+
+    #[test]
+    fn command_palette_modal_clamps_cleanly_on_compact_and_desktop_viewports() {
+        let ctx = Context::default();
+        let palette = apply_theme(&ctx, ThemeMode::Light);
+        let snap = UiSnapshot::default();
+        let mut state = CommandPaletteState::default();
+        state.open_fresh();
+
+        for &(w, h) in &[
+            (420.0_f32, 320.0_f32),
+            (840.0_f32, 560.0_f32),
+            (1280.0_f32, 820.0_f32),
+        ] {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = state.show(ctx, &snap, &palette, I18n::new(AppLanguage::ZhCn));
+                },
+            );
+            assert!(!out.shapes.is_empty());
         }
     }
 }

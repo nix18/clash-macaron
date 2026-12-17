@@ -1,0 +1,1639 @@
+use crate::dirs;
+use anyhow::{Context, Result};
+use cp_types::FourPartVersion;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::str::FromStr;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+
+pub const DEFAULT_RELEASE_REPO: &str = "nix18/clash-party";
+pub const GITHUB_PROXIES: &[&str] = &["", "https://gh-proxy.org/", "https://ghfast.top/"];
+
+const USER_AGENT: &str = "clash-party-rust";
+const MIHOMO_STABLE_VERSION_URL: &str =
+    "https://github.com/MetaCubeX/mihomo/releases/latest/download/version.txt";
+const MIHOMO_ALPHA_VERSION_URL: &str =
+    "https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/version.txt";
+const MIHOMO_SMART_VERSION_URL: &str =
+    "https://github.com/vernesong/mihomo/releases/download/Prerelease-Alpha/version.txt";
+const MIHOMO_TAGS_API_URL: &str = "https://api.github.com/repos/MetaCubeX/mihomo/tags?per_page=100";
+const TAGS_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_CORE_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_EXTRACTED_CORE_BYTES: u64 = 160 * 1024 * 1024;
+const MAX_APP_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+type TagsCacheSlot = Mutex<Option<(Instant, Vec<String>)>>;
+static MIHOMO_TAGS_CACHE: OnceLock<TagsCacheSlot> = OnceLock::new();
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdaterNetworkConfig {
+    /// Local running Mihomo mixed/HTTP proxy port (if core is running and port > 0).
+    pub mixed_port: Option<u16>,
+    /// Optional user-configured GitHub reverse-proxy prefix (tried before built-in fallbacks).
+    pub github_proxy: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LatestCoreVersions {
+    pub stable: Option<String>,
+    pub alpha: Option<String>,
+    pub smart: Option<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedSpecificCore {
+    pub tag: String,
+    pub tmp_path: PathBuf,
+    pub target_path: PathBuf,
+    pub backup_path: PathBuf,
+    pub smoke_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseManifestFile {
+    pub url: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatestRustManifest {
+    pub version: String,
+    #[serde(default)]
+    pub upstream_base: Option<String>,
+    #[serde(default)]
+    pub cargo_version: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub files: Vec<ReleaseManifestFile>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedAppUpdate {
+    pub release_repo: String,
+    pub manifest: LatestRustManifest,
+    pub release_tag: String,
+    pub release_url: String,
+    pub is_newer: bool,
+    pub asset: Option<ReleaseManifestFile>,
+    pub asset_download_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubTagItem {
+    #[serde(default)]
+    name: String,
+}
+
+fn normalize_proxy_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return None;
+    }
+    if trimmed.ends_with('/') {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("{trimmed}/"))
+    }
+}
+
+/// Builds deduplicated download URL candidates applying `custom_proxy` (if valid) first,
+/// followed by [`GITHUB_PROXIES`].
+pub fn build_github_url_candidates(raw_url: &str, custom_proxy: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(GITHUB_PROXIES.len() + 1);
+    if let Some(custom) = normalize_proxy_prefix(custom_proxy) {
+        out.push(format!("{custom}{raw_url}"));
+    }
+    for &prefix in GITHUB_PROXIES {
+        let candidate = if prefix.is_empty() {
+            raw_url.to_string()
+        } else {
+            format!("{prefix}{raw_url}")
+        };
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+fn build_http_client(
+    proxy_port: Option<u16>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout);
+
+    if let Some(port) = proxy_port.filter(|&p| p > 0) {
+        let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+            .context("构造本地 HTTP 代理配置失败")?;
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
+
+    builder.build().context("初始化更新 HTTP 客户端失败")
+}
+
+/// Builds ordered `(client, url)` attempts: tries via local `127.0.0.1:{mixed_port}` first when running,
+/// then falls back to direct requests across user `github_proxy` + built-in `GITHUB_PROXIES`.
+fn build_request_attempts(
+    raw_url: &str,
+    net: &UpdaterNetworkConfig,
+    use_github_mirrors: bool,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<Vec<(reqwest::Client, String)>> {
+    let urls = if use_github_mirrors {
+        build_github_url_candidates(raw_url, &net.github_proxy)
+    } else {
+        vec![raw_url.to_string()]
+    };
+
+    let mut attempts = Vec::new();
+    if let Some(port) = net.mixed_port.filter(|&p| p > 0) {
+        if let Ok(proxy_client) = build_http_client(Some(port), connect_timeout, request_timeout) {
+            if let Some(first_url) = urls.first() {
+                attempts.push((proxy_client.clone(), first_url.clone()));
+            }
+            if urls.first().map(String::as_str) != Some(raw_url) {
+                attempts.push((proxy_client, raw_url.to_string()));
+            }
+        }
+    }
+
+    let direct_client = build_http_client(None, connect_timeout, request_timeout)?;
+    for url in urls {
+        attempts.push((direct_client.clone(), url));
+    }
+    Ok(attempts)
+}
+
+async fn fetch_text_with_fallback(
+    raw_url: &str,
+    net: &UpdaterNetworkConfig,
+    use_github_mirrors: bool,
+    accept_header: Option<&str>,
+    timeout: Duration,
+) -> Result<String> {
+    let attempts = build_request_attempts(
+        raw_url,
+        net,
+        use_github_mirrors,
+        Duration::from_secs(8),
+        timeout,
+    )?;
+    let mut last_err = None;
+
+    for (client, url) in attempts {
+        let mut req = client.get(&url);
+        if let Some(accept) = accept_header {
+            req = req.header(reqwest::header::ACCEPT, accept);
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    match resp.text().await {
+                        Ok(body) => return Ok(body),
+                        Err(err) => {
+                            last_err = Some(anyhow::anyhow!("读取 {url} 响应正文失败: {err}"));
+                        }
+                    }
+                } else {
+                    last_err = Some(anyhow::anyhow!("请求 {url} 返回 HTTP {status}"));
+                }
+            }
+            Err(err) => {
+                last_err = Some(anyhow::anyhow!("请求 {url} 失败: {err}"));
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("无法连接到 {raw_url}")))
+}
+
+async fn download_bytes_with_fallback(
+    raw_url: &str,
+    net: &UpdaterNetworkConfig,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let attempts = build_request_attempts(raw_url, net, true, Duration::from_secs(10), timeout)?;
+    let mut last_err = None;
+
+    for (client, url) in attempts {
+        match client.get(&url).send().await {
+            Ok(mut resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    last_err = Some(anyhow::anyhow!("下载 {url} 返回 HTTP {status}"));
+                    continue;
+                }
+                if let Some(len) = resp.content_length() {
+                    if len > MAX_CORE_ARCHIVE_BYTES {
+                        last_err = Some(anyhow::anyhow!(
+                            "下载 {url} 响应大小 ({len} bytes) 超出上限 ({MAX_CORE_ARCHIVE_BYTES} bytes)"
+                        ));
+                        continue;
+                    }
+                }
+
+                let mut buf = Vec::new();
+                let mut stream_err = None;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
+                            if next_len > MAX_CORE_ARCHIVE_BYTES {
+                                stream_err = Some(anyhow::anyhow!(
+                                    "下载 {url} 实际大小超出上限 ({MAX_CORE_ARCHIVE_BYTES} bytes)"
+                                ));
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            stream_err = Some(anyhow::anyhow!("读取 {url} 下载流失败: {err}"));
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(err) = stream_err {
+                    last_err = Some(err);
+                    continue;
+                }
+                if buf.is_empty() {
+                    last_err = Some(anyhow::anyhow!("下载 {url} 返回空文件"));
+                    continue;
+                }
+                return Ok(buf);
+            }
+            Err(err) => {
+                last_err = Some(anyhow::anyhow!("下载 {url} 失败: {err}"));
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("无法下载 {raw_url}")))
+}
+
+async fn download_file_streaming_with_fallback<F>(
+    raw_url: &str,
+    dest_part_path: &Path,
+    net: &UpdaterNetworkConfig,
+    mut on_progress: F,
+) -> Result<u64>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let attempts = build_request_attempts(
+        raw_url,
+        net,
+        true,
+        Duration::from_secs(12),
+        Duration::from_secs(300),
+    )?;
+    let mut last_err = None;
+
+    for (client, url) in attempts {
+        let _ = fs::remove_file(dest_part_path);
+        match client.get(&url).send().await {
+            Ok(mut resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    last_err = Some(anyhow::anyhow!("下载 {url} 返回 HTTP {status}"));
+                    continue;
+                }
+
+                let total_len = resp.content_length();
+                if let Some(len) = total_len {
+                    if len > MAX_APP_INSTALLER_BYTES {
+                        last_err = Some(anyhow::anyhow!(
+                            "下载 {url} 响应大小 ({len} bytes) 超出安装包上限 ({MAX_APP_INSTALLER_BYTES} bytes)"
+                        ));
+                        continue;
+                    }
+                }
+
+                let mut file = match File::create(dest_part_path) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("创建更新临时文件失败: {}", dest_part_path.display())
+                        });
+                    }
+                };
+
+                let mut downloaded = 0u64;
+                let mut last_reported_bytes = 0u64;
+                let mut last_report_at = Instant::now();
+                let mut stream_err = None;
+
+                on_progress(0, total_len);
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let next_downloaded = downloaded.saturating_add(chunk.len() as u64);
+                            if next_downloaded > MAX_APP_INSTALLER_BYTES {
+                                stream_err = Some(anyhow::anyhow!(
+                                    "下载 {url} 实际写入大小超出安装包上限 ({MAX_APP_INSTALLER_BYTES} bytes)"
+                                ));
+                                break;
+                            }
+                            if let Err(err) = file.write_all(&chunk) {
+                                stream_err = Some(anyhow::anyhow!("写入更新临时文件失败: {err}"));
+                                break;
+                            }
+                            downloaded = next_downloaded;
+                            if downloaded.saturating_sub(last_reported_bytes) >= 128 * 1024
+                                || last_report_at.elapsed() >= Duration::from_millis(80)
+                            {
+                                last_reported_bytes = downloaded;
+                                last_report_at = Instant::now();
+                                on_progress(downloaded, total_len);
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            stream_err = Some(anyhow::anyhow!("读取 {url} 数据块失败: {err}"));
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(err) = stream_err {
+                    drop(file);
+                    let _ = fs::remove_file(dest_part_path);
+                    last_err = Some(err);
+                    continue;
+                }
+
+                if downloaded == 0 {
+                    drop(file);
+                    let _ = fs::remove_file(dest_part_path);
+                    last_err = Some(anyhow::anyhow!("下载 {url} 得到 0 字节文件"));
+                    continue;
+                }
+
+                if let Err(err) = file.sync_all() {
+                    drop(file);
+                    let _ = fs::remove_file(dest_part_path);
+                    return Err(err).with_context(|| {
+                        format!("刷新更新临时文件失败: {}", dest_part_path.display())
+                    });
+                }
+                drop(file);
+                on_progress(downloaded, total_len);
+                return Ok(downloaded);
+            }
+            Err(err) => {
+                last_err = Some(anyhow::anyhow!("下载 {url} 失败: {err}"));
+            }
+        }
+    }
+
+    let _ = fs::remove_file(dest_part_path);
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("无法下载更新文件 {raw_url}")))
+}
+
+fn sanitize_version_token(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        anyhow::bail!("版本响应内容为空或长度异常");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<!doctype") || lower.starts_with("<html") {
+        anyhow::bail!("收到 HTML 页面而非版本号文本");
+    }
+    let first_line = trimmed.lines().next().unwrap_or("").trim();
+    if first_line.is_empty()
+        || first_line.contains("..")
+        || !first_line
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        anyhow::bail!("版本字符串格式非法: '{first_line}'");
+    }
+    Ok(first_line.to_string())
+}
+
+/// Fetches latest upstream version strings for Mihomo Stable, Alpha, and Smart cores concurrently.
+pub async fn check_latest_core_versions(net: &UpdaterNetworkConfig) -> LatestCoreVersions {
+    let (stable_res, alpha_res, smart_res) = tokio::join!(
+        fetch_text_with_fallback(
+            MIHOMO_STABLE_VERSION_URL,
+            net,
+            true,
+            None,
+            Duration::from_secs(15)
+        ),
+        fetch_text_with_fallback(
+            MIHOMO_ALPHA_VERSION_URL,
+            net,
+            true,
+            None,
+            Duration::from_secs(15)
+        ),
+        fetch_text_with_fallback(
+            MIHOMO_SMART_VERSION_URL,
+            net,
+            true,
+            None,
+            Duration::from_secs(15)
+        ),
+    );
+
+    let mut out = LatestCoreVersions::default();
+
+    match stable_res.and_then(|s| sanitize_version_token(&s)) {
+        Ok(ver) => out.stable = Some(ver),
+        Err(err) => out.errors.push(format!("Stable: {err}")),
+    }
+    match alpha_res.and_then(|s| sanitize_version_token(&s)) {
+        Ok(ver) => out.alpha = Some(ver),
+        Err(err) => out.errors.push(format!("Alpha: {err}")),
+    }
+    match smart_res.and_then(|s| sanitize_version_token(&s)) {
+        Ok(ver) => out.smart = Some(ver),
+        Err(err) => out.errors.push(format!("Smart: {err}")),
+    }
+
+    out
+}
+
+/// Validates a `MetaCubeX/mihomo` release tag (must start with `v` and contain only safe filename chars).
+pub fn validate_mihomo_tag(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('v')
+        || trimmed.len() < 2
+        || trimmed.len() > 64
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        anyhow::bail!("无效的 Mihomo 历史版本标签: '{raw}'");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Fetches official `MetaCubeX/mihomo` release tags (`v*`) with a 5-minute in-memory cache.
+pub async fn fetch_mihomo_tags(
+    net: &UpdaterNetworkConfig,
+    force_refresh: bool,
+) -> Result<Vec<String>> {
+    let cache = MIHOMO_TAGS_CACHE.get_or_init(|| Mutex::new(None));
+    if !force_refresh {
+        let guard = cache.lock();
+        if let Some((fetched_at, tags)) = guard.as_ref() {
+            if fetched_at.elapsed() < TAGS_CACHE_TTL && !tags.is_empty() {
+                return Ok(tags.clone());
+            }
+        }
+    }
+
+    let raw_json = fetch_text_with_fallback(
+        MIHOMO_TAGS_API_URL,
+        net,
+        false,
+        Some("application/vnd.github+json"),
+        Duration::from_secs(20),
+    )
+    .await
+    .context("获取 MetaCubeX/mihomo 历史版本标签失败")?;
+
+    let items: Vec<GitHubTagItem> =
+        serde_json::from_str(&raw_json).context("解析 GitHub Tags API JSON 响应失败")?;
+    let mut tags = Vec::new();
+    for item in items {
+        if let Ok(clean) = validate_mihomo_tag(&item.name) {
+            if !tags.contains(&clean) {
+                tags.push(clean);
+            }
+        }
+    }
+    if tags.is_empty() {
+        anyhow::bail!("未在 MetaCubeX/mihomo 仓库中发现可用的 v* 版本标签");
+    }
+
+    *cache.lock() = Some((Instant::now(), tags.clone()));
+    Ok(tags)
+}
+
+/// Resolves the official `MetaCubeX/mihomo` release asset filename for `(os, arch, tag)`.
+pub fn mihomo_release_asset_name(tag: &str, os: &str, arch: &str) -> Result<String> {
+    let clean_tag = validate_mihomo_tag(tag)?;
+    let name = match (os, arch) {
+        ("windows", "x86_64") => format!("mihomo-windows-amd64-compatible-{clean_tag}.zip"),
+        ("windows", "aarch64") => format!("mihomo-windows-arm64-{clean_tag}.zip"),
+        ("windows", "x86") => format!("mihomo-windows-386-{clean_tag}.zip"),
+        ("macos", "aarch64") => format!("mihomo-darwin-arm64-{clean_tag}.gz"),
+        ("macos", "x86_64") => format!("mihomo-darwin-amd64-compatible-{clean_tag}.gz"),
+        ("linux", "x86_64") => format!("mihomo-linux-amd64-compatible-{clean_tag}.gz"),
+        ("linux", "aarch64") => format!("mihomo-linux-arm64-{clean_tag}.gz"),
+        _ => anyhow::bail!("当前平台暂不支持自动下载指定内核版本: {os}/{arch}"),
+    };
+    Ok(name)
+}
+
+fn extract_core_archive_to_file(archive_bytes: &[u8], is_zip: bool, tmp_path: &Path) -> Result<()> {
+    if let Some(parent) = tmp_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("创建内核目录失败: {}", parent.display()))?;
+    }
+
+    let mut out = File::create(tmp_path)
+        .with_context(|| format!("创建内核临时文件失败: {}", tmp_path.display()))?;
+
+    let write_res = if is_zip {
+        (|| -> Result<u64> {
+            let mut archive = zip::ZipArchive::new(Cursor::new(archive_bytes))
+                .context("打开 Mihomo .zip 压缩包失败")?;
+            let mut chosen_idx: Option<usize> = None;
+            let mut fallback_idx: Option<(usize, u64)> = None;
+
+            for i in 0..archive.len() {
+                let entry = archive.by_index(i).context("读取 zip 条目失败")?;
+                let raw_name = entry.name();
+                if raw_name.contains("..") {
+                    anyhow::bail!("Mihomo .zip 包含非法路径穿越条目: '{raw_name}'");
+                }
+                if entry.is_dir() || entry.is_symlink() {
+                    continue;
+                }
+                let Some(enclosed) = entry.enclosed_name() else {
+                    continue;
+                };
+                let lower = raw_name.to_ascii_lowercase();
+                if lower.ends_with(".exe")
+                    || enclosed
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().starts_with("mihomo"))
+                {
+                    chosen_idx = Some(i);
+                    break;
+                }
+                let size = entry.size();
+                if fallback_idx.is_none_or(|(_, best_sz)| size > best_sz) {
+                    fallback_idx = Some((i, size));
+                }
+            }
+
+            let idx = chosen_idx
+                .or_else(|| fallback_idx.map(|(i, _)| i))
+                .context("Mihomo .zip 压缩包中未找到内核可执行文件")?;
+            let entry = archive.by_index(idx).context("提取 zip 内核条目失败")?;
+            let mut limited = entry.take(MAX_EXTRACTED_CORE_BYTES + 1);
+            let written = std::io::copy(&mut limited, &mut out).context("解压 zip 内核文件失败")?;
+            if written > MAX_EXTRACTED_CORE_BYTES {
+                anyhow::bail!(
+                    "解压后的 Mihomo 内核体积超出上限 ({MAX_EXTRACTED_CORE_BYTES} bytes)"
+                );
+            }
+            Ok(written)
+        })()
+    } else {
+        (|| -> Result<u64> {
+            let decoder = flate2::read::GzDecoder::new(Cursor::new(archive_bytes));
+            let mut limited = decoder.take(MAX_EXTRACTED_CORE_BYTES + 1);
+            let written = std::io::copy(&mut limited, &mut out).context("解压 .gz 内核文件失败")?;
+            if written > MAX_EXTRACTED_CORE_BYTES {
+                anyhow::bail!(
+                    "解压后的 Mihomo 内核体积超出上限 ({MAX_EXTRACTED_CORE_BYTES} bytes)"
+                );
+            }
+            Ok(written)
+        })()
+    };
+
+    match write_res {
+        Ok(0) => {
+            drop(out);
+            let _ = fs::remove_file(tmp_path);
+            anyhow::bail!("解压后的 Mihomo 内核文件为空 (0 bytes)");
+        }
+        Ok(_) => {
+            if let Err(err) = out.sync_all() {
+                drop(out);
+                let _ = fs::remove_file(tmp_path);
+                return Err(err)
+                    .with_context(|| format!("刷新内核临时文件失败: {}", tmp_path.display()));
+            }
+            drop(out);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(err) = fs::set_permissions(tmp_path, fs::Permissions::from_mode(0o755)) {
+                    let _ = fs::remove_file(tmp_path);
+                    return Err(err).with_context(|| {
+                        format!("设置内核可执行权限失败: {}", tmp_path.display())
+                    });
+                }
+            }
+            Ok(())
+        }
+        Err(err) => {
+            drop(out);
+            let _ = fs::remove_file(tmp_path);
+            Err(err)
+        }
+    }
+}
+
+async fn smoke_test_core_binary(bin_path: &Path) -> Result<String> {
+    let mut cmd = Command::new(bin_path);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.kill_on_drop(true)
+        .arg("-v")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = tokio::time::timeout(Duration::from_secs(8), cmd.output())
+        .await
+        .context("执行 mihomo -v 冒烟校验超时")?
+        .with_context(|| format!("执行内核冒烟校验失败: {}", bin_path.display()))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        anyhow::bail!(
+            "下载的内核未通过 -v 冒烟校验 (exit={}): {detail}",
+            output.status
+        );
+    }
+
+    let first_line = stdout
+        .lines()
+        .next()
+        .or_else(|| stderr.lines().next())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if first_line.is_empty() {
+        anyhow::bail!("内核 -v 冒烟校验输出为空，已拒绝安装");
+    }
+    Ok(first_line)
+}
+
+/// Downloads, extracts, `chmod 0755`s, and `-v` smoke-tests a specific `MetaCubeX/mihomo` tag
+/// into `<data_dir>/cores/mihomo-specific.tmp(.exe)` WITHOUT touching the live binary yet.
+pub async fn stage_specific_core(
+    tag: &str,
+    data_dir: &Path,
+    net: &UpdaterNetworkConfig,
+) -> Result<StagedSpecificCore> {
+    let clean_tag = validate_mihomo_tag(tag)?;
+    let asset_name =
+        mihomo_release_asset_name(&clean_tag, std::env::consts::OS, std::env::consts::ARCH)?;
+    let is_zip = asset_name.ends_with(".zip");
+    let download_url =
+        format!("https://github.com/MetaCubeX/mihomo/releases/download/{clean_tag}/{asset_name}");
+
+    let archive_bytes =
+        download_bytes_with_fallback(&download_url, net, Duration::from_secs(180)).await?;
+
+    let cores_dir = dirs::cores_dir(data_dir);
+    let (tmp_name, target_name, backup_name) = if cfg!(windows) {
+        (
+            "mihomo-specific.tmp.exe",
+            "mihomo-specific.exe",
+            "mihomo-specific.exe.bak",
+        )
+    } else {
+        (
+            "mihomo-specific.tmp",
+            "mihomo-specific",
+            "mihomo-specific.bak",
+        )
+    };
+    let tmp_path = cores_dir.join(tmp_name);
+    let target_path = cores_dir.join(target_name);
+    let backup_path = cores_dir.join(backup_name);
+
+    let tmp_for_extract = tmp_path.clone();
+    tokio::task::spawn_blocking(move || {
+        extract_core_archive_to_file(&archive_bytes, is_zip, &tmp_for_extract)
+    })
+    .await
+    .context("内核解压后台任务异常中断")??;
+
+    let smoke_version = match smoke_test_core_binary(&tmp_path).await {
+        Ok(ver) => ver,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    Ok(StagedSpecificCore {
+        tag: clean_tag,
+        tmp_path,
+        target_path,
+        backup_path,
+        smoke_version,
+    })
+}
+
+/// Atomically installs a staged `mihomo-specific` binary, backing up any existing file to `.bak`
+/// and automatically rolling back from `.bak` if replacement fails.
+pub fn commit_staged_core_binary(staged: &StagedSpecificCore) -> Result<bool> {
+    let mut had_backup = false;
+    if staged.target_path.exists() {
+        let _ = fs::remove_file(&staged.backup_path);
+        fs::rename(&staged.target_path, &staged.backup_path).with_context(|| {
+            format!(
+                "备份旧内核 {} 至 {} 失败",
+                staged.target_path.display(),
+                staged.backup_path.display()
+            )
+        })?;
+        had_backup = true;
+    }
+
+    if let Err(err) = fs::rename(&staged.tmp_path, &staged.target_path) {
+        let _ = fs::remove_file(&staged.tmp_path);
+        if had_backup && staged.backup_path.exists() {
+            let _ = fs::rename(&staged.backup_path, &staged.target_path);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "替换内核文件 {} 失败（已回滚旧版本）",
+                staged.target_path.display()
+            )
+        });
+    }
+
+    Ok(had_backup)
+}
+
+/// Rolls back `mihomo-specific` from `.bak` if starting the newly installed core fails.
+pub fn rollback_core_binary_backup(staged: &StagedSpecificCore) {
+    if staged.backup_path.exists() {
+        let _ = fs::remove_file(&staged.target_path);
+        let _ = fs::rename(&staged.backup_path, &staged.target_path);
+    }
+}
+
+/// Removes the `.bak` file after the newly installed specific core boots cleanly.
+pub fn cleanup_core_binary_backup(staged: &StagedSpecificCore) {
+    let _ = fs::remove_file(&staged.backup_path);
+}
+
+/// Convenience one-shot helper: downloads, extracts, smoke-tests, and commits `mihomo-specific`.
+pub async fn install_specific_core(
+    tag: &str,
+    data_dir: &Path,
+    net: &UpdaterNetworkConfig,
+) -> Result<StagedSpecificCore> {
+    let staged = stage_specific_core(tag, data_dir, net).await?;
+    commit_staged_core_binary(&staged)?;
+    cleanup_core_binary_backup(&staged);
+    Ok(staged)
+}
+
+/// Parses `latest-rust.yml` published by `.github/workflows/release-rust.yml`.
+pub fn parse_latest_rust_manifest(raw_yaml: &str) -> Result<LatestRustManifest> {
+    let trimmed = raw_yaml.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("latest-rust.yml 内容为空");
+    }
+    let head_lower = trimmed
+        .chars()
+        .take(128)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if head_lower.starts_with("<!doctype") || head_lower.starts_with("<html") {
+        anyhow::bail!("收到 HTML 页面而非 latest-rust.yml 清单");
+    }
+
+    let manifest: LatestRustManifest =
+        serde_yaml_ng::from_str(trimmed).context("解析 latest-rust.yml 失败")?;
+    FourPartVersion::from_str(&manifest.version)
+        .with_context(|| format!("latest-rust.yml 中版本号格式非法: '{}'", manifest.version))?;
+    if let Some(tag) = manifest.tag.as_deref() {
+        if !tag.is_empty() {
+            validate_release_tag(tag)?;
+        }
+    }
+    Ok(manifest)
+}
+
+/// Returns `true` when `remote_version` is strictly newer than `current_version` under [`FourPartVersion`].
+pub fn is_newer_app_version(current_version: &str, remote_version: &str) -> Result<bool> {
+    let current = FourPartVersion::from_str(current_version)
+        .with_context(|| format!("解析当前版本号失败: '{current_version}'"))?;
+    let remote = FourPartVersion::from_str(remote_version)
+        .with_context(|| format!("解析远端版本号失败: '{remote_version}'"))?;
+    Ok(remote > current)
+}
+
+fn filename_has_token(lower_name: &str, accepted: &[&str]) -> bool {
+    lower_name
+        .split(['-', '.'])
+        .any(|tok| accepted.contains(&tok) || tok.split('_').any(|sub| accepted.contains(&sub)))
+}
+
+/// Selects the best matching release artifact from `latest-rust.yml` for `(os, arch, is_portable)`.
+pub fn select_platform_asset<'a>(
+    files: &'a [ReleaseManifestFile],
+    os: &str,
+    arch: &str,
+    is_portable: bool,
+) -> Option<&'a ReleaseManifestFile> {
+    let os_lower = os.to_ascii_lowercase();
+    let arch_lower = arch.to_ascii_lowercase();
+
+    let arch_tokens: &[&str] = match arch_lower.as_str() {
+        "x86_64" | "amd64" | "x64" => &["x64", "amd64", "x86_64"],
+        "aarch64" | "arm64" => &["arm64", "aarch64"],
+        "x86" | "ia32" | "i686" | "386" => &["ia32", "x86", "386"],
+        _ => return None,
+    };
+
+    let os_tokens: &[&str] = match os_lower.as_str() {
+        "windows" | "win32" => &["windows", "win32"],
+        "macos" | "darwin" => &["macos", "darwin"],
+        "linux" => &["linux"],
+        _ => return None,
+    };
+
+    let matching: Vec<&ReleaseManifestFile> = files
+        .iter()
+        .filter(|f| {
+            let lower = f.url.to_ascii_lowercase();
+            let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+            filename_has_token(base, os_tokens) && filename_has_token(base, arch_tokens)
+        })
+        .collect();
+
+    if matching.is_empty() {
+        return None;
+    }
+
+    let suffixes: &[&str] = match os_lower.as_str() {
+        "windows" | "win32" => {
+            if is_portable {
+                &["-portable.7z", "-portable.zip", ".7z", ".zip"]
+            } else {
+                &["-setup.exe", ".exe"]
+            }
+        }
+        "macos" | "darwin" => &[".dmg", ".app.tar.gz", ".tar.gz"],
+        "linux" => {
+            if is_portable {
+                &[".appimage", ".tar.gz", ".deb", ".rpm", ".pkg.tar.zst"]
+            } else {
+                &[".appimage", ".deb", ".tar.gz", ".rpm", ".pkg.tar.zst"]
+            }
+        }
+        _ => return None,
+    };
+
+    for suffix in suffixes {
+        if let Some(&found) = matching
+            .iter()
+            .find(|f| f.url.to_ascii_lowercase().ends_with(suffix))
+        {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+fn normalize_sha256_hex(raw: &str, label: &str) -> Result<String> {
+    let token = raw
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("{label} 不是合法的 64 位 SHA-256 十六进制摘要: '{token}'");
+    }
+    Ok(token)
+}
+
+/// Extracts and validates the 64-char hex digest from a `.sha256` sidecar file.
+pub fn parse_sha256_sidecar(raw: &str) -> Result<String> {
+    normalize_sha256_hex(raw, "侧车 .sha256 校验文件")
+}
+
+/// Computes the lowercase 64-character SHA-256 hex digest of a local file.
+pub fn compute_file_sha256_hex(path: &Path) -> Result<String> {
+    let mut file =
+        File::open(path).with_context(|| format!("打开待校验文件失败: {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("读取待校验文件失败: {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+/// Strictly enforces triple SHA-256 equality:
+/// `computed_hex == manifest_sha256 && computed_hex == sidecar_sha256`.
+pub fn verify_triple_sha256(
+    computed_hex: &str,
+    manifest_sha256: &str,
+    sidecar_sha256: &str,
+) -> Result<()> {
+    let computed = normalize_sha256_hex(computed_hex, "本地计算 SHA-256")?;
+    let manifest = normalize_sha256_hex(manifest_sha256, "latest-rust.yml 清单 SHA-256")?;
+    let sidecar = normalize_sha256_hex(sidecar_sha256, "远端 .sha256 校验值")?;
+
+    if computed != manifest || computed != sidecar {
+        anyhow::bail!(
+            "SHA-256 三方校验失败 (computed={computed}, manifest={manifest}, sidecar={sidecar})"
+        );
+    }
+    Ok(())
+}
+
+fn sanitize_release_repo(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_matches('/');
+    let mut parts = trimmed.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return DEFAULT_RELEASE_REPO;
+    };
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && s != "."
+            && s != ".."
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    if valid_part(owner) && valid_part(repo) {
+        trimmed
+    } else {
+        DEFAULT_RELEASE_REPO
+    }
+}
+
+/// Strictly validates a GitHub release tag (`1..=64` ASCII `[A-Za-z0-9._-]`, no `".."`,
+/// no path/URL delimiters or whitespace).
+pub fn validate_release_tag(tag: &str) -> Result<&str> {
+    if tag.is_empty()
+        || tag.len() > 64
+        || tag == "."
+        || tag.contains("..")
+        || !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        anyhow::bail!("无效的发布版本标签: '{tag}'");
+    }
+    Ok(tag)
+}
+
+fn validate_asset_filename(asset_url: &str) -> Result<&str> {
+    if asset_url.is_empty()
+        || asset_url.len() > 255
+        || asset_url == "."
+        || asset_url == ".."
+        || asset_url.contains("://")
+        || asset_url.contains("..")
+        || asset_url.contains(['/', '\\', '?', '#'])
+        || asset_url.chars().any(char::is_whitespace)
+        || !asset_url
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        anyhow::bail!("无效的安装包文件名 (必须为纯安全文件名): '{asset_url}'");
+    }
+    Ok(asset_url)
+}
+
+pub fn build_release_page_url(release_repo: &str, release_tag: Option<&str>) -> String {
+    let repo = sanitize_release_repo(release_repo);
+    match release_tag.and_then(|t| validate_release_tag(t).ok()) {
+        Some(tag) => format!("https://github.com/{repo}/releases/tag/{tag}"),
+        None => format!("https://github.com/{repo}/releases/latest"),
+    }
+}
+
+fn build_asset_download_url(repo: &str, tag: &str, asset_url: &str) -> Result<String> {
+    let safe_repo = sanitize_release_repo(repo);
+    let safe_tag = validate_release_tag(tag)?;
+    let safe_filename = validate_asset_filename(asset_url)?;
+    Ok(format!(
+        "https://github.com/{safe_repo}/releases/download/{safe_tag}/{safe_filename}"
+    ))
+}
+
+/// Checks `https://github.com/{release_repo}/releases/latest/download/latest-rust.yml`
+/// and resolves version comparison and current platform asset metadata.
+pub async fn check_app_update(
+    release_repo: &str,
+    current_display_version: &str,
+    is_portable: bool,
+    net: &UpdaterNetworkConfig,
+) -> Result<CheckedAppUpdate> {
+    let repo = sanitize_release_repo(release_repo).to_string();
+    let manifest_url =
+        format!("https://github.com/{repo}/releases/latest/download/latest-rust.yml");
+    let raw_yaml =
+        fetch_text_with_fallback(&manifest_url, net, true, None, Duration::from_secs(20))
+            .await
+            .context("拉取 latest-rust.yml 更新清单失败")?;
+
+    let manifest = parse_latest_rust_manifest(&raw_yaml)?;
+    let is_newer = is_newer_app_version(current_display_version, &manifest.version)?;
+    let release_tag = match manifest.tag.as_deref() {
+        Some(raw_tag) if !raw_tag.is_empty() => validate_release_tag(raw_tag)?.to_string(),
+        _ => {
+            let fallback = format!("v{}", manifest.version);
+            validate_release_tag(&fallback)?.to_string()
+        }
+    };
+    let release_url = build_release_page_url(&repo, Some(&release_tag));
+    let asset = select_platform_asset(
+        &manifest.files,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        is_portable,
+    )
+    .cloned();
+    let asset_download_url = match asset.as_ref() {
+        Some(a) => Some(build_asset_download_url(&repo, &release_tag, &a.url)?),
+        None => None,
+    };
+
+    Ok(CheckedAppUpdate {
+        release_repo: repo,
+        manifest,
+        release_tag,
+        release_url,
+        is_newer,
+        asset,
+        asset_download_url,
+    })
+}
+
+/// Downloads the selected app release asset to `<data_dir>/updates/<asset_name>`, fetches
+/// `<asset_url>.sha256`, and enforces strict triple SHA-256 verification. Deletes the file
+/// immediately if verification fails.
+pub async fn download_and_verify_app_update<FProg, FPhase>(
+    checked: &CheckedAppUpdate,
+    data_dir: &Path,
+    net: &UpdaterNetworkConfig,
+    on_progress: FProg,
+    on_verifying: FPhase,
+) -> Result<PathBuf>
+where
+    FProg: FnMut(u64, Option<u64>),
+    FPhase: FnOnce(),
+{
+    let asset = checked
+        .asset
+        .as_ref()
+        .context("未在 latest-rust.yml 中找到适配当前平台的安装包")?;
+    let _ = checked
+        .asset_download_url
+        .as_deref()
+        .context("缺少安装包下载地址")?;
+    let safe_asset_name = validate_asset_filename(&asset.url)?;
+    let safe_file_name = dirs::validate_safe_id(safe_asset_name)?.to_string();
+    let download_url =
+        build_asset_download_url(&checked.release_repo, &checked.release_tag, &safe_file_name)?;
+
+    let updates_dir = data_dir.join("updates");
+    fs::create_dir_all(&updates_dir)
+        .with_context(|| format!("创建更新缓存目录失败: {}", updates_dir.display()))?;
+    let part_path = updates_dir.join(format!("{safe_file_name}.part"));
+    let final_path = updates_dir.join(&safe_file_name);
+
+    download_file_streaming_with_fallback(&download_url, &part_path, net, on_progress).await?;
+
+    on_verifying();
+
+    let sidecar_url = format!("{download_url}.sha256");
+    let sidecar_raw = match fetch_text_with_fallback(
+        &sidecar_url,
+        net,
+        true,
+        None,
+        Duration::from_secs(20),
+    )
+    .await
+    {
+        Ok(text) => text,
+        Err(err) => {
+            let _ = fs::remove_file(&part_path);
+            return Err(err).context("拉取远端 .sha256 校验文件失败");
+        }
+    };
+
+    let sidecar_sha256 = match parse_sha256_sidecar(&sidecar_raw) {
+        Ok(hex) => hex,
+        Err(err) => {
+            let _ = fs::remove_file(&part_path);
+            return Err(err);
+        }
+    };
+
+    let part_for_hash = part_path.clone();
+    let computed_sha256 =
+        match tokio::task::spawn_blocking(move || compute_file_sha256_hex(&part_for_hash)).await {
+            Ok(Ok(hex)) => hex,
+            Ok(Err(err)) => {
+                let _ = fs::remove_file(&part_path);
+                return Err(err);
+            }
+            Err(join_err) => {
+                let _ = fs::remove_file(&part_path);
+                anyhow::bail!("SHA-256 校验线程异常中断: {join_err}");
+            }
+        };
+
+    if let Err(err) = verify_triple_sha256(&computed_sha256, &asset.sha256, &sidecar_sha256) {
+        let _ = fs::remove_file(&part_path);
+        let _ = fs::remove_file(&final_path);
+        return Err(err);
+    }
+
+    let _ = fs::remove_file(&final_path);
+    fs::rename(&part_path, &final_path)
+        .with_context(|| format!("保存已校验的更新安装包失败: {}", final_path.display()))?;
+
+    Ok(final_path)
+}
+
+/// Launches the Windows NSIS installer elevated via UAC (`ShellExecuteW` `"runas"`)
+/// with silent auto-relaunch flags (`/S --updated --force-run`).
+#[cfg(windows)]
+pub fn launch_windows_nsis_installer(installer_path: &Path) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let to_wide = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
+
+    let verb_w = to_wide(OsStr::new("runas"));
+    let file_w = to_wide(installer_path.as_os_str());
+    let params_w = to_wide(OsStr::new("/S --updated --force-run"));
+
+    // SAFETY: All wide string buffers are null-terminated and remain valid across the synchronous `ShellExecuteW` call.
+    let hinst = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb_w.as_ptr(),
+            file_w.as_ptr(),
+            params_w.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+
+    let code = hinst as isize;
+    if code <= 32 {
+        anyhow::bail!(
+            "启动 Windows 静默更新安装程序失败或已被用户取消授权 (ShellExecuteW code={code}): {}",
+            installer_path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static UPDATER_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let seq = UPDATER_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "cp_updater_test_{label}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    const SAMPLE_MANIFEST_YAML: &str = r#"
+version: 2.0.5.4
+upstreamBase: 2.0.5
+cargoVersion: 2.0.5+4
+tag: v2.0.5.4
+releaseDate: "2026-12-17T08:00:00.000Z"
+files:
+  - url: clash-party-rust-windows-2.0.5.4-x64-setup.exe
+    sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    size: 12000000
+  - url: clash-party-rust-windows-2.0.5.4-x64-portable.7z
+    sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    size: 10000000
+  - url: clash-party-rust-windows-2.0.5.4-arm64-setup.exe
+    sha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+    size: 11800000
+  - url: clash-party-rust-windows-2.0.5.4-arm64-portable.zip
+    sha256: dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+    size: 10500000
+  - url: clash-party-rust-macos-2.0.5.4-arm64.dmg
+    sha256: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+    size: 14000000
+  - url: clash-party-rust-macos-2.0.5.4-x64.dmg
+    sha256: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+    size: 14200000
+  - url: clash-party-rust-linux-2.0.5.4-amd64.deb
+    sha256: 1111111111111111111111111111111111111111111111111111111111111111
+    size: 11000000
+  - url: clash-party-rust-linux-2.0.5.4-x86_64.rpm
+    sha256: 2222222222222222222222222222222222222222222222222222222222222222
+    size: 11200000
+  - url: clash-party-rust-linux-2.0.5.4-arm64.AppImage
+    sha256: 3333333333333333333333333333333333333333333333333333333333333333
+    size: 11500000
+  - url: clash-party-rust-linux-2.0.5.4-arm64.deb
+    sha256: 4444444444444444444444444444444444444444444444444444444444444444
+    size: 10900000
+"#;
+
+    #[test]
+    fn parse_latest_rust_manifest_and_compare_four_part_versions() {
+        let manifest = parse_latest_rust_manifest(SAMPLE_MANIFEST_YAML).unwrap();
+        assert_eq!(manifest.version, "2.0.5.4");
+        assert_eq!(manifest.upstream_base.as_deref(), Some("2.0.5"));
+        assert_eq!(manifest.cargo_version.as_deref(), Some("2.0.5+4"));
+        assert_eq!(manifest.tag.as_deref(), Some("v2.0.5.4"));
+        assert_eq!(
+            manifest.release_date.as_deref(),
+            Some("2026-12-17T08:00:00.000Z")
+        );
+        assert_eq!(manifest.files.len(), 10);
+
+        assert!(is_newer_app_version("2.0.5.3", &manifest.version).unwrap());
+        assert!(!is_newer_app_version("2.0.5.4", &manifest.version).unwrap());
+        assert!(!is_newer_app_version("2.0.5.5", &manifest.version).unwrap());
+        assert!(is_newer_app_version("2.0.5.4", "2.0.6.1").unwrap());
+        assert!(parse_latest_rust_manifest("<html>404</html>").is_err());
+    }
+
+    #[test]
+    fn select_platform_asset_matches_windows_macos_linux_and_install_modes() {
+        let manifest = parse_latest_rust_manifest(SAMPLE_MANIFEST_YAML).unwrap();
+
+        assert_eq!(
+            select_platform_asset(&manifest.files, "windows", "x86_64", false)
+                .map(|f| f.url.as_str()),
+            Some("clash-party-rust-windows-2.0.5.4-x64-setup.exe")
+        );
+        assert_eq!(
+            select_platform_asset(&manifest.files, "windows", "x86_64", true)
+                .map(|f| f.url.as_str()),
+            Some("clash-party-rust-windows-2.0.5.4-x64-portable.7z")
+        );
+        assert_eq!(
+            select_platform_asset(&manifest.files, "windows", "aarch64", true)
+                .map(|f| f.url.as_str()),
+            Some("clash-party-rust-windows-2.0.5.4-arm64-portable.zip")
+        );
+        assert_eq!(
+            select_platform_asset(&manifest.files, "macos", "aarch64", false)
+                .map(|f| f.url.as_str()),
+            Some("clash-party-rust-macos-2.0.5.4-arm64.dmg")
+        );
+        assert_eq!(
+            select_platform_asset(&manifest.files, "macos", "x86_64", false)
+                .map(|f| f.url.as_str()),
+            Some("clash-party-rust-macos-2.0.5.4-x64.dmg")
+        );
+        assert_eq!(
+            select_platform_asset(&manifest.files, "linux", "x86_64", false)
+                .map(|f| f.url.as_str()),
+            Some("clash-party-rust-linux-2.0.5.4-amd64.deb")
+        );
+        assert_eq!(
+            select_platform_asset(&manifest.files, "linux", "aarch64", false)
+                .map(|f| f.url.as_str()),
+            Some("clash-party-rust-linux-2.0.5.4-arm64.AppImage")
+        );
+    }
+
+    #[test]
+    fn triple_sha256_verification_accepts_match_and_rejects_tampered_manifest_or_sidecar() {
+        let dir = make_temp_dir("sha256");
+        let payload_path = dir.join("installer.bin");
+        fs::write(&payload_path, b"clash-party-rust-verified-payload").unwrap();
+
+        let computed = compute_file_sha256_hex(&payload_path).unwrap();
+        assert_eq!(computed.len(), 64);
+
+        // Matching sidecar with sha256sum filename suffix + uppercase manifest digest
+        let parsed_sidecar =
+            parse_sha256_sidecar(&format!("{computed}  clash-party-rust-setup.exe\n")).unwrap();
+        assert!(verify_triple_sha256(&computed, &computed.to_uppercase(), &parsed_sidecar).is_ok());
+
+        // Tampered manifest SHA-256 must fail
+        let bad_hex = "0".repeat(64);
+        assert!(verify_triple_sha256(&computed, &bad_hex, &parsed_sidecar).is_err());
+
+        // Tampered sidecar SHA-256 must fail
+        assert!(verify_triple_sha256(&computed, &computed, &bad_hex).is_err());
+
+        // Malformed digest must fail
+        assert!(verify_triple_sha256(&computed, "not-hex", &parsed_sidecar).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn github_url_candidates_prioritize_custom_proxy_then_builtin_mirrors() {
+        let raw = "https://github.com/nix18/clash-party/releases/latest/download/latest-rust.yml";
+        let with_custom = build_github_url_candidates(raw, "https://mirror.example.org");
+        assert_eq!(
+            with_custom,
+            vec![
+                format!("https://mirror.example.org/{raw}"),
+                raw.to_string(),
+                format!("https://gh-proxy.org/{raw}"),
+                format!("https://ghfast.top/{raw}"),
+            ]
+        );
+
+        let default_list = build_github_url_candidates(raw, "");
+        assert_eq!(
+            default_list,
+            vec![
+                raw.to_string(),
+                format!("https://gh-proxy.org/{raw}"),
+                format!("https://ghfast.top/{raw}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn mihomo_asset_name_and_staged_core_backup_rollback() {
+        assert_eq!(
+            mihomo_release_asset_name("v1.19.5", "windows", "x86_64").unwrap(),
+            "mihomo-windows-amd64-compatible-v1.19.5.zip"
+        );
+        assert_eq!(
+            mihomo_release_asset_name("v1.19.5", "macos", "aarch64").unwrap(),
+            "mihomo-darwin-arm64-v1.19.5.gz"
+        );
+        assert_eq!(
+            mihomo_release_asset_name("v1.19.5", "linux", "x86_64").unwrap(),
+            "mihomo-linux-amd64-compatible-v1.19.5.gz"
+        );
+        assert!(mihomo_release_asset_name("../bad", "linux", "x86_64").is_err());
+
+        let dir = make_temp_dir("core_rollback");
+        let target = dir.join("mihomo-specific");
+        let tmp = dir.join("mihomo-specific.tmp");
+        let bak = dir.join("mihomo-specific.bak");
+        fs::write(&target, b"old-working-core").unwrap();
+
+        // Missing tmp causes rename failure -> must restore old binary from .bak
+        let broken_stage = StagedSpecificCore {
+            tag: "v1.19.5".to_string(),
+            tmp_path: tmp.clone(),
+            target_path: target.clone(),
+            backup_path: bak.clone(),
+            smoke_version: "Mihomo v1.19.5".to_string(),
+        };
+        assert!(commit_staged_core_binary(&broken_stage).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old-working-core");
+        assert!(!bak.exists());
+
+        // Valid tmp replaces target cleanly and allows rollback if boot fails
+        fs::write(&tmp, b"new-specific-core").unwrap();
+        assert!(commit_staged_core_binary(&broken_stage).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"new-specific-core");
+        assert_eq!(fs::read(&bak).unwrap(), b"old-working-core");
+
+        rollback_core_binary_backup(&broken_stage);
+        assert_eq!(fs::read(&target).unwrap(), b"old-working-core");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_core_archive_handles_zip_and_gz_payloads() {
+        let dir = make_temp_dir("extract_archives");
+
+        // 1. Pure-Rust `.zip` extraction picks `mihomo*.exe` over README
+        let mut zip_buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("README.txt", opts).unwrap();
+            writer.write_all(b"readme").unwrap();
+            writer
+                .start_file("mihomo-windows-amd64-compatible.exe", opts)
+                .unwrap();
+            writer.write_all(b"MZ-fake-mihomo-binary").unwrap();
+            writer.finish().unwrap();
+        }
+        let zip_out = dir.join("extracted-zip.exe");
+        extract_core_archive_to_file(&zip_buf, true, &zip_out).unwrap();
+        assert_eq!(fs::read(&zip_out).unwrap(), b"MZ-fake-mihomo-binary");
+
+        // 2. Pure-Rust `.gz` extraction
+        let mut gz_encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz_encoder.write_all(b"ELF-fake-mihomo-binary").unwrap();
+        let gz_buf = gz_encoder.finish().unwrap();
+        let gz_out = dir.join("extracted-gz");
+        extract_core_archive_to_file(&gz_buf, false, &gz_out).unwrap();
+        assert_eq!(fs::read(&gz_out).unwrap(), b"ELF-fake-mihomo-binary");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_malicious_asset_urls_invalid_tags_and_repos() {
+        // Malicious `asset.url` values MUST be rejected (no plaintext HTTP, arbitrary hosts, traversal, query/fragment, or spaces)
+        for bad_asset in [
+            "http://evil.com/x.exe",
+            "https://evil.com/x.exe",
+            "../x.exe",
+            "foo?a=1",
+            "foo#frag",
+            "sub/x.exe",
+            "sub\\x.exe",
+            "x y.exe",
+            ".",
+            "..",
+            "",
+        ] {
+            assert!(
+                build_asset_download_url("nix18/clash-party", "v2.0.5.4", bad_asset).is_err(),
+                "expected malicious asset.url '{bad_asset}' to be rejected"
+            );
+        }
+
+        // Valid bare artifact filename always resolves strictly under `https://github.com/{safe_repo}/releases/download/{safe_tag}/{safe_filename}`
+        assert_eq!(
+            build_asset_download_url(
+                "nix18/clash-party",
+                "v2.0.5.4",
+                "clash-party-rust-windows-2.0.5.4-x64-setup.exe"
+            )
+            .unwrap(),
+            "https://github.com/nix18/clash-party/releases/download/v2.0.5.4/clash-party-rust-windows-2.0.5.4-x64-setup.exe"
+        );
+
+        // Invalid `manifest.tag` values MUST be rejected
+        for bad_tag in [
+            "../v2",
+            "v2#frag",
+            "v2?a=1",
+            "v2/sub",
+            "v2\\sub",
+            "v2 bad",
+            ".",
+            "..",
+            "",
+            &"v".repeat(65),
+        ] {
+            assert!(
+                validate_release_tag(bad_tag).is_err(),
+                "expected invalid tag '{bad_tag}' to be rejected"
+            );
+            assert!(
+                build_asset_download_url("nix18/clash-party", bad_tag, "setup.exe").is_err(),
+                "expected build_asset_download_url to reject invalid tag '{bad_tag}'"
+            );
+            assert_eq!(
+                build_release_page_url("nix18/clash-party", Some(bad_tag)),
+                "https://github.com/nix18/clash-party/releases/latest",
+                "build_release_page_url must fall back to /releases/latest on invalid tag '{bad_tag}'"
+            );
+        }
+
+        let yaml_traversal_tag = "version: 2.0.5.4\ntag: ../v2\nfiles: []\n";
+        assert!(parse_latest_rust_manifest(yaml_traversal_tag).is_err());
+        let yaml_frag_tag = "version: 2.0.5.4\ntag: \"v2#frag\"\nfiles: []\n";
+        assert!(parse_latest_rust_manifest(yaml_frag_tag).is_err());
+
+        // Invalid `release_repo` values fall back strictly to `DEFAULT_RELEASE_REPO`
+        for bad_repo in [
+            "",
+            "just-owner",
+            "a/b/c",
+            "https://evil.com/a/b",
+            "../evil",
+            "owner/..",
+            "owner/.",
+            "owner/repo?x=1",
+            "owner/repo#frag",
+            "owner/re po",
+        ] {
+            assert_eq!(
+                sanitize_release_repo(bad_repo),
+                DEFAULT_RELEASE_REPO,
+                "expected invalid release_repo '{bad_repo}' to fall back to default"
+            );
+        }
+        assert_eq!(
+            sanitize_release_repo("org-1/clash_party.rs"),
+            "org-1/clash_party.rs"
+        );
+    }
+
+    #[test]
+    fn extract_core_archive_rejects_zip_traversal_entries_and_cleans_up() {
+        let dir = make_temp_dir("zip_traversal");
+
+        let mut bad_zip = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(Cursor::new(&mut bad_zip));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("../../evil.exe", opts).unwrap();
+            writer.write_all(b"evil-payload").unwrap();
+            writer.finish().unwrap();
+        }
+        let out_path = dir.join("mihomo-specific.tmp.exe");
+        assert!(extract_core_archive_to_file(&bad_zip, true, &out_path).is_err());
+        assert!(
+            !out_path.exists(),
+            "failed extraction must close handle and remove temporary file on Windows"
+        );
+
+        // Even when paired with a benign entry, a zip containing `../../evil.exe` must be rejected
+        let mut mixed_zip = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(Cursor::new(&mut mixed_zip));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("../../evil.exe", opts).unwrap();
+            writer.write_all(b"evil-payload").unwrap();
+            writer.start_file("mihomo-windows-amd64.exe", opts).unwrap();
+            writer.write_all(b"benign-payload").unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(extract_core_archive_to_file(&mixed_zip, true, &out_path).is_err());
+        assert!(!out_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn triple_sha256_rejects_mismatched_computed_bytes_when_manifest_equals_sidecar() {
+        let dir = make_temp_dir("sha256_computed_mismatch");
+        let payload_path = dir.join("installer.exe");
+        fs::write(&payload_path, b"original-legit-installer-bytes").unwrap();
+        let expected_digest = compute_file_sha256_hex(&payload_path).unwrap();
+
+        // Simulate a tampered/corrupted downloaded payload whose bytes differ from manifest & sidecar
+        fs::write(&payload_path, b"tampered-installer-bytes").unwrap();
+        let computed_tampered = compute_file_sha256_hex(&payload_path).unwrap();
+        assert_ne!(computed_tampered, expected_digest);
+
+        assert!(
+            verify_triple_sha256(&computed_tampered, &expected_digest, &expected_digest).is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

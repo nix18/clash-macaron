@@ -4,6 +4,7 @@ pub mod floating_pill;
 pub mod fuzzy;
 pub mod i18n;
 pub mod icons;
+pub mod macaron_art;
 pub mod primitives;
 pub mod theme;
 pub mod tray;
@@ -127,6 +128,8 @@ mod tests {
             }],
             hidden: false,
             testing: false,
+            tested_count: 0,
+            total_test_count: 0,
         });
 
         let entries = build_palette_entries(&snap, "> tun", I18n::new(AppLanguage::ZhCn));
@@ -191,6 +194,8 @@ mod tests {
             ],
             hidden: false,
             testing: false,
+            tested_count: 0,
+            total_test_count: 0,
         });
 
         let all_jp = build_palette_entries(&snap, "rb", I18n::new(AppLanguage::ZhCn));
@@ -341,11 +346,11 @@ mod tests {
         assert!(!light_style.visuals.dark_mode);
         assert_eq!(
             dark_style.visuals.window_corner_radius,
-            CornerRadius::same(10)
+            CornerRadius::same(14)
         );
         assert_eq!(
             dark_style.visuals.widgets.inactive.corner_radius,
-            CornerRadius::same(6)
+            CornerRadius::same(10)
         );
     }
 
@@ -410,6 +415,8 @@ mod tests {
             }],
             hidden: false,
             testing: false,
+            tested_count: 0,
+            total_test_count: 0,
         };
         let urltest_group = ProxyGroupView {
             name: "AutoFast".to_string(),
@@ -426,6 +433,8 @@ mod tests {
             }],
             hidden: false,
             testing: false,
+            tested_count: 0,
+            total_test_count: 0,
         };
 
         assert!(!is_group_visible_for_mode(

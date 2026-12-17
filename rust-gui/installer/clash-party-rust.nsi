@@ -99,6 +99,21 @@ Function .onInit
 !endif
 FunctionEnd
 
+Function .onInstSuccess
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "--force-run" $1
+  ${IfNot} ${Errors}
+    Exec '"$INSTDIR\${APP_EXE}" --replace-running'
+    Return
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $0 "--updated" $1
+  ${IfNot} ${Errors}
+    Exec '"$INSTDIR\${APP_EXE}" --replace-running'
+  ${EndIf}
+FunctionEnd
+
 Function un.onInit
 !if "${ARCH}" != "ia32"
   SetRegView 64
@@ -114,6 +129,8 @@ FunctionEnd
   nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "mihomo-alpha.exe"`
   Pop $0
   nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "mihomo-smart.exe"`
+  Pop $0
+  nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "mihomo-specific.exe"`
   Pop $0
   Sleep 300
 !macroend

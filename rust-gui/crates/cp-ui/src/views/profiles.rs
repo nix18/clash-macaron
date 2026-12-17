@@ -1,14 +1,15 @@
 use crate::i18n::{I18n, TextKey};
 use crate::icons::{
     compact_danger_button, compact_ghost_button, compact_secondary_button, icon_ghost_button,
-    icon_primary_button, icon_secondary_button, icon_title, neutral_tag, status_dot_badge,
-    VectorIcon,
+    icon_primary_button, icon_secondary_button, icon_title, neutral_tag, VectorIcon,
 };
+use crate::macaron_art::paint_cloud_network_spot;
 use crate::primitives::{
-    equal_height_card_grid, segmented_control, split_row, text_input_box, GridCardSurface,
+    equal_height_card_grid, macaron_pill_badge, segmented_control, split_row, text_input_box,
+    wavy_divider, GridCardSurface,
 };
 use crate::theme::{ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_MICRO, FONT_TITLE};
-use crate::views::toggle_switch;
+use crate::views::{measure_macaron_pill_width, toggle_switch};
 use chrono::{Local, TimeZone};
 use cp_types::{
     format_bytes, CoreCommand, ProfileCustomRules, ProfileInterval, ProfileItem, UiSnapshot,
@@ -138,13 +139,16 @@ impl ProfilesViewState {
             palette.card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
-                    ui.add_space(36.0);
+                    ui.add_space(24.0);
+                    let (spot_rect, _) = ui.allocate_exact_size(vec2(210.0, 105.0), Sense::hover());
+                    paint_cloud_network_spot(ui.painter(), spot_rect, palette);
+                    ui.add_space(10.0);
                     ui.label(
                         RichText::new(i18n.tr(TextKey::NoProfiles))
                             .size(FONT_BODY)
                             .color(palette.text_secondary),
                     );
-                    ui.add_space(36.0);
+                    ui.add_space(28.0);
                 });
             });
         } else {
@@ -343,10 +347,15 @@ impl ProfilesViewState {
             || item.url.as_deref().is_some_and(|u| !u.is_empty());
         let kind_tag = if is_remote { "REMOTE" } else { "LOCAL" };
 
-        // 1. Top Row: Subscription Name (truncated) on left; Active dot badge + REMOTE/LOCAL tag on right
-        let kind_tag_w = measure_neutral_tag_width(ui, false, kind_tag);
+        // 1. Top Row: Subscription Name (truncated) on left; Active Mint pill + REMOTE/LOCAL Macaron pill on right
+        let kind_triad = if is_remote {
+            palette.sky
+        } else {
+            palette.lavender
+        };
+        let kind_tag_w = measure_macaron_pill_width(ui, kind_tag);
         let active_badge_w = if is_current {
-            measure_status_dot_badge_width(ui, i18n.tr(TextKey::ProfileActiveBadge)) + 6.0
+            measure_macaron_pill_width(ui, i18n.tr(TextKey::ProfileActiveBadge)) + 6.0
         } else {
             0.0
         };
@@ -382,14 +391,9 @@ impl ProfilesViewState {
                 }
 
                 if is_current {
-                    status_dot_badge(
-                        ui,
-                        i18n.tr(TextKey::ProfileActiveBadge),
-                        palette.success,
-                        palette,
-                    );
+                    macaron_pill_badge(ui, i18n.tr(TextKey::ProfileActiveBadge), palette.mint);
                 }
-                neutral_tag(ui, None, kind_tag, palette);
+                macaron_pill_badge(ui, kind_tag, kind_triad);
             },
         );
 
@@ -468,12 +472,12 @@ impl ProfilesViewState {
             } else {
                 0.0
             };
-            let bar_color = if ratio > 0.92 {
-                palette.danger
-            } else if ratio > 0.80 {
-                palette.warning
+            let bar_color = if ratio > 0.90 {
+                palette.sakura.ink
+            } else if ratio > 0.72 {
+                palette.peach.ink
             } else {
-                palette.accent
+                palette.mint.ink
             };
 
             let usage_txt = if sub.total > 0 {
@@ -546,14 +550,14 @@ impl ProfilesViewState {
                 },
             );
 
-            let (bar_rect, _) = ui.allocate_exact_size(vec2(inner_w, 4.0), Sense::hover());
+            let (bar_rect, _) = ui.allocate_exact_size(vec2(inner_w, 5.0), Sense::hover());
             ui.painter()
-                .rect_filled(bar_rect, CornerRadius::same(2), palette.bg_panel);
+                .rect_filled(bar_rect, CornerRadius::same(3), palette.bg_panel);
             if ratio > 0.0 {
                 let mut fill_rect = bar_rect;
-                fill_rect.set_width((bar_rect.width() * ratio).max(4.0));
+                fill_rect.set_width((bar_rect.width() * ratio).max(5.0));
                 ui.painter()
-                    .rect_filled(fill_rect, CornerRadius::same(2), bar_color);
+                    .rect_filled(fill_rect, CornerRadius::same(3), bar_color);
             }
         } else {
             let static_lbl = if is_remote {
@@ -578,9 +582,9 @@ impl ProfilesViewState {
                     );
                 },
             );
-            let (bar_rect, _) = ui.allocate_exact_size(vec2(inner_w, 4.0), Sense::hover());
+            let (bar_rect, _) = ui.allocate_exact_size(vec2(inner_w, 5.0), Sense::hover());
             ui.painter()
-                .rect_filled(bar_rect, CornerRadius::same(2), palette.bg_panel);
+                .rect_filled(bar_rect, CornerRadius::same(3), palette.bg_panel);
         }
 
         ui.add_space(2.0);
@@ -801,16 +805,12 @@ impl ProfilesViewState {
                     let body_w = modal_w - 36.0;
                     ui.set_width(body_w);
 
-                    let badge_txt = if snap.runtime_config_loading {
-                        if i18n.is_zh() {
-                            "合成中"
-                        } else {
-                            "LOADING"
-                        }
+                    let (badge_txt, badge_triad) = if snap.runtime_config_loading {
+                        (if i18n.is_zh() { "合成中" } else { "LOADING" }, palette.sky)
                     } else {
-                        "READ-ONLY"
+                        ("READ-ONLY", palette.lavender)
                     };
-                    let hdr_right_w = measure_neutral_tag_width(ui, false, badge_txt) + 2.0;
+                    let hdr_right_w = measure_macaron_pill_width(ui, badge_txt);
 
                     split_row(
                         ui,
@@ -822,7 +822,7 @@ impl ProfilesViewState {
                             icon_title(
                                 ui,
                                 VectorIcon::Eye,
-                                palette.accent,
+                                palette.accent_primary,
                                 if i18n.is_zh() {
                                     "合成配置预览 (work/config.yaml)"
                                 } else {
@@ -833,7 +833,7 @@ impl ProfilesViewState {
                             );
                         },
                         |ui| {
-                            neutral_tag(ui, None, badge_txt, palette);
+                            macaron_pill_badge(ui, badge_txt, badge_triad);
                         },
                     );
 
@@ -1042,9 +1042,9 @@ impl ProfilesViewState {
                         );
                     }
 
-                    ui.add_space(8.0);
-                    paint_hairline_divider(ui, body_w, palette.border_subtle);
                     ui.add_space(6.0);
+                    wavy_divider(ui, palette);
+                    ui.add_space(4.0);
 
                     ui.label(
                         RichText::new(if i18n.is_zh() {
@@ -1271,7 +1271,7 @@ impl ProfilesViewState {
 
                     ui.add_space(8.0);
 
-                    // Pure left_to_right quick-add bar (zero ComboBox/TextEdit in right_to_left!)
+                    // Pure left-to-right quick-add bar
                     let add_lbl = if i18n.is_zh() { "添加" } else { "Add" };
                     let add_btn_w = measure_icon_btn_width(
                         ui,
@@ -1388,9 +1388,9 @@ impl ProfilesViewState {
                         );
                     });
 
-                    ui.add_space(8.0);
-                    paint_hairline_divider(ui, body_w, palette.border_subtle);
                     ui.add_space(6.0);
+                    wavy_divider(ui, palette);
+                    ui.add_space(4.0);
 
                     let active_vec = if self.rules_tab_append {
                         &mut self.rules_draft.append
@@ -1434,10 +1434,15 @@ impl ProfilesViewState {
                                 });
                             } else {
                                 for (idx, line) in active_vec.iter().enumerate() {
+                                    let row_fill = if idx % 2 == 1 {
+                                        palette.bg_table_stripe
+                                    } else {
+                                        palette.bg_panel
+                                    };
                                     egui::Frame::new()
-                                        .fill(palette.bg_panel)
+                                        .fill(row_fill)
                                         .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                                        .corner_radius(CornerRadius::same(6))
+                                        .corner_radius(CornerRadius::same(10))
                                         .inner_margin(Margin::symmetric(10, 4))
                                         .show(ui, |ui| {
                                             let row_w = ui.available_width();
@@ -1628,17 +1633,14 @@ impl ProfilesViewState {
                     let body_w = modal_w - 36.0;
                     ui.set_width(body_w);
 
-                    let (status_txt, status_col) = if is_loading {
-                        (
-                            if i18n.is_zh() { "加载中" } else { "Loading" },
-                            palette.accent,
-                        )
+                    let (status_txt, status_triad) = if is_loading {
+                        (if i18n.is_zh() { "加载中" } else { "Loading" }, palette.sky)
                     } else if is_valid_mapping {
-                        (i18n.tr(TextKey::YamlValid), palette.success)
+                        (i18n.tr(TextKey::YamlValid), palette.mint)
                     } else {
-                        (i18n.tr(TextKey::YamlInvalid), palette.danger)
+                        (i18n.tr(TextKey::YamlInvalid), palette.sakura)
                     };
-                    let hdr_right_w = measure_status_dot_badge_width(ui, status_txt) + 2.0;
+                    let hdr_right_w = measure_macaron_pill_width(ui, status_txt);
 
                     split_row(
                         ui,
@@ -1655,14 +1657,14 @@ impl ProfilesViewState {
                             icon_title(
                                 ui,
                                 VectorIcon::Edit,
-                                palette.accent,
+                                palette.accent_primary,
                                 &title,
                                 FONT_TITLE,
                                 palette.text_primary,
                             );
                         },
                         |ui| {
-                            status_dot_badge(ui, status_txt, status_col, palette);
+                            macaron_pill_badge(ui, status_txt, status_triad);
                         },
                     );
 
@@ -1864,11 +1866,6 @@ fn measure_neutral_tag_width(ui: &Ui, has_icon: bool, text: &str) -> f32 {
     });
     let icon_w = if has_icon { 11.0 + 3.5 } else { 0.0 };
     14.0 + icon_w + text_w + 2.0
-}
-
-fn measure_status_dot_badge_width(ui: &Ui, text: &str) -> f32 {
-    let text_w = measure_text_width(ui, text, FONT_MICRO, false);
-    14.0 + 6.0 + 4.5 + text_w + 2.0
 }
 
 fn measure_segmented_width<T: Copy + PartialEq>(ui: &Ui, current: T, options: &[(T, &str)]) -> f32 {

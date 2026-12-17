@@ -1,0 +1,262 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-label="Clash Party Rust Native — Twilight Cocoa Macaron Dark Preview">
+  <defs>
+    <radialGradient id="dGlowSky" cx="12%" cy="14%" r="42%">
+      <stop offset="0%" stop-color="#4A89C7" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#1A1722" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="dGlowMint" cx="88%" cy="16%" r="40%">
+      <stop offset="0%" stop-color="#3BA882" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#1A1722" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="dGlowSakura" cx="14%" cy="88%" r="38%">
+      <stop offset="0%" stop-color="#D96876" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#1A1722" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="dGlowLav" cx="86%" cy="86%" r="42%">
+      <stop offset="0%" stop-color="#8B6ED4" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#1A1722" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="dWinShadow" x="-8%" y="-8%" width="116%" height="120%">
+      <feDropShadow dx="0" dy="20" stdDeviation="26" flood-color="#08060D" flood-opacity="0.58"/>
+    </filter>
+    <filter id="dPillShadow" x="-20%" y="-30%" width="140%" height="180%">
+      <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#05040A" flood-opacity="0.62"/>
+    </filter>
+    <linearGradient id="dBezier1" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7BC0F7"/>
+      <stop offset="50%" stop-color="#C8B1F5"/>
+      <stop offset="100%" stop-color="#7EE0BC"/>
+    </linearGradient>
+    <linearGradient id="dBezier2" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F7B882"/>
+      <stop offset="100%" stop-color="#F59BA5"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Twilight Cocoa Backdrop + Soft Luminous Corner Glows -->
+  <rect width="1200" height="660" rx="28" fill="#16131E"/>
+  <rect width="1200" height="660" rx="28" fill="url(#dGlowSky)"/>
+  <rect width="1200" height="660" rx="28" fill="url(#dGlowMint)"/>
+  <rect width="1200" height="660" rx="28" fill="url(#dGlowSakura)"/>
+  <rect width="1200" height="660" rx="28" fill="url(#dGlowLav)"/>
+
+  <!-- Frameless Native Desktop Window Shell -->
+  <g filter="url(#dWinShadow)">
+    <rect x="64" y="42" width="1072" height="560" rx="20" fill="#1A1722" stroke="#3A3348" stroke-width="1.5"/>
+  </g>
+
+  <!-- Left Sidebar (Twilight Velvet) -->
+  <path d="M84,42 L266,42 L266,602 L84,602 Q64,602 64,582 L64,62 Q64,42 84,42 Z" fill="#211D2B"/>
+  <line x1="266" y1="42" x2="266" y2="602" stroke="#342E42" stroke-width="1.2"/>
+
+  <!-- Sidebar Brand Mascot Medallion -->
+  <g transform="translate(88, 66)">
+    <circle cx="20" cy="20" r="20" fill="#2B253A" stroke="#4A4160" stroke-width="1.4"/>
+    <circle cx="20" cy="20" r="16.5" fill="none" stroke="#B79EEB" stroke-width="1.2" stroke-dasharray="2.5 2.5"/>
+    <path d="M11.5,17 L13,9.5 L17.5,13.2 Q20,12.4 22.5,13.2 L27,9.5 L28.5,17 Q29.2,24.8 20,26.8 Q10.8,24.8 11.5,17 Z" fill="#F4EFEA"/>
+    <polygon points="13.5,14.8 14.3,11.6 16.4,13.6" fill="#7EE0BC"/>
+    <polygon points="26.5,14.8 25.7,11.6 23.6,13.6" fill="#7BC0F7"/>
+    <circle cx="16.8" cy="19.2" r="1.45" fill="#211D2B"/>
+    <circle cx="23.2" cy="19.2" r="1.45" fill="#211D2B"/>
+    <circle cx="14.5" cy="21.5" r="1.5" fill="#F59BA5" opacity="0.9"/>
+    <circle cx="25.5" cy="21.5" r="1.5" fill="#F59BA5" opacity="0.9"/>
+    <text x="50" y="17" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="16" font-weight="700" fill="#F4EFEA">Clash Party</text>
+    <rect x="50" y="23" width="84" height="16" rx="8" fill="#23344A" stroke="#4D7FB3" stroke-width="0.9"/>
+    <text x="92" y="34.5" text-anchor="middle" font-family="'Consolas', monospace" font-size="10" font-weight="600" fill="#9ED1FA">Rust v2.0.5.4</text>
+  </g>
+
+  <!-- Sidebar Navigation Items -->
+  <g font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="13" font-weight="600">
+    <rect x="80" y="128" width="170" height="36" rx="12" fill="#2B2639" stroke="#4A4160" stroke-width="1.2"/>
+    <rect x="80" y="136" width="4" height="20" rx="2" fill="#C8B1F5"/>
+    <circle cx="102" cy="146" r="5" fill="#27405C" stroke="#8AC7F8" stroke-width="1.4"/>
+    <text x="116" y="150.5" fill="#F4EFEA">Proxies / 代理节点</text>
+
+    <g fill="#AEA5BC">
+      <circle cx="102" cy="186" r="4.5" fill="none" stroke="#857B96" stroke-width="1.4"/>
+      <text x="116" y="190.5">Profiles / 订阅配置</text>
+      <rect x="220" y="178" width="22" height="16" rx="8" fill="#322C42"/>
+      <text x="231" y="189.5" text-anchor="middle" font-size="10.5" fill="#DED5EC">3</text>
+
+      <rect x="97.5" y="221.5" width="9" height="9" rx="2.5" fill="none" stroke="#857B96" stroke-width="1.4"/>
+      <text x="116" y="230.5">Overrides / 覆写资源</text>
+
+      <path d="M97,266 L107,266 M102,261 L107,266 L102,271" fill="none" stroke="#857B96" stroke-width="1.4" stroke-linecap="round"/>
+      <text x="116" y="270.5">Connections / 活跃连接</text>
+      <rect x="216" y="258" width="26" height="16" rx="8" fill="#1F3B34"/>
+      <text x="229" y="269.5" text-anchor="middle" font-size="10.5" fill="#7EE0BC">18</text>
+
+      <polygon points="102,301 107,306 102,311 97,306" fill="none" stroke="#857B96" stroke-width="1.4"/>
+      <text x="116" y="310.5">Rules / 分流规则</text>
+
+      <circle cx="102" cy="346" r="4.5" fill="none" stroke="#C8B1F5" stroke-width="1.4"/>
+      <text x="116" y="350.5">Network / 路由拓扑</text>
+
+      <polyline points="96,390 100,384 104,388 108,381" fill="none" stroke="#857B96" stroke-width="1.4" stroke-linecap="round"/>
+      <text x="116" y="390.5">Traffic &amp; Logs</text>
+
+      <circle cx="102" cy="426" r="4.5" fill="none" stroke="#857B96" stroke-width="1.4"/>
+      <text x="116" y="430.5">Settings &amp; Updates</text>
+    </g>
+  </g>
+
+  <!-- Sidebar Footer Core Status Pill Card -->
+  <g transform="translate(80, 488)">
+    <rect width="170" height="96" rx="14" fill="#262133" stroke="#3A3348" stroke-width="1.2"/>
+    <circle cx="16" cy="20" r="4.5" fill="#7EE0BC"/>
+    <text x="27" y="24" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#F4EFEA">Mihomo :7897</text>
+    <rect x="116" y="11" width="42" height="17" rx="8.5" fill="#1F3B34"/>
+    <text x="137" y="22.8" text-anchor="middle" font-family="'Consolas', monospace" font-size="10" font-weight="700" fill="#7EE0BC">4.2 MB</text>
+    <text x="14" y="48" font-family="'Consolas', monospace" font-size="11.5" font-weight="600" fill="#7EE0BC">↓ 4.8 MB/s</text>
+    <text x="96" y="48" font-family="'Consolas', monospace" font-size="11.5" font-weight="600" fill="#8AC7F8">↑ 620 KB/s</text>
+    <path d="M14,78 Q34,62 54,70 T94,64 T134,58 T156,66 L156,84 L14,84 Z" fill="#1F3B34" opacity="0.75"/>
+    <path d="M14,78 Q34,62 54,70 T94,64 T134,58 T156,66" fill="none" stroke="#7EE0BC" stroke-width="1.8" stroke-linecap="round"/>
+  </g>
+
+  <!-- Frameless Integrated Top Bar -->
+  <rect x="267" y="43" width="868" height="52" fill="#1A1722" opacity="0.9"/>
+  <line x1="266" y1="95" x2="1136" y2="95" stroke="#342E42" stroke-width="1.2"/>
+  <text x="292" y="75" font-family="'Segoe UI', sans-serif" font-size="17" font-weight="700" fill="#F4EFEA">Proxies &amp; Topology</text>
+  <rect x="466" y="54" width="218" height="30" rx="15" fill="#262133" stroke="#3E3750" stroke-width="1.2"/>
+  <circle cx="484" cy="69" r="5" fill="none" stroke="#AEA5BC" stroke-width="1.4"/>
+  <line x1="488" y1="73" x2="491" y2="76" stroke="#AEA5BC" stroke-width="1.4" stroke-linecap="round"/>
+  <text x="500" y="73" font-family="'Segoe UI', sans-serif" font-size="11.5" fill="#AEA5BC">Search nodes / Ctrl+K</text>
+
+  <rect x="708" y="56" width="54" height="26" rx="13" fill="#23344A" stroke="#4D7FB3" stroke-width="1"/>
+  <text x="735" y="73" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#9ED1FA">Rule</text>
+
+  <text x="776" y="73" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#F4EFEA">Proxy</text>
+  <rect x="814" y="59" width="36" height="20" rx="10" fill="#7C6BA8"/>
+  <circle cx="840" cy="69" r="7.2" fill="#FFFDF9"/>
+
+  <text x="862" y="73" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#F4EFEA">TUN</text>
+  <rect x="893" y="59" width="36" height="20" rx="10" fill="#329975"/>
+  <circle cx="919" cy="69" r="7.2" fill="#FFFDF9"/>
+
+  <rect x="942" y="56" width="70" height="26" rx="13" fill="#32274A" stroke="#7C6BA8" stroke-width="1"/>
+  <text x="977" y="73" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#D5C2FA">v2.0.5.4</text>
+
+  <g transform="translate(1030, 56)">
+    <rect x="0" y="0" width="26" height="26" rx="8" fill="#2A2438"/>
+    <line x1="8" y1="13" x2="18" y2="13" stroke="#F4EFEA" stroke-width="1.6" stroke-linecap="round"/>
+    <rect x="32" y="0" width="26" height="26" rx="8" fill="#2A2438"/>
+    <rect x="40" y="8" width="10" height="10" rx="2" fill="none" stroke="#F4EFEA" stroke-width="1.5"/>
+    <rect x="64" y="0" width="26" height="26" rx="8" fill="#3F242D"/>
+    <path d="M72.5,8.5 L81.5,17.5 M81.5,8.5 L72.5,17.5" stroke="#F79BA5" stroke-width="1.6" stroke-linecap="round"/>
+  </g>
+
+  <!-- Expanded Group 1 -->
+  <g transform="translate(290, 114)">
+    <rect width="822" height="202" rx="16" fill="#262133" stroke="#3A3348" stroke-width="1.3"/>
+    <path d="M22,25 L27,30 L32,25" fill="none" stroke="#C8B1F5" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="42" y="31" font-family="'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#F4EFEA">Proxy Select</text>
+    <rect x="142" y="16" width="66" height="21" rx="10.5" fill="#32274A" stroke="#7C6BA8" stroke-width="0.9"/>
+    <text x="175" y="30" text-anchor="middle" font-family="'Consolas', monospace" font-size="10.5" font-weight="700" fill="#D5C2FA">Selector</text>
+    <rect x="218" y="16" width="104" height="21" rx="10.5" fill="#1F3B34" stroke="#3E7F6B" stroke-width="0.9"/>
+    <text x="270" y="30" text-anchor="middle" font-family="'Consolas', monospace" font-size="10.5" font-weight="700" fill="#7EE0BC">Tested 6/6</text>
+
+    <rect x="688" y="13" width="114" height="28" rx="14" fill="#7C6BA8"/>
+    <text x="745" y="31" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#FFFDF9">Stream Delay</text>
+
+    <path d="M18,52 Q38,47 58,52 T98,52 T138,52 T178,52 T218,52 T258,52 T298,52 T338,52 T378,52 T418,52 T458,52 T498,52 T538,52 T578,52 T618,52 T658,52 T698,52 T738,52 T778,52 T804,52" fill="none" stroke="#473D63" stroke-width="1.4"/>
+
+    <g transform="translate(18, 64)" font-family="'Segoe UI', sans-serif">
+      <rect x="0" y="0" width="252" height="56" rx="12" fill="#1E3530" stroke="#48997E" stroke-width="1.5"/>
+      <text x="14" y="23" font-size="13" font-weight="700" fill="#F4EFEA">Tokyo Edge · 01</text>
+      <text x="14" y="42" font-family="'Consolas', monospace" font-size="10.5" fill="#7EE0BC">VLESS · UDP</text>
+      <rect x="184" y="17" width="54" height="22" rx="11" fill="#182A26" stroke="#48997E" stroke-width="1"/>
+      <text x="211" y="32" text-anchor="middle" font-family="'Consolas', monospace" font-size="11" font-weight="700" fill="#7EE0BC">42 ms</text>
+
+      <rect x="266" y="0" width="252" height="56" rx="12" fill="#211D2B" stroke="#3A3348" stroke-width="1.1"/>
+      <text x="280" y="23" font-size="13" font-weight="600" fill="#F4EFEA">Singapore Direct · 02</text>
+      <text x="280" y="42" font-family="'Consolas', monospace" font-size="10.5" fill="#AEA5BC">Trojan · UDP</text>
+      <rect x="450" y="17" width="54" height="22" rx="11" fill="#1F3B34"/>
+      <text x="477" y="32" text-anchor="middle" font-family="'Consolas', monospace" font-size="11" font-weight="700" fill="#7EE0BC">68 ms</text>
+
+      <rect x="532" y="0" width="252" height="56" rx="12" fill="#211D2B" stroke="#3A3348" stroke-width="1.1"/>
+      <text x="546" y="23" font-size="13" font-weight="600" fill="#F4EFEA">Osaka Relay · 03</text>
+      <text x="546" y="42" font-family="'Consolas', monospace" font-size="10.5" fill="#AEA5BC">Hysteria2 · UDP</text>
+      <rect x="716" y="17" width="54" height="22" rx="11" fill="#23344A"/>
+      <text x="743" y="32" text-anchor="middle" font-family="'Consolas', monospace" font-size="11" font-weight="700" fill="#9ED1FA">94 ms</text>
+
+      <rect x="0" y="68" width="252" height="56" rx="12" fill="#211D2B" stroke="#3A3348" stroke-width="1.1"/>
+      <text x="14" y="91" font-size="13" font-weight="600" fill="#F4EFEA">Silicon Valley · 04</text>
+      <text x="14" y="110" font-family="'Consolas', monospace" font-size="10.5" fill="#AEA5BC">AnyTLS · UDP</text>
+      <rect x="184" y="85" width="54" height="22" rx="11" fill="#3D2D21"/>
+      <text x="211" y="100" text-anchor="middle" font-family="'Consolas', monospace" font-size="11" font-weight="700" fill="#F7BC88">162 ms</text>
+
+      <rect x="266" y="68" width="252" height="56" rx="12" fill="#211D2B" stroke="#3A3348" stroke-width="1.1"/>
+      <text x="280" y="91" font-size="13" font-weight="600" fill="#F4EFEA">Frankfurt EU · 05</text>
+      <text x="280" y="110" font-family="'Consolas', monospace" font-size="10.5" fill="#AEA5BC">Shadowsocks</text>
+      <rect x="450" y="85" width="54" height="22" rx="11" fill="#3D2D21"/>
+      <text x="477" y="100" text-anchor="middle" font-family="'Consolas', monospace" font-size="11" font-weight="700" fill="#F7BC88">215 ms</text>
+
+      <rect x="532" y="68" width="252" height="56" rx="12" fill="#211D2B" stroke="#3A3348" stroke-width="1.1"/>
+      <text x="546" y="91" font-size="13" font-weight="600" fill="#F4EFEA">Auto Fastest · Smart</text>
+      <text x="546" y="110" font-family="'Consolas', monospace" font-size="10.5" fill="#C8B1F5">LightGBM Smart</text>
+      <rect x="716" y="85" width="54" height="22" rx="11" fill="#32274A"/>
+      <text x="743" y="100" text-anchor="middle" font-family="'Consolas', monospace" font-size="11" font-weight="700" fill="#D5C2FA">Auto</text>
+    </g>
+  </g>
+
+  <!-- Collapsed Group 2 -->
+  <g transform="translate(290, 328)">
+    <rect width="822" height="44" rx="14" fill="#262133" stroke="#3A3348" stroke-width="1.2"/>
+    <path d="M22,17 L27,22 L22,27" fill="none" stroke="#AEA5BC" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="42" y="27" font-family="'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#F4EFEA">Streaming &amp; AI Services</text>
+    <rect x="220" y="12" width="128" height="20" rx="10" fill="#23344A"/>
+    <text x="284" y="26" text-anchor="middle" font-family="'Consolas', monospace" font-size="10.5" font-weight="600" fill="#9ED1FA">Now: Tokyo Edge</text>
+    <text x="798" y="26" text-anchor="end" font-family="'Consolas', monospace" font-size="11" fill="#AEA5BC">24 nodes · collapsed</text>
+  </g>
+
+  <!-- Bottom Topology Card -->
+  <g transform="translate(290, 386)">
+    <rect width="822" height="196" rx="16" fill="#262133" stroke="#3A3348" stroke-width="1.3"/>
+    <text x="20" y="30" font-family="'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#F4EFEA">Live 5-Tier Routing Topology</text>
+    <rect x="228" y="15" width="96" height="20" rx="10" fill="#1F3B34"/>
+    <text x="276" y="29" text-anchor="middle" font-family="'Consolas', monospace" font-size="10.5" font-weight="700" fill="#7EE0BC">60 FPS GPU</text>
+
+    <path d="M168,84 C235,84 245,84 312,84" fill="none" stroke="url(#dBezier1)" stroke-width="3.5" opacity="0.88"/>
+    <path d="M462,84 C525,84 535,76 596,76" fill="none" stroke="url(#dBezier1)" stroke-width="3.5" opacity="0.9"/>
+    <path d="M168,142 C235,142 245,142 312,142" fill="none" stroke="url(#dBezier2)" stroke-width="3" opacity="0.82"/>
+    <path d="M462,142 C525,142 535,146 596,146" fill="none" stroke="url(#dBezier2)" stroke-width="3" opacity="0.82"/>
+    <path d="M462,84 C525,84 535,146 596,146" fill="none" stroke="#9B82DA" stroke-width="2" stroke-dasharray="4 4" opacity="0.65"/>
+
+    <rect x="22" y="60" width="146" height="46" rx="12" fill="#1F2E42" stroke="#4D7FB3" stroke-width="1.3"/>
+    <text x="36" y="80" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#9ED1FA">browser.exe</text>
+    <text x="36" y="96" font-family="'Consolas', monospace" font-size="10" fill="#89A9C9">TCP :443 · 12 conn</text>
+
+    <rect x="22" y="120" width="146" height="46" rx="12" fill="#3B2B20" stroke="#9E6E46" stroke-width="1.3"/>
+    <text x="36" y="140" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#F7BC88">git.exe / cargo</text>
+    <text x="36" y="156" font-family="'Consolas', monospace" font-size="10" fill="#C99F7C">TCP :443 · 6 conn</text>
+
+    <rect x="312" y="60" width="150" height="46" rx="12" fill="#2F2546" stroke="#7C6BA8" stroke-width="1.3"/>
+    <text x="326" y="80" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#D5C2FA">DomainSuffix</text>
+    <text x="326" y="96" font-family="'Consolas', monospace" font-size="10" fill="#AEA5BC">github.com → Proxy</text>
+
+    <rect x="312" y="120" width="150" height="46" rx="12" fill="#3E232C" stroke="#A65564" stroke-width="1.3"/>
+    <text x="326" y="140" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#F79BA5">GeoIP(CN)</text>
+    <text x="326" y="156" font-family="'Consolas', monospace" font-size="10" fill="#AEA5BC">Direct Bypass</text>
+
+    <rect x="596" y="54" width="204" height="48" rx="12" fill="#1E3530" stroke="#48997E" stroke-width="1.4"/>
+    <text x="612" y="75" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#7EE0BC">Tokyo Edge · 01</text>
+    <text x="612" y="92" font-family="'Consolas', monospace" font-size="10.5" fill="#98C9B7">42 ms · ↓ 4.8 MB/s</text>
+
+    <rect x="596" y="120" width="204" height="48" rx="12" fill="#3B2B20" stroke="#9E6E46" stroke-width="1.3"/>
+    <text x="612" y="141" font-family="'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#F7BC88">DIRECT</text>
+    <text x="612" y="158" font-family="'Consolas', monospace" font-size="10.5" fill="#C99F7C">Local Interface · 8 ms</text>
+  </g>
+
+  <!-- Floating Compact Dark Macaron Capsule -->
+  <g transform="translate(972, 578)" filter="url(#dPillShadow)">
+    <rect x="0" y="0" width="166" height="50" rx="25" fill="#262133" stroke="#534770" stroke-width="1.6"/>
+    <circle cx="25" cy="25" r="18" fill="#7C6BA8"/>
+    <circle cx="25" cy="25" r="15" fill="none" stroke="#E0D2FC" stroke-width="1.2" stroke-dasharray="3 2.5"/>
+    <path d="M18.5,23.5 L19.8,17.5 L23.3,20.2 Q25,19.7 26.7,20.2 L30.2,17.5 L31.5,23.5 Q32,29.5 25,31 Q18,29.5 18.5,23.5 Z" fill="#FFFDF9"/>
+    <circle cx="22.8" cy="24.5" r="1.2" fill="#262133"/>
+    <circle cx="27.2" cy="24.5" r="1.2" fill="#262133"/>
+    <text x="53" y="21" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#9ED1FA">↑ 620 KB/s</text>
+    <text x="53" y="38" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#7EE0BC">↓ 4.8 MB/s</text>
+    <circle cx="148" cy="25" r="5" fill="#1F3B34" stroke="#7EE0BC" stroke-width="1.4"/>
+  </g>
+</svg>

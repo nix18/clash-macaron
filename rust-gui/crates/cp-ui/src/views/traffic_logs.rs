@@ -1,10 +1,14 @@
 use crate::i18n::{I18n, TextKey};
-use crate::icons::{icon_danger_button, icon_secondary_button, status_dot_badge, VectorIcon};
+use crate::icons::{icon_danger_button, icon_secondary_button, VectorIcon};
+use crate::macaron_art::paint_cloud_network_spot;
 use crate::primitives::{
-    metric_cards_grid, segmented_control, split_row, vector_search_capsule, MetricCardSpec,
+    macaron_pill_badge, metric_cards_grid, segmented_control, split_row, vector_search_capsule,
+    wavy_divider, MetricCardSpec,
 };
-use crate::theme::{tint_fill, ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_MICRO};
-use crate::views::toggle_switch;
+use crate::theme::{
+    tint_fill, MacaronTriad, ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_MICRO,
+};
+use crate::views::{measure_macaron_pill_width, toggle_switch};
 use cp_types::{
     format_bytes, format_speed, CoreCommand, LogEntry, LogLevel, TrafficSample, UiSnapshot,
 };
@@ -56,7 +60,7 @@ impl TrafficLogsViewState {
                 value: &dl_speed_val,
                 subtitle: Some(&dl_sub),
                 hover_tooltip: None,
-                dot_color: palette.chart_down,
+                dot_color: palette.mint.ink,
             },
             MetricCardSpec {
                 title: if i18n.is_zh() {
@@ -67,14 +71,14 @@ impl TrafficLogsViewState {
                 value: &ul_speed_val,
                 subtitle: Some(&ul_sub),
                 hover_tooltip: None,
-                dot_color: palette.success,
+                dot_color: palette.sky.ink,
             },
             MetricCardSpec {
                 title: i18n.tr(TextKey::CoreMemory),
                 value: &mem_val,
                 subtitle: Some(snap.app_config.core.executable_stem()),
                 hover_tooltip: None,
-                dot_color: palette.accent,
+                dot_color: palette.lavender.ink,
             },
         ];
         metric_cards_grid(ui, "cp_traffic_telemetry_cards", &specs, 170.0, palette);
@@ -95,10 +99,9 @@ impl TrafficLogsViewState {
             } else {
                 format!("UL {}", format_speed(snap.traffic_current.up))
             };
-            let badges_w = measure_status_badge_width(ui, &dl_badge)
+            let badges_w = measure_macaron_pill_width(ui, &dl_badge)
                 + 8.0
-                + measure_status_badge_width(ui, &ul_badge)
-                + 2.0;
+                + measure_macaron_pill_width(ui, &ul_badge);
 
             split_row(
                 ui,
@@ -116,12 +119,14 @@ impl TrafficLogsViewState {
                 },
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    status_dot_badge(ui, &dl_badge, palette.chart_down, palette);
-                    status_dot_badge(ui, &ul_badge, palette.success, palette);
+                    macaron_pill_badge(ui, &dl_badge, palette.mint);
+                    macaron_pill_badge(ui, &ul_badge, palette.sky);
                 },
             );
 
-            ui.add_space(8.0);
+            ui.add_space(4.0);
+            wavy_divider(ui, palette);
+            ui.add_space(4.0);
             paint_dual_waveform_chart(ui, snap, palette);
         });
 
@@ -148,16 +153,44 @@ impl TrafficLogsViewState {
 
         ui.add_space(8.0);
 
-        // 4. Virtual scrolling kernel log stream (row height 26.0px, 5px semantic dot + monospace level)
+        // 4. Virtual scrolling kernel log stream (row height 28.0px, striped Macaron surface + level pills)
         Frame::new()
             .fill(palette.bg_card)
-            .stroke(Stroke::new(1.0_f32, palette.border))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 6))
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let avail_h = ui.available_height().max(140.0);
                 ui.set_min_height(avail_h);
+
+                if filtered_logs.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(((avail_h - 120.0) * 0.35).max(12.0));
+                        let (spot_rect, _) =
+                            ui.allocate_exact_size(vec2(170.0, 85.0), Sense::hover());
+                        paint_cloud_network_spot(ui.painter(), spot_rect, palette);
+                        ui.add_space(8.0);
+                        let empty_msg = if kw_lower.is_empty() && self.level_filter.is_none() {
+                            if i18n.is_zh() {
+                                "暂无内核日志输出"
+                            } else {
+                                "No kernel logs yet"
+                            }
+                        } else if i18n.is_zh() {
+                            "没有匹配当前筛选条件的日志"
+                        } else {
+                            "No logs match the current filter"
+                        };
+                        ui.label(
+                            RichText::new(empty_msg)
+                                .size(FONT_BODY)
+                                .color(palette.text_secondary),
+                        );
+                    });
+                    return;
+                }
+
                 ui.spacing_mut().item_spacing.x = 8.0;
 
                 let table_left = ui.cursor().min.x;
@@ -165,16 +198,16 @@ impl TrafficLogsViewState {
 
                 TableBuilder::new(ui)
                     .id_salt("cp_kernel_logs_virtual_table_v3")
-                    .striped(false)
+                    .striped(true)
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .stick_to_bottom(!self.pause_scroll)
                     .cell_layout(Layout::left_to_right(Align::Center))
                     .column(Column::exact(84.0))
-                    .column(Column::exact(68.0))
+                    .column(Column::exact(76.0))
                     .column(Column::remainder().clip(true))
                     .body(|body| {
-                        body.rows(26.0, filtered_logs.len(), |mut row| {
+                        body.rows(28.0, filtered_logs.len(), |mut row| {
                             let entry = filtered_logs[row.index()];
 
                             // Col 0: Timestamp
@@ -197,28 +230,10 @@ impl TrafficLogsViewState {
                                 );
                             });
 
-                            // Col 1: 5px semantic dot + clean monospace level text
+                            // Col 1: Macaron log level pill badge
                             row.col(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                let (lvl_txt, dot_col, txt_col) = match entry.level {
-                                    LogLevel::Debug => {
-                                        ("DEBUG", palette.text_muted, palette.text_muted)
-                                    }
-                                    LogLevel::Info => {
-                                        ("INFO", palette.chart_down, palette.text_secondary)
-                                    }
-                                    LogLevel::Warning => ("WARN", palette.warning, palette.warning),
-                                    LogLevel::Error => ("ERROR", palette.danger, palette.danger),
-                                };
-                                let (dot_rect, _) =
-                                    ui.allocate_exact_size(vec2(6.0, 12.0), Sense::hover());
-                                ui.painter().circle_filled(dot_rect.center(), 2.5, dot_col);
-                                ui.label(
-                                    RichText::new(lvl_txt)
-                                        .size(FONT_MICRO)
-                                        .monospace()
-                                        .color(txt_col),
-                                );
+                                let (lvl_txt, triad) = log_level_badge_style(entry.level, palette);
+                                macaron_pill_badge(ui, lvl_txt, triad);
                             });
 
                             // Col 2: Monospace payload (click to copy)
@@ -454,19 +469,25 @@ fn paint_dual_waveform_chart(ui: &mut Ui, snap: &UiSnapshot, palette: &ThemePale
     let down_pts = build_points(|s| s.down);
     let up_pts = build_points(|s| s.up);
 
+    let smooth_down = smooth_curve_points(&down_pts, plot.top(), plot.bottom());
+    let smooth_up = smooth_curve_points(&up_pts, plot.top(), plot.bottom());
+
+    // Smooth Mint (download) & Sky (upload) throughput waveform fill & stroke
     draw_filled_curve(
         &painter,
-        &down_pts,
+        &smooth_down,
         plot.bottom(),
-        palette.chart_down,
-        if palette.is_dark { 0.16 } else { 0.11 },
+        palette.mint.ink,
+        palette.mint.border,
+        if palette.is_dark { 0.24 } else { 0.28 },
     );
     draw_filled_curve(
         &painter,
-        &up_pts,
+        &smooth_up,
         plot.bottom(),
-        palette.success,
-        if palette.is_dark { 0.13 } else { 0.09 },
+        palette.sky.ink,
+        palette.sky.border,
+        if palette.is_dark { 0.20 } else { 0.24 },
     );
 
     // Interactive hover crosshair & tooltip
@@ -481,8 +502,8 @@ fn paint_dual_waveform_chart(ui: &mut Ui, snap: &UiSnapshot, palette: &ThemePale
                     [pos2(x, plot.top()), pos2(x, plot.bottom())],
                     Stroke::new(1.0_f32, palette.border_strong),
                 );
-                painter.circle_filled(down_pts[i], 3.2, palette.chart_down);
-                painter.circle_filled(up_pts[i], 3.2, palette.success);
+                painter.circle_filled(down_pts[i], 3.4, palette.mint.ink);
+                painter.circle_filled(up_pts[i], 3.4, palette.sky.ink);
 
                 let secs_ago = samples.len().saturating_sub(1 + i);
                 let s = samples[i];
@@ -496,18 +517,63 @@ fn paint_dual_waveform_chart(ui: &mut Ui, snap: &UiSnapshot, palette: &ThemePale
     }
 }
 
+fn log_level_badge_style(level: LogLevel, palette: &ThemePalette) -> (&'static str, MacaronTriad) {
+    match level {
+        LogLevel::Debug => ("DEBUG", palette.lavender),
+        LogLevel::Info => ("INFO", palette.sky),
+        LogLevel::Warning => ("WARN", palette.peach),
+        LogLevel::Error => ("ERROR", palette.sakura),
+    }
+}
+
+fn smooth_curve_points(pts: &[Pos2], min_y: f32, max_y: f32) -> Vec<Pos2> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    const SUBS: usize = 4;
+    let mut out = Vec::with_capacity((pts.len() - 1) * SUBS + 1);
+    for i in 0..pts.len() - 1 {
+        let p0 = if i == 0 { pts[0] } else { pts[i - 1] };
+        let p1 = pts[i];
+        let p2 = pts[i + 1];
+        let p3 = if i + 2 < pts.len() {
+            pts[i + 2]
+        } else {
+            pts[pts.len() - 1]
+        };
+
+        for s in 0..SUBS {
+            let t = s as f32 / SUBS as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let x = p1.x + (p2.x - p1.x) * t;
+            let y = 0.5
+                * ((2.0 * p1.y)
+                    + (-p0.y + p2.y) * t
+                    + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
+                    + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+            out.push(pos2(x, y.clamp(min_y, max_y)));
+        }
+    }
+    if let Some(&last) = pts.last() {
+        out.push(last);
+    }
+    out
+}
+
 fn draw_filled_curve(
     painter: &egui::Painter,
     pts: &[Pos2],
     baseline_y: f32,
     stroke_color: Color32,
+    fill_base: Color32,
     fill_alpha: f32,
 ) {
     if pts.is_empty() {
         return;
     }
     if pts.len() >= 2 {
-        let area_fill = tint_fill(stroke_color, fill_alpha);
+        let area_fill = tint_fill(fill_base, fill_alpha);
         for seg in pts.windows(2) {
             let p0 = seg[0];
             let p1 = seg[1];
@@ -519,22 +585,12 @@ fn draw_filled_curve(
         }
         painter.add(Shape::line(
             pts.to_vec(),
-            Stroke::new(1.75_f32, stroke_color),
+            Stroke::new(2.0_f32, stroke_color),
         ));
     }
     if let Some(&last) = pts.last() {
-        painter.circle_filled(last, 2.75, stroke_color);
+        painter.circle_filled(last, 3.0, stroke_color);
     }
-}
-
-fn measure_status_badge_width(ui: &Ui, text: &str) -> f32 {
-    let galley = WidgetText::from(RichText::new(text).size(FONT_MICRO)).into_galley(
-        ui,
-        Some(TextWrapMode::Extend),
-        f32::INFINITY,
-        TextStyle::Small,
-    );
-    (14.0 + 6.0 + 4.5 + galley.size().x).ceil()
 }
 
 fn measure_label_width(ui: &Ui, text: &str, font_size: f32) -> f32 {
@@ -593,7 +649,10 @@ mod tests {
     fn traffic_logs_source_contains_zero_emoji_or_dingbat_glyphs_and_no_rtl() {
         let src = include_str!("traffic_logs.rs");
         let rtl = ["right", "to", "left"].join("_");
-        assert!(!src.contains(&rtl));
+        assert!(
+            !src.contains(&rtl),
+            "traffic_logs.rs must not use reverse horizontal layout"
+        );
         for ch in src.chars() {
             let cp = ch as u32;
             let forbidden = (0x2190..=0x2BFF).contains(&cp)
@@ -604,6 +663,21 @@ mod tests {
                 "forbidden symbol U+{cp:04X} ('{ch}') in traffic_logs.rs"
             );
         }
+
+        let p = ThemePalette::studio_cream_light();
+        assert_eq!(
+            log_level_badge_style(LogLevel::Debug, &p),
+            ("DEBUG", p.lavender)
+        );
+        assert_eq!(log_level_badge_style(LogLevel::Info, &p), ("INFO", p.sky));
+        assert_eq!(
+            log_level_badge_style(LogLevel::Warning, &p),
+            ("WARN", p.peach)
+        );
+        assert_eq!(
+            log_level_badge_style(LogLevel::Error, &p),
+            ("ERROR", p.sakura)
+        );
     }
 
     #[test]

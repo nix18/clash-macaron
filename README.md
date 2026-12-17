@@ -1,43 +1,95 @@
-<h3 align="center">
-  <img height='48px' src='./images/icon-white.png#gh-dark-mode-only'>
-  <img height='48px' src='./images/icon-black.png#gh-light-mode-only'>
-</h3>
-
-<h3 align="center">Another <a href="https://github.com/MetaCubeX/mihomo">Mihomo</a> GUI</h3>
-
-<p align="center">
-  <a href="https://github.com/mihomo-party-org/clash-party/releases">
-    <img src="https://img.shields.io/github/release/mihomo-party-org/clash-party/all.svg">
-  </a>
-  <a href="https://t.me/mihomo_party_group">
-    <img src="https://img.shields.io/badge/Telegram-Group-blue?logo=telegram">
-  </a>
-</p>
-<div align='center'>
-<img width='90%' src="./images/preview.jpg">
+<div align="center">
+  <img height="52" src="./images/icon-white.png#gh-dark-mode-only" alt="Clash Party">
+  <img height="52" src="./images/icon-black.png#gh-light-mode-only" alt="Clash Party">
+  <h1>Clash Party · Rust Native</h1>
+  <p>基于纯 Rust 原生界面的轻量级 <a href="https://github.com/MetaCubeX/mihomo">Mihomo</a> / Smart Core 桌面客户端</p>
+  <p>
+    <strong>简体中文</strong> ·
+    <a href="./README_EN.md">English</a> ·
+    <a href="./rust-gui/README.md">开发与同步指南</a>
+  </p>
+  <p>
+    <a href="https://github.com/nix18/clash-party/releases/latest">
+      <img src="https://img.shields.io/github/v/release/nix18/clash-party?label=Release&color=4A4560" alt="Latest Release">
+    </a>
+    <a href="https://github.com/nix18/clash-party/actions/workflows/ci-rust.yml">
+      <img src="https://img.shields.io/github/actions/workflow/status/nix18/clash-party/ci-rust.yml?branch=rust-native&label=CI%20Rust&color=238566" alt="CI Rust">
+    </a>
+    <a href="./LICENSE">
+      <img src="https://img.shields.io/github/license/nix18/clash-party?color=2F6FA8" alt="GPL-3.0">
+    </a>
+  </p>
 </div>
 
-### 本项目认证稳定机场推荐：“[狗狗加速](https://party.dginv.click/#/register?code=ARdo0mXx)”
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./images/macaron-hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./images/macaron-hero-light.svg">
+    <img width="94%" src="./images/macaron-hero-light.svg" alt="Clash Party Rust Native — Studio Cream Macaron & Twilight Cocoa Preview">
+  </picture>
+</p>
 
-##### [狗狗加速 —— 技术流机场 Doggygo VPN](https://party.dginv.click/#/register?code=ARdo0mXx)
+## 为什么选择 Rust 原生版
 
-- 高性能海外机场，稳定首选，海外团队，无跑路风险
-- Clash Party专属8折优惠码：party，仅有500份
-- Party专属链接注册送 3 天，每天 1G 流量 [免费试用](https://party.dginv.click/#/register?code=ARdo0mXx)
-- 优惠套餐每月仅需 15.8 元，160G 流量，年付 8 折
-- 全球首家支持Hysteria1/2 协议，集群负载均衡设计，高速专线，基于最新UDP quic技术，极低延迟，无视晚高峰，4K 秒开，配合Clash Party食用更省心！
-- 解锁流媒体及 ChatGPT
-- 官网：[https://狗狗加速.com](https://party.dginv.click/#/register?code=ARdo0mXx)
+本项目是基于 [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) 的纯 Rust 原生桌面重构分支（现为本仓库默认主分支 `rust-native`），使用 `eframe` / `egui` (`glow`) + `tokio` 构建，彻底移除 Chromium 与 Node.js 运行时，并与原版共享配置目录实现无损互切。
 
-### 特性
+- **版本号规范**：遵循四段式版本号 `上游版本.N`（如 `v2.0.5.4`），便于持续跟进上游 `smart_core` 特性迭代。
+- **配置完全兼容**：默认读写 `%APPDATA%\mihomo-party`（Windows）/ `~/Library/Application Support/mihomo-party`（macOS）/ `~/.config/mihomo-party`（Linux），通过 `#[serde(flatten)]` 无损保留上游扩展字段，随时可与原版双向切换。
 
-- [x] 一键 Smart Core 规则覆写，基于 AI 模型自动选择最优节点 详细介绍请看 [这里](https://clashparty.org/docs/guide/smart-core)
-- [x] 开箱即用，无需服务模式的 Tun
-- [x] 多种配色主题可选，UI 焕然一新
-- [x] 支持大部分 Mihomo(Clash Meta) 常用配置修改
-- [x] 内置 Smart内核 与 Mihomo(Clash Meta) 内核
-- [x] 通过 WebDAV 一键备份和恢复配置
-- [x] 强大的覆写功能，任意修订配置文件
-- [x] 深度集成 Sub-Store，轻松管理订阅
+<p align="center">
+  <img width="88%" src="./images/macaron-pill-preview.svg" alt="Macaron Floating Capsule & Resource Footprint">
+</p>
 
-### 安装/使用指南见 [官方文档](https://clashparty.org)
+## 核心特性
+
+### 视觉与交互体验
+
+- **Studio Cream Macaron 与 Twilight Cocoa 双主题**：暖纸马卡龙浅色（`#FFF9F2`）与暮色可可深色（`#1A1722`）双套高对比度（WCAG AA）色系，配以四角低饱和柔光、波浪分隔、胶囊主按钮与精致纯矢量图标。
+- **无边框原生窗体**：默认隐藏系统原生标题栏，支持 8 方向边缘缩放、顶栏/侧栏拖拽、双击最大化、Windows 11 圆角及自定义最小化/最大化/关闭至托盘控件（可在设置页随时切回原生标题栏）。
+- **紧凑马卡龙悬浮胶囊（`148 × 44 px`）**：单进程内绘制，无需外部监控进程；左侧徽标随实时吞吐柔和旋转（静止 0Hz 零重绘），单击切换主窗，支持自由拖拽与右键快捷菜单。
+- **全局命令面板（`Ctrl+K` / `Cmd+K`）**：键盘直达节点切换、出站模式、系统代理/TUN、内核检查、应用更新与目录打开。
+
+### 代理、分流与网络诊断
+
+- **默认折叠策略组与流式测速**：代理节点页默认仅展开首个可见策略组；整组测速与网站连通测试采用并发流式推送，节点完成即实时显示延迟与进度计数。
+- **5 阶 GPU 贝塞尔实时路由拓扑**：可视化呈现 `策略组 → 代理节点 → 命中规则 → 来源客户端 → 端口` 完整流向，支持悬停链路追踪、缩放平移与按层折叠。
+- **路由推演与 DNS 解析**：内置 Mihomo 规则推演引擎，完整支持 `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `DOMAIN-WILDCARD` / `DOMAIN-REGEX` / `IP-CIDR` / `GeoIP`（纯 Rust MaxMind MMDB & MetaDB 解析）/ `RuleSet` / `AND`·`OR`·`NOT` 复合规则，自动折叠去重 DNS 记录。
+- **Smart Core 与完整覆写能力**：内置 Mihomo Stable / Alpha / Smart（LightGBM）三内核支持、远程/本地订阅、YAML 覆写编辑器、单订阅规则增删与 GeoData 一键更新。
+
+### 内核升级、应用自更新与极致省内存
+
+- **Mihomo 内核版本管理**：支持在线检查 Stable / Alpha / Smart 最新版本、一键升级当前运行内核，以及拉取 `MetaCubeX/mihomo` 历史标签手动下载、`-v` 冒烟验证并原子切换 `mihomo-specific`（失败自动回滚）。
+- **本仓库自动 / 手动更新**：支持启动静默检查或手动拉取 `nix18/clash-party` 最新 `latest-rust.yml`，支持本地代理与 GitHub 镜像回退，强制执行**本地计算 == 清单 == `.sha256` 三方校验**；Windows 安装版支持 NSIS 静默升级并自动重启。
+- **Windows 原生按需托盘与极省休眠内存**：Windows 端采用按需创建、即刻销毁的原生 Win32 `HMENU` 菜单（彻底规避 16-bit 菜单 ID 溢出与常驻内存占用）；关闭主窗口后自动暂停重型 WS/RSS 采样并执行延迟工作集裁剪，常驻内存回落至约 `4–6 MB`。
+
+## 下载与多平台产物矩阵
+
+请前往 [Releases](https://github.com/nix18/clash-party/releases/latest) 下载对应平台安装包（全部附带 `.sha256` 校验文件与 `latest-rust.yml` 清单）：
+
+| 平台        | 架构                                    | 发行形态                                                 |
+| ----------- | --------------------------------------- | -------------------------------------------------------- |
+| **Windows** | `x64` / `arm64` / `ia32`                | NSIS 安装包 (`-setup.exe`)、便携压缩包 (`-portable.zip`) |
+| **macOS**   | `arm64` (Apple Silicon) / `x64` (Intel) | 磁盘镜像 (`.dmg`)、应用归档 (`.app.tar.gz`)              |
+| **Linux**   | `amd64` / `arm64`                       | `.deb`、`.rpm`、`.pkg.tar.zst`、`.tar.gz`                |
+
+> Windows 安装版默认安装到 `Program Files\Clash Party Rust`，不覆盖原版 Electron 安装目录，但共享 `%APPDATA%\mihomo-party` 用户数据目录。
+
+## 从源码构建
+
+```bash
+# 1. 准备当前平台的 Mihomo 内核与 Geo 资源
+node scripts/prepare-rust-sidecar.mjs --platform win32 --arch x64
+
+# 2. 运行全工作区测试与 Release 构建
+cd rust-gui
+cargo test --workspace --locked
+cargo build --release --locked -p cp-app
+```
+
+更多架构说明、CLI 参数与上游同步流程请参阅 [rust-gui/README.md](./rust-gui/README.md)。
+
+## 致谢与许可
+
+- 上游项目：[mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party)
+- 代理内核：[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)
+- 开源协议：[GPL-3.0-only](./LICENSE)

@@ -15,7 +15,7 @@ Upstream Clash Party is built on Electron (Chromium + Node.js), which carries a 
 | -------------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | GUI 二进制体积 / GUI Binary Size | ~160–220 MB (Chromium + Node runtime)    | **~6–10 MB** (单文件原生可执行程序 / Single native binary)                                                                                |
 | 前台活跃内存 / Active GUI RAM    | ~250–450 MB (多进程 / Multi-process)     | **~18–32 MB** (单进程即时渲染 / Single-process `egui`)                                                                                    |
-| 托盘后台驻留内存 / Tray Idle RAM | ~120–200 MB                              | **~8–12 MB** (支持关闭释放窗口 / `releaseWindowOnClose`)                                                                                  |
+| 托盘后台驻留内存 / Tray Idle RAM | ~120–200 MB                              | **~4–6 MB** (支持关闭休眠延迟裁剪与后台采集节流 / `releaseWindowOnClose`)                                                                 |
 | 冷启动耗时 / Cold Startup Time   | ~1,200–2,800 ms                          | **< 80 ms** (原生直启 / Instant native boot)                                                                                              |
 | 悬浮流量监控 / Floating Monitor  | 需额外派生 `TrafficMonitor.exe` 子进程   | **零额外进程** (内置悬浮流量胶囊 / In-process capsule)                                                                                    |
 | 常驻进程拓扑 / Process Topology  | 4–6 个 Electron 渲染/GPU/辅助进程 + 内核 | **1 个原生 GUI 进程 + 1 个 Mihomo 内核进程**                                                                                              |
@@ -47,11 +47,11 @@ rust-gui/
   - 定义无锁/读写锁共享快照 `UiSnapshot` 与异步指令集 `CoreCommand`，彻底消除 UI 线程阻塞。
 - **`cp-core`（异步运行时与内核控制层 / Async Runtime & Core Engine）**
   - 负责数据目录定位（标准安装目录与 `PORTABLE` 便携模式）、窗口状态持久化及运行时配置合成（`check_and_compile_runtime_config`）。
-  - 管理 `mihomo` / `mihomo-alpha` / `mihomo-smart` Sidecar 进程生命周期，自动协商 Named Pipe / Unix Domain Socket / Loopback HTTP IPC 端点，并通过 WebSocket 实时消费流量（`/traffic`）、内存（`/memory`）、连接（`/connections`）与日志（`/logs`）。
-  - 内置远程订阅下载、`subscription-userinfo` 流量头解析、Smart Core（LightGBM 权重模型、`sticky-sessions` / `round-robin` 策略）覆写注入、信号量有界并发延迟测速与 `sysproxy` 系统代理控制。
+  - 管理 `mihomo` / `mihomo-alpha` / `mihomo-smart` / `mihomo-specific` Sidecar 进程生命周期，自动协商 Named Pipe / Unix Domain Socket / Loopback HTTP IPC 端点，并通过 WebSocket 实时消费流量（`/traffic`）、内存（`/memory`）、连接（`/connections`）与日志（`/logs`），在托盘休眠时自动暂停重型流以维持极低内存占用。
+  - 内置远程订阅下载、`subscription-userinfo` 流量头解析、Smart Core（LightGBM 权重模型）覆写注入、流式并发延迟测速（`JoinSet` + 40ms 微批）、纯 Rust MaxMind MMDB/MetaDB `GeoIP` 与 `RuleSet` 路由推演、`updater`（Mihomo 内核在线升级/历史标签安装 & `nix18/clash-party` 三方 SHA-256 自更新）及 `sysproxy` 系统代理控制。
 - **`cp-ui`（即时模式原生界面与托盘层 / Immediate-Mode Native UI & System Tray）**
-  - 基于 `eframe` (`glow`) 渲染高帧率现代化中英双语、深浅色自适应桌面界面，涵盖 **代理（Proxies）**、**订阅（Profiles）**、**连接（Connections）**、**规则（Rules）**、**流量与日志（Traffic & Logs）**、**设置（Settings）** 六大视图。
-  - 集成 `tray-icon` + `muda` 跨平台原生系统托盘菜单，支持出站模式切换、系统代理/TUN 快捷开关、主窗口唤醒与后台静默驻留。
+  - 基于 `eframe` (`glow`) 渲染 Studio Cream Macaron（浅色）与 Twilight Cocoa（深色）无边框桌面界面，涵盖 **代理（Proxies）**、**订阅（Profiles）**、**覆写与资源（Overrides）**、**连接（Connections）**、**规则（Rules）**、**网络与测试（Network）**、**流量与日志（Traffic & Logs）**、**设置（Settings）** 八大视图。
+  - Windows 端集成原生按需 Win32 `HMENU`（`CreatePopupMenu` + `TPM_RETURNCMD` + `DestroyMenu`）托盘右键菜单与 `148×44` 马卡龙旋转徽标悬浮胶囊，macOS/Linux 保持跨平台托盘与悬浮窗体验。
 - **`cp-app`（应用入口与平台集成层 / Binary Entrypoint & Platform Integration）**
   - `build.rs` 在编译期读取根目录 `rust-version.json`，注入 `CP_DISPLAY_VERSION`、`CP_UPSTREAM_VERSION`、`CP_RELEASE_REPO`，并在 Windows 目标平台通过 `winresource` 将图标 `build/icon.ico` 与四段式 `FILEVERSION` / `PRODUCTVERSION` 写入 PE 资源表。
   - `main.rs` 提供 CLI 快速检查指令、多线程 `tokio` 运行时启动、`Arc<Mutex<Option<egui::Context>>>` 跨线程按需重绘唤醒及优雅退出清理。
@@ -79,12 +79,12 @@ The Rust Native Edition shares the exact same data directory and YAML schemas as
 
 - **`Ctrl+K` 全局命令面板 (`Ctrl+K` Command Palette)**
   - 在任意页面按下 `Ctrl+K`（macOS 支持 `Cmd+K`）即可呼出瞬时模糊搜索面板，键盘直达节点切换、出站模式切换（规则 / 全局 / 直连）、系统代理与 TUN 开关、内核变体切换（`mihomo` / `mihomo-alpha` / `mihomo-smart`）、订阅全量更新与打开数据目录。
-- **有界并发测速与一键优选 (Bounded Concurrent Delay Testing & Auto-Best Selection)**
-  - 基于异步信号量控制测速并发度（`delayTestConcurrency`，默认 16），在不阻塞 UI 帧率的前提下完成大节点组批量测速，并支持一键自动选中组内最低延迟可用节点，同时展示 Smart Core 节点权重与一键清理 Smart 缓存。
-- **零进程悬浮胶囊 (Zero-Extra-Process Floating Capsule)**
-  - 无需额外拉起外部 `TrafficMonitor.exe` 进程，直接在单进程内渲染紧凑的实时上下行网速与代理状态悬浮胶囊，彻底告别僵尸监控进程。
-- **关闭释放窗口 (`releaseWindowOnClose`)**
-  - 关闭主窗口退入系统托盘时，支持主动隐藏并释放窗口渲染缓冲开销，仅维持极轻量后台异步循环与托盘响应；仅需约 8–12 MB 常驻内存，点击托盘图标即可瞬时恢复窗口。
+- **流式并发测速与默认折叠策略组 (Streaming Delay Testing & Default-Collapsed Groups)**
+  - 基于 `JoinSet` + 异步信号量流式测速，节点完成即逐条实时刷新延迟与进度计数；默认仅展开首个可见策略组，支持一键优选组内最低延迟可用节点、展示 Smart Core 节点权重与清理 Smart 缓存。
+- **零进程马卡龙悬浮胶囊 (Zero-Extra-Process Macaron Floating Capsule)**
+  - 无需额外拉起外部 `TrafficMonitor.exe` 进程，直接在单进程内绘制 `148×44` 奶油马卡龙/暮色可可悬浮胶囊，流量驱动旋转吉祥物、静止 0Hz 零重绘、单击切换主窗。
+- **延迟休眠工作集裁剪 (`releaseWindowOnClose`)**
+  - 关闭主窗口退入系统托盘时自动暂停重型连接/日志采集并在 `+450ms` / `+2000ms` 执行代次保护的延迟工作集裁剪，托盘常驻内存稳定回落至约 `4–6 MB`，点击托盘图标或悬浮窗即可瞬时唤醒。
 
 ---
 
@@ -153,9 +153,9 @@ makensis /NOCD `
 ```json
 {
   "upstreamBase": "2.0.5",
-  "forkPatch": 1,
-  "releaseVersion": "2.0.5.1",
-  "cargoVersion": "2.0.5+1",
+  "forkPatch": 4,
+  "releaseVersion": "2.0.5.4",
+  "cargoVersion": "2.0.5+4",
   "releaseRepo": "nix18/clash-party",
   "lastSyncedUpstreamCommit": "5a77c8f"
 }

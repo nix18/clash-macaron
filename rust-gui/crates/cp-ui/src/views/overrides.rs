@@ -1,19 +1,22 @@
 use crate::i18n::{I18n, TextKey};
 use crate::icons::{
     compact_danger_button, compact_ghost_button, compact_secondary_button, icon_ghost_button,
-    icon_primary_button, icon_secondary_button, icon_title, neutral_tag, status_dot_badge,
-    VectorIcon,
+    icon_primary_button, icon_secondary_button, icon_title, neutral_tag, VectorIcon,
 };
-use crate::primitives::{equal_height_card_grid, split_row, text_input_box, GridCardSurface};
+use crate::macaron_art::paint_cloud_network_spot;
+use crate::primitives::{
+    equal_height_card_grid, macaron_pill_badge, split_row, text_input_box, wavy_divider,
+    GridCardSurface,
+};
 use crate::theme::{ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_MICRO, FONT_TITLE};
-use crate::views::{profiles::normalize_epoch_secs, toggle_switch};
+use crate::views::{measure_macaron_pill_width, profiles::normalize_epoch_secs, toggle_switch};
 use chrono::{Local, TimeZone};
 use cp_types::{
     format_bytes, CoreCommand, OverrideItem, ProxyProviderView, RuleProviderView, UiSnapshot,
 };
 use egui::{
-    pos2, vec2, Align, Color32, Context, CornerRadius, FontId, Id, Label, Layout, Order, RichText,
-    ScrollArea, Sense, Stroke, TextEdit, TextStyle, TextWrapMode, Ui, WidgetText,
+    pos2, vec2, Align, Color32, Context, CornerRadius, FontId, Frame, Id, Label, Layout, Margin,
+    Order, RichText, ScrollArea, Sense, Stroke, TextEdit, TextStyle, TextWrapMode, Ui, WidgetText,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -250,7 +253,10 @@ impl OverridesViewState {
             palette.card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
-                    ui.add_space(20.0);
+                    ui.add_space(16.0);
+                    let (spot_rect, _) = ui.allocate_exact_size(vec2(190.0, 95.0), Sense::hover());
+                    paint_cloud_network_spot(ui.painter(), spot_rect, palette);
+                    ui.add_space(8.0);
                     ui.label(
                         RichText::new(if i18n.is_zh() {
                             "暂无覆写配置，可在上方新建或导入。"
@@ -260,7 +266,7 @@ impl OverridesViewState {
                         .size(FONT_BODY)
                         .color(palette.text_secondary),
                     );
-                    ui.add_space(20.0);
+                    ui.add_space(18.0);
                 });
             });
             return;
@@ -295,6 +301,12 @@ impl OverridesViewState {
 
         let is_remote = item.override_type.eq_ignore_ascii_case("remote")
             || item.url.as_deref().is_some_and(|u| !u.is_empty());
+        let kind_lbl = if is_remote { "REMOTE" } else { "LOCAL" };
+        let kind_triad = if is_remote {
+            palette.sky
+        } else {
+            palette.lavender
+        };
         let raw_ext = item.ext.trim().trim_start_matches('.');
         let ext_upper = if raw_ext.is_empty() {
             "YAML".to_string()
@@ -302,21 +314,18 @@ impl OverridesViewState {
             raw_ext.to_uppercase()
         };
 
-        let global_badge_lbl = if i18n.is_zh() {
-            "全局生效"
-        } else {
-            "Global"
-        };
+        let global_badge_lbl = if i18n.is_zh() { "全局" } else { "GLOBAL" };
         let ext_tag_w = measure_neutral_tag_width(ui, false, &ext_upper);
+        let kind_badge_w = measure_macaron_pill_width(ui, kind_lbl) + 6.0;
         let global_badge_w = if item.global {
-            measure_status_dot_badge_width(ui, global_badge_lbl) + 6.0
+            measure_macaron_pill_width(ui, global_badge_lbl) + 6.0
         } else {
             0.0
         };
-        let top_right_w = global_badge_w + ext_tag_w;
-        let title_max_w = (inner_w - top_right_w - 8.0).max(60.0);
+        let top_right_w = global_badge_w + kind_badge_w + ext_tag_w;
+        let title_max_w = (inner_w - top_right_w - 8.0).max(52.0);
 
-        // 1. Top Row: Override Name (truncated) on left; Global dot badge + EXT neutral_tag on right
+        // 1. Top Row: Override Name (truncated) on left; Global Mint + LOCAL/REMOTE Macaron + EXT badges on right
         ui.allocate_ui_with_layout(
             vec2(inner_w, 22.0),
             Layout::left_to_right(Align::Center),
@@ -346,8 +355,9 @@ impl OverridesViewState {
                 }
 
                 if item.global {
-                    status_dot_badge(ui, global_badge_lbl, palette.accent, palette);
+                    macaron_pill_badge(ui, global_badge_lbl, palette.mint);
                 }
+                macaron_pill_badge(ui, kind_lbl, kind_triad);
                 neutral_tag(ui, None, &ext_upper, palette);
             },
         );
@@ -553,17 +563,15 @@ impl OverridesViewState {
                         .strong()
                         .color(palette.text_primary),
                     );
-                    neutral_tag(
+                    macaron_pill_badge(
                         ui,
-                        None,
                         &format!("Proxy {}", snap.proxy_providers.len()),
-                        palette,
+                        palette.sky,
                     );
-                    neutral_tag(
+                    macaron_pill_badge(
                         ui,
-                        None,
                         &format!("Rule {}", snap.rule_providers.len()),
-                        palette,
+                        palette.lavender,
                     );
                 },
                 |ui| {
@@ -586,9 +594,9 @@ impl OverridesViewState {
                 },
             );
 
-            ui.add_space(10.0);
-            paint_hairline_divider(ui, full_w, palette.border_subtle);
-            ui.add_space(8.0);
+            ui.add_space(6.0);
+            wavy_divider(ui, palette);
+            ui.add_space(6.0);
 
             // Proxy Providers compact divided list
             ui.label(
@@ -616,14 +624,27 @@ impl OverridesViewState {
             } else {
                 paint_hairline_divider(ui, full_w, palette.border_subtle);
                 for (idx, pp) in snap.proxy_providers.iter().enumerate() {
-                    ui.add_space(4.0);
-                    render_proxy_provider_row(ui, idx, pp, full_w, palette, i18n, cmd_tx);
-                    ui.add_space(4.0);
+                    let stripe_fill = if idx % 2 == 1 {
+                        palette.bg_table_stripe
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    Frame::new()
+                        .fill(stripe_fill)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            let row_w = ui.available_width();
+                            ui.set_width(row_w);
+                            render_proxy_provider_row(ui, idx, pp, row_w, palette, i18n, cmd_tx);
+                        });
                     paint_hairline_divider(ui, full_w, palette.border_subtle);
                 }
             }
 
-            ui.add_space(12.0);
+            ui.add_space(8.0);
+            wavy_divider(ui, palette);
+            ui.add_space(6.0);
 
             // Rule Providers compact divided list
             ui.label(
@@ -651,9 +672,19 @@ impl OverridesViewState {
             } else {
                 paint_hairline_divider(ui, full_w, palette.border_subtle);
                 for (idx, rp) in snap.rule_providers.iter().enumerate() {
-                    ui.add_space(4.0);
-                    render_rule_provider_row(ui, idx, rp, palette, i18n, cmd_tx);
-                    ui.add_space(4.0);
+                    let stripe_fill = if idx % 2 == 1 {
+                        palette.bg_table_stripe
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    Frame::new()
+                        .fill(stripe_fill)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            render_rule_provider_row(ui, idx, rp, palette, i18n, cmd_tx);
+                        });
                     paint_hairline_divider(ui, full_w, palette.border_subtle);
                 }
             }
@@ -722,19 +753,16 @@ impl OverridesViewState {
                     let body_w = modal_w - 36.0;
                     ui.set_width(body_w);
 
-                    let (status_txt, status_col) = if is_loading {
-                        (
-                            if i18n.is_zh() { "加载中" } else { "Loading" },
-                            palette.accent,
-                        )
+                    let (status_txt, status_triad) = if is_loading {
+                        (if i18n.is_zh() { "加载中" } else { "Loading" }, palette.sky)
                     } else if is_js_script {
-                        ("JS", palette.accent)
+                        ("JS", palette.lavender)
                     } else if is_valid_content {
-                        (i18n.tr(TextKey::YamlValid), palette.success)
+                        (i18n.tr(TextKey::YamlValid), palette.mint)
                     } else {
-                        (i18n.tr(TextKey::YamlInvalid), palette.danger)
+                        (i18n.tr(TextKey::YamlInvalid), palette.sakura)
                     };
-                    let hdr_right_w = measure_status_dot_badge_width(ui, status_txt) + 2.0;
+                    let hdr_right_w = measure_macaron_pill_width(ui, status_txt);
 
                     split_row(
                         ui,
@@ -759,14 +787,14 @@ impl OverridesViewState {
                             icon_title(
                                 ui,
                                 VectorIcon::Edit,
-                                palette.accent,
+                                palette.accent_primary,
                                 &full_title,
                                 FONT_TITLE,
                                 palette.text_primary,
                             );
                         },
                         |ui| {
-                            status_dot_badge(ui, status_txt, status_col, palette);
+                            macaron_pill_badge(ui, status_txt, status_triad);
                         },
                     );
 
@@ -1008,15 +1036,15 @@ fn render_proxy_provider_row(
         if sub.total > 0 {
             let used = sub.upload.saturating_add(sub.download);
             let ratio = (used as f32 / sub.total as f32).clamp(0.0, 1.0);
-            let bar_col = if ratio > 0.92 {
-                palette.danger
-            } else if ratio > 0.80 {
-                palette.warning
+            let bar_col = if ratio > 0.90 {
+                palette.sakura.ink
+            } else if ratio > 0.72 {
+                palette.peach.ink
             } else {
-                palette.accent
+                palette.mint.ink
             };
             ui.add_space(2.0);
-            let (bar_rect, _) = ui.allocate_exact_size(vec2(full_w, 3.0), Sense::hover());
+            let (bar_rect, _) = ui.allocate_exact_size(vec2(full_w, 4.0), Sense::hover());
             ui.painter()
                 .rect_filled(bar_rect, CornerRadius::same(2), palette.bg_panel);
             if ratio > 0.0 {
@@ -1131,24 +1159,6 @@ fn paint_hairline_divider(ui: &mut Ui, width: f32, color: Color32) {
     }
 }
 
-fn measure_text_width(ui: &Ui, text: &str, font_size: f32, strong: bool) -> f32 {
-    let rt = if strong {
-        RichText::new(text).size(font_size).strong()
-    } else {
-        RichText::new(text).size(font_size)
-    };
-    WidgetText::from(rt)
-        .into_galley(
-            ui,
-            Some(TextWrapMode::Extend),
-            f32::INFINITY,
-            TextStyle::Body,
-        )
-        .size()
-        .x
-        .ceil()
-}
-
 fn measure_neutral_tag_width(ui: &Ui, has_icon: bool, text: &str) -> f32 {
     let text_w = ui.fonts(|f| {
         f.layout_no_wrap(
@@ -1162,11 +1172,6 @@ fn measure_neutral_tag_width(ui: &Ui, has_icon: bool, text: &str) -> f32 {
     });
     let icon_w = if has_icon { 11.0 + 3.5 } else { 0.0 };
     14.0 + icon_w + text_w + 2.0
-}
-
-fn measure_status_dot_badge_width(ui: &Ui, text: &str) -> f32 {
-    let text_w = measure_text_width(ui, text, FONT_MICRO, false);
-    14.0 + 6.0 + 4.5 + text_w + 2.0
 }
 
 fn measure_icon_btn_width(

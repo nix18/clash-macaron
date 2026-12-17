@@ -1,11 +1,13 @@
 pub mod controller;
 pub mod dirs;
 pub mod factory;
+pub mod geoip;
 pub mod instance;
 pub mod ipc;
 pub mod manager;
 pub mod platform;
 pub mod profile;
+pub mod updater;
 
 #[cfg(test)]
 mod tests;

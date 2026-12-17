@@ -1,13 +1,17 @@
 use crate::i18n::{I18n, TextKey};
 use crate::icons::{
     compact_danger_button, compact_ghost_button, custom_icon_button, icon_danger_button,
-    icon_primary_button, icon_secondary_button, icon_title, neutral_tag, status_dot_badge, ui_icon,
-    VectorIcon,
+    icon_primary_button, icon_secondary_button, icon_title, ui_icon, VectorIcon,
 };
+use crate::macaron_art::paint_cloud_network_spot;
 use crate::primitives::{
-    metric_cards_grid, segmented_control, split_row, vector_search_capsule, MetricCardSpec,
+    macaron_pill_badge, metric_cards_grid, segmented_control, split_row, vector_search_capsule,
+    wavy_divider, MetricCardSpec,
 };
-use crate::theme::{tint_fill, ThemePalette, CONTROL_HEIGHT, FONT_CAPTION, FONT_MICRO, FONT_TITLE};
+use crate::theme::{
+    tint_fill, MacaronTriad, ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_MICRO,
+    FONT_TITLE,
+};
 use cp_types::{
     format_bytes, format_speed, ConnectionItem, CoreCommand, FindProcessMode, UiSnapshot,
 };
@@ -156,14 +160,14 @@ impl ConnectionsViewState {
                 value: &dl_total_str,
                 subtitle: Some(&dl_rate_str),
                 hover_tooltip: None,
-                dot_color: palette.chart_down,
+                dot_color: palette.mint.ink,
             },
             MetricCardSpec {
                 title: i18n.tr(TextKey::SessionUpload),
                 value: &ul_total_str,
                 subtitle: Some(&ul_rate_str),
                 hover_tooltip: None,
-                dot_color: palette.success,
+                dot_color: palette.sky.ink,
             },
             MetricCardSpec {
                 title: count_title,
@@ -171,9 +175,9 @@ impl ConnectionsViewState {
                 subtitle: Some(live_sub),
                 hover_tooltip: None,
                 dot_color: if self.paused {
-                    palette.warning
+                    palette.peach.ink
                 } else {
-                    palette.accent
+                    palette.lavender.ink
                 },
             },
         ];
@@ -228,16 +232,50 @@ impl ConnectionsViewState {
         let is_active_view = !self.show_closed;
         let mut clicked_detail: Option<(ConnectionItem, bool)> = None;
 
-        // 4. High signal-to-noise virtual table
+        // 4. High signal-to-noise virtual table (calm neutral surface + Macaron accents)
         Frame::new()
             .fill(palette.bg_card)
-            .stroke(Stroke::new(1.0_f32, palette.border))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 6))
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let avail_h = ui.available_height().max(180.0);
                 ui.set_min_height(avail_h);
+
+                if filtered.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(((avail_h - 140.0) * 0.38).max(20.0));
+                        let (spot_rect, _) =
+                            ui.allocate_exact_size(vec2(200.0, 100.0), Sense::hover());
+                        paint_cloud_network_spot(ui.painter(), spot_rect, palette);
+                        ui.add_space(10.0);
+                        let empty_msg = if !query_lower.is_empty() {
+                            if i18n.is_zh() {
+                                "未找到匹配的连接记录"
+                            } else {
+                                "No matching connections"
+                            }
+                        } else if self.show_closed {
+                            if i18n.is_zh() {
+                                "暂无已关闭的连接记录"
+                            } else {
+                                "No closed connections recorded"
+                            }
+                        } else if i18n.is_zh() {
+                            "当前暂无活跃连接"
+                        } else {
+                            "No active connections"
+                        };
+                        ui.label(
+                            RichText::new(empty_msg)
+                                .size(FONT_BODY)
+                                .color(palette.text_secondary),
+                        );
+                    });
+                    return;
+                }
+
                 ui.spacing_mut().item_spacing.x = 6.0;
 
                 let table_left = ui.cursor().min.x;
@@ -246,7 +284,7 @@ impl ConnectionsViewState {
 
                 TableBuilder::new(ui)
                     .id_salt("cp_connections_table_v3")
-                    .striped(false)
+                    .striped(true)
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .cell_layout(Layout::left_to_right(Align::Center))
@@ -263,8 +301,8 @@ impl ConnectionsViewState {
                             .clip(true)
                             .resizable(true),
                     )
-                    .column(Column::remainder().at_least(68.0).clip(true))
-                    .column(Column::exact(106.0).clip(true))
+                    .column(Column::remainder().at_least(80.0).clip(true))
+                    .column(Column::exact(108.0).clip(true))
                     .column(Column::exact(action_col_w))
                     .header(28.0, |mut header| {
                         let cols = [
@@ -302,7 +340,7 @@ impl ConnectionsViewState {
                             let conn = filtered[row.index()];
                             let target_str = conn.metadata.display_target();
 
-                            // Col 0: Target Host + neutral TCP/UDP micro-tag
+                            // Col 0: Target Host + Macaron TCP (Sky) / UDP (Lavender) pill
                             row.col(|ui| {
                                 let line_clip = Rect::from_min_max(
                                     pos2(table_left, ui.clip_rect().top()),
@@ -314,13 +352,18 @@ impl ConnectionsViewState {
                                     Stroke::new(1.0_f32, palette.border_subtle),
                                 );
 
-                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.spacing_mut().item_spacing.x = 6.0;
                                 let net = if conn.metadata.network.is_empty() {
                                     "TCP"
                                 } else {
                                     conn.metadata.network.as_str()
                                 };
-                                neutral_tag(ui, None, &net.to_ascii_uppercase(), palette);
+                                let net_upper = net.to_ascii_uppercase();
+                                macaron_pill_badge(
+                                    ui,
+                                    &net_upper,
+                                    protocol_triad(&net_upper, palette),
+                                );
                                 let resp = ui
                                     .add(
                                         egui::Label::new(
@@ -388,26 +431,42 @@ impl ConnectionsViewState {
                                 .on_hover_text(rule_txt);
                             });
 
-                            // Col 3: Proxy Chain (clean text_secondary, zero garish blue column)
+                            // Col 3: Proxy Chain (Macaron exit pill + calm upstream chain context)
                             row.col(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
                                 let chain_txt = format_chain(&conn.chains);
-                                let resp = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(&chain_txt)
-                                                .size(FONT_CAPTION)
-                                                .color(palette.text_secondary),
+                                let exit_name =
+                                    conn.chains.first().map(String::as_str).unwrap_or("DIRECT");
+                                macaron_pill_badge(
+                                    ui,
+                                    exit_name,
+                                    chain_hop_triad(exit_name, true, palette),
+                                );
+                                if conn.chains.len() > 1 {
+                                    let via_txt = conn.chains[1..]
+                                        .iter()
+                                        .rev()
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join(" > ");
+                                    let resp = ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(via_txt)
+                                                    .size(FONT_MICRO)
+                                                    .color(palette.text_muted),
+                                            )
+                                            .truncate()
+                                            .sense(Sense::click()),
                                         )
-                                        .truncate()
-                                        .sense(Sense::click()),
-                                    )
-                                    .on_hover_text(&chain_txt);
-                                if resp.clicked() {
-                                    clicked_detail = Some(((*conn).clone(), is_active_view));
+                                        .on_hover_text(&chain_txt);
+                                    if resp.clicked() {
+                                        clicked_detail = Some(((*conn).clone(), is_active_view));
+                                    }
                                 }
                             });
 
-                            // Col 4: Two-line Live Speed & Cumulative Traffic
+                            // Col 4: Two-line Live Speed (Mint highlight when active) & Cumulative Traffic
                             row.col(|ui| {
                                 ui.allocate_ui_with_layout(
                                     vec2(ui.available_width(), 30.0),
@@ -417,23 +476,19 @@ impl ConnectionsViewState {
                                         if is_active_view {
                                             let active_spd =
                                                 conn.download_speed > 0 || conn.upload_speed > 0;
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(format!(
-                                                        "{} / {}",
-                                                        format_speed(conn.download_speed),
-                                                        format_speed(conn.upload_speed)
-                                                    ))
-                                                    .size(FONT_MICRO)
-                                                    .monospace()
-                                                    .color(if active_spd {
-                                                        palette.text_primary
-                                                    } else {
-                                                        palette.text_muted
-                                                    }),
-                                                )
-                                                .truncate(),
-                                            );
+                                            let mut spd_rt = RichText::new(format!(
+                                                "{} / {}",
+                                                format_speed(conn.download_speed),
+                                                format_speed(conn.upload_speed)
+                                            ))
+                                            .size(FONT_MICRO)
+                                            .monospace();
+                                            if active_spd {
+                                                spd_rt = spd_rt.strong().color(palette.mint.ink);
+                                            } else {
+                                                spd_rt = spd_rt.color(palette.text_muted);
+                                            }
+                                            ui.add(egui::Label::new(spd_rt).truncate());
                                         } else {
                                             ui.label(
                                                 RichText::new(if i18n.is_zh() {
@@ -454,7 +509,7 @@ impl ConnectionsViewState {
                                                 ))
                                                 .size(FONT_MICRO)
                                                 .monospace()
-                                                .color(palette.text_muted),
+                                                .color(palette.text_secondary),
                                             )
                                             .truncate(),
                                         );
@@ -804,18 +859,15 @@ impl ConnectionsViewState {
                                 FONT_TITLE,
                                 palette.text_primary,
                             );
-                            let (st_txt, st_col) = if is_active {
-                                (
-                                    if i18n.is_zh() { "活跃" } else { "ACTIVE" },
-                                    palette.success,
-                                )
+                            let (st_txt, st_triad) = if is_active {
+                                (if i18n.is_zh() { "活跃" } else { "ACTIVE" }, palette.mint)
                             } else {
                                 (
                                     if i18n.is_zh() { "已关闭" } else { "CLOSED" },
-                                    palette.text_muted,
+                                    palette.peach,
                                 )
                             };
-                            status_dot_badge(ui, st_txt, st_col, palette);
+                            macaron_pill_badge(ui, st_txt, st_triad);
                         },
                         |ui| {
                             if compact_ghost_button(ui, Some(VectorIcon::Close), "", palette)
@@ -929,11 +981,16 @@ impl ConnectionsViewState {
                                 ),
                             ];
 
-                            for (zh_k, en_k, val) in rows {
+                            for (row_idx, (zh_k, en_k, val)) in rows.iter().enumerate() {
+                                let row_fill = if row_idx % 2 == 1 {
+                                    palette.bg_table_stripe
+                                } else {
+                                    palette.bg_panel
+                                };
                                 Frame::new()
-                                    .fill(palette.bg_panel)
+                                    .fill(row_fill)
                                     .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                                    .corner_radius(CornerRadius::same(6))
+                                    .corner_radius(CornerRadius::same(10))
                                     .inner_margin(Margin::symmetric(10, 6))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
@@ -975,7 +1032,7 @@ impl ConnectionsViewState {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 if conn.chains.is_empty() {
-                                    status_dot_badge(ui, "DIRECT", palette.success, palette);
+                                    macaron_pill_badge(ui, "DIRECT", palette.mint);
                                 } else {
                                     for (idx, hop) in conn.chains.iter().rev().enumerate() {
                                         if idx > 0 {
@@ -987,26 +1044,19 @@ impl ConnectionsViewState {
                                             );
                                         }
                                         let is_last = idx + 1 == conn.chains.len();
-                                        let dot_col = if is_last {
-                                            palette.success
-                                        } else {
-                                            palette.accent
-                                        };
-                                        status_dot_badge(ui, hop, dot_col, palette);
+                                        macaron_pill_badge(
+                                            ui,
+                                            hop,
+                                            chain_hop_triad(hop, is_last, palette),
+                                        );
                                     }
                                 }
                             });
                         });
 
-                    ui.add_space(10.0);
-                    let sep_y = ui.cursor().min.y;
-                    let sep_left = ui.cursor().min.x;
-                    let sep_right = sep_left + ui.available_width();
-                    ui.painter().line_segment(
-                        [pos2(sep_left, sep_y), pos2(sep_right, sep_y)],
-                        Stroke::new(1.0_f32, palette.border_subtle),
-                    );
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
+                    wavy_divider(ui, palette);
+                    ui.add_space(8.0);
 
                     // Pure left_to_right 2-row modal footer (VectorIcon::Copy / DotFilled / Close)
                     let host_copy = if !conn.metadata.host.is_empty() {
@@ -1229,6 +1279,29 @@ fn measure_segmented_width<T: Copy + PartialEq>(ui: &Ui, current: T, options: &[
         total += (galley.size().x + 20.0).ceil().max(48.0);
     }
     total
+}
+
+fn protocol_triad(net_upper: &str, palette: &ThemePalette) -> MacaronTriad {
+    if net_upper.contains("UDP") {
+        palette.lavender
+    } else if net_upper.contains("TCP") {
+        palette.sky
+    } else {
+        palette.peach
+    }
+}
+
+fn chain_hop_triad(hop: &str, is_exit: bool, palette: &ThemePalette) -> MacaronTriad {
+    let upper = hop.trim().to_ascii_uppercase();
+    if upper == "DIRECT" {
+        palette.mint
+    } else if upper.contains("REJECT") || upper.contains("DROP") {
+        palette.sakura
+    } else if is_exit {
+        palette.lavender
+    } else {
+        palette.sky
+    }
 }
 
 fn format_chain(chains: &[String]) -> String {

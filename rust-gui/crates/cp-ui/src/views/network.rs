@@ -4,10 +4,12 @@ use crate::icons::{
     icon_secondary_button, icon_title, neutral_tag, paint_icon, status_dot_badge, ui_icon,
     VectorIcon,
 };
-use crate::primitives::{info_tiles_grid, segmented_control, split_row, text_input_box};
+use crate::primitives::{
+    info_tiles_grid, macaron_pill_badge, segmented_control, split_row, text_input_box,
+};
 use crate::theme::{
-    tint_fill, ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_DISPLAY, FONT_MICRO,
-    FONT_TITLE,
+    tint_fill, MacaronTriad, ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_DISPLAY,
+    FONT_MICRO, FONT_TITLE,
 };
 use cp_types::{
     default_builtin_latency_targets, format_bytes, format_speed, ConnectionItem, CoreCommand,
@@ -89,27 +91,20 @@ impl TopoTier {
         }
     }
 
-    /// Dual-theme semantic color matching upstream `network-topology.tsx`.
-    pub const fn color(self, palette: &ThemePalette) -> Color32 {
+    /// Harmonized Macaron pastel semantic triad for each of the 5 topology tiers.
+    pub const fn triad(self, palette: &ThemePalette) -> MacaronTriad {
         match self {
-            Self::Group => palette.success,
-            Self::Proxy => {
-                if palette.is_dark {
-                    Color32::from_rgb(0xF4, 0x3F, 0x5E)
-                } else {
-                    Color32::from_rgb(0xE1, 0x1D, 0x48)
-                }
-            }
-            Self::Rule => {
-                if palette.is_dark {
-                    Color32::from_rgb(0xA8, 0x55, 0xF7)
-                } else {
-                    Color32::from_rgb(0x7C, 0x3A, 0xED)
-                }
-            }
-            Self::Client => palette.accent,
-            Self::Port => palette.warning,
+            Self::Group => palette.sky,
+            Self::Proxy => palette.mint,
+            Self::Rule => palette.lavender,
+            Self::Client => palette.peach,
+            Self::Port => palette.sakura,
         }
+    }
+
+    /// Dual-theme Macaron semantic ink color for this topology tier.
+    pub const fn color(self, palette: &ThemePalette) -> Color32 {
+        self.triad(palette).ink
     }
 
     pub const fn legend_label(self, is_zh: bool) -> &'static str {
@@ -212,6 +207,7 @@ pub struct NetworkViewState {
     pub active_tab: NetworkSubTab,
     pub reset_scroll: bool,
     pub route_query: RoutePreviewQuery,
+    pub dns_answers_expanded: bool,
     pub auto_latency_probed: bool,
     pub auto_ip_probed: bool,
     pub new_target_name: String,
@@ -240,6 +236,7 @@ impl Default for NetworkViewState {
                 network: "tcp".to_string(),
                 process_name: String::new(),
             },
+            dns_answers_expanded: false,
             auto_latency_probed: false,
             auto_ip_probed: false,
             new_target_name: String::new(),
@@ -551,117 +548,222 @@ impl NetworkViewState {
 
             let mut trigger_preview = false;
 
-            // Form Row 1 (strictly 30.0px height): Host/IP elastic input + Port label + DragValue + TCP|UDP segmented
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let port_lbl = if i18n.is_zh() { "端口" } else { "Port" };
-                let port_lbl_w = WidgetText::from(RichText::new(port_lbl).size(FONT_CAPTION))
+            let port_lbl = if i18n.is_zh() { "端口" } else { "Port" };
+            let port_lbl_w = WidgetText::from(RichText::new(port_lbl).size(FONT_CAPTION))
+                .into_galley(
+                    ui,
+                    Some(TextWrapMode::Extend),
+                    f32::INFINITY,
+                    TextStyle::Body,
+                )
+                .size()
+                .x
+                .ceil();
+            let host_hint = if i18n.is_zh() {
+                "目标域名或 IP (如 www.google.com / 1.1.1.1)"
+            } else {
+                "Target domain or IP (e.g. www.google.com / 1.1.1.1)"
+            };
+            let proc_hint = if i18n.is_zh() {
+                "可选进程名 (如 chrome.exe)"
+            } else {
+                "Optional process (e.g. chrome.exe)"
+            };
+            let is_loading = snap.network_probe.route_preview_loading;
+            let btn_label = if is_loading {
+                if i18n.is_zh() {
+                    "推演中..."
+                } else {
+                    "Simulating..."
+                }
+            } else if i18n.is_zh() {
+                "开始推演"
+            } else {
+                "Preview Route"
+            };
+            let cta_galley_w =
+                WidgetText::from(RichText::new(btn_label).size(FONT_CAPTION).strong())
                     .into_galley(
                         ui,
                         Some(TextWrapMode::Extend),
                         f32::INFINITY,
-                        TextStyle::Body,
+                        TextStyle::Button,
                     )
                     .size()
-                    .x
-                    .ceil();
-                // Exact right cluster width: port_lbl_w + 54px DragValue + 106px TCP|UDP segmented + 3*6px gaps + 4px pad
-                let right_cluster_w = port_lbl_w + 54.0 + 106.0 + 18.0 + 4.0;
-                let host_w = (ui.available_width() - right_cluster_w).max(120.0);
-                let host_hint = if i18n.is_zh() {
-                    "目标域名或 IP (如 www.google.com / 1.1.1.1)"
-                } else {
-                    "Target domain or IP (e.g. www.google.com / 1.1.1.1)"
-                };
-                let host_resp = text_input_box(
-                    ui,
-                    &mut self.route_query.host_or_ip,
-                    host_hint,
-                    host_w,
-                    palette,
-                );
-                if host_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    trigger_preview = true;
-                }
+                    .x;
+            let cta_w = (22.0 + (FONT_CAPTION + 1.5).clamp(12.0, 14.5) + 5.5 + cta_galley_w)
+                .ceil()
+                .max(32.0);
+            let cur_proto = if self.route_query.network.eq_ignore_ascii_case("udp") {
+                "udp"
+            } else {
+                "tcp"
+            };
+            let avail_w = ui.available_width();
 
-                ui.label(
-                    RichText::new(port_lbl)
-                        .size(FONT_CAPTION)
-                        .color(palette.text_secondary),
-                );
-
-                ui.scope(|ui| {
-                    ui.spacing_mut().interact_size = vec2(54.0, CONTROL_HEIGHT);
-                    ui.add(
-                        DragValue::new(&mut self.route_query.dst_port)
-                            .range(1..=65535)
-                            .speed(1),
-                    );
-                });
-
-                let cur_proto = if self.route_query.network.eq_ignore_ascii_case("udp") {
-                    "udp"
-                } else {
-                    "tcp"
-                };
-                if let Some(next_proto) =
-                    segmented_control(ui, cur_proto, &[("tcp", "TCP"), ("udp", "UDP")], palette)
-                {
-                    self.route_query.network = next_proto.to_string();
-                }
-            });
-
-            ui.add_space(8.0);
-
-            // Form Row 2 (strictly 30.0px height): Optional process input + Primary Simulate CTA
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let is_loading = snap.network_probe.route_preview_loading;
-                let btn_label = if is_loading {
-                    if i18n.is_zh() {
-                        "推演中..."
-                    } else {
-                        "Simulating..."
-                    }
-                } else if i18n.is_zh() {
-                    "开始推演"
-                } else {
-                    "Preview Route"
-                };
-                let cta_w =
-                    measure_button_width(ui, Some(VectorIcon::Compass), btn_label, CONTROL_HEIGHT);
-                let proc_w = (ui.available_width() - cta_w - 10.0).clamp(140.0, 260.0);
-                let proc_hint = if i18n.is_zh() {
-                    "可选进程名 (如 chrome.exe)"
-                } else {
-                    "Optional process (e.g. chrome.exe)"
-                };
-                let proc_resp = text_input_box(
-                    ui,
-                    &mut self.route_query.process_name,
-                    proc_hint,
-                    proc_w,
-                    palette,
-                );
-                if proc_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    trigger_preview = true;
-                }
-
-                ui.add_enabled_ui(
-                    !is_loading && !self.route_query.host_or_ip.trim().is_empty(),
+            if avail_w >= 760.0 {
+                // Balanced single-row horizontal toolbar:
+                // [Host/IP elastic] [Port] [443] [TCP|UDP] [Process 160px] [Start Primary]
+                ui.allocate_ui_with_layout(
+                    vec2(avail_w, CONTROL_HEIGHT),
+                    Layout::left_to_right(Align::Center),
                     |ui| {
-                        if icon_primary_button(ui, Some(VectorIcon::Compass), btn_label, palette)
-                            .clicked()
-                        {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let proc_w = 160.0;
+                        // 5 gaps * 6px = 30px + port_lbl_w + 56px DragValue + 106px TCP|UDP + 160px proc + cta_w + 4px slack
+                        let fixed_w = port_lbl_w + 56.0 + 106.0 + proc_w + cta_w + 30.0 + 4.0;
+                        let host_w = (avail_w - fixed_w).max(140.0);
+
+                        let host_resp = text_input_box(
+                            ui,
+                            &mut self.route_query.host_or_ip,
+                            host_hint,
+                            host_w,
+                            palette,
+                        );
+                        if host_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             trigger_preview = true;
+                        }
+
+                        ui.label(
+                            RichText::new(port_lbl)
+                                .size(FONT_CAPTION)
+                                .color(palette.text_secondary),
+                        );
+
+                        ui.scope(|ui| {
+                            ui.spacing_mut().interact_size = vec2(54.0, CONTROL_HEIGHT);
+                            ui.add(
+                                DragValue::new(&mut self.route_query.dst_port)
+                                    .range(1..=65535)
+                                    .speed(1),
+                            );
+                        });
+
+                        if let Some(next_proto) = segmented_control(
+                            ui,
+                            cur_proto,
+                            &[("tcp", "TCP"), ("udp", "UDP")],
+                            palette,
+                        ) {
+                            self.route_query.network = next_proto.to_string();
+                        }
+
+                        let proc_resp = text_input_box(
+                            ui,
+                            &mut self.route_query.process_name,
+                            proc_hint,
+                            proc_w,
+                            palette,
+                        );
+                        if proc_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            trigger_preview = true;
+                        }
+
+                        ui.add_enabled_ui(
+                            !is_loading && !self.route_query.host_or_ip.trim().is_empty(),
+                            |ui| {
+                                if icon_primary_button(
+                                    ui,
+                                    Some(VectorIcon::Compass),
+                                    btn_label,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    trigger_preview = true;
+                                }
+                            },
+                        );
+                    },
+                );
+            } else {
+                // Narrow viewport (< 760px): clean 2-row responsive stack
+                ui.allocate_ui_with_layout(
+                    vec2(avail_w, CONTROL_HEIGHT),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let right_cluster_w = port_lbl_w + 56.0 + 106.0 + 18.0 + 4.0;
+                        let host_w = (avail_w - right_cluster_w).max(120.0);
+                        let host_resp = text_input_box(
+                            ui,
+                            &mut self.route_query.host_or_ip,
+                            host_hint,
+                            host_w,
+                            palette,
+                        );
+                        if host_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            trigger_preview = true;
+                        }
+
+                        ui.label(
+                            RichText::new(port_lbl)
+                                .size(FONT_CAPTION)
+                                .color(palette.text_secondary),
+                        );
+
+                        ui.scope(|ui| {
+                            ui.spacing_mut().interact_size = vec2(54.0, CONTROL_HEIGHT);
+                            ui.add(
+                                DragValue::new(&mut self.route_query.dst_port)
+                                    .range(1..=65535)
+                                    .speed(1),
+                            );
+                        });
+
+                        if let Some(next_proto) = segmented_control(
+                            ui,
+                            cur_proto,
+                            &[("tcp", "TCP"), ("udp", "UDP")],
+                            palette,
+                        ) {
+                            self.route_query.network = next_proto.to_string();
                         }
                     },
                 );
-            });
+
+                ui.add_space(8.0);
+
+                ui.allocate_ui_with_layout(
+                    vec2(avail_w, CONTROL_HEIGHT),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let proc_w = (avail_w - cta_w - 10.0).max(120.0);
+                        let proc_resp = text_input_box(
+                            ui,
+                            &mut self.route_query.process_name,
+                            proc_hint,
+                            proc_w,
+                            palette,
+                        );
+                        if proc_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            trigger_preview = true;
+                        }
+
+                        ui.add_enabled_ui(
+                            !is_loading && !self.route_query.host_or_ip.trim().is_empty(),
+                            |ui| {
+                                if icon_primary_button(
+                                    ui,
+                                    Some(VectorIcon::Compass),
+                                    btn_label,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    trigger_preview = true;
+                                }
+                            },
+                        );
+                    },
+                );
+            }
 
             ui.add_space(6.0);
 
-            // Form Row 3: Quick presets flow-wrapped cleanly (zero overflow at 840px min window width)
+            // Presets row flow-wrapped cleanly (zero overflow at 840px min window width)
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 ui.label(
@@ -694,6 +796,7 @@ impl NetworkViewState {
             });
 
             if trigger_preview && !self.route_query.host_or_ip.trim().is_empty() {
+                self.dns_answers_expanded = false;
                 let mut clean_q = self.route_query.clone();
                 clean_q.host_or_ip = clean_q.host_or_ip.trim().to_string();
                 clean_q.process_name = clean_q.process_name.trim().to_string();
@@ -711,6 +814,7 @@ impl NetworkViewState {
                     ui,
                     outcome,
                     &self.route_query.process_name,
+                    &mut self.dns_answers_expanded,
                     snap,
                     palette,
                     i18n,
@@ -743,13 +847,18 @@ impl NetworkViewState {
                 }
             }
 
+            let total_cnt = all_targets.len();
+            let mut tested_cnt = 0usize;
             let mut sum_ms = 0u64;
             let mut ok_cnt = 0usize;
             for (t, _) in &all_targets {
-                if let Some(Some(ms)) = lookup_target_latency(snap, t) {
-                    if ms > 0 {
-                        sum_ms += ms as u64;
-                        ok_cnt += 1;
+                if let Some(res) = lookup_target_latency(snap, t) {
+                    tested_cnt += 1;
+                    if let Some(ms) = res {
+                        if ms > 0 {
+                            sum_ms += ms as u64;
+                            ok_cnt += 1;
+                        }
                     }
                 }
             }
@@ -774,13 +883,13 @@ impl NetworkViewState {
                 "cp_connectivity_header",
                 CONTROL_HEIGHT,
                 right_w,
-                420.0,
+                480.0,
                 |ui, _left_w| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     icon_title(
                         ui,
                         VectorIcon::Radar,
-                        palette.accent,
+                        palette.sky.ink,
                         if i18n.is_zh() {
                             "网站连通性测试"
                         } else {
@@ -789,13 +898,28 @@ impl NetworkViewState {
                         FONT_TITLE,
                         palette.text_primary,
                     );
-                    if ok_cnt > 0 {
+                    if testing {
+                        let count_lbl = if i18n.is_zh() {
+                            format!("测速 {tested_cnt}/{total_cnt}")
+                        } else {
+                            format!("Testing {tested_cnt}/{total_cnt}")
+                        };
+                        macaron_pill_badge(ui, &count_lbl, palette.sky);
+                    } else if tested_cnt > 0 {
+                        let done_lbl = if i18n.is_zh() {
+                            format!("已完成 {tested_cnt}/{total_cnt}")
+                        } else {
+                            format!("Done {tested_cnt}/{total_cnt}")
+                        };
+                        macaron_pill_badge(ui, &done_lbl, palette.mint);
+                    }
+                    if ok_cnt > 0 && ui.available_width() > 96.0 {
                         let avg = (sum_ms / (ok_cnt as u64)) as u32;
                         let avg_col = connectivity_tier_color(Some(Some(avg)), palette);
                         let avg_lbl = if i18n.is_zh() {
-                            format!("平均 {avg} ms ({ok_cnt}/{})", all_targets.len())
+                            format!("平均 {avg} ms")
                         } else {
-                            format!("Avg {avg} ms ({ok_cnt}/{})", all_targets.len())
+                            format!("Avg {avg} ms")
                         };
                         status_dot_badge(ui, &avg_lbl, avg_col, palette);
                     }
@@ -817,6 +941,9 @@ impl NetworkViewState {
             const CELL_H: f32 = 42.0;
             const COL_GAP: f32 = 10.0;
             const ROW_GAP: f32 = 8.0;
+            const TRACK_W: f32 = 52.0;
+            const PILL_W: f32 = 72.0;
+            const PILL_H: f32 = 20.0;
 
             let avail_w = ui.available_width();
             let cols = if avail_w >= 660.0 { 2usize } else { 1usize };
@@ -838,12 +965,17 @@ impl NetworkViewState {
                     let cell_resp = ui.interact(cell_rect, cell_id, Sense::hover());
 
                     let measured = lookup_target_latency(snap, target);
-                    let dot_col = connectivity_tier_color(measured, palette);
+                    let triad_opt = connectivity_tier_triad(measured, testing, palette);
+                    let dot_col = match measured {
+                        Some(_) => triad_opt.map(|t| t.ink).unwrap_or(palette.sakura.ink),
+                        None if testing => palette.sky.border,
+                        None => palette.border_strong,
+                    };
 
                     if ui.is_rect_visible(cell_rect) {
                         ui.painter().rect(
                             cell_rect,
-                            CornerRadius::same(8),
+                            CornerRadius::same(10),
                             palette.bg_panel,
                             Stroke::new(1.0_f32, palette.border_subtle),
                             StrokeKind::Inside,
@@ -851,24 +983,23 @@ impl NetworkViewState {
 
                         let cy = cell_rect.center().y;
 
-                        // Left: 5.5px status dot
+                        // Left: 5.5px semantic status dot
                         ui.painter().circle_filled(
                             pos2(cell_rect.left() + 14.0, cy),
                             2.75,
                             dot_col,
                         );
 
-                        // Right fixed telemetry cluster (138px standard, +26px if custom delete button)
+                        // Right fixed telemetry cluster (52px bar + 8px gap + 72px Macaron badge + optional 28px delete)
                         let right_pad = 12.0;
-                        let close_reserve = if *is_custom { 26.0 } else { 0.0 };
-                        let right_cluster_w = 138.0 + close_reserve;
-                        let cluster_left =
-                            (cell_rect.right() - right_pad - (122.0 + close_reserve))
-                                .max(cell_rect.left() + 110.0);
+                        let close_reserve = if *is_custom { 28.0 } else { 0.0 };
+                        let right_cluster_w = TRACK_W + 8.0 + PILL_W + close_reserve;
+                        let cluster_left = (cell_rect.right() - right_pad - right_cluster_w)
+                            .max(cell_rect.left() + 108.0);
 
-                        // Fixed 56.0 x 4.0 px ultra-thin damped track bar (NEVER full red on timeout/untested!)
+                        // Fixed 52.0 x 4.0 px ultra-thin damped track bar (NEVER full red on timeout/untested!)
                         let track_rect =
-                            Rect::from_min_size(pos2(cluster_left, cy - 2.0), vec2(56.0, 4.0));
+                            Rect::from_min_size(pos2(cluster_left, cy - 2.0), vec2(TRACK_W, 4.0));
                         ui.painter().rect_filled(
                             track_rect,
                             CornerRadius::same(2),
@@ -878,42 +1009,62 @@ impl NetworkViewState {
                             if ms > 0 {
                                 let ratio = (ms as f32 / 1200.0).clamp(0.08, 1.0);
                                 let fill_rect =
-                                    Rect::from_min_size(track_rect.min, vec2(56.0 * ratio, 4.0));
+                                    Rect::from_min_size(track_rect.min, vec2(TRACK_W * ratio, 4.0));
                                 ui.painter().rect_filled(
                                     fill_rect,
                                     CornerRadius::same(2),
-                                    tint_fill(dot_col, if palette.is_dark { 0.88 } else { 0.82 }),
+                                    tint_fill(dot_col, if palette.is_dark { 0.90 } else { 0.85 }),
                                 );
                             }
                         }
 
-                        // Fixed 58px wide right-aligned monospace latency micro-box
-                        let (lat_txt, lat_col) = match measured {
-                            Some(Some(ms @ 1..=u32::MAX)) => (format!("{ms} ms"), dot_col),
+                        // Fixed 72 x 20 px Macaron status / latency pill
+                        let (pill_txt, is_mono) = match measured {
+                            Some(Some(ms @ 1..=u32::MAX)) => (format!("{ms} ms"), true),
                             Some(None) | Some(Some(0)) => (
                                 if i18n.is_zh() {
                                     "超时".to_string()
                                 } else {
                                     "Timeout".to_string()
                                 },
-                                palette.danger,
+                                false,
                             ),
-                            None => (
-                                if testing {
-                                    "...".to_string()
+                            None if testing => (
+                                if i18n.is_zh() {
+                                    "测速中...".to_string()
                                 } else {
-                                    "--".to_string()
+                                    "Testing...".to_string()
                                 },
-                                palette.text_muted,
+                                false,
                             ),
+                            None => ("--".to_string(), true),
                         };
-                        let lat_right_x = track_rect.right() + 8.0 + 58.0;
+                        let (pill_bg, pill_border, pill_fg) = match triad_opt {
+                            Some(triad) => (triad.wash, triad.border, triad.ink),
+                            None => (palette.bg_card, palette.border_subtle, palette.text_muted),
+                        };
+                        let pill_rect = Rect::from_min_size(
+                            pos2(track_rect.right() + 8.0, cy - PILL_H * 0.5),
+                            vec2(PILL_W, PILL_H),
+                        );
+                        ui.painter().rect(
+                            pill_rect,
+                            CornerRadius::same(10),
+                            pill_bg,
+                            Stroke::new(1.0_f32, pill_border),
+                            StrokeKind::Inside,
+                        );
+                        let pill_font = if is_mono {
+                            FontId::monospace(FONT_MICRO)
+                        } else {
+                            FontId::proportional(FONT_MICRO)
+                        };
                         ui.painter().text(
-                            pos2(lat_right_x, cy),
-                            Align2::RIGHT_CENTER,
-                            lat_txt,
-                            FontId::monospace(FONT_CAPTION),
-                            lat_col,
+                            pill_rect.center(),
+                            Align2::CENTER_CENTER,
+                            pill_txt,
+                            pill_font,
+                            pill_fg,
                         );
 
                         // Optional custom target delete button
@@ -949,8 +1100,7 @@ impl NetworkViewState {
 
                         // Left site name (FONT_BODY strong) + concise hostname (FONT_MICRO mono muted)
                         let left_text_x = cell_rect.left() + 24.0;
-                        let left_max_w =
-                            (cell_rect.width() - 24.0 - right_cluster_w - 8.0).max(64.0);
+                        let left_max_w = (cluster_left - left_text_x - 8.0).max(56.0);
                         let left_rect = Rect::from_min_size(
                             pos2(left_text_x, cell_rect.top() + 4.0),
                             vec2(left_max_w, CELL_H - 8.0),
@@ -1404,7 +1554,14 @@ impl NetworkViewState {
             }
 
             let roots = std::mem::take(&mut self.cached_topo_roots);
-            self.render_bezier_topology_canvas(ui, &roots, &stats, palette, i18n);
+            self.render_bezier_topology_canvas(
+                ui,
+                &roots,
+                &stats,
+                snap.app_config.disable_animations,
+                palette,
+                i18n,
+            );
             self.cached_topo_roots = roots;
         });
     }
@@ -1414,6 +1571,7 @@ impl NetworkViewState {
         ui: &mut Ui,
         roots: &[TopoDataNode],
         stats: &TopologySummaryStats,
+        disable_animations: bool,
         palette: &ThemePalette,
         i18n: I18n,
     ) {
@@ -1617,11 +1775,11 @@ impl NetworkViewState {
                         }
                     }
 
-                    // Two-pass GPU Cubic Bezier links
-                    // Pass 1: Non-highlighted (or all default-state) smooth semantic gradient curves
+                    // Two-pass GPU Cubic Bezier links using harmonized MacaronTriad ribbons
+                    // Pass 1: Non-highlighted (or all default-state) smooth Macaron gradient ribbons
                     for (p_idx, parent) in nodes.iter().enumerate() {
                         let p_rect = screen_rect_of(parent);
-                        let p_col = parent.tier.color(palette);
+                        let p_triad = node_topo_triad(parent.tier, &parent.name, palette);
                         for &c_idx in &parent.children {
                             if has_hover && in_lineage[p_idx] && in_lineage[c_idx] {
                                 continue;
@@ -1642,19 +1800,27 @@ impl NetworkViewState {
                             let stroke_w: f32 =
                                 (child.connections as f32 / 5.0_f32).clamp(1.2_f32, 4.0_f32);
 
-                            let alpha = if has_hover {
-                                if palette.is_dark {
-                                    0.11
-                                } else {
-                                    0.09
-                                }
-                            } else if palette.is_dark {
-                                0.42
+                            let c_triad = node_topo_triad(child.tier, &child.name, palette);
+                            let (c0, c1) = if has_hover {
+                                let dim_alpha = if palette.is_dark { 0.22 } else { 0.26 };
+                                (
+                                    tint_fill(p_triad.border, dim_alpha),
+                                    tint_fill(c_triad.border, dim_alpha),
+                                )
                             } else {
-                                0.36
+                                let mix = if palette.is_dark { 0.28 } else { 0.22 };
+                                let alpha = if palette.is_dark { 0.72 } else { 0.82 };
+                                (
+                                    tint_fill(
+                                        lerp_color32(p_triad.border, p_triad.ink, mix),
+                                        alpha,
+                                    ),
+                                    tint_fill(
+                                        lerp_color32(c_triad.border, c_triad.ink, mix),
+                                        alpha,
+                                    ),
+                                )
                             };
-                            let c0 = tint_fill(p_col, alpha);
-                            let c1 = tint_fill(child.tier.color(palette), alpha);
                             let span = (tx - sx).max(1.0_f32);
                             let stroke = PathStroke::new_uv(stroke_w, move |_r, pos| {
                                 lerp_color32(c0, c1, ((pos.x - sx) / span).clamp(0.0, 1.0))
@@ -1668,7 +1834,7 @@ impl NetworkViewState {
                         }
                     }
 
-                    // Pass 2: Highlighted full-lineage Bezier curves (soft glow + bright gradient + active pulse dot)
+                    // Pass 2: Highlighted full-lineage Bezier curves (soft Macaron halo + ink gradient + active pulse dot)
                     let mut any_active_pulse = false;
                     let anim_time = ui.input(|i| i.time) as f32;
                     if has_hover {
@@ -1677,7 +1843,7 @@ impl NetworkViewState {
                                 continue;
                             }
                             let p_rect = screen_rect_of(parent);
-                            let p_col = parent.tier.color(palette);
+                            let p_triad = node_topo_triad(parent.tier, &parent.name, palette);
                             for &c_idx in &parent.children {
                                 if !in_lineage[c_idx] {
                                     continue;
@@ -1697,14 +1863,13 @@ impl NetworkViewState {
                                 let pts = [pos2(sx, sy), pos2(mx, sy), pos2(mx, ty), pos2(tx, ty)];
                                 let base_w: f32 =
                                     (child.connections as f32 / 5.0_f32).clamp(1.2_f32, 4.0_f32);
-                                let c_col = child.tier.color(palette);
+                                let c_triad = node_topo_triad(child.tier, &child.name, palette);
                                 let span = (tx - sx).max(1.0_f32);
 
-                                // Underlying soft halo curve
-                                let g0 =
-                                    tint_fill(p_col, if palette.is_dark { 0.22 } else { 0.15 });
-                                let g1 =
-                                    tint_fill(c_col, if palette.is_dark { 0.22 } else { 0.15 });
+                                // Underlying soft Macaron pastel halo curve
+                                let halo_alpha = if palette.is_dark { 0.32 } else { 0.42 };
+                                let g0 = tint_fill(p_triad.border, halo_alpha);
+                                let g1 = tint_fill(c_triad.border, halo_alpha);
                                 let glow_w: f32 = base_w + 3.8_f32;
                                 painter.add(Shape::CubicBezier(
                                     CubicBezierShape::from_points_stroke(
@@ -1721,9 +1886,9 @@ impl NetworkViewState {
                                     ),
                                 ));
 
-                                // Primary highlighted gradient curve
-                                let h0 = tint_fill(p_col, 0.94);
-                                let h1 = tint_fill(c_col, 0.94);
+                                // Primary highlighted Macaron ink gradient curve
+                                let h0 = tint_fill(p_triad.ink, 0.94);
+                                let h1 = tint_fill(c_triad.ink, 0.94);
                                 let hi_w: f32 = (base_w + 0.6_f32).min(4.6_f32);
                                 let hi_bezier = CubicBezierShape::from_points_stroke(
                                     pts,
@@ -1737,18 +1902,18 @@ impl NetworkViewState {
                                 // Flowing pulse light dot when live throughput is active on this branch
                                 let live_bps =
                                     child.download_speed.saturating_add(child.upload_speed);
-                                if live_bps > 0 && !self.topology_paused {
+                                if live_bps > 0 && !self.topology_paused && !disable_animations {
                                     any_active_pulse = true;
                                     let t = (anim_time * 0.78 + (c_idx as f32) * 0.19).fract();
                                     let sample_pt = hi_bezier.sample(t);
-                                    let pulse_col = lerp_color32(p_col, c_col, t);
+                                    let pulse_col = lerp_color32(p_triad.ink, c_triad.ink, t);
                                     painter.add(Shape::CubicBezier(hi_bezier));
                                     painter.circle_filled(
                                         sample_pt,
                                         4.6,
-                                        tint_fill(pulse_col, 0.32),
+                                        tint_fill(pulse_col, 0.34),
                                     );
-                                    painter.circle_filled(sample_pt, 2.3, Color32::WHITE);
+                                    painter.circle_filled(sample_pt, 2.3, palette.bg_card);
                                 } else {
                                     painter.add(Shape::CubicBezier(hi_bezier));
                                 }
@@ -1760,76 +1925,54 @@ impl NetworkViewState {
                         ui.ctx().request_repaint_after(Duration::from_millis(33));
                     }
 
-                    // Render visible node cards
+                    // Render visible Macaron node cards
                     for (idx, node) in nodes.iter().enumerate() {
                         let n_rect = screen_rect_of(node);
                         if !vis_clip.intersects(n_rect.expand(4.0)) {
                             continue;
                         }
 
-                        let tier_col = node.tier.color(palette);
+                        let triad = node_topo_triad(node.tier, &node.name, palette);
                         let is_hovered = hovered_node == Some(idx);
                         let is_hi = has_hover && in_lineage[idx];
                         let is_dim = has_hover && !in_lineage[idx];
 
-                        // 1. Opaque bg_card mask prevents Bezier links from bleeding through translucent tint
-                        painter.rect_filled(n_rect, CornerRadius::same(7), palette.bg_card);
-
-                        // 2. Semantic tint fill & crisp hairline/highlight border
-                        let fill_alpha = if is_hovered {
-                            if palette.is_dark {
-                                0.26
-                            } else {
-                                0.18
-                            }
-                        } else if is_hi {
-                            if palette.is_dark {
-                                0.20
-                            } else {
-                                0.13
-                            }
-                        } else if is_dim {
-                            if palette.is_dark {
-                                0.05
-                            } else {
-                                0.04
-                            }
-                        } else if palette.is_dark {
-                            0.14
+                        // 1. Opaque Macaron triad wash fill + crisp border (masks Bezier links underneath)
+                        let card_fill = if is_dim {
+                            lerp_color32(palette.bg_card, triad.wash, 0.30)
                         } else {
-                            0.10
+                            triad.wash
                         };
-
                         let stroke = if is_hovered {
-                            Stroke::new(1.8_f32, tier_col)
+                            Stroke::new(1.8_f32, triad.ink)
                         } else if is_hi {
-                            Stroke::new(1.5_f32, tint_fill(tier_col, 0.90))
+                            Stroke::new(1.5_f32, triad.ink)
                         } else if is_dim {
-                            Stroke::new(1.0_f32, tint_fill(tier_col, 0.24))
+                            Stroke::new(1.0_f32, tint_fill(triad.border, 0.42))
                         } else {
-                            Stroke::new(1.25_f32, tint_fill(tier_col, 0.72))
+                            Stroke::new(1.1_f32, triad.border)
                         };
 
                         if is_hovered {
                             painter.rect_stroke(
                                 n_rect.expand(1.5),
-                                CornerRadius::same(8),
-                                Stroke::new(1.5_f32, tint_fill(tier_col, 0.22)),
+                                CornerRadius::same(10),
+                                Stroke::new(1.5_f32, tint_fill(triad.ink, 0.24)),
                                 StrokeKind::Outside,
                             );
                         }
 
                         painter.rect(
                             n_rect,
-                            CornerRadius::same(7),
-                            tint_fill(tier_col, fill_alpha),
+                            CornerRadius::same(9),
+                            card_fill,
                             stroke,
                             StrokeKind::Inside,
                         );
 
-                        // 3. Node label Galley
+                        // 2. Node label Galley
                         let text_col = if is_dim {
-                            tint_fill(palette.text_primary, 0.38)
+                            tint_fill(palette.text_primary, 0.42)
                         } else {
                             palette.text_primary
                         };
@@ -1839,30 +1982,36 @@ impl NetworkViewState {
                         );
                         painter.galley(label_pos, node.label_galley.clone(), text_col);
 
-                        // 4. Connection count mini-capsule
+                        // 3. Connection count mini-capsule (lifted cream/cocoa pill with triad ink)
                         let badge_x = n_rect.left() + 10.0 + node.label_galley.size().x + 7.0;
                         let badge_rect = Rect::from_min_size(
                             pos2(badge_x, n_rect.center().y - 8.0),
                             vec2(node.badge_w, 16.0),
                         );
-                        painter.rect_filled(
+                        let badge_fill = if is_dim {
+                            tint_fill(palette.bg_card, 0.60)
+                        } else {
+                            palette.bg_card
+                        };
+                        let badge_stroke = Stroke::new(
+                            1.0_f32,
+                            if is_dim {
+                                tint_fill(triad.border, 0.35)
+                            } else {
+                                triad.border
+                            },
+                        );
+                        painter.rect(
                             badge_rect,
                             CornerRadius::same(8),
-                            tint_fill(
-                                tier_col,
-                                if is_dim {
-                                    0.07
-                                } else if palette.is_dark {
-                                    0.24
-                                } else {
-                                    0.16
-                                },
-                            ),
+                            badge_fill,
+                            badge_stroke,
+                            StrokeKind::Inside,
                         );
                         let cnt_col = if is_dim {
-                            tint_fill(tier_col, 0.42)
+                            tint_fill(triad.ink, 0.42)
                         } else {
-                            tier_col
+                            triad.ink
                         };
                         let cnt_pos = pos2(
                             badge_rect.center().x - node.count_galley.size().x * 0.5,
@@ -1870,32 +2019,26 @@ impl NetworkViewState {
                         );
                         painter.galley(cnt_pos, node.count_galley.clone(), cnt_col);
 
-                        // 5. Pure geometric +/- 16x16 circle button on expandable nodes
+                        // 4. Pure geometric +/- 16x16 circle button on expandable nodes
                         if node.has_expandable_children {
                             let btn_center = pos2(n_rect.right() - 9.0 - 8.0, n_rect.center().y);
+                            let (btn_fill, btn_border, sym_col) = if is_hovered {
+                                (triad.ink, triad.ink, palette.bg_card)
+                            } else if is_dim {
+                                (
+                                    tint_fill(palette.bg_card, 0.60),
+                                    tint_fill(triad.border, 0.35),
+                                    tint_fill(triad.ink, 0.40),
+                                )
+                            } else {
+                                (palette.bg_card, triad.border, triad.ink)
+                            };
                             painter.circle(
                                 btn_center,
                                 8.0,
-                                tint_fill(
-                                    tier_col,
-                                    if is_hovered {
-                                        0.28
-                                    } else if is_dim {
-                                        0.07
-                                    } else {
-                                        0.16
-                                    },
-                                ),
-                                Stroke::new(
-                                    1.0_f32,
-                                    tint_fill(tier_col, if is_dim { 0.28 } else { 0.72 }),
-                                ),
+                                btn_fill,
+                                Stroke::new(1.0_f32, btn_border),
                             );
-                            let sym_col = if is_dim {
-                                tint_fill(tier_col, 0.40)
-                            } else {
-                                tier_col
-                            };
                             let sym_stroke = Stroke::new(1.4_f32, sym_col);
                             painter.line_segment(
                                 [
@@ -2317,7 +2460,8 @@ fn render_topology_node_tooltip(
                     ui.set_max_width(tip_w);
                     ui.spacing_mut().item_spacing.y = 5.0;
 
-                    let tier_col = node.tier.color(palette);
+                    let node_triad = node_topo_triad(node.tier, &node.name, palette);
+                    let tier_col = node_triad.ink;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui_icon(ui, node.tier.icon(), 13.0, tier_col);
@@ -2461,17 +2605,19 @@ fn render_topology_node_tooltip(
 
 struct PipelineStageCard {
     icon: VectorIcon,
-    tone: Color32,
+    triad: MacaronTriad,
     caption: String,
     title: String,
     subtitle: String,
     copy_text: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_route_preview_pipeline(
     ui: &mut Ui,
     outcome: &RoutePreviewOutcome,
     queried_process: &str,
+    dns_answers_expanded: &mut bool,
     snap: &UiSnapshot,
     palette: &ThemePalette,
     i18n: I18n,
@@ -2480,7 +2626,7 @@ fn render_route_preview_pipeline(
     Frame::new()
         .fill(palette.bg_panel)
         .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2506,7 +2652,7 @@ fn render_route_preview_pipeline(
             };
             stages.push(PipelineStageCard {
                 icon: VectorIcon::Inbox,
-                tone: palette.accent,
+                triad: palette.sky,
                 caption: if i18n.is_zh() {
                     "入站请求".to_string()
                 } else {
@@ -2518,7 +2664,6 @@ fn render_route_preview_pipeline(
             });
 
             // Stage 2: Matched Rule
-            let rule_tone = TopoTier::Rule.color(palette);
             let rule_caption = match outcome.matched_rule_index {
                 Some(idx) => {
                     if i18n.is_zh() {
@@ -2557,7 +2702,7 @@ fn render_route_preview_pipeline(
             };
             stages.push(PipelineStageCard {
                 icon: VectorIcon::Funnel,
-                tone: rule_tone,
+                triad: palette.lavender,
                 caption: rule_caption,
                 title: rule_title,
                 subtitle: rule_sub,
@@ -2590,7 +2735,7 @@ fn render_route_preview_pipeline(
                     });
                 stages.push(PipelineStageCard {
                     icon: VectorIcon::Topology,
-                    tone: palette.chart_down,
+                    triad: palette.sky,
                     caption: if i18n.is_zh() {
                         "策略组".to_string()
                     } else {
@@ -2605,9 +2750,9 @@ fn render_route_preview_pipeline(
             // Final Stage: Landing Exit Node
             if !outcome.final_exit_node.is_empty() {
                 let upper = outcome.final_exit_node.to_ascii_uppercase();
-                let (exit_tone, exit_icon, exit_sub) = if upper == "DIRECT" {
+                let (exit_triad, exit_icon, exit_sub) = if upper == "DIRECT" {
                     (
-                        palette.success,
+                        palette.peach,
                         VectorIcon::Send,
                         if i18n.is_zh() {
                             "本地直连出站".to_string()
@@ -2617,7 +2762,7 @@ fn render_route_preview_pipeline(
                     )
                 } else if upper.contains("REJECT") || upper.contains("DROP") {
                     (
-                        palette.danger,
+                        palette.sakura,
                         VectorIcon::Shield,
                         if i18n.is_zh() {
                             "连接拦截 / 丢弃".to_string()
@@ -2645,10 +2790,10 @@ fn render_route_preview_pipeline(
                     } else {
                         parts.join(" · ")
                     };
-                    (palette.success, VectorIcon::Server, sub)
+                    (palette.mint, VectorIcon::Server, sub)
                 } else {
                     (
-                        palette.success,
+                        palette.mint,
                         VectorIcon::Server,
                         if i18n.is_zh() {
                             "代理落地节点".to_string()
@@ -2660,7 +2805,7 @@ fn render_route_preview_pipeline(
 
                 stages.push(PipelineStageCard {
                     icon: exit_icon,
-                    tone: exit_tone,
+                    triad: exit_triad,
                     caption: if i18n.is_zh() {
                         "落地出口".to_string()
                     } else {
@@ -2673,7 +2818,7 @@ fn render_route_preview_pipeline(
             }
 
             // GPU-rendered horizontal visual pipeline inside ScrollArea::horizontal()
-            const STAGE_H: f32 = 66.0;
+            const STAGE_H: f32 = 82.0;
             const ARROW_GAP: f32 = 30.0;
 
             ScrollArea::horizontal()
@@ -2682,35 +2827,40 @@ fn render_route_preview_pipeline(
                 .show(ui, |ui| {
                     let mut measured_widths: Vec<f32> = Vec::with_capacity(stages.len());
                     for st in &stages {
-                        let t_w = ui.fonts(|f| {
-                            f.layout_no_wrap(
-                                st.title.clone(),
-                                FontId::proportional(FONT_BODY),
-                                Color32::PLACEHOLDER,
-                            )
-                            .size()
-                            .x
-                        });
-                        let s_w = ui.fonts(|f| {
-                            f.layout_no_wrap(
-                                st.subtitle.clone(),
-                                FontId::monospace(FONT_MICRO),
-                                Color32::PLACEHOLDER,
-                            )
-                            .size()
-                            .x
-                        });
-                        let c_w = ui.fonts(|f| {
-                            f.layout_no_wrap(
-                                st.caption.clone(),
-                                FontId::proportional(FONT_MICRO),
-                                Color32::PLACEHOLDER,
-                            )
-                            .size()
-                            .x + 18.0
-                        });
+                        let t_w =
+                            WidgetText::from(RichText::new(&st.title).size(FONT_BODY).strong())
+                                .into_galley(
+                                    ui,
+                                    Some(TextWrapMode::Extend),
+                                    f32::INFINITY,
+                                    TextStyle::Body,
+                                )
+                                .size()
+                                .x;
+                        let s_w = WidgetText::from(
+                            RichText::new(&st.subtitle).size(FONT_MICRO).monospace(),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(TextWrapMode::Extend),
+                            f32::INFINITY,
+                            TextStyle::Monospace,
+                        )
+                        .size()
+                        .x;
+                        let c_w =
+                            WidgetText::from(RichText::new(&st.caption).size(FONT_MICRO).strong())
+                                .into_galley(
+                                    ui,
+                                    Some(TextWrapMode::Extend),
+                                    f32::INFINITY,
+                                    TextStyle::Small,
+                                )
+                                .size()
+                                .x
+                                + 18.0;
                         measured_widths
-                            .push((t_w.max(s_w).max(c_w) + 26.0).ceil().clamp(142.0, 245.0));
+                            .push((t_w.max(s_w).max(c_w) + 26.0).ceil().clamp(148.0, 260.0));
                     }
 
                     let total_w: f32 = measured_widths.iter().sum::<f32>()
@@ -2741,14 +2891,19 @@ fn render_route_preview_pipeline(
 
                         if ui.is_rect_visible(card_rect) {
                             let border_col = if resp.hovered() {
-                                st.tone
+                                st.triad.ink
                             } else {
-                                tint_fill(st.tone, if palette.is_dark { 0.45 } else { 0.35 })
+                                st.triad.border
+                            };
+                            let fill_col = if resp.hovered() {
+                                lerp_color32(palette.bg_card, st.triad.wash, 0.55)
+                            } else {
+                                palette.bg_card
                             };
                             ui.painter().rect(
                                 card_rect,
-                                CornerRadius::same(8),
-                                palette.bg_card,
+                                CornerRadius::same(10),
+                                fill_col,
                                 Stroke::new(
                                     if resp.hovered() { 1.4_f32 } else { 1.0_f32 },
                                     border_col,
@@ -2756,17 +2911,18 @@ fn render_route_preview_pipeline(
                                 StrokeKind::Inside,
                             );
 
-                            // Top subtle semantic accent bar (3px wide on left edge)
+                            // Left subtle Macaron semantic accent bar (3px wide on left edge)
                             let bar_rect = Rect::from_min_max(
                                 pos2(card_rect.left() + 1.0, card_rect.top() + 10.0),
                                 pos2(card_rect.left() + 3.5, card_rect.bottom() - 10.0),
                             );
                             ui.painter()
-                                .rect_filled(bar_rect, CornerRadius::same(2), st.tone);
+                                .rect_filled(bar_rect, CornerRadius::same(2), st.triad.ink);
 
+                            // Generous balanced inner padding (65.0px usable height) + strict clip
                             let inner = Rect::from_min_max(
-                                pos2(card_rect.left() + 11.0, card_rect.top() + 7.0),
-                                pos2(card_rect.right() - 10.0, card_rect.bottom() - 6.0),
+                                pos2(card_rect.left() + 12.0, card_rect.top() + 9.0),
+                                pos2(card_rect.right() - 10.0, card_rect.bottom() - 8.0),
                             );
                             let mut c_ui = ui.new_child(
                                 UiBuilder::new()
@@ -2774,37 +2930,85 @@ fn render_route_preview_pipeline(
                                     .max_rect(inner)
                                     .layout(Layout::top_down(Align::Min)),
                             );
-                            c_ui.spacing_mut().item_spacing.y = 2.5;
+                            c_ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+                            c_ui.spacing_mut().item_spacing.y = 4.0;
+                            let inner_w = inner.width().max(40.0);
 
-                            c_ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                ui_icon(ui, st.icon, 12.0, st.tone);
-                                ui.label(
-                                    RichText::new(&st.caption)
-                                        .size(FONT_MICRO)
-                                        .strong()
-                                        .color(st.tone),
-                                );
-                            });
-
-                            c_ui.add(
-                                Label::new(
-                                    RichText::new(&st.title)
-                                        .size(FONT_BODY)
-                                        .strong()
-                                        .color(palette.text_primary),
-                                )
-                                .truncate(),
+                            // Row 1 (16px): icon + bold triad caption
+                            let (cap_row, _) =
+                                c_ui.allocate_exact_size(vec2(inner_w, 16.0), Sense::hover());
+                            let cap_icon_rect = Rect::from_center_size(
+                                pos2(cap_row.left() + 6.0, cap_row.center().y),
+                                vec2(12.0, 12.0),
+                            );
+                            paint_icon(c_ui.painter(), cap_icon_rect, st.icon, st.triad.ink);
+                            let cap_galley = WidgetText::from(
+                                RichText::new(&st.caption)
+                                    .size(FONT_MICRO)
+                                    .strong()
+                                    .color(st.triad.ink),
+                            )
+                            .into_galley(
+                                &c_ui,
+                                Some(TextWrapMode::Truncate),
+                                (inner_w - 17.0).max(20.0),
+                                TextStyle::Small,
+                            );
+                            c_ui.painter().galley(
+                                pos2(
+                                    cap_row.left() + 17.0,
+                                    cap_row.center().y - cap_galley.size().y * 0.5,
+                                ),
+                                cap_galley,
+                                st.triad.ink,
                             );
 
-                            c_ui.add(
-                                Label::new(
-                                    RichText::new(&st.subtitle)
-                                        .size(FONT_MICRO)
-                                        .monospace()
-                                        .color(palette.text_muted),
-                                )
-                                .truncate(),
+                            // Row 2 (18px): strong title
+                            let (title_row, _) =
+                                c_ui.allocate_exact_size(vec2(inner_w, 18.0), Sense::hover());
+                            let title_galley = WidgetText::from(
+                                RichText::new(&st.title)
+                                    .size(FONT_BODY)
+                                    .strong()
+                                    .color(palette.text_primary),
+                            )
+                            .into_galley(
+                                &c_ui,
+                                Some(TextWrapMode::Truncate),
+                                inner_w,
+                                TextStyle::Body,
+                            );
+                            c_ui.painter().galley(
+                                pos2(
+                                    title_row.left(),
+                                    title_row.center().y - title_galley.size().y * 0.5,
+                                ),
+                                title_galley,
+                                palette.text_primary,
+                            );
+
+                            // Row 3 (16px): monospace subtitle
+                            let (sub_row, _) =
+                                c_ui.allocate_exact_size(vec2(inner_w, 16.0), Sense::hover());
+                            let sub_galley = WidgetText::from(
+                                RichText::new(&st.subtitle)
+                                    .size(FONT_MICRO)
+                                    .monospace()
+                                    .color(palette.text_muted),
+                            )
+                            .into_galley(
+                                &c_ui,
+                                Some(TextWrapMode::Truncate),
+                                inner_w,
+                                TextStyle::Monospace,
+                            );
+                            c_ui.painter().galley(
+                                pos2(
+                                    sub_row.left(),
+                                    sub_row.center().y - sub_galley.size().y * 0.5,
+                                ),
+                                sub_galley,
+                                palette.text_muted,
                             );
                         }
 
@@ -2823,7 +3027,7 @@ fn render_route_preview_pipeline(
                                 ui.painter(),
                                 pos2(ax0, ay),
                                 pos2(ax1, ay),
-                                lerp_color32(st.tone, stages[idx + 1].tone, 0.5),
+                                lerp_color32(st.triad.ink, stages[idx + 1].triad.ink, 0.5),
                                 palette,
                             );
                         }
@@ -2845,7 +3049,30 @@ fn render_route_preview_pipeline(
             );
             ui.add_space(8.0);
 
-            // Clean DNS Resolution Record Chips Row (click to copy IP/CNAME)
+            // Clean Collapsible & Deduplicated DNS Resolution Record Chips (click to copy IP/CNAME)
+            const MAX_COLLAPSED_DNS: usize = 6;
+            let mut seen_dns: HashSet<(u16, &str)> = HashSet::new();
+            let deduped_answers: Vec<_> = outcome
+                .dns_answers
+                .iter()
+                .filter(|ans| {
+                    let data = ans.data.trim();
+                    !data.is_empty() && seen_dns.insert((ans.record_type, data))
+                })
+                .collect();
+
+            let mut seen_ips: HashSet<&str> = HashSet::new();
+            let deduped_ips: Vec<&str> = if deduped_answers.is_empty() {
+                outcome
+                    .resolved_ips
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && seen_ips.insert(*s))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.spacing_mut().item_spacing.y = 6.0;
@@ -2861,8 +3088,21 @@ fn render_route_preview_pipeline(
                     .color(palette.text_secondary),
                 );
 
-                if !outcome.dns_answers.is_empty() {
-                    for ans in &outcome.dns_answers {
+                if !deduped_answers.is_empty() {
+                    let total = deduped_answers.len();
+                    let summary_txt = if i18n.is_zh() {
+                        format!("{total} 条记录")
+                    } else {
+                        format!("{total} records")
+                    };
+                    macaron_pill_badge(ui, &summary_txt, palette.sky);
+
+                    let visible = if *dns_answers_expanded {
+                        total
+                    } else {
+                        total.min(MAX_COLLAPSED_DNS)
+                    };
+                    for ans in deduped_answers.iter().take(visible) {
                         let rtype = match ans.record_type {
                             1 => "A".to_string(),
                             5 => "CNAME".to_string(),
@@ -2870,21 +3110,47 @@ fn render_route_preview_pipeline(
                             65 => "HTTPS".to_string(),
                             n => format!("TYPE{n}"),
                         };
-                        let chip_txt = format!("{rtype}  {}  ({}s)", ans.data, ans.ttl);
+                        let data = ans.data.trim();
+                        let chip_txt = format!("{rtype}  {data}  ({}s)", ans.ttl);
                         if compact_secondary_button(ui, Some(VectorIcon::Copy), &chip_txt, palette)
                             .on_hover_text(if i18n.is_zh() {
-                                format!("点击复制 {}", ans.data)
+                                format!("点击复制 {data}")
                             } else {
-                                format!("Click to copy {}", ans.data)
+                                format!("Click to copy {data}")
                             })
                             .clicked()
                         {
-                            ui.ctx().copy_text(ans.data.clone());
-                            let _ = win_ctrl.copy_to_clipboard(&ans.data);
+                            ui.ctx().copy_text(data.to_string());
+                            let _ = win_ctrl.copy_to_clipboard(data);
                         }
                     }
-                } else if !outcome.resolved_ips.is_empty() {
-                    for ip in &outcome.resolved_ips {
+
+                    if total > MAX_COLLAPSED_DNS
+                        && render_dns_expand_toggle_button(
+                            ui,
+                            *dns_answers_expanded,
+                            total - MAX_COLLAPSED_DNS,
+                            palette,
+                            i18n,
+                        )
+                    {
+                        *dns_answers_expanded = !*dns_answers_expanded;
+                    }
+                } else if !deduped_ips.is_empty() {
+                    let total = deduped_ips.len();
+                    let summary_txt = if i18n.is_zh() {
+                        format!("{total} 条记录")
+                    } else {
+                        format!("{total} records")
+                    };
+                    macaron_pill_badge(ui, &summary_txt, palette.sky);
+
+                    let visible = if *dns_answers_expanded {
+                        total
+                    } else {
+                        total.min(MAX_COLLAPSED_DNS)
+                    };
+                    for &ip in deduped_ips.iter().take(visible) {
                         if compact_secondary_button(ui, Some(VectorIcon::Copy), ip, palette)
                             .on_hover_text(if i18n.is_zh() {
                                 format!("点击复制 {ip}")
@@ -2893,9 +3159,21 @@ fn render_route_preview_pipeline(
                             })
                             .clicked()
                         {
-                            ui.ctx().copy_text(ip.clone());
+                            ui.ctx().copy_text(ip.to_string());
                             let _ = win_ctrl.copy_to_clipboard(ip);
                         }
+                    }
+
+                    if total > MAX_COLLAPSED_DNS
+                        && render_dns_expand_toggle_button(
+                            ui,
+                            *dns_answers_expanded,
+                            total - MAX_COLLAPSED_DNS,
+                            palette,
+                            i18n,
+                        )
+                    {
+                        *dns_answers_expanded = !*dns_answers_expanded;
                     }
                 } else if let Some(ref dns_err) = outcome.dns_error {
                     ui.label(
@@ -2917,6 +3195,69 @@ fn render_route_preview_pipeline(
                 }
             });
         });
+}
+
+fn render_dns_expand_toggle_button(
+    ui: &mut Ui,
+    expanded: bool,
+    hidden_count: usize,
+    palette: &ThemePalette,
+    i18n: I18n,
+) -> bool {
+    let label = if expanded {
+        if i18n.is_zh() {
+            "收起".to_string()
+        } else {
+            "Collapse".to_string()
+        }
+    } else if i18n.is_zh() {
+        format!("+{hidden_count} 条更多")
+    } else {
+        format!("+{hidden_count} more")
+    };
+    let triad = palette.lavender;
+    let galley = WidgetText::from(
+        RichText::new(&label)
+            .size(FONT_MICRO)
+            .strong()
+            .color(triad.ink),
+    )
+    .into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Button,
+    );
+    let btn_w = (galley.size().x + 18.0).ceil().max(48.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(btn_w, 24.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.hovered() {
+            lerp_color32(triad.wash, triad.border, 0.35)
+        } else {
+            triad.wash
+        };
+        let border = if resp.hovered() {
+            triad.ink
+        } else {
+            triad.border
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(8),
+            fill,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        let text_pos = pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, triad.ink);
+    }
+    resp.clicked()
 }
 
 fn paint_pipeline_arrow(
@@ -3115,20 +3456,37 @@ fn render_ip_geo_panel(
 
 fn render_inline_error_banner(ui: &mut Ui, err: &str, palette: &ThemePalette) {
     Frame::new()
-        .fill(tint_fill(
-            palette.danger,
-            if palette.is_dark { 0.12 } else { 0.08 },
-        ))
-        .stroke(Stroke::new(1.0_f32, tint_fill(palette.danger, 0.40)))
-        .corner_radius(CornerRadius::same(8))
+        .fill(palette.sakura.wash)
+        .stroke(Stroke::new(1.0_f32, palette.sakura.border))
+        .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui_icon(ui, VectorIcon::AlertTriangle, 14.0, palette.danger);
-                ui.label(RichText::new(err).size(FONT_CAPTION).color(palette.danger));
+                ui_icon(ui, VectorIcon::AlertTriangle, 14.0, palette.sakura.ink);
+                ui.label(
+                    RichText::new(err)
+                        .size(FONT_CAPTION)
+                        .color(palette.sakura.ink),
+                );
             });
         });
+}
+
+/// Resolves the harmonized [`MacaronTriad`] for a specific topology node, specializing Exit Nodes
+/// (`TopoTier::Proxy`) so `DIRECT` renders in Peach and `REJECT`/`DROP` renders in Sakura.
+fn node_topo_triad(tier: TopoTier, node_name: &str, palette: &ThemePalette) -> MacaronTriad {
+    if tier == TopoTier::Proxy {
+        let upper = node_name.trim().to_ascii_uppercase();
+        if upper == "DIRECT" {
+            return palette.peach;
+        }
+        if upper.contains("REJECT") || upper.contains("DROP") {
+            return palette.sakura;
+        }
+        return palette.mint;
+    }
+    tier.triad(palette)
 }
 
 fn lookup_proxy_node<'a>(snap: &'a UiSnapshot, node_name: &str) -> Option<&'a ProxyNodeView> {
@@ -3146,18 +3504,31 @@ fn lookup_target_latency(snap: &UiSnapshot, target: &NetworkLatencyTarget) -> Op
         .copied()
 }
 
-/// Website connectivity tier coloring:
-/// - `< 200ms`: `palette.success`
-/// - `200..=500ms`: `palette.warning`
-/// - `> 500ms` or timeout: `palette.danger`
-/// - Untested: `palette.border_strong`
-fn connectivity_tier_color(measured: Option<Option<u32>>, palette: &ThemePalette) -> Color32 {
+/// Website connectivity Macaron triad coloring:
+/// - `< 150ms`: `palette.mint`
+/// - `150..350ms`: `palette.sky`
+/// - `350..800ms`: `palette.peach`
+/// - `>= 800ms` or timeout: `palette.sakura`
+/// - In-flight probe (absent from `latency_results` while `testing == true`): `palette.sky`
+/// - Idle untested: `None`
+fn connectivity_tier_triad(
+    measured: Option<Option<u32>>,
+    testing: bool,
+    palette: &ThemePalette,
+) -> Option<MacaronTriad> {
     match measured {
-        Some(Some(ms)) if ms > 0 && ms < 200 => palette.success,
-        Some(Some(ms)) if ms > 0 && ms <= 500 => palette.warning,
-        Some(_) => palette.danger,
-        None => palette.border_strong,
+        Some(Some(ms)) if ms > 0 && ms < 150 => Some(palette.mint),
+        Some(Some(ms)) if ms > 0 && ms < 350 => Some(palette.sky),
+        Some(Some(ms)) if ms > 0 && ms < 800 => Some(palette.peach),
+        Some(_) => Some(palette.sakura),
+        None => testing.then_some(palette.sky),
     }
+}
+
+fn connectivity_tier_color(measured: Option<Option<u32>>, palette: &ThemePalette) -> Color32 {
+    connectivity_tier_triad(measured, false, palette)
+        .map(|t| t.ink)
+        .unwrap_or(palette.border_strong)
 }
 
 /// Extracts concise hostname (`"https://www.google.com/generate_204"` -> `"www.google.com"`).
@@ -3475,6 +3846,8 @@ mod tests {
             }],
             hidden: false,
             testing: false,
+            tested_count: 0,
+            total_test_count: 0,
         });
         snap.network_probe.route_preview = Some(RoutePreviewOutcome {
             query_target: "www.google.com".to_string(),
@@ -3570,6 +3943,381 @@ mod tests {
             extract_concise_host("https://www.google.com/generate_204"),
             "www.google.com"
         );
+    }
+
+    #[test]
+    fn streaming_connectivity_triads_and_topology_macaron_mapping_are_exact() {
+        for palette in [
+            ThemePalette::studio_cream_light(),
+            ThemePalette::twilight_cocoa_dark(),
+        ] {
+            assert_eq!(
+                connectivity_tier_triad(Some(Some(80)), true, &palette),
+                Some(palette.mint)
+            );
+            assert_eq!(
+                connectivity_tier_triad(Some(Some(220)), true, &palette),
+                Some(palette.sky)
+            );
+            assert_eq!(
+                connectivity_tier_triad(Some(Some(560)), true, &palette),
+                Some(palette.peach)
+            );
+            assert_eq!(
+                connectivity_tier_triad(Some(Some(920)), true, &palette),
+                Some(palette.sakura)
+            );
+            assert_eq!(
+                connectivity_tier_triad(Some(None), true, &palette),
+                Some(palette.sakura)
+            );
+            // Missing target key while streaming probe runs renders subtle Sky pill (not stale error)
+            assert_eq!(
+                connectivity_tier_triad(None, true, &palette),
+                Some(palette.sky)
+            );
+            assert_eq!(connectivity_tier_triad(None, false, &palette), None);
+
+            // Exit Node Macaron triad specialization
+            assert_eq!(
+                node_topo_triad(TopoTier::Proxy, "HK-IEPL-01", &palette),
+                palette.mint
+            );
+            assert_eq!(
+                node_topo_triad(TopoTier::Proxy, "DIRECT", &palette),
+                palette.peach
+            );
+            assert_eq!(
+                node_topo_triad(TopoTier::Proxy, "REJECT-DROP", &palette),
+                palette.sakura
+            );
+            assert_eq!(
+                node_topo_triad(TopoTier::Rule, "DOMAIN-SUFFIX: github.com", &palette),
+                palette.lavender
+            );
+            assert_eq!(
+                node_topo_triad(TopoTier::Group, "Proxy", &palette),
+                palette.sky
+            );
+        }
+
+        // Verify partial streaming probe renders cleanly in headless egui
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::studio_cream_light();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        struct NoopWinCtrl;
+        impl WindowController for NoopWinCtrl {
+            fn show_and_focus(&self) {}
+            fn hide_to_tray(&self, _release: bool) {}
+            fn toggle_visibility(&self, _trim: bool) {}
+            fn is_visible(&self) -> bool {
+                true
+            }
+            fn request_repaint(&self) {}
+            fn request_close(&self) {}
+            fn copy_to_clipboard(&self, _text: &str) -> bool {
+                true
+            }
+        }
+        let win_ctrl: Arc<dyn WindowController> = Arc::new(NoopWinCtrl);
+        let mut snap = UiSnapshot::default();
+        snap.network_probe.latency_testing = true;
+        snap.network_probe
+            .latency_results
+            .insert("https://www.google.com/generate_204".to_string(), Some(96));
+
+        let mut view = NetworkViewState {
+            active_tab: NetworkSubTab::Connectivity,
+            auto_latency_probed: true,
+            auto_ip_probed: true,
+            ..Default::default()
+        };
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                view.show(
+                    ui,
+                    &snap,
+                    &palette,
+                    I18n::new(AppLanguage::EnUs),
+                    &cmd_tx,
+                    &win_ctrl,
+                );
+            });
+        });
+        assert!(!out.shapes.is_empty());
+    }
+
+    fn collect_shapes<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
+        match shape {
+            Shape::Vec(children) => {
+                for ch in children {
+                    collect_shapes(ch, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+
+    #[test]
+    fn route_preview_pipeline_cards_have_82px_height_zero_text_overflow_and_collapsible_dns() {
+        use crate::theme::{apply_theme, build_system_font_definitions};
+        use cp_types::ThemeMode;
+
+        struct NoopWinCtrl;
+        impl WindowController for NoopWinCtrl {
+            fn show_and_focus(&self) {}
+            fn hide_to_tray(&self, _release: bool) {}
+            fn toggle_visibility(&self, _trim: bool) {}
+            fn is_visible(&self) -> bool {
+                true
+            }
+            fn request_repaint(&self) {}
+            fn request_close(&self) {}
+            fn copy_to_clipboard(&self, _text: &str) -> bool {
+                true
+            }
+        }
+        let win_ctrl: Arc<dyn WindowController> = Arc::new(NoopWinCtrl);
+
+        let mut snap = UiSnapshot::default();
+        Arc::make_mut(&mut snap.groups).push(ProxyGroupView {
+            name: "Proxy".to_string(),
+            group_type: "Selector".to_string(),
+            now: "HK-VLESS-01".to_string(),
+            all: vec![ProxyNodeView {
+                name: "HK-VLESS-01".to_string(),
+                proxy_type: "VLESS".to_string(),
+                alive: true,
+                delay_ms: Some(42),
+                udp: true,
+                smart_weight: None,
+                provider_name: None,
+            }],
+            hidden: false,
+            testing: false,
+            tested_count: 0,
+            total_test_count: 0,
+        });
+
+        let outcome = RoutePreviewOutcome {
+            query_target: "www.bilibili.com".to_string(),
+            dst_port: 443,
+            network: "tcp".to_string(),
+            outbound_mode: OutboundMode::Rule,
+            dns_answers: vec![
+                MihomoDnsAnswer {
+                    name: "www.bilibili.com".to_string(),
+                    record_type: 5,
+                    ttl: 120,
+                    data: "a.w.bilicdn1.com.".to_string(),
+                },
+                // Duplicate (record_type=5, data="a.w.bilicdn1.com.") must be deduplicated
+                MihomoDnsAnswer {
+                    name: "www.bilibili.com".to_string(),
+                    record_type: 5,
+                    ttl: 60,
+                    data: "a.w.bilicdn1.com.".to_string(),
+                },
+                MihomoDnsAnswer {
+                    name: "a.w.bilicdn1.com.".to_string(),
+                    record_type: 1,
+                    ttl: 30,
+                    data: "114.236.92.101".to_string(),
+                },
+                MihomoDnsAnswer {
+                    name: "a.w.bilicdn1.com.".to_string(),
+                    record_type: 1,
+                    ttl: 30,
+                    data: "114.236.92.102".to_string(),
+                },
+                MihomoDnsAnswer {
+                    name: "a.w.bilicdn1.com.".to_string(),
+                    record_type: 1,
+                    ttl: 30,
+                    data: "114.236.92.103".to_string(),
+                },
+                MihomoDnsAnswer {
+                    name: "a.w.bilicdn1.com.".to_string(),
+                    record_type: 1,
+                    ttl: 30,
+                    data: "114.236.92.104".to_string(),
+                },
+                MihomoDnsAnswer {
+                    name: "a.w.bilicdn1.com.".to_string(),
+                    record_type: 1,
+                    ttl: 30,
+                    data: "114.236.92.105".to_string(),
+                },
+                MihomoDnsAnswer {
+                    name: "a.w.bilicdn1.com.".to_string(),
+                    record_type: 1,
+                    ttl: 30,
+                    data: "114.236.92.106".to_string(),
+                },
+                MihomoDnsAnswer {
+                    name: "a.w.bilicdn1.com.".to_string(),
+                    record_type: 1,
+                    ttl: 30,
+                    data: "114.236.92.107".to_string(),
+                },
+                // Duplicate IP record must be deduplicated
+                MihomoDnsAnswer {
+                    name: "a.w.bilicdn1.com.".to_string(),
+                    record_type: 1,
+                    ttl: 15,
+                    data: "114.236.92.107".to_string(),
+                },
+            ],
+            resolved_ips: Vec::new(),
+            dns_error: None,
+            matched_rule_index: Some(15),
+            matched_rule_type: "DomainSuffix".to_string(),
+            matched_rule_payload: "bilibili.com".to_string(),
+            outbound_chain: vec!["Proxy".to_string(), "HK-VLESS-01".to_string()],
+            final_exit_node: "HK-VLESS-01".to_string(),
+        };
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let ctx = egui::Context::default();
+            let (fonts, _) = build_system_font_definitions();
+            ctx.set_fonts(fonts);
+            let palette = apply_theme(&ctx, mode);
+
+            let mut expanded = false;
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1020.0, 640.0))),
+                ..Default::default()
+            };
+            let out_collapsed = ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_route_preview_pipeline(
+                        ui,
+                        &outcome,
+                        "chrome.exe",
+                        &mut expanded,
+                        &snap,
+                        &palette,
+                        I18n::new(AppLanguage::ZhCn),
+                        &win_ctrl,
+                    );
+                });
+            });
+
+            let mut flat = Vec::new();
+            for clipped in &out_collapsed.shapes {
+                collect_shapes(&clipped.shape, &mut flat);
+            }
+
+            let stage_cards: Vec<Rect> = flat
+                .iter()
+                .filter_map(|s| match s {
+                    Shape::Rect(rs)
+                        if (rs.rect.height() - 82.0).abs() <= 0.5 && rs.rect.width() >= 147.5 =>
+                    {
+                        Some(rs.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                stage_cards.len(),
+                4,
+                "expected 4 pipeline stage cards of height 82.0px, got {stage_cards:?}"
+            );
+
+            let text_shapes: Vec<&egui::epaint::TextShape> = flat
+                .iter()
+                .filter_map(|s| match s {
+                    Shape::Text(ts) => Some(ts),
+                    _ => None,
+                })
+                .collect();
+
+            for card_rect in &stage_cards {
+                let card_texts: Vec<_> = text_shapes
+                    .iter()
+                    .filter(|ts| {
+                        ts.pos.x >= card_rect.left()
+                            && ts.pos.x <= card_rect.right()
+                            && ts.pos.y >= card_rect.top() - 4.0
+                            && ts.pos.y <= card_rect.bottom() + 24.0
+                    })
+                    .collect();
+                assert_eq!(
+                    card_texts.len(),
+                    3,
+                    "each stage card must paint 3 text rows (caption/title/subtitle), card={card_rect:?}"
+                );
+                for ts in card_texts {
+                    let text_rect = Rect::from_min_size(ts.pos, ts.galley.size());
+                    assert!(
+                        text_rect.top() >= card_rect.top(),
+                        "text '{}' top ({:.1}) overflowed card top ({:.1})",
+                        ts.galley.text(),
+                        text_rect.top(),
+                        card_rect.top()
+                    );
+                    assert!(
+                        text_rect.bottom() <= card_rect.bottom(),
+                        "text '{}' bottom ({:.1}) overflowed card bottom ({:.1})",
+                        ts.galley.text(),
+                        text_rect.bottom(),
+                        card_rect.bottom()
+                    );
+                }
+            }
+
+            let all_texts: Vec<&str> = text_shapes.iter().map(|ts| ts.galley.text()).collect();
+            assert!(
+                all_texts.contains(&"8 条记录"),
+                "expected deduplicated DNS count badge '8 条记录', got {all_texts:?}"
+            );
+            assert!(
+                all_texts.contains(&"+2 条更多"),
+                "expected collapsed DNS toggle '+2 条更多', got {all_texts:?}"
+            );
+            assert!(
+                !all_texts.iter().any(|t| t.contains("114.236.92.106")),
+                "7th unique DNS record should be hidden while collapsed"
+            );
+
+            // Expand DNS answers and verify all 8 unique records + Collapse button appear
+            expanded = true;
+            let out_expanded = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_route_preview_pipeline(
+                        ui,
+                        &outcome,
+                        "chrome.exe",
+                        &mut expanded,
+                        &snap,
+                        &palette,
+                        I18n::new(AppLanguage::ZhCn),
+                        &win_ctrl,
+                    );
+                });
+            });
+            let mut flat_exp = Vec::new();
+            for clipped in &out_expanded.shapes {
+                collect_shapes(&clipped.shape, &mut flat_exp);
+            }
+            let exp_texts: Vec<&str> = flat_exp
+                .iter()
+                .filter_map(|s| match s {
+                    Shape::Text(ts) => Some(ts.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                exp_texts.contains(&"收起"),
+                "expected expanded DNS toggle '收起', got {exp_texts:?}"
+            );
+            assert!(
+                exp_texts.iter().any(|t| t.contains("114.236.92.106"))
+                    && exp_texts.iter().any(|t| t.contains("114.236.92.107")),
+                "expanded DNS view should display remaining unique records"
+            );
+        }
     }
 
     #[test]

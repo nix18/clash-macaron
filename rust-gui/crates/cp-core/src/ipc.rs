@@ -14,10 +14,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -570,18 +571,19 @@ impl MihomoClient {
         Ok(delay)
     }
 
-    /// Concurrently tests delays for a list of `(proxy_name, provider_name)` nodes bounded by a `Semaphore`.
-    pub async fn test_group_nodes_concurrent(
+    /// Streams delay measurements for `(proxy_name, provider_name)` pairs over `tx` as each
+    /// individual probe completes via `tokio::task::JoinSet` + `Arc<Semaphore>`.
+    pub async fn test_group_nodes_with_providers_stream(
         &self,
         nodes: Vec<(String, Option<String>)>,
-        test_url: &str,
+        test_url: String,
         timeout_ms: u32,
         concurrency: usize,
-    ) -> BTreeMap<String, Option<u32>> {
+        tx: mpsc::UnboundedSender<(String, Option<u32>)>,
+    ) {
         let limit = concurrency.clamp(1, 64);
         let sem = Arc::new(Semaphore::new(limit));
-        let url_owned = test_url.to_string();
-        let mut handles = Vec::with_capacity(nodes.len());
+        let mut set = tokio::task::JoinSet::new();
 
         let mut seen = HashSet::new();
         for (proxy_name, provider_opt) in nodes {
@@ -590,8 +592,8 @@ impl MihomoClient {
             }
             let client = self.clone();
             let sem_clone = Arc::clone(&sem);
-            let url_clone = url_owned.clone();
-            handles.push(tokio::spawn(async move {
+            let url_clone = test_url.clone();
+            set.spawn(async move {
                 let _permit = sem_clone.acquire_owned().await.ok();
                 let res = client
                     .test_proxy_delay_with_provider(
@@ -603,15 +605,61 @@ impl MihomoClient {
                     .await
                     .ok();
                 (proxy_name, res)
-            }));
+            });
         }
 
-        let mut results = BTreeMap::new();
-        for handle in handles {
-            if let Ok((name, delay_opt)) = handle.await {
-                results.insert(name, delay_opt);
+        while let Some(joined) = set.join_next().await {
+            if let Ok(pair) = joined {
+                if tx.send(pair).is_err() {
+                    set.abort_all();
+                    break;
+                }
             }
         }
+    }
+
+    /// Streams delay measurements for `nodes` over `tx` the instant each node finishes.
+    pub async fn test_group_nodes_stream(
+        &self,
+        nodes: Vec<String>,
+        test_url: String,
+        timeout_ms: u32,
+        concurrency: usize,
+        tx: mpsc::UnboundedSender<(String, Option<u32>)>,
+    ) {
+        let pairs = nodes.into_iter().map(|p| (p, None)).collect();
+        self.test_group_nodes_with_providers_stream(pairs, test_url, timeout_ms, concurrency, tx)
+            .await;
+    }
+
+    /// Concurrently tests delays for a list of `(proxy_name, provider_name)` nodes bounded by a `Semaphore`.
+    pub async fn test_group_nodes_concurrent(
+        &self,
+        nodes: Vec<(String, Option<String>)>,
+        test_url: &str,
+        timeout_ms: u32,
+        concurrency: usize,
+    ) -> BTreeMap<String, Option<u32>> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = self.clone();
+        let url_owned = test_url.to_string();
+        let producer = tokio::spawn(async move {
+            client
+                .test_group_nodes_with_providers_stream(
+                    nodes,
+                    url_owned,
+                    timeout_ms,
+                    concurrency,
+                    tx,
+                )
+                .await;
+        });
+
+        let mut results = BTreeMap::new();
+        while let Some((name, delay_opt)) = rx.recv().await {
+            results.insert(name, delay_opt);
+        }
+        let _ = producer.await;
         results
     }
 
@@ -741,6 +789,22 @@ impl MihomoClient {
         )
         .await?;
         Ok(())
+    }
+
+    /// Triggers Mihomo built-in online core upgrade (`POST /upgrade`) with a 90-second timeout,
+    /// accepting HTTP `200 OK` or `204 No Content`.
+    pub async fn upgrade_core(&self) -> Result<()> {
+        let (status, bytes) = self
+            .request_status_and_bytes(Method::POST, "/upgrade", None, Duration::from_secs(90))
+            .await?;
+        if status == StatusCode::OK || status == StatusCode::NO_CONTENT {
+            return Ok(());
+        }
+        let detail = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).trim().to_string());
+        anyhow::bail!("Mihomo 内核在线升级失败 ({status}): {detail}");
     }
 }
 
@@ -1084,6 +1148,8 @@ async fn parse_proxy_groups_from_map(
             all: nodes,
             hidden: g_entry.hidden,
             testing: false,
+            tested_count: 0,
+            total_test_count: 0,
         });
     }
 
@@ -1321,16 +1387,18 @@ pub(crate) fn shared_ws_tls_connector() -> &'static tokio_rustls::TlsConnector {
     })
 }
 
-async fn consume_ws_text_messages<S, F>(
+async fn consume_ws_text_messages<S, F, P>(
     stream: S,
     ws_uri: &str,
     secret: Option<&str>,
     stop_rx: &mut watch::Receiver<bool>,
+    should_pause: &P,
     mut on_text: F,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnMut(&str),
+    P: Fn() -> bool,
 {
     let req = build_ws_handshake_request(ws_uri, secret)?;
     let (mut ws_stream, _) = tokio::time::timeout(
@@ -1341,10 +1409,20 @@ where
     .context("WebSocket 握手超时")?
     .context("WebSocket 握手失败")?;
 
+    let mut pause_check = tokio::time::interval(Duration::from_millis(400));
+    pause_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    pause_check.tick().await;
+
     loop {
         tokio::select! {
             changed = stop_rx.changed() => {
                 if changed.is_err() || *stop_rx.borrow() {
+                    let _ = futures_util::SinkExt::close(&mut ws_stream).await;
+                    return Ok(());
+                }
+            }
+            _ = pause_check.tick() => {
+                if should_pause() {
                     let _ = futures_util::SinkExt::close(&mut ws_stream).await;
                     return Ok(());
                 }
@@ -1372,28 +1450,30 @@ where
     }
 }
 
-async fn run_ws_stream_once<F>(
+async fn run_ws_stream_once<F, P>(
     endpoint: &IpcEndpoint,
     path_and_query: &str,
     stop_rx: &mut watch::Receiver<bool>,
+    should_pause: &P,
     on_text: F,
 ) -> Result<()>
 where
     F: FnMut(&str),
+    P: Fn() -> bool,
 {
     match endpoint {
         #[cfg(windows)]
         IpcEndpoint::NamedPipe(pipe_path) => {
             let pipe = open_named_pipe_with_retry(pipe_path).await?;
             let ws_uri = format!("ws://localhost{path_and_query}");
-            consume_ws_text_messages(pipe, &ws_uri, None, stop_rx, on_text).await
+            consume_ws_text_messages(pipe, &ws_uri, None, stop_rx, should_pause, on_text).await
         }
 
         #[cfg(unix)]
         IpcEndpoint::UnixSocket(sock_path) => {
             let sock = tokio::net::UnixStream::connect(sock_path).await?;
             let ws_uri = format!("ws://localhost{path_and_query}");
-            consume_ws_text_messages(sock, &ws_uri, None, stop_rx, on_text).await
+            consume_ws_text_messages(sock, &ws_uri, None, stop_rx, should_pause, on_text).await
         }
 
         IpcEndpoint::Http { base_url, secret } => {
@@ -1423,10 +1503,25 @@ where
                 .await
                 .context("HTTPS 控制器 WebSocket TLS 握手超时")?
                 .context("HTTPS 控制器 WebSocket TLS 握手失败")?;
-                consume_ws_text_messages(tls_stream, &ws_uri, secret.as_deref(), stop_rx, on_text)
-                    .await
+                consume_ws_text_messages(
+                    tls_stream,
+                    &ws_uri,
+                    secret.as_deref(),
+                    stop_rx,
+                    should_pause,
+                    on_text,
+                )
+                .await
             } else {
-                consume_ws_text_messages(tcp, &ws_uri, secret.as_deref(), stop_rx, on_text).await
+                consume_ws_text_messages(
+                    tcp,
+                    &ws_uri,
+                    secret.as_deref(),
+                    stop_rx,
+                    should_pause,
+                    on_text,
+                )
+                .await
             }
         }
     }
@@ -1502,19 +1597,54 @@ pub fn spawn_realtime_streams_with_tracker(
     conn_tracker: Arc<Mutex<ConnectionTracker>>,
     repaint_notify: Arc<dyn Fn() + Send + Sync>,
 ) -> RealtimeStreamsGuard {
+    spawn_realtime_streams_with_hibernation(
+        client,
+        log_level,
+        snapshot,
+        conn_tracker,
+        Arc::new(AtomicBool::new(false)),
+        repaint_notify,
+    )
+}
+
+/// Spawns resilient realtime collectors that pause background WebSocket streams while
+/// `ui_hibernating` is raised (`/traffic` stays active only while the main window or
+/// floating capsule is visible; `/memory`, `/connections`, and `/logs` pause while hidden).
+pub fn spawn_realtime_streams_with_hibernation(
+    client: MihomoClient,
+    log_level: String,
+    snapshot: Arc<RwLock<UiSnapshot>>,
+    conn_tracker: Arc<Mutex<ConnectionTracker>>,
+    ui_hibernating: Arc<AtomicBool>,
+    repaint_notify: Arc<dyn Fn() + Send + Sync>,
+) -> RealtimeStreamsGuard {
     let (stop_tx, stop_rx) = watch::channel(false);
 
-    // 1. `/traffic` stream
+    // 1. `/traffic` stream (active when main window is visible OR floating capsule is enabled)
     {
         let endpoint = client.endpoint().clone();
         let snap = Arc::clone(&snapshot);
+        let hibernating = Arc::clone(&ui_hibernating);
         let notify = Arc::clone(&repaint_notify);
         let mut rx = stop_rx.clone();
         tokio::spawn(async move {
             let mut backoff_ms = 1_000u64;
+            let should_pause = || {
+                hibernating.load(Ordering::Relaxed) && !snap.read().app_config.show_floating_window
+            };
             while !*rx.borrow() {
+                if should_pause() {
+                    while should_pause() && !*rx.borrow() {
+                        if wait_or_stopped(&mut rx, Duration::from_millis(400)).await {
+                            break;
+                        }
+                    }
+                    backoff_ms = 1_000;
+                    continue;
+                }
+
                 let started = std::time::Instant::now();
-                let _ = run_ws_stream_once(&endpoint, "/traffic", &mut rx, |txt| {
+                let _ = run_ws_stream_once(&endpoint, "/traffic", &mut rx, &should_pause, |txt| {
                     if let Ok(sample) = serde_json::from_str::<TrafficSample>(txt) {
                         {
                             let mut guard = snap.write();
@@ -1528,6 +1658,10 @@ pub fn spawn_realtime_streams_with_tracker(
                 if *rx.borrow() {
                     break;
                 }
+                if should_pause() {
+                    backoff_ms = 1_000;
+                    continue;
+                }
                 if started.elapsed() > Duration::from_secs(5) {
                     backoff_ms = 1_000;
                 }
@@ -1539,17 +1673,29 @@ pub fn spawn_realtime_streams_with_tracker(
         });
     }
 
-    // 2. `/memory` stream
+    // 2. `/memory` stream (paused while main window hibernates)
     {
         let endpoint = client.endpoint().clone();
         let snap = Arc::clone(&snapshot);
+        let hibernating = Arc::clone(&ui_hibernating);
         let notify = Arc::clone(&repaint_notify);
         let mut rx = stop_rx.clone();
         tokio::spawn(async move {
             let mut backoff_ms = 1_000u64;
+            let should_pause = || hibernating.load(Ordering::Relaxed);
             while !*rx.borrow() {
+                if should_pause() {
+                    while should_pause() && !*rx.borrow() {
+                        if wait_or_stopped(&mut rx, Duration::from_millis(400)).await {
+                            break;
+                        }
+                    }
+                    backoff_ms = 1_000;
+                    continue;
+                }
+
                 let started = std::time::Instant::now();
-                let _ = run_ws_stream_once(&endpoint, "/memory", &mut rx, |txt| {
+                let _ = run_ws_stream_once(&endpoint, "/memory", &mut rx, &should_pause, |txt| {
                     if let Ok(sample) = serde_json::from_str::<MemorySample>(txt) {
                         {
                             let mut guard = snap.write();
@@ -1563,6 +1709,10 @@ pub fn spawn_realtime_streams_with_tracker(
                 if *rx.borrow() {
                     break;
                 }
+                if should_pause() {
+                    backoff_ms = 1_000;
+                    continue;
+                }
                 if started.elapsed() > Duration::from_secs(5) {
                     backoff_ms = 1_000;
                 }
@@ -1574,18 +1724,28 @@ pub fn spawn_realtime_streams_with_tracker(
         });
     }
 
-    // 3. `/connections` stream with HTTP polling self-healing fallback
+    // 3. `/connections` stream with hibernation pause + immediate wake refresh + HTTP polling fallback
     {
         let cli = client.clone();
         let snap = Arc::clone(&snapshot);
         let tracker = Arc::clone(&conn_tracker);
+        let hibernating = Arc::clone(&ui_hibernating);
         let notify = Arc::clone(&repaint_notify);
         let mut rx = stop_rx.clone();
         tokio::spawn(async move {
             let endpoint = cli.endpoint().clone();
+            let should_pause = || hibernating.load(Ordering::Relaxed);
             while !*rx.borrow() {
-                let ws_res = run_ws_stream_once(&endpoint, "/connections", &mut rx, |txt| {
-                    if let Ok(conn_snap) = parse_connection_snapshot_bytes(txt.as_bytes()) {
+                if should_pause() {
+                    while should_pause() && !*rx.borrow() {
+                        if wait_or_stopped(&mut rx, Duration::from_millis(400)).await {
+                            break;
+                        }
+                    }
+                    if *rx.borrow() {
+                        break;
+                    }
+                    if let Ok(conn_snap) = cli.get_connections().await {
                         {
                             let mut guard = snap.write();
                             apply_connection_snapshot_with_tracker(
@@ -1597,11 +1757,30 @@ pub fn spawn_realtime_streams_with_tracker(
                         }
                         notify();
                     }
-                })
-                .await;
+                }
+
+                let ws_res =
+                    run_ws_stream_once(&endpoint, "/connections", &mut rx, &should_pause, |txt| {
+                        if let Ok(conn_snap) = parse_connection_snapshot_bytes(txt.as_bytes()) {
+                            {
+                                let mut guard = snap.write();
+                                apply_connection_snapshot_with_tracker(
+                                    &tracker,
+                                    &mut guard,
+                                    conn_snap,
+                                    Instant::now(),
+                                );
+                            }
+                            notify();
+                        }
+                    })
+                    .await;
 
                 if *rx.borrow() {
                     break;
+                }
+                if should_pause() {
+                    continue;
                 }
 
                 // Fallback poll once via REST before retrying WebSocket
@@ -1627,10 +1806,11 @@ pub fn spawn_realtime_streams_with_tracker(
         });
     }
 
-    // 4. `/logs` stream
+    // 4. `/logs` stream (paused while main window hibernates)
     {
         let endpoint = client.endpoint().clone();
         let snap = Arc::clone(&snapshot);
+        let hibernating = Arc::clone(&ui_hibernating);
         let notify = Arc::clone(&repaint_notify);
         let mut rx = stop_rx;
         let normalized_level = match log_level.trim().to_ascii_lowercase().as_str() {
@@ -1642,9 +1822,20 @@ pub fn spawn_realtime_streams_with_tracker(
         let path = format!("/logs?level={normalized_level}");
         tokio::spawn(async move {
             let mut backoff_ms = 1_000u64;
+            let should_pause = || hibernating.load(Ordering::Relaxed);
             while !*rx.borrow() {
+                if should_pause() {
+                    while should_pause() && !*rx.borrow() {
+                        if wait_or_stopped(&mut rx, Duration::from_millis(400)).await {
+                            break;
+                        }
+                    }
+                    backoff_ms = 1_000;
+                    continue;
+                }
+
                 let started = std::time::Instant::now();
-                let _ = run_ws_stream_once(&endpoint, &path, &mut rx, |txt| {
+                let _ = run_ws_stream_once(&endpoint, &path, &mut rx, &should_pause, |txt| {
                     if let Ok(frame) = serde_json::from_str::<RawMihomoLogFrame>(txt) {
                         if frame.payload.is_empty() {
                             return;
@@ -1666,6 +1857,10 @@ pub fn spawn_realtime_streams_with_tracker(
                 if *rx.borrow() {
                     break;
                 }
+                if should_pause() {
+                    backoff_ms = 1_000;
+                    continue;
+                }
                 if started.elapsed() > Duration::from_secs(5) {
                     backoff_ms = 1_000;
                 }
@@ -1678,4 +1873,92 @@ pub fn spawn_realtime_streams_with_tracker(
     }
 
     RealtimeStreamsGuard { stop_tx }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn upgrade_core_accepts_200_and_204_and_stream_emits_in_completion_order() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.starts_with("POST /upgrade ") {
+                        let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if first.contains("SLOW-NODE") {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        let body = r#"{"delay":220}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if first.contains("FAST-NODE") {
+                        let body = r#"{"delay":18}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let client = MihomoClient::new(IpcEndpoint::Http {
+            base_url: format!("http://{addr}"),
+            secret: None,
+        });
+
+        client.upgrade_core().await.unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cli = client.clone();
+        let handle = tokio::spawn(async move {
+            cli.test_group_nodes_stream(
+                vec!["SLOW-NODE".to_string(), "FAST-NODE".to_string()],
+                "https://www.gstatic.com/generate_204".to_string(),
+                3000,
+                4,
+                tx,
+            )
+            .await;
+        });
+
+        let mut received = Vec::new();
+        while let Some(item) = rx.recv().await {
+            received.push(item);
+        }
+        handle.await.unwrap();
+        server.abort();
+
+        assert_eq!(
+            received,
+            vec![
+                ("FAST-NODE".to_string(), Some(18)),
+                ("SLOW-NODE".to_string(), Some(220)),
+            ],
+            "fast node must stream before slow node completes"
+        );
+    }
 }

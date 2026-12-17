@@ -59,8 +59,10 @@ pub fn locate_core_binary_in_dirs(
     None
 }
 
-/// Builds candidate sidecar directories relative to `exe_dir` (and optional `cwd`), including
-/// ancestor `resources/sidecar` (output of `scripts/prepare-rust-sidecar.mjs`) and `extra/sidecar`.
+/// Builds candidate core binary directories prioritizing `<data_dir>/cores` (user-installed
+/// `mihomo-specific` or upgraded cores) FIRST, followed by bundled sidecar directories relative
+/// to `exe_dir` and `cwd` (`resources/sidecar`, `sidecar`, macOS `Contents/Resources/sidecar`,
+/// and ancestor `resources/sidecar` / `extra/sidecar`).
 pub(crate) fn collect_sidecar_candidate_dirs(
     exe_dir: Option<&Path>,
     cwd: Option<&Path>,
@@ -73,9 +75,16 @@ pub(crate) fn collect_sidecar_candidate_dirs(
         }
     }
 
+    // Check `<data_dir>/cores` FIRST so `mihomo-specific` and user-upgraded cores take precedence
+    let cores = dirs::cores_dir(data_dir);
+    candidate_dirs.push(cores);
+
     if let Some(dir) = exe_dir {
-        candidate_dirs.push(dir.join("resources").join("sidecar"));
-        candidate_dirs.push(dir.join("sidecar"));
+        for sidecar in [dir.join("resources").join("sidecar"), dir.join("sidecar")] {
+            if !candidate_dirs.contains(&sidecar) {
+                candidate_dirs.push(sidecar);
+            }
+        }
         // macOS `.app` bundle layout: `Contents/MacOS/clash-party` -> `Contents/Resources/sidecar`
         if let Some(contents_dir) = dir.parent() {
             push_unique_if_dir(
@@ -103,17 +112,12 @@ pub(crate) fn collect_sidecar_candidate_dirs(
         }
     }
 
-    let cores = dirs::cores_dir(data_dir);
-    if !candidate_dirs.contains(&cores) {
-        candidate_dirs.push(cores);
-    }
-
     candidate_dirs
 }
 
 /// Searches for the Mihomo executable in priority order:
-/// 1. `<exe_dir>/resources/sidecar/{mihomo|mihomo-alpha|mihomo-smart}(.exe)` (plus ancestor `resources/sidecar` & `extra/sidecar`)
-/// 2. `<data_dir>/cores/{stem}(.exe)`
+/// 1. `<data_dir>/cores/{stem}(.exe)` (including `mihomo-specific` and user-downloaded cores)
+/// 2. `<exe_dir>/resources/sidecar/{mihomo|mihomo-alpha|mihomo-smart}(.exe)` (plus ancestor `resources/sidecar` & `extra/sidecar`)
 /// 3. System `PATH`
 pub fn locate_core_binary(data_dir: &Path, variant: CoreVariant) -> Option<PathBuf> {
     let exe_path = std::env::current_exe().ok();
@@ -969,5 +973,62 @@ impl CoreProcessManager {
         if let Some(sock_path) = self.managed_unix_socket.take() {
             let _ = fs::remove_file(sock_path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static MGR_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn cores_dir_mihomo_specific_and_custom_cores_take_precedence_over_sidecar() {
+        let seq = MGR_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("cp_mgr_precedence_{}_{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let exe_dir = root.join("app");
+        let sidecar_dir = exe_dir.join("resources").join("sidecar");
+        let data_dir = root.join("data");
+        let cores_dir = dirs::cores_dir(&data_dir);
+        fs::create_dir_all(&sidecar_dir).unwrap();
+        fs::create_dir_all(&cores_dir).unwrap();
+
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        let sidecar_mihomo = sidecar_dir.join(format!("mihomo{ext}"));
+        let sidecar_alpha = sidecar_dir.join(format!("mihomo-alpha{ext}"));
+        let sidecar_specific = sidecar_dir.join(format!("mihomo-specific{ext}"));
+        let cores_specific = cores_dir.join(format!("mihomo-specific{ext}"));
+        let cores_alpha = cores_dir.join(format!("mihomo-alpha{ext}"));
+
+        fs::write(&sidecar_mihomo, b"bundled-mihomo").unwrap();
+        fs::write(&sidecar_alpha, b"bundled-alpha").unwrap();
+        fs::write(&sidecar_specific, b"bundled-specific").unwrap();
+        fs::write(&cores_specific, b"downloaded-specific").unwrap();
+        fs::write(&cores_alpha, b"downloaded-alpha").unwrap();
+
+        let search_dirs = collect_sidecar_candidate_dirs(Some(&exe_dir), None, &data_dir);
+        assert_eq!(search_dirs.first(), Some(&cores_dir));
+
+        // `<data_dir>/cores/mihomo-specific` takes precedence over `sidecar/mihomo-specific`
+        assert_eq!(
+            locate_core_binary_in_dirs(CoreVariant::MihomoSpecific, &search_dirs),
+            Some(cores_specific)
+        );
+        // User-downloaded `<data_dir>/cores/mihomo-alpha` takes precedence over `sidecar/mihomo-alpha`
+        assert_eq!(
+            locate_core_binary_in_dirs(CoreVariant::MihomoAlpha, &search_dirs),
+            Some(cores_alpha)
+        );
+        // Bundled `sidecar/mihomo` remains the fallback when `<data_dir>/cores/mihomo` is absent
+        assert_eq!(
+            locate_core_binary_in_dirs(CoreVariant::Mihomo, &search_dirs),
+            Some(sidecar_mihomo)
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

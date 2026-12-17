@@ -2,11 +2,11 @@ use crate::command_palette::{CommandPaletteState, PaletteOutcome};
 use crate::floating_pill::{apply_pill_action, show_floating_pill};
 use crate::i18n::{I18n, TextKey};
 use crate::icons::{icon_ghost_button, paint_icon, ui_icon, VectorIcon};
+use crate::macaron_art::{paint_ambient_glows, paint_mascot_badge};
 use crate::theme::{
     apply_theme, install_system_fonts, resolve_is_dark, ThemePalette, CONTROL_HEIGHT, FONT_BODY,
     FONT_CAPTION, FONT_MICRO, FONT_TITLE,
 };
-use crate::tray::load_app_icon_rgba;
 use crate::views::{
     connections::ConnectionsViewState, network::NetworkViewState, overrides::OverridesViewState,
     prefs_command_from_config, profiles::ProfilesViewState, proxies::ProxiesViewState,
@@ -14,21 +14,23 @@ use crate::views::{
     traffic_logs::TrafficLogsViewState,
 };
 use cp_types::{
-    format_speed, AppLanguage, CoreCommand, NavPage, ThemeMode, ToastLevel, ToastMessage,
-    UiSnapshot, WindowController,
+    format_speed, AppLanguage, AppUpdateStatus, CoreCommand, NavPage, ThemeMode, ToastLevel,
+    ToastMessage, UiSnapshot, WindowController,
 };
 use egui::{
-    pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, Frame, Id, Key, Label, Layout,
-    Margin, Modifiers, Order, Rect, RichText, Sense, Stroke, StrokeKind, TextStyle, TextWrapMode,
-    TextureHandle, TextureOptions, Ui, UiBuilder, ViewportCommand, WidgetText,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Label, LayerId,
+    Layout, Margin, Modifiers, Order, PointerButton, Rect, ResizeDirection, RichText, Sense,
+    Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, ViewportCommand, WidgetText,
 };
 use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
+
+const WAKE_MINIMIZE_GRACE: Duration = Duration::from_millis(700);
 
 struct LocalUiToast {
     text: String,
@@ -43,9 +45,10 @@ pub struct ClashPartyNativeApp {
     current_page: NavPage,
     palette: ThemePalette,
     applied_theme_key: Option<(ThemeMode, bool)>,
-    brand_logo: Option<TextureHandle>,
+    last_use_window_frame: Option<bool>,
     tray_available: bool,
     hidden_to_tray: bool,
+    last_wake_at: Option<Instant>,
     ui_hibernating: Arc<AtomicBool>,
     win_ctrl: Arc<dyn WindowController>,
     shutdown_dispatched: bool,
@@ -76,18 +79,16 @@ impl ClashPartyNativeApp {
     ) -> Self {
         install_system_fonts(&cc.egui_ctx);
 
-        let initial_theme_mode = snapshot.read().app_config.app_theme;
+        let (initial_theme_mode, initial_show_floating) = {
+            let s = snapshot.read();
+            (s.app_config.app_theme, s.app_config.show_floating_window)
+        };
         let is_dark = resolve_is_dark(initial_theme_mode, cc.egui_ctx.system_theme());
         let palette = apply_theme(&cc.egui_ctx, initial_theme_mode);
 
-        let brand_logo = load_app_icon_rgba().map(|(rgba, w, h)| {
-            let color_img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-            cc.egui_ctx
-                .load_texture("cp_brand_logo", color_img, TextureOptions::LINEAR)
-        });
-
         let effective_hidden = initial_hidden && tray_available;
-        ui_hibernating.store(effective_hidden, Ordering::Release);
+        let initial_hibernating = effective_hidden && (cfg!(windows) || !initial_show_floating);
+        ui_hibernating.store(initial_hibernating, Ordering::Release);
 
         Self {
             snapshot,
@@ -96,9 +97,10 @@ impl ClashPartyNativeApp {
             current_page: NavPage::Proxies,
             palette,
             applied_theme_key: Some((initial_theme_mode, is_dark)),
-            brand_logo,
+            last_use_window_frame: None,
             tray_available,
             hidden_to_tray: effective_hidden,
+            last_wake_at: None,
             ui_hibernating,
             win_ctrl,
             shutdown_dispatched: false,
@@ -125,6 +127,47 @@ impl ClashPartyNativeApp {
         }
     }
 
+    fn sync_window_frame_if_needed(&mut self, ctx: &egui::Context, use_window_frame: bool) {
+        if self.last_use_window_frame != Some(use_window_frame) {
+            ctx.send_viewport_cmd(ViewportCommand::Decorations(use_window_frame));
+            self.last_use_window_frame = Some(use_window_frame);
+        }
+    }
+
+    fn handle_close_action(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &mut UiSnapshot,
+        from_os_close_event: bool,
+    ) {
+        if self.tray_available && !snap.app_config.disable_tray {
+            if from_os_close_event {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
+            self.hidden_to_tray = true;
+            self.last_wake_at = None;
+            self.command_palette.close();
+            self.win_ctrl
+                .hide_to_tray(snap.app_config.release_window_on_close);
+            self.snapshot.write().hide_window_requested = false;
+            snap.hide_window_requested = false;
+            let should_hibernate = cfg!(windows) || !snap.app_config.show_floating_window;
+            self.ui_hibernating
+                .store(should_hibernate, Ordering::Release);
+        } else {
+            if !self.shutdown_dispatched {
+                self.shutdown_dispatched = true;
+                let _ = self.cmd_tx.send(CoreCommand::Shutdown);
+            }
+            if !from_os_close_event {
+                self.win_ctrl.request_close();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+    }
+
     fn wake_main_window(&mut self, ctx: &egui::Context) {
         // Restore OS window visibility & focus first, then clear wake request flags so
         // `WindowController::show_and_focus` setting `show_window_requested = true` is consumed once.
@@ -136,15 +179,24 @@ impl ClashPartyNativeApp {
             w.open_command_palette_requested = false;
         }
         self.hidden_to_tray = false;
+        self.last_wake_at = Some(Instant::now());
         self.ui_hibernating.store(false, Ordering::Release);
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
+    fn is_minimized_for_hibernation(&self, is_minimized: bool) -> bool {
+        is_minimized
+            && !self
+                .last_wake_at
+                .is_some_and(|t| t.elapsed() < WAKE_MINIMIZE_GRACE)
+    }
+
     fn apply_external_hide_to_tray(&mut self, ctx: &egui::Context) {
         self.snapshot.write().hide_window_requested = false;
         self.hidden_to_tray = true;
+        self.last_wake_at = None;
         self.command_palette.close();
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
@@ -181,21 +233,7 @@ impl ClashPartyNativeApp {
         // 3. Intercept OS window close button -> Close-to-tray zero-repaint hibernation
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested {
-            if self.tray_available && !snap.app_config.disable_tray {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.hidden_to_tray = true;
-                self.command_palette.close();
-                self.win_ctrl
-                    .hide_to_tray(snap.app_config.release_window_on_close);
-                self.snapshot.write().hide_window_requested = false;
-                snap.hide_window_requested = false;
-                if cfg!(windows) || !snap.app_config.show_floating_window {
-                    self.ui_hibernating.store(true, Ordering::Release);
-                }
-            } else if !self.shutdown_dispatched {
-                self.shutdown_dispatched = true;
-                let _ = self.cmd_tx.send(CoreCommand::Shutdown);
-            }
+            self.handle_close_action(ctx, snap, true);
         }
 
         true
@@ -224,23 +262,31 @@ impl ClashPartyNativeApp {
         }
     }
 
-    fn render_sidebar(&mut self, ctx: &egui::Context, snap: &UiSnapshot, i18n: I18n) {
+    fn render_sidebar(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &UiSnapshot,
+        i18n: I18n,
+        is_maximized: bool,
+    ) {
         let palette = self.palette;
+        let frameless = !snap.app_config.use_window_frame;
         let sidebar_w = snap.app_config.sider_width.clamp(190.0, 250.0);
 
         egui::SidePanel::left("cp_left_navigation_sidebar")
             .exact_width(sidebar_w)
             .resizable(false)
             .show_separator_line(false)
-            .frame(
-                Frame::new()
-                    .fill(palette.bg_sidebar)
-                    .inner_margin(Margin::symmetric(12, 12)),
-            )
+            .frame(Frame::new().fill(palette.bg_sidebar).inner_margin(Margin {
+                left: 12,
+                right: 12,
+                top: 6,
+                bottom: 12,
+            }))
             .show(ctx, |ui| {
                 let inner_max = ui.max_rect();
                 let panel_outer = Rect::from_min_max(
-                    pos2(inner_max.left() - 12.0, inner_max.top() - 12.0),
+                    pos2(inner_max.left() - 12.0, inner_max.top() - 6.0),
                     pos2(inner_max.right() + 12.0, inner_max.bottom() + 12.0),
                 );
                 let border_x = panel_outer.right() - 0.5;
@@ -249,7 +295,7 @@ impl ClashPartyNativeApp {
                         pos2(border_x, panel_outer.top()),
                         pos2(border_x, panel_outer.bottom()),
                     ],
-                    Stroke::new(1.0_f32, palette.border),
+                    Stroke::new(1.0_f32, palette.border_subtle),
                 );
 
                 // Fixed-height bottom telemetry & core status footer (eliminates bottom_up stretching bug)
@@ -269,9 +315,9 @@ impl ClashPartyNativeApp {
                         if ui.is_rect_visible(card_rect) {
                             ui.painter().rect(
                                 card_rect,
-                                CornerRadius::same(8),
+                                CornerRadius::same(12),
                                 palette.bg_card,
-                                Stroke::new(1.0_f32, palette.border),
+                                Stroke::new(1.0_f32, palette.border_subtle),
                                 StrokeKind::Inside,
                             );
 
@@ -285,11 +331,11 @@ impl ClashPartyNativeApp {
                                 inner.max,
                             );
 
-                            // Row 1: 5.5px status dot + Core :port on left, mode micro-label on right
+                            // Row 1: 5.5px Macaron semantic dot + Core :port on left, mode micro-label on right
                             let dot_col = if snap.core_running {
-                                palette.success
+                                palette.mint.ink
                             } else {
-                                palette.danger
+                                palette.sakura.ink
                             };
                             ui.painter().circle_filled(
                                 pos2(row1_rect.left() + 3.0, row1_rect.center().y),
@@ -351,7 +397,7 @@ impl ClashPartyNativeApp {
                                 .truncate(),
                             );
 
-                            // Row 2: Pure left_to_right dual-zone speed telemetry with vector arrows
+                            // Row 2: Pure left_to_right dual-zone speed telemetry with Sky (down) & Mint (up) tones
                             let down_txt = format_speed(snap.traffic_current.down);
                             let up_txt = format_speed(snap.traffic_current.up);
                             let half_gap = 4.0;
@@ -373,13 +419,13 @@ impl ClashPartyNativeApp {
                                     .layout(Layout::left_to_right(Align::Center)),
                             );
                             down_ui.spacing_mut().item_spacing.x = 3.0;
-                            ui_icon(&mut down_ui, VectorIcon::ArrowDown, 10.5, palette.accent);
+                            ui_icon(&mut down_ui, VectorIcon::ArrowDown, 10.5, palette.sky.ink);
                             down_ui.add(
                                 Label::new(
                                     RichText::new(down_txt)
                                         .size(FONT_MICRO)
                                         .monospace()
-                                        .color(palette.text_primary),
+                                        .color(palette.sky.ink),
                                 )
                                 .truncate(),
                             );
@@ -388,7 +434,7 @@ impl ClashPartyNativeApp {
                                 RichText::new(&up_txt)
                                     .size(FONT_MICRO)
                                     .monospace()
-                                    .color(palette.text_secondary),
+                                    .color(palette.mint.ink),
                             )
                             .into_galley(
                                 ui,
@@ -408,19 +454,14 @@ impl ClashPartyNativeApp {
                             if up_lead > 0.0 {
                                 up_ui.add_space(up_lead);
                             }
-                            ui_icon(
-                                &mut up_ui,
-                                VectorIcon::ArrowUp,
-                                10.5,
-                                palette.text_secondary,
-                            );
+                            ui_icon(&mut up_ui, VectorIcon::ArrowUp, 10.5, palette.mint.ink);
                             up_ui.add_space(3.0);
                             up_ui.add(
                                 Label::new(
                                     RichText::new(up_txt)
                                         .size(FONT_MICRO)
                                         .monospace()
-                                        .color(palette.text_secondary),
+                                        .color(palette.mint.ink),
                                 )
                                 .truncate(),
                             );
@@ -428,55 +469,101 @@ impl ClashPartyNativeApp {
                         card_resp.on_hover_text(format!("Data Dir: {}", self.data_dir.display()));
                     });
 
-                // Top brand header: 24x24 icon + Clash Party + restrained muted version
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), 32.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
-                        if let Some(ref tex) = self.brand_logo {
-                            let (logo_rect, _) =
-                                ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-                            ui.painter().image(
-                                tex.id(),
-                                logo_rect,
-                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        } else {
-                            let (icon_rect, _) =
-                                ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-                            paint_icon(ui.painter(), icon_rect, VectorIcon::Shield, palette.accent);
-                        }
+                // Top brand header: draggable in frameless mode, Macaron mascot medallion + title + Sky version pill
+                let brand_sense = if frameless {
+                    Sense::click_and_drag()
+                } else {
+                    Sense::hover()
+                };
+                let (brand_rect, brand_resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 42.0), brand_sense);
+                if frameless {
+                    if brand_resp.drag_started_by(PointerButton::Primary) {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    if brand_resp.double_clicked() {
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+                    }
+                }
+                if ui.is_rect_visible(brand_rect) {
+                    let painter = ui.painter_at(brand_rect);
+                    let mascot_r = 16.0;
+                    let mascot_center =
+                        pos2(brand_rect.left() + mascot_r + 1.0, brand_rect.center().y);
+                    paint_mascot_badge(&painter, mascot_center, mascot_r, 0.0, &palette);
 
-                        ui.label(
-                            RichText::new(i18n.tr(TextKey::AppTitle))
-                                .size(FONT_TITLE)
-                                .strong()
-                                .color(palette.text_primary),
-                        );
+                    let text_left = brand_rect.left() + mascot_r * 2.0 + 10.0;
+                    let max_text_w = (brand_rect.right() - text_left).max(40.0);
 
-                        let raw_ver = snap.display_version.trim().trim_start_matches('v');
-                        let ver = if raw_ver.is_empty() {
-                            "v2.0.5.3".to_string()
-                        } else {
-                            format!("v{raw_ver}")
-                        };
-                        ui.add(
-                            Label::new(
-                                RichText::new(ver)
-                                    .size(FONT_MICRO)
-                                    .monospace()
-                                    .color(palette.text_muted),
-                            )
-                            .truncate(),
-                        );
-                    },
-                );
+                    let title_galley = WidgetText::from(
+                        RichText::new(i18n.tr(TextKey::AppTitle))
+                            .size(FONT_TITLE)
+                            .strong()
+                            .color(palette.text_primary),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(TextWrapMode::Truncate),
+                        max_text_w,
+                        TextStyle::Heading,
+                    );
+
+                    let raw_ver = snap.display_version.trim().trim_start_matches('v');
+                    let ver_label = if raw_ver.is_empty() {
+                        "Rust v2.0.5.4".to_string()
+                    } else {
+                        format!("Rust v{raw_ver}")
+                    };
+                    let ver_galley = WidgetText::from(
+                        RichText::new(ver_label)
+                            .size(FONT_MICRO)
+                            .strong()
+                            .monospace()
+                            .color(palette.sky.ink),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(TextWrapMode::Truncate),
+                        (max_text_w - 12.0).max(28.0),
+                        TextStyle::Monospace,
+                    );
+
+                    let pill_h = 17.0;
+                    let stack_gap = 2.5;
+                    let stack_h = title_galley.size().y + stack_gap + pill_h;
+                    let top_y = brand_rect.center().y - stack_h * 0.5;
+
+                    painter.galley(
+                        pos2(text_left, top_y),
+                        title_galley.clone(),
+                        palette.text_primary,
+                    );
+
+                    let pill_w = (ver_galley.size().x + 12.0).ceil().min(max_text_w);
+                    let pill_rect = Rect::from_min_size(
+                        pos2(text_left, top_y + title_galley.size().y + stack_gap),
+                        vec2(pill_w, pill_h),
+                    );
+                    painter.rect(
+                        pill_rect,
+                        CornerRadius::same(9),
+                        palette.sky.wash,
+                        Stroke::new(1.0_f32, palette.sky.border),
+                        StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        pos2(
+                            pill_rect.center().x - ver_galley.size().x * 0.5,
+                            pill_rect.center().y - ver_galley.size().y * 0.5,
+                        ),
+                        ver_galley,
+                        palette.sky.ink,
+                    );
+                }
 
                 ui.add_space(10.0);
 
-                // 8 primary navigation items with crisp 32px rows and 2px rhythm
+                // 8 primary navigation items with crisp 34px Macaron rows and 3px rhythm
                 let nav_items: &[(NavPage, VectorIcon, Option<usize>)] = &[
                     (NavPage::Proxies, VectorIcon::Globe, None),
                     (
@@ -497,7 +584,7 @@ impl ClashPartyNativeApp {
                 ];
 
                 ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     for &(page, icon, count_badge) in nav_items {
                         let active = self.current_page == page;
                         if render_sidebar_nav_button(
@@ -517,22 +604,35 @@ impl ClashPartyNativeApp {
             });
     }
 
-    fn render_top_header(&mut self, ctx: &egui::Context, snap: &UiSnapshot, i18n: I18n) {
+    fn render_top_header(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &UiSnapshot,
+        i18n: I18n,
+        is_maximized: bool,
+    ) -> bool {
         let palette = self.palette;
+        let frameless = !snap.app_config.use_window_frame;
+        let right_margin: i8 = if frameless { 12 } else { 20 };
+        let mut close_clicked = false;
 
         egui::TopBottomPanel::top("cp_top_status_header")
             .exact_height(48.0)
             .show_separator_line(false)
-            .frame(
-                Frame::new()
-                    .fill(palette.bg_base)
-                    .inner_margin(Margin::symmetric(20, 9)),
-            )
+            .frame(Frame::new().fill(palette.bg_topbar).inner_margin(Margin {
+                left: 20,
+                right: right_margin,
+                top: 9,
+                bottom: 9,
+            }))
             .show(ctx, |ui| {
                 let inner_max = ui.max_rect();
                 let header_outer = Rect::from_min_max(
                     pos2(inner_max.left() - 20.0, inner_max.top() - 9.0),
-                    pos2(inner_max.right() + 20.0, inner_max.bottom() + 9.0),
+                    pos2(
+                        inner_max.right() + f32::from(right_margin),
+                        inner_max.bottom() + 9.0,
+                    ),
                 );
                 let border_y = header_outer.bottom() - 0.5;
                 ui.painter().line_segment(
@@ -542,6 +642,30 @@ impl ClashPartyNativeApp {
                     ],
                     Stroke::new(1.0_f32, palette.border_subtle),
                 );
+
+                // Register unoccupied topbar drag/double-click zone BEFORE child buttons so controls
+                // naturally receive pointer hits on top while all open titlebar space drags smoothly.
+                if frameless {
+                    let drag_rect = if is_maximized {
+                        header_outer
+                    } else {
+                        Rect::from_min_max(
+                            pos2(header_outer.left(), header_outer.top() + 5.0),
+                            pos2(header_outer.right() - 5.0, header_outer.bottom()),
+                        )
+                    };
+                    let drag_resp = ui.interact(
+                        drag_rect,
+                        Id::new("cp_topbar_window_drag_area"),
+                        Sense::click_and_drag(),
+                    );
+                    if drag_resp.drag_started_by(PointerButton::Primary) {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    if drag_resp.double_clicked() {
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+                    }
+                }
 
                 let sys_text = i18n.tr(TextKey::SysProxy);
                 let lang_tag = match snap.app_config.language {
@@ -580,8 +704,14 @@ impl ClashPartyNativeApp {
                     .x;
                 let lang_btn_w = (22.0 + lang_txt_w).ceil().max(32.0);
 
-                // Exact right control cluster width:
+                // Exact right control cluster width (pure left_to_right, zero right_to_left):
                 // sys_label + 6 + 36(toggle) + 10 + tun_label + 6 + 36(toggle) + 10 + 1(div) + 6 + 30(theme) + 4 + lang_btn
+                // [+ frameless window controls: 8 + 1(div) + 8 + 28 + 3 + 28 + 3 + 28]
+                let win_ctrl_w = if frameless {
+                    8.0 + 1.0 + 8.0 + 28.0 + 3.0 + 28.0 + 3.0 + 28.0
+                } else {
+                    0.0
+                };
                 let right_w = sys_w
                     + 6.0
                     + 36.0
@@ -594,12 +724,13 @@ impl ClashPartyNativeApp {
                     + 6.0
                     + 30.0
                     + 4.0
-                    + lang_btn_w;
+                    + lang_btn_w
+                    + win_ctrl_w;
 
                 let avail_w = ui.available_width();
                 let origin = ui.cursor().min;
-                let zone_gap = 12.0;
-                let left_w = (avail_w - right_w - zone_gap).floor().max(120.0);
+                let zone_gap = 10.0;
+                let left_w = (avail_w - right_w - zone_gap).floor().max(110.0);
 
                 let left_rect = Rect::from_min_size(origin, vec2(left_w, CONTROL_HEIGHT));
                 let right_rect = Rect::from_min_size(
@@ -610,7 +741,32 @@ impl ClashPartyNativeApp {
                     vec2(right_w, CONTROL_HEIGHT),
                 );
 
-                // Left zone: Current page title + 12px gap + Command Palette trigger capsule
+                // Optional Lavender Macaron app update badge when a newer release is available
+                let update_label = if snap.app_update.status == AppUpdateStatus::Available {
+                    let ver_raw = snap
+                        .app_update
+                        .latest_version
+                        .as_deref()
+                        .or(snap.app_update.release_tag.as_deref())
+                        .unwrap_or("")
+                        .trim()
+                        .trim_start_matches('v');
+                    Some(if i18n.is_zh() {
+                        if ver_raw.is_empty() {
+                            "发现新版本".to_string()
+                        } else {
+                            format!("新版本 v{ver_raw}")
+                        }
+                    } else if ver_raw.is_empty() {
+                        "Update Ready".to_string()
+                    } else {
+                        format!("Update v{ver_raw}")
+                    })
+                } else {
+                    None
+                };
+
+                // Left zone: Current page title + Command Palette trigger capsule + optional update pill
                 let mut left_ui = ui.new_child(
                     UiBuilder::new()
                         .id_salt("cp_top_header_left")
@@ -630,11 +786,19 @@ impl ClashPartyNativeApp {
                     .truncate(),
                 );
 
-                let left_avail = left_ui.available_width();
-                if left_avail > 64.0 {
-                    let trigger_w = (left_avail - 12.0)
-                        .clamp(148.0, 248.0)
-                        .min((left_avail - 12.0).max(52.0));
+                let update_pill_w = update_label
+                    .as_deref()
+                    .map(|lbl| measure_update_pill_width(&left_ui, lbl))
+                    .unwrap_or(0.0);
+                let update_reserve = if update_label.is_some() {
+                    update_pill_w + 8.0
+                } else {
+                    0.0
+                };
+
+                let search_avail = left_ui.available_width() - update_reserve;
+                if search_avail >= 108.0 {
+                    let trigger_w = (search_avail - 12.0).clamp(96.0, 236.0);
                     left_ui.add_space(12.0);
                     if render_command_palette_trigger(
                         &mut left_ui,
@@ -645,6 +809,38 @@ impl ClashPartyNativeApp {
                     .clicked()
                     {
                         self.command_palette.open_fresh();
+                    }
+                } else if search_avail >= 38.0 {
+                    left_ui.add_space(8.0);
+                    if render_command_palette_trigger(
+                        &mut left_ui,
+                        CONTROL_HEIGHT,
+                        i18n.tr(TextKey::SearchCommandHint),
+                        &palette,
+                    )
+                    .on_hover_text(format!("{} (Ctrl+K)", i18n.tr(TextKey::SearchCommandHint)))
+                    .clicked()
+                    {
+                        self.command_palette.open_fresh();
+                    }
+                }
+
+                if let Some(ref label) = update_label {
+                    let rem = left_ui.available_width();
+                    if rem >= 58.0 {
+                        left_ui.add_space(8.0);
+                        let max_pill_w = (rem - 8.0).max(50.0);
+                        let tip = if i18n.is_zh() {
+                            "前往设置查看并更新应用"
+                        } else {
+                            "Open Settings to view and install update"
+                        };
+                        if render_update_available_pill(&mut left_ui, label, max_pill_w, &palette)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            self.current_page = NavPage::Settings;
+                        }
                     }
                 }
 
@@ -692,7 +888,7 @@ impl ClashPartyNativeApp {
                         pos2(div_rect.center().x, div_rect.center().y - 8.0),
                         pos2(div_rect.center().x, div_rect.center().y + 8.0),
                     ],
-                    Stroke::new(1.0_f32, palette.border),
+                    Stroke::new(1.0_f32, palette.border_subtle),
                 );
 
                 right_ui.add_space(6.0);
@@ -734,11 +930,282 @@ impl ClashPartyNativeApp {
                     let _ = self.cmd_tx.send(prefs_command_from_config(&cfg));
                 }
 
+                // Custom frameless window controls (Minimize / Maximize-Restore / Close)
+                if frameless {
+                    right_ui.add_space(8.0);
+                    let (wdiv_rect, _) =
+                        right_ui.allocate_exact_size(vec2(1.0, 16.0), Sense::hover());
+                    right_ui.painter().line_segment(
+                        [
+                            pos2(wdiv_rect.center().x, wdiv_rect.center().y - 8.0),
+                            pos2(wdiv_rect.center().x, wdiv_rect.center().y + 8.0),
+                        ],
+                        Stroke::new(1.0_f32, palette.border_subtle),
+                    );
+                    right_ui.add_space(8.0);
+
+                    let min_tip = if i18n.is_zh() {
+                        "最小化"
+                    } else {
+                        "Minimize"
+                    };
+                    if render_window_control_button(
+                        &mut right_ui,
+                        VectorIcon::WindowMinimize,
+                        false,
+                        &palette,
+                    )
+                    .on_hover_text(min_tip)
+                    .clicked()
+                    {
+                        self.last_wake_at = None;
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                    }
+
+                    right_ui.add_space(3.0);
+
+                    let max_icon = if is_maximized {
+                        VectorIcon::WindowRestore
+                    } else {
+                        VectorIcon::WindowMaximize
+                    };
+                    let max_tip = if i18n.is_zh() {
+                        if is_maximized {
+                            "还原窗口"
+                        } else {
+                            "最大化"
+                        }
+                    } else if is_maximized {
+                        "Restore"
+                    } else {
+                        "Maximize"
+                    };
+                    if render_window_control_button(&mut right_ui, max_icon, false, &palette)
+                        .on_hover_text(max_tip)
+                        .clicked()
+                    {
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+                    }
+
+                    right_ui.add_space(3.0);
+
+                    let close_tip = if self.tray_available && !snap.app_config.disable_tray {
+                        if i18n.is_zh() {
+                            "隐藏到系统托盘"
+                        } else {
+                            "Hide to Tray"
+                        }
+                    } else if i18n.is_zh() {
+                        "关闭窗口"
+                    } else {
+                        "Close"
+                    };
+                    if render_window_control_button(
+                        &mut right_ui,
+                        VectorIcon::Close,
+                        true,
+                        &palette,
+                    )
+                    .on_hover_text(close_tip)
+                    .clicked()
+                    {
+                        close_clicked = true;
+                    }
+                }
+
                 ui.allocate_rect(
                     Rect::from_min_size(origin, vec2(avail_w, CONTROL_HEIGHT)),
                     Sense::hover(),
                 );
             });
+
+        close_clicked
+    }
+
+    fn render_central_panel(&mut self, ctx: &egui::Context, snap: &UiSnapshot, i18n: I18n) {
+        let palette = self.palette;
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(palette.bg_canvas)
+                    .inner_margin(Margin::symmetric(20, 14)),
+            )
+            .show(ctx, |ui| {
+                let inner_max = ui.max_rect();
+                let canvas_rect = Rect::from_min_max(
+                    pos2(inner_max.left() - 20.0, inner_max.top() - 14.0),
+                    pos2(inner_max.right() + 20.0, inner_max.bottom() + 14.0),
+                );
+                paint_ambient_glows(ui.painter(), canvas_rect, &palette);
+
+                match self.current_page {
+                    NavPage::Proxies => {
+                        self.proxies_view
+                            .show(ui, snap, &palette, i18n, &self.cmd_tx);
+                    }
+                    NavPage::Profiles => {
+                        self.profiles_view
+                            .show(ctx, ui, snap, &palette, i18n, &self.cmd_tx);
+                    }
+                    NavPage::Overrides => {
+                        self.overrides_view
+                            .show(ctx, ui, snap, &palette, i18n, &self.cmd_tx);
+                    }
+                    NavPage::Connections => {
+                        self.connections_view
+                            .show(ctx, ui, snap, &palette, i18n, &self.cmd_tx);
+                    }
+                    NavPage::Rules => {
+                        self.rules_view.show(ui, snap, &palette, i18n, &self.cmd_tx);
+                    }
+                    NavPage::Network => {
+                        self.network_view.show(
+                            ui,
+                            snap,
+                            &palette,
+                            i18n,
+                            &self.cmd_tx,
+                            &self.win_ctrl,
+                        );
+                    }
+                    NavPage::TrafficLogs => {
+                        self.traffic_logs_view
+                            .show(ui, snap, &palette, i18n, &self.cmd_tx);
+                    }
+                    NavPage::Settings => {
+                        self.settings_view.show(
+                            ui,
+                            snap,
+                            &self.snapshot,
+                            &palette,
+                            i18n,
+                            &self.cmd_tx,
+                        );
+                    }
+                }
+            });
+    }
+
+    fn render_frameless_resize_borders(&self, ctx: &egui::Context, is_maximized: bool) {
+        if is_maximized {
+            return;
+        }
+        let r = ctx.screen_rect();
+        const BORDER: f32 = 5.0;
+        const CORNER: f32 = 8.0;
+        if r.width() <= CORNER * 2.0 + 4.0 || r.height() <= CORNER * 2.0 + 4.0 {
+            return;
+        }
+
+        // Crisp 1px outer frameless window hairline so light/dark surfaces separate cleanly from desktop
+        let outline_painter = ctx.layer_painter(LayerId::new(
+            Order::Foreground,
+            Id::new("cp_frameless_window_outline"),
+        ));
+        outline_painter.rect_stroke(
+            r,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, self.palette.border),
+            StrokeKind::Inside,
+        );
+
+        if self.command_palette.open {
+            return;
+        }
+
+        let edges: [(&str, Rect, ResizeDirection, CursorIcon); 8] = [
+            (
+                "nw",
+                Rect::from_min_max(
+                    pos2(r.left(), r.top()),
+                    pos2(r.left() + CORNER, r.top() + CORNER),
+                ),
+                ResizeDirection::NorthWest,
+                CursorIcon::ResizeNwSe,
+            ),
+            (
+                "ne",
+                Rect::from_min_max(
+                    pos2(r.right() - CORNER, r.top()),
+                    pos2(r.right(), r.top() + CORNER),
+                ),
+                ResizeDirection::NorthEast,
+                CursorIcon::ResizeNeSw,
+            ),
+            (
+                "sw",
+                Rect::from_min_max(
+                    pos2(r.left(), r.bottom() - CORNER),
+                    pos2(r.left() + CORNER, r.bottom()),
+                ),
+                ResizeDirection::SouthWest,
+                CursorIcon::ResizeNeSw,
+            ),
+            (
+                "se",
+                Rect::from_min_max(
+                    pos2(r.right() - CORNER, r.bottom() - CORNER),
+                    pos2(r.right(), r.bottom()),
+                ),
+                ResizeDirection::SouthEast,
+                CursorIcon::ResizeNwSe,
+            ),
+            (
+                "n",
+                Rect::from_min_max(
+                    pos2(r.left() + CORNER, r.top()),
+                    pos2(r.right() - CORNER, r.top() + BORDER),
+                ),
+                ResizeDirection::North,
+                CursorIcon::ResizeVertical,
+            ),
+            (
+                "s",
+                Rect::from_min_max(
+                    pos2(r.left() + CORNER, r.bottom() - BORDER),
+                    pos2(r.right() - CORNER, r.bottom()),
+                ),
+                ResizeDirection::South,
+                CursorIcon::ResizeVertical,
+            ),
+            (
+                "w",
+                Rect::from_min_max(
+                    pos2(r.left(), r.top() + CORNER),
+                    pos2(r.left() + BORDER, r.bottom() - CORNER),
+                ),
+                ResizeDirection::West,
+                CursorIcon::ResizeHorizontal,
+            ),
+            (
+                "e",
+                Rect::from_min_max(
+                    pos2(r.right() - BORDER, r.top() + CORNER),
+                    pos2(r.right(), r.bottom() - CORNER),
+                ),
+                ResizeDirection::East,
+                CursorIcon::ResizeHorizontal,
+            ),
+        ];
+
+        let primary_pressed = ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary));
+        for (suffix, edge_rect, dir, cursor) in edges {
+            egui::Area::new(Id::new(("cp_frameless_resize_edge", suffix)))
+                .order(Order::Foreground)
+                .fixed_pos(edge_rect.min)
+                .constrain(false)
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    let (_, resp) =
+                        ui.allocate_exact_size(edge_rect.size(), Sense::click_and_drag());
+                    if resp.hovered() || resp.is_pointer_button_down_on() {
+                        ctx.set_cursor_icon(cursor);
+                    }
+                    if primary_pressed && resp.is_pointer_button_down_on() {
+                        ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+                    }
+                });
+        }
     }
 
     fn render_toasts(&mut self, ctx: &egui::Context, snap: &UiSnapshot) {
@@ -811,7 +1278,7 @@ impl ClashPartyNativeApp {
 
 impl eframe::App for ClashPartyNativeApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        egui::Rgba::from(self.palette.bg_base).to_array()
+        egui::Rgba::from(self.palette.bg_canvas).to_array()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -845,9 +1312,10 @@ impl eframe::App for ClashPartyNativeApp {
             self.apply_external_hide_to_tray(ctx);
         }
 
+        let effective_minimized = self.is_minimized_for_hibernation(is_minimized);
         let needs_egui_pill = !cfg!(windows) && show_floating_window;
         if !woke_this_frame
-            && (self.hidden_to_tray || is_minimized)
+            && (self.hidden_to_tray || effective_minimized)
             && !needs_egui_pill
             && !quit_req
         {
@@ -866,7 +1334,9 @@ impl eframe::App for ClashPartyNativeApp {
         }
 
         self.sync_theme_if_needed(ctx, snap.app_config.app_theme);
+        self.sync_window_frame_if_needed(ctx, snap.app_config.use_window_frame);
         let i18n = I18n::new(snap.app_config.language);
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
 
         // Fallback floating pill viewport for non-Windows (no-op on Windows where native Win32 capsule runs)
         let pill_action = show_floating_pill(ctx, &snap, &self.palette, i18n, &self.cmd_tx);
@@ -882,7 +1352,8 @@ impl eframe::App for ClashPartyNativeApp {
         }
 
         // Zero-repaint hibernation when main window is closed to tray or minimized
-        if !woke_this_frame && (self.hidden_to_tray || is_minimized) {
+        let effective_minimized = self.is_minimized_for_hibernation(is_minimized);
+        if !woke_this_frame && (self.hidden_to_tray || effective_minimized) {
             if !cfg!(windows) && snap.app_config.show_floating_window {
                 ctx.request_repaint_after(Duration::from_millis(1000));
             } else {
@@ -893,67 +1364,44 @@ impl eframe::App for ClashPartyNativeApp {
 
         self.handle_global_shortcuts(ctx);
 
-        self.render_sidebar(ctx, &snap, i18n);
-        self.render_top_header(ctx, &snap, i18n);
+        self.render_sidebar(ctx, &snap, i18n, is_maximized);
+        let custom_close_clicked = self.render_top_header(ctx, &snap, i18n, is_maximized);
+        self.render_central_panel(ctx, &snap, i18n);
+
+        if custom_close_clicked {
+            self.handle_close_action(ctx, &mut snap, false);
+        }
 
         let palette = self.palette;
-        egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(palette.bg_base)
-                    .inner_margin(Margin::symmetric(20, 14)),
-            )
-            .show(ctx, |ui| match self.current_page {
-                NavPage::Proxies => {
-                    self.proxies_view
-                        .show(ui, &snap, &palette, i18n, &self.cmd_tx);
-                }
-                NavPage::Profiles => {
-                    self.profiles_view
-                        .show(ctx, ui, &snap, &palette, i18n, &self.cmd_tx);
-                }
-                NavPage::Overrides => {
-                    self.overrides_view
-                        .show(ctx, ui, &snap, &palette, i18n, &self.cmd_tx);
-                }
-                NavPage::Connections => {
-                    self.connections_view
-                        .show(ctx, ui, &snap, &palette, i18n, &self.cmd_tx);
-                }
-                NavPage::Rules => {
-                    self.rules_view
-                        .show(ui, &snap, &palette, i18n, &self.cmd_tx);
-                }
-                NavPage::Network => {
-                    self.network_view
-                        .show(ui, &snap, &palette, i18n, &self.cmd_tx, &self.win_ctrl);
-                }
-                NavPage::TrafficLogs => {
-                    self.traffic_logs_view
-                        .show(ui, &snap, &palette, i18n, &self.cmd_tx);
-                }
-                NavPage::Settings => {
-                    self.settings_view.show(
-                        ui,
-                        &snap,
-                        &self.snapshot,
-                        &palette,
-                        i18n,
-                        &self.cmd_tx,
-                    );
-                }
-            });
 
         // Global Ctrl+K Command Palette modal
         match self.command_palette.show(ctx, &snap, &palette, i18n) {
             PaletteOutcome::None => {}
             PaletteOutcome::DispatchCommand(cmd) => {
+                if let CoreCommand::UpdateAppPreferences {
+                    use_window_frame,
+                    show_floating_window,
+                    release_window_on_close,
+                    ..
+                } = *cmd
+                {
+                    if let Some(mut w) = self.snapshot.try_write() {
+                        w.app_config.use_window_frame = use_window_frame;
+                        w.app_config.show_floating_window = show_floating_window;
+                        w.app_config.release_window_on_close = release_window_on_close;
+                    }
+                    self.sync_window_frame_if_needed(ctx, use_window_frame);
+                }
                 let _ = self.cmd_tx.send(*cmd);
             }
             PaletteOutcome::DispatchBatch(cmds) => {
                 for cmd in cmds {
                     let _ = self.cmd_tx.send(cmd);
                 }
+            }
+            PaletteOutcome::DispatchAndNavigate { command, page } => {
+                let _ = self.cmd_tx.send(*command);
+                self.current_page = page;
             }
             PaletteOutcome::Navigate(page) => {
                 self.current_page = page;
@@ -967,21 +1415,136 @@ impl eframe::App for ClashPartyNativeApp {
             }
         }
 
+        // Invisible 5px 8-way resize overlay + 1px hairline border when frameless
+        if !snap.app_config.use_window_frame {
+            self.render_frameless_resize_borders(ctx, is_maximized);
+        }
+
         // Bottom-right auto-dismissing Toast notification stack
         self.render_toasts(ctx, &snap);
 
         // Gentle 1s heartbeat only while live-telemetry pages or toasts are active
         let has_toasts = !snap.toasts.is_empty() || self.local_toast.is_some();
-        if has_toasts
-            || matches!(
-                self.current_page,
-                NavPage::Connections | NavPage::Network | NavPage::TrafficLogs | NavPage::Settings
-            )
+        if (!self.hidden_to_tray
+            && (has_toasts
+                || matches!(
+                    self.current_page,
+                    NavPage::Connections
+                        | NavPage::Network
+                        | NavPage::TrafficLogs
+                        | NavPage::Settings
+                )))
             || (!cfg!(windows) && snap.app_config.show_floating_window)
         {
             ctx.request_repaint_after(Duration::from_millis(1000));
         }
     }
+}
+
+fn render_window_control_button(
+    ui: &mut Ui,
+    icon: VectorIcon,
+    is_close: bool,
+    palette: &ThemePalette,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered() || resp.has_focus();
+        let (bg, border, icon_col) = if is_close && hovered {
+            (
+                palette.sakura.wash,
+                Stroke::new(1.0_f32, palette.sakura.border),
+                palette.sakura.ink,
+            )
+        } else if hovered {
+            (
+                palette.bg_card_hover,
+                Stroke::new(1.0_f32, palette.border_subtle),
+                palette.text_primary,
+            )
+        } else {
+            (Color32::TRANSPARENT, Stroke::NONE, palette.text_secondary)
+        };
+
+        ui.painter()
+            .rect(rect, CornerRadius::same(8), bg, border, StrokeKind::Inside);
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(rect.center(), vec2(12.5, 12.5)),
+            icon,
+            icon_col,
+        );
+    }
+    resp
+}
+
+fn measure_update_pill_width(ui: &Ui, label: &str) -> f32 {
+    let galley = WidgetText::from(RichText::new(label).size(FONT_MICRO).strong()).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Small,
+    );
+    (16.0 + 12.0 + 4.5 + galley.size().x).ceil().max(64.0)
+}
+
+fn render_update_available_pill(
+    ui: &mut Ui,
+    label: &str,
+    max_width: f32,
+    palette: &ThemePalette,
+) -> egui::Response {
+    let desired_w = measure_update_pill_width(ui, label)
+        .min(max_width)
+        .max(50.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(desired_w, 24.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered() || resp.has_focus();
+        let border_col = if hovered {
+            palette.lavender.ink
+        } else {
+            palette.lavender.border
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(12),
+            palette.lavender.wash,
+            Stroke::new(1.0_f32, border_col),
+            StrokeKind::Inside,
+        );
+
+        let icon_rect = Rect::from_min_size(
+            pos2(rect.left() + 8.0, rect.center().y - 6.0),
+            vec2(12.0, 12.0),
+        );
+        paint_icon(
+            ui.painter(),
+            icon_rect,
+            VectorIcon::Sparkle,
+            palette.lavender.ink,
+        );
+
+        let text_left = icon_rect.right() + 4.5;
+        let text_max_w = (rect.right() - 8.0 - text_left).max(12.0);
+        let galley = WidgetText::from(
+            RichText::new(label)
+                .size(FONT_MICRO)
+                .strong()
+                .color(palette.lavender.ink),
+        )
+        .into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            text_max_w,
+            TextStyle::Small,
+        );
+        ui.painter().galley(
+            pos2(text_left, rect.center().y - galley.size().y * 0.5),
+            galley,
+            palette.lavender.ink,
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn render_command_palette_trigger(
@@ -992,33 +1555,46 @@ fn render_command_palette_trigger(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, CONTROL_HEIGHT), Sense::click());
     if ui.is_rect_visible(rect) {
-        let border_col = if resp.hovered() {
+        let hovered = resp.hovered() || resp.has_focus();
+        let fill_col = if hovered {
+            palette.bg_card_hover
+        } else {
+            palette.bg_input
+        };
+        let border_col = if hovered {
             palette.border_strong
         } else {
             palette.border
         };
         ui.painter().rect(
             rect,
-            CornerRadius::same(6),
-            palette.bg_input,
+            CornerRadius::same(10),
+            fill_col,
             Stroke::new(1.0_f32, border_col),
             StrokeKind::Inside,
         );
 
+        let icon_col = if hovered {
+            palette.accent_primary
+        } else {
+            palette.text_muted
+        };
+
+        if rect.width() < 56.0 {
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(rect.center(), vec2(13.5, 13.5)),
+                VectorIcon::Search,
+                icon_col,
+            );
+            return resp;
+        }
+
         let icon_rect = Rect::from_min_size(
-            pos2(rect.left() + 9.0, rect.center().y - 6.75),
+            pos2(rect.left() + 10.0, rect.center().y - 6.75),
             vec2(13.5, 13.5),
         );
-        paint_icon(
-            ui.painter(),
-            icon_rect,
-            VectorIcon::Search,
-            if resp.hovered() {
-                palette.text_secondary
-            } else {
-                palette.text_muted
-            },
-        );
+        paint_icon(ui.painter(), icon_rect, VectorIcon::Search, icon_col);
 
         // Embedded "Ctrl K" keycap micro-badge on the right
         let kbd_galley = WidgetText::from(
@@ -1043,8 +1619,8 @@ fn render_command_palette_trigger(
             );
             ui.painter().rect(
                 kbd_rect,
-                CornerRadius::same(4),
-                palette.bg_card,
+                CornerRadius::same(6),
+                palette.bg_panel,
                 Stroke::new(1.0_f32, palette.border_subtle),
                 StrokeKind::Inside,
             );
@@ -1063,25 +1639,22 @@ fn render_command_palette_trigger(
 
         let text_left = icon_rect.right() + 6.5;
         let max_hint_w = (hint_right_limit - text_left).max(16.0);
-        let hint_galley = WidgetText::from(
-            RichText::new(hint)
-                .size(FONT_CAPTION)
-                .color(palette.text_muted),
-        )
-        .into_galley(
-            ui,
-            Some(TextWrapMode::Truncate),
-            max_hint_w,
-            TextStyle::Body,
-        );
+        let hint_col = if hovered {
+            palette.text_secondary
+        } else {
+            palette.text_muted
+        };
+        let hint_galley = WidgetText::from(RichText::new(hint).size(FONT_CAPTION).color(hint_col))
+            .into_galley(
+                ui,
+                Some(TextWrapMode::Truncate),
+                max_hint_w,
+                TextStyle::Body,
+            );
         ui.painter().galley(
             pos2(text_left, rect.center().y - hint_galley.size().y * 0.5),
             hint_galley,
-            if resp.hovered() {
-                palette.text_secondary
-            } else {
-                palette.text_muted
-            },
+            hint_col,
         );
     }
     resp
@@ -1095,14 +1668,17 @@ fn render_sidebar_nav_button(
     active: bool,
     palette: &ThemePalette,
 ) -> egui::Response {
-    let desired = vec2(ui.available_width(), 32.0);
+    let desired = vec2(ui.available_width(), 34.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
         let (fill, stroke) = if active {
             (palette.bg_card, Stroke::new(1.0_f32, palette.border))
         } else if resp.hovered() {
-            (palette.bg_card_hover, Stroke::NONE)
+            (
+                palette.bg_card_hover,
+                Stroke::new(1.0_f32, palette.border_subtle),
+            )
         } else {
             (Color32::TRANSPARENT, Stroke::NONE)
         };
@@ -1110,7 +1686,7 @@ fn render_sidebar_nav_button(
         let painter = ui.painter_at(rect);
         painter.rect(
             rect,
-            CornerRadius::same(6),
+            CornerRadius::same(10),
             fill,
             stroke,
             StrokeKind::Inside,
@@ -1118,10 +1694,10 @@ fn render_sidebar_nav_button(
 
         if active {
             let bar = Rect::from_min_max(
-                pos2(rect.left() + 3.5, rect.center().y - 7.0),
-                pos2(rect.left() + 6.5, rect.center().y + 7.0),
+                pos2(rect.left() + 4.0, rect.center().y - 7.5),
+                pos2(rect.left() + 7.0, rect.center().y + 7.5),
             );
-            painter.rect_filled(bar, CornerRadius::same(2), palette.accent);
+            painter.rect_filled(bar, CornerRadius::same(2), palette.accent_primary);
         }
 
         let text_col = if active || resp.hovered() {
@@ -1129,10 +1705,14 @@ fn render_sidebar_nav_button(
         } else {
             palette.text_secondary
         };
-        let icon_col = if active { palette.accent } else { text_col };
+        let icon_col = if active {
+            palette.accent_primary
+        } else {
+            text_col
+        };
 
         let icon_rect = Rect::from_min_size(
-            pos2(rect.left() + 11.5, rect.center().y - 7.5),
+            pos2(rect.left() + 12.0, rect.center().y - 7.5),
             vec2(15.0, 15.0),
         );
         paint_icon(&painter, icon_rect, icon, icon_col);
@@ -1145,11 +1725,24 @@ fn render_sidebar_nav_button(
                 } else {
                     cnt.to_string()
                 };
+                let (badge_bg, badge_border, badge_fg) = if active {
+                    (
+                        palette.lavender.wash,
+                        palette.lavender.border,
+                        palette.lavender.ink,
+                    )
+                } else {
+                    (
+                        palette.bg_panel,
+                        palette.border_subtle,
+                        palette.text_secondary,
+                    )
+                };
                 let cnt_galley = WidgetText::from(
                     RichText::new(cnt_str)
                         .size(FONT_MICRO)
                         .monospace()
-                        .color(palette.text_secondary),
+                        .color(badge_fg),
                 )
                 .into_galley(
                     ui,
@@ -1168,9 +1761,9 @@ fn render_sidebar_nav_button(
                 );
                 painter.rect(
                     b_rect,
-                    CornerRadius::same(4),
-                    palette.bg_panel,
-                    Stroke::new(1.0_f32, palette.border_subtle),
+                    CornerRadius::same(6),
+                    badge_bg,
+                    Stroke::new(1.0_f32, badge_border),
                     StrokeKind::Inside,
                 );
                 painter.galley(
@@ -1179,7 +1772,7 @@ fn render_sidebar_nav_button(
                         b_rect.center().y - cnt_galley.size().y * 0.5,
                     ),
                     cnt_galley,
-                    palette.text_secondary,
+                    badge_fg,
                 );
                 label_right_limit = b_rect.left() - 6.0;
             }
@@ -1188,9 +1781,12 @@ fn render_sidebar_nav_button(
         let label_left = icon_rect.right() + 8.5;
         let max_label_w = (label_right_limit - label_left).max(24.0);
         let label_rt = if active {
-            RichText::new(label).size(FONT_BODY).strong()
+            RichText::new(label)
+                .size(FONT_BODY)
+                .strong()
+                .color(text_col)
         } else {
-            RichText::new(label).size(FONT_BODY)
+            RichText::new(label).size(FONT_BODY).color(text_col)
         };
         let label_galley = WidgetText::from(label_rt).into_galley(
             ui,
@@ -1208,7 +1804,7 @@ fn render_sidebar_nav_button(
     resp
 }
 
-/// Renders a single toast card and returns `true` if the user clicked dismiss.
+/// Renders a single Macaron toast card and returns `true` if the user clicked dismiss.
 fn render_single_toast_card(
     ui: &mut Ui,
     level: ToastLevel,
@@ -1216,7 +1812,7 @@ fn render_single_toast_card(
     palette: &ThemePalette,
 ) -> bool {
     let mut dismissed = false;
-    let tone = palette.toast_color(level);
+    let triad = palette.toast_triad(level);
     let icon = match level {
         ToastLevel::Info => VectorIcon::Info,
         ToastLevel::Success => VectorIcon::Check,
@@ -1226,14 +1822,14 @@ fn render_single_toast_card(
 
     Frame::new()
         .fill(palette.bg_card)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.0_f32, triad.border))
+        .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_max_width(340.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui_icon(ui, icon, 15.0, tone);
+                ui_icon(ui, icon, 15.0, triad.ink);
                 ui.scope(|ui| {
                     ui.set_max_width(268.0);
                     ui.add(
@@ -1250,7 +1846,7 @@ fn render_single_toast_card(
                 if close_resp.hovered() {
                     ui.painter().rect_filled(
                         close_rect,
-                        CornerRadius::same(4),
+                        CornerRadius::same(6),
                         palette.bg_card_hover,
                     );
                 }
@@ -1291,14 +1887,27 @@ mod tests {
 
     struct HeadlessWinCtrl {
         visible: AtomicBool,
+        last_trim: AtomicBool,
+        close_requested_flag: AtomicBool,
+    }
+
+    impl HeadlessWinCtrl {
+        fn new(visible: bool) -> Self {
+            Self {
+                visible: AtomicBool::new(visible),
+                last_trim: AtomicBool::new(false),
+                close_requested_flag: AtomicBool::new(false),
+            }
+        }
     }
 
     impl WindowController for HeadlessWinCtrl {
         fn show_and_focus(&self) {
             self.visible.store(true, Ordering::Release);
         }
-        fn hide_to_tray(&self, _trim_working_set: bool) {
+        fn hide_to_tray(&self, trim_working_set: bool) {
             self.visible.store(false, Ordering::Release);
+            self.last_trim.store(trim_working_set, Ordering::Release);
         }
         fn toggle_visibility(&self, trim_working_set: bool) {
             if self.is_visible() {
@@ -1311,7 +1920,9 @@ mod tests {
             self.visible.load(Ordering::Acquire)
         }
         fn request_repaint(&self) {}
-        fn request_close(&self) {}
+        fn request_close(&self) {
+            self.close_requested_flag.store(true, Ordering::Release);
+        }
         fn copy_to_clipboard(&self, _text: &str) -> bool {
             true
         }
@@ -1384,6 +1995,8 @@ items:
             ],
             hidden: false,
             testing: false,
+            tested_count: 0,
+            total_test_count: 0,
         });
         let conn_snap = ConnectionSnapshot {
             download_total: 12_582_912,
@@ -1442,9 +2055,7 @@ items:
         let snapshot = Arc::new(RwLock::new(build_rich_test_snapshot()));
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let ui_hibernating = Arc::new(AtomicBool::new(false));
-        let win_ctrl: Arc<dyn WindowController> = Arc::new(HeadlessWinCtrl {
-            visible: AtomicBool::new(true),
-        });
+        let win_ctrl: Arc<dyn WindowController> = Arc::new(HeadlessWinCtrl::new(true));
 
         let mut app = ClashPartyNativeApp {
             snapshot: Arc::clone(&snapshot),
@@ -1453,9 +2064,10 @@ items:
             current_page: NavPage::Proxies,
             palette,
             applied_theme_key: Some((ThemeMode::Dark, true)),
-            brand_logo: None,
+            last_use_window_frame: None,
             tray_available: true,
             hidden_to_tray: false,
+            last_wake_at: None,
             ui_hibernating: Arc::clone(&ui_hibernating),
             win_ctrl: Arc::clone(&win_ctrl),
             shutdown_dispatched: false,
@@ -1495,61 +2107,16 @@ items:
                     let _ = ctx.run(raw_input, |ctx| {
                         let mut snap = app.snapshot.read().clone();
                         app.sync_theme_if_needed(ctx, snap.app_config.app_theme);
+                        app.sync_window_frame_if_needed(ctx, snap.app_config.use_window_frame);
                         let i18n = I18n::new(snap.app_config.language);
+                        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                         let _ = app.handle_window_lifecycle(ctx, &mut snap);
-                        app.render_sidebar(ctx, &snap, i18n);
-                        app.render_top_header(ctx, &snap, i18n);
-                        let pal = app.palette;
-                        egui::CentralPanel::default()
-                            .frame(
-                                Frame::new()
-                                    .fill(pal.bg_base)
-                                    .inner_margin(Margin::symmetric(20, 14)),
-                            )
-                            .show(ctx, |ui| match app.current_page {
-                                NavPage::Proxies => {
-                                    app.proxies_view.show(ui, &snap, &pal, i18n, &app.cmd_tx)
-                                }
-                                NavPage::Profiles => {
-                                    app.profiles_view
-                                        .show(ctx, ui, &snap, &pal, i18n, &app.cmd_tx)
-                                }
-                                NavPage::Overrides => {
-                                    app.overrides_view
-                                        .show(ctx, ui, &snap, &pal, i18n, &app.cmd_tx)
-                                }
-                                NavPage::Connections => app.connections_view.show(
-                                    ctx,
-                                    ui,
-                                    &snap,
-                                    &pal,
-                                    i18n,
-                                    &app.cmd_tx,
-                                ),
-                                NavPage::Rules => {
-                                    app.rules_view.show(ui, &snap, &pal, i18n, &app.cmd_tx)
-                                }
-                                NavPage::Network => app.network_view.show(
-                                    ui,
-                                    &snap,
-                                    &pal,
-                                    i18n,
-                                    &app.cmd_tx,
-                                    &app.win_ctrl,
-                                ),
-                                NavPage::TrafficLogs => {
-                                    app.traffic_logs_view
-                                        .show(ui, &snap, &pal, i18n, &app.cmd_tx)
-                                }
-                                NavPage::Settings => app.settings_view.show(
-                                    ui,
-                                    &snap,
-                                    &app.snapshot,
-                                    &pal,
-                                    i18n,
-                                    &app.cmd_tx,
-                                ),
-                            });
+                        app.render_sidebar(ctx, &snap, i18n, is_maximized);
+                        let _ = app.render_top_header(ctx, &snap, i18n, is_maximized);
+                        app.render_central_panel(ctx, &snap, i18n);
+                        if !snap.app_config.use_window_frame {
+                            app.render_frameless_resize_borders(ctx, is_maximized);
+                        }
                         app.render_toasts(ctx, &snap);
                     });
                 }
@@ -1573,5 +2140,174 @@ items:
         assert!(!app.hidden_to_tray);
         assert!(!snapshot.read().show_window_requested);
         assert!(!ui_hibernating.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn frameless_window_frame_sync_close_action_and_update_badge_behave_cleanly() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx);
+        let palette = apply_theme(&ctx, ThemeMode::Light);
+        let mut init_snap = build_rich_test_snapshot();
+        init_snap.app_config.use_window_frame = false;
+        init_snap.app_config.release_window_on_close = true;
+        init_snap.app_update.status = AppUpdateStatus::Available;
+        init_snap.app_update.latest_version = Some("2.0.5.5".to_string());
+
+        let snapshot = Arc::new(RwLock::new(init_snap));
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ui_hibernating = Arc::new(AtomicBool::new(false));
+        let ctrl_concrete = Arc::new(HeadlessWinCtrl::new(true));
+        let win_ctrl: Arc<dyn WindowController> = ctrl_concrete.clone();
+
+        let mut app = ClashPartyNativeApp {
+            snapshot: Arc::clone(&snapshot),
+            cmd_tx,
+            data_dir: PathBuf::from("."),
+            current_page: NavPage::Proxies,
+            palette,
+            applied_theme_key: Some((ThemeMode::Light, false)),
+            last_use_window_frame: None,
+            tray_available: true,
+            hidden_to_tray: false,
+            last_wake_at: None,
+            ui_hibernating: Arc::clone(&ui_hibernating),
+            win_ctrl,
+            shutdown_dispatched: false,
+            command_palette: CommandPaletteState::default(),
+            proxies_view: ProxiesViewState::default(),
+            profiles_view: ProfilesViewState::default(),
+            overrides_view: OverridesViewState::default(),
+            connections_view: ConnectionsViewState::default(),
+            rules_view: RulesViewState::default(),
+            network_view: NetworkViewState::default(),
+            traffic_logs_view: TrafficLogsViewState::default(),
+            settings_view: SettingsViewState::default(),
+            dismissed_toast_ids: HashSet::new(),
+            local_toast: None,
+        };
+
+        // 1. Initial sync emits Decorations(false); repeat emits nothing; toggle emits Decorations(true)
+        let out1 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1080.0, 720.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let snap = app.snapshot.read().clone();
+                app.sync_window_frame_if_needed(ctx, snap.app_config.use_window_frame);
+                let i18n = I18n::new(snap.app_config.language);
+                app.render_sidebar(ctx, &snap, i18n, false);
+                let _ = app.render_top_header(ctx, &snap, i18n, false);
+                app.render_central_panel(ctx, &snap, i18n);
+                app.render_frameless_resize_borders(ctx, false);
+            },
+        );
+        let cmds1 = &out1.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(cmds1.contains(&ViewportCommand::Decorations(false)));
+        assert_eq!(app.last_use_window_frame, Some(false));
+
+        let out2 = ctx.run(egui::RawInput::default(), |ctx| {
+            app.sync_window_frame_if_needed(ctx, false);
+        });
+        let cmds2 = &out2.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(!cmds2
+            .iter()
+            .any(|c| matches!(c, ViewportCommand::Decorations(_))));
+
+        let out3 = ctx.run(egui::RawInput::default(), |ctx| {
+            app.sync_window_frame_if_needed(ctx, true);
+        });
+        let cmds3 = &out3.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(cmds3.contains(&ViewportCommand::Decorations(true)));
+        assert_eq!(app.last_use_window_frame, Some(true));
+
+        // 2. Custom X close hides to tray with release_window_on_close trim + hibernation
+        let out_hide = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut snap = app.snapshot.read().clone();
+            app.handle_close_action(ctx, &mut snap, false);
+        });
+        assert!(app.hidden_to_tray);
+        assert!(!ctrl_concrete.is_visible());
+        assert!(ctrl_concrete.last_trim.load(Ordering::Acquire));
+        assert!(ui_hibernating.load(Ordering::Acquire));
+        assert!(out_hide.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::Visible(false)));
+        assert!(cmd_rx.try_recv().is_err());
+
+        // 3. When tray is disabled, custom X dispatches Shutdown + ViewportCommand::Close
+        app.hidden_to_tray = false;
+        snapshot.write().app_config.disable_tray = true;
+        let out_close = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut snap = app.snapshot.read().clone();
+            app.handle_close_action(ctx, &mut snap, false);
+        });
+        assert!(app.shutdown_dispatched);
+        assert!(ctrl_concrete.close_requested_flag.load(Ordering::Acquire));
+        assert!(out_close.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::Close));
+        assert!(matches!(cmd_rx.try_recv(), Ok(CoreCommand::Shutdown)));
+    }
+
+    #[test]
+    fn minimize_wake_grace_period_prevents_stale_rehibernation_and_respects_floating_pill() {
+        let ctx = egui::Context::default();
+        let palette = apply_theme(&ctx, ThemeMode::Light);
+        let mut init_snap = build_rich_test_snapshot();
+        init_snap.app_config.show_floating_window = true;
+        let snapshot = Arc::new(RwLock::new(init_snap));
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ui_hibernating = Arc::new(AtomicBool::new(true));
+        let win_ctrl: Arc<dyn WindowController> = Arc::new(HeadlessWinCtrl::new(false));
+
+        let mut app = ClashPartyNativeApp {
+            snapshot: Arc::clone(&snapshot),
+            cmd_tx,
+            data_dir: PathBuf::from("."),
+            current_page: NavPage::Proxies,
+            palette,
+            applied_theme_key: Some((ThemeMode::Light, false)),
+            last_use_window_frame: None,
+            tray_available: true,
+            hidden_to_tray: true,
+            last_wake_at: None,
+            ui_hibernating: Arc::clone(&ui_hibernating),
+            win_ctrl,
+            shutdown_dispatched: false,
+            command_palette: CommandPaletteState::default(),
+            proxies_view: ProxiesViewState::default(),
+            profiles_view: ProfilesViewState::default(),
+            overrides_view: OverridesViewState::default(),
+            connections_view: ConnectionsViewState::default(),
+            rules_view: RulesViewState::default(),
+            network_view: NetworkViewState::default(),
+            traffic_logs_view: TrafficLogsViewState::default(),
+            settings_view: SettingsViewState::default(),
+            dismissed_toast_ids: HashSet::new(),
+            local_toast: None,
+        };
+
+        // Waking from minimized records `last_wake_at` and suppresses stale Frame-2 `is_minimized`
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.wake_main_window(ctx);
+        });
+        assert!(app.last_wake_at.is_some());
+        assert!(!ui_hibernating.load(Ordering::Acquire));
+        assert!(!app.is_minimized_for_hibernation(true));
+        assert!(!app.is_minimized_for_hibernation(false));
+
+        // Once the 700ms grace period elapses, genuine minimization re-enables hibernation
+        app.last_wake_at = Instant::now().checked_sub(Duration::from_millis(800));
+        assert!(app.is_minimized_for_hibernation(true));
+        assert!(!app.is_minimized_for_hibernation(false));
+
+        // Close-to-tray keeps `ui_hibernating == false` on non-Windows when floating pill is enabled
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut snap = app.snapshot.read().clone();
+            app.handle_close_action(ctx, &mut snap, false);
+        });
+        assert!(app.hidden_to_tray);
+        assert_eq!(ui_hibernating.load(Ordering::Acquire), cfg!(windows));
     }
 }

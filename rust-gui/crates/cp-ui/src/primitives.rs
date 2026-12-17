@@ -1,11 +1,14 @@
 use crate::icons::{paint_icon, VectorIcon};
 use crate::theme::{
-    tint_fill, ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_DISPLAY, FONT_MICRO,
+    tint_fill, MacaronTriad, ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_DISPLAY,
+    FONT_MICRO,
 };
 use egui::{
-    pos2, vec2, Align, Color32, CornerRadius, FontId, Id, Label, Layout, Margin, Rect, Response,
-    RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder,
+    pos2, vec2, Align, Color32, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Rect,
+    Response, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, TextStyle, TextWrapMode, Ui,
+    UiBuilder, WidgetText,
 };
+use std::f32::consts::TAU;
 use std::hash::Hash;
 
 /// Visual surface styling returned by each cell in [`equal_height_card_grid`].
@@ -21,19 +24,130 @@ impl GridCardSurface {
     pub fn standard(palette: &ThemePalette, active: bool) -> Self {
         if active {
             Self {
-                fill: palette.bg_active,
-                stroke: Stroke::new(1.0_f32, palette.accent_border),
-                corner_radius: 10,
-                active_left_bar: Some(palette.accent),
+                fill: palette.bg_card_selected,
+                stroke: Stroke::new(1.0_f32, palette.mint.border),
+                corner_radius: 14,
+                active_left_bar: Some(palette.accent_success),
             }
         } else {
             Self {
                 fill: palette.bg_card,
-                stroke: Stroke::new(1.0_f32, palette.border),
-                corner_radius: 10,
+                stroke: Stroke::new(1.0_f32, palette.border_subtle),
+                corner_radius: 14,
                 active_left_bar: None,
             }
         }
+    }
+}
+
+/// Returns the Studio Cream Macaron elevated card frame (`14px` rounding, `1px` subtle border).
+pub fn card_frame(palette: &ThemePalette) -> Frame {
+    palette.card_frame()
+}
+
+/// Renders a full-width Studio Cream Macaron section card (`14px` rounding, `1px` `border_subtle`).
+pub fn section_card(ui: &mut Ui, palette: &ThemePalette, add_contents: impl FnOnce(&mut Ui)) {
+    palette.card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add_contents(ui);
+    });
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let [ar, ag, ab, aa] = a.to_array();
+    let [br, bg, bb, ba] = b.to_array();
+    let mix = |x: u8, y: u8| ((x as f32) + ((y as f32) - (x as f32)) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(mix(ar, br), mix(ag, bg), mix(ab, bb), mix(aa, ba))
+}
+
+/// Gentle low-amplitude sinusoidal pastel wave divider (`8.0px` height, pure `egui::Shape::line`, 0 Hz idle).
+pub fn wavy_divider(ui: &mut Ui, palette: &ThemePalette) {
+    let width = ui.available_width().max(16.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 8.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let wave_color = if palette.is_dark {
+        lerp_color(palette.border_subtle, palette.lavender.border, 0.35)
+    } else {
+        lerp_color(palette.border_subtle, palette.lavender.border, 0.48)
+    };
+
+    let segments = ((rect.width() / 3.0).ceil() as usize).clamp(16, 240);
+    let mid_y = rect.center().y;
+    let amp = 2.0_f32;
+    let wavelength = 32.0_f32;
+    let mut pts = Vec::with_capacity(segments + 1);
+    for i in 0..=segments {
+        let t = (i as f32) / (segments as f32);
+        let dx = t * rect.width();
+        let x = rect.left() + dx;
+        let y = mid_y + amp * ((dx / wavelength) * TAU).sin();
+        pts.push(pos2(x, y));
+    }
+
+    ui.painter()
+        .add(Shape::line(pts, Stroke::new(1.3_f32, wave_color)));
+}
+
+/// Compact rounded Macaron semantic pill badge styled with a [`MacaronTriad`] (`wash` + `border` + `ink`).
+pub fn macaron_pill_badge(ui: &mut Ui, text: &str, triad: MacaronTriad) {
+    const PAD_X: f32 = 8.0;
+    const PILL_H: f32 = 20.0;
+
+    let make_rt = || {
+        RichText::new(text)
+            .size(FONT_MICRO)
+            .strong()
+            .color(triad.ink)
+    };
+    let full_galley = WidgetText::from(make_rt()).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Small,
+    );
+
+    let avail = if ui.layout().main_wrap {
+        ui.max_rect().width()
+    } else {
+        ui.available_width()
+    };
+    let mut truncated = false;
+    let galley = if avail.is_finite() && avail > 0.0 && PAD_X * 2.0 + full_galley.size().x > avail {
+        truncated = true;
+        let max_text_w = (avail - PAD_X * 2.0).max(20.0);
+        WidgetText::from(make_rt()).into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            max_text_w,
+            TextStyle::Small,
+        )
+    } else {
+        full_galley
+    };
+
+    let mut pill_w = (PAD_X * 2.0 + galley.size().x).ceil();
+    if avail.is_finite() && avail > 0.0 {
+        pill_w = pill_w.min(avail.max(24.0));
+    }
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(pill_w, PILL_H), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(10),
+            triad.wash,
+            Stroke::new(1.0_f32, triad.border),
+            StrokeKind::Inside,
+        );
+        let text_pos = pos2(rect.left() + PAD_X, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, triad.ink);
+    }
+    if truncated {
+        resp.on_hover_text(text);
     }
 }
 
@@ -143,7 +257,7 @@ pub fn equal_height_card_grid<T>(
     }
 }
 
-/// Specification for a clean, fixed-height (`68.0px`) Shadcn / Linear / Rerun-style metric card.
+/// Specification for a clean, fixed-height (`68.0px`) metric card.
 pub struct MetricCardSpec<'a> {
     pub title: &'a str,
     pub value: &'a str,
@@ -167,7 +281,7 @@ pub fn balanced_grid_cols(item_count: usize, avail_w: f32, min_col_w: f32, gap: 
     }
 }
 
-/// Clean fixed-height (`68.0px`) responsive metric card strip (0.0px top/bottom delta, zero thick AI stripes).
+/// Clean fixed-height (`68.0px`) responsive Macaron metric card strip (`0.0px` top/bottom delta).
 pub fn metric_cards_grid(
     ui: &mut Ui,
     id_salt: impl Hash,
@@ -201,9 +315,9 @@ pub fn metric_cards_grid(
             if ui.is_rect_visible(card_rect) {
                 ui.painter().rect(
                     card_rect,
-                    CornerRadius::same(10),
+                    CornerRadius::same(14),
                     palette.bg_card,
-                    Stroke::new(1.0_f32, palette.border),
+                    Stroke::new(1.0_f32, palette.border_subtle),
                     StrokeKind::Inside,
                 );
 
@@ -310,7 +424,7 @@ pub fn info_tiles_grid(
             if ui.is_rect_visible(tile_rect) {
                 ui.painter().rect(
                     tile_rect,
-                    CornerRadius::same(8),
+                    CornerRadius::same(10),
                     palette.bg_panel,
                     Stroke::new(1.0_f32, palette.border_subtle),
                     StrokeKind::Inside,
@@ -350,10 +464,11 @@ pub fn info_tiles_grid(
     }
 }
 
-/// Pure `Layout::left_to_right` two-zone header/toolbar split that NEVER uses `Layout::right_to_left`.
+/// Pure `Layout::left_to_right` two-zone header/toolbar split (never uses reverse horizontal layout).
 ///
-/// Allocates strictly disjoint `left_rect` and `right_rect` when wide enough, and automatically
-/// stacks into two clean `left_to_right` rows below `stack_below_width`.
+/// Allocates strictly disjoint horizontal zones when wide enough, allows the left zone to expand
+/// vertically without clipping wrapped multi-line CJK subtitles, vertically centers the right
+/// controls within the measured row height, and stacks cleanly below `stack_below_width`.
 pub fn split_row(
     ui: &mut Ui,
     id_salt: impl Hash,
@@ -368,23 +483,46 @@ pub fn split_row(
     let gap = 10.0;
 
     if avail_w >= stack_below_width && avail_w > right_width + gap + 80.0 {
-        let origin = ui.cursor().min;
+        let start_min = ui.cursor().min;
         let left_w = (avail_w - right_width - gap).floor().max(80.0);
-        let left_rect = Rect::from_min_size(origin, vec2(left_w, row_height));
-        let right_rect = Rect::from_min_size(
-            pos2(origin.x + left_w + gap, origin.y),
-            vec2(right_width, row_height),
+
+        // Clip ONLY along the X-axis so multi-line wrapped subtitles can expand freely downward
+        // without bottom clipping while still staying strictly disjoint from the right zone.
+        let parent_clip = ui.clip_rect();
+        let left_clip = Rect::from_min_max(
+            pos2(
+                (start_min.x - 2.0).max(parent_clip.min.x),
+                parent_clip.min.y,
+            ),
+            pos2(
+                (start_min.x + left_w + 2.0).min(parent_clip.max.x),
+                parent_clip.max.y,
+            ),
         );
 
+        let left_rect = Rect::from_min_size(start_min, vec2(left_w, row_height));
         let mut left_ui = ui.new_child(
             UiBuilder::new()
                 .id_salt((base_id, "L"))
                 .max_rect(left_rect)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        left_ui.set_clip_rect(ui.clip_rect().intersect(left_rect.expand(2.0)));
+        left_ui.set_clip_rect(left_clip);
         add_left(&mut left_ui, left_w);
 
+        let left_h = left_ui.min_rect().height();
+        // Give wrapped multi-line subtitles extra bottom breathing room for CJK descenders.
+        let padded_left_h = if left_h > row_height {
+            left_h + 4.0
+        } else {
+            left_h
+        };
+        let used_h_for_right = row_height.max(padded_left_h);
+
+        let right_rect = Rect::from_min_size(
+            pos2(start_min.x + left_w + gap, start_min.y),
+            vec2(right_width, used_h_for_right),
+        );
         let mut right_ui = ui.new_child(
             UiBuilder::new()
                 .id_salt((base_id, "R"))
@@ -393,20 +531,22 @@ pub fn split_row(
         );
         add_right(&mut right_ui);
 
-        let used_h = row_height
-            .max(left_ui.min_rect().height())
-            .max(right_ui.min_rect().height());
+        let used_h = used_h_for_right.max(right_ui.min_rect().height());
         ui.allocate_rect(
-            Rect::from_min_size(origin, vec2(avail_w, used_h)),
+            Rect::from_min_size(start_min, vec2(avail_w, used_h)),
             Sense::hover(),
         );
     } else {
-        ui.allocate_ui_with_layout(
+        let left_resp = ui.allocate_ui_with_layout(
             vec2(avail_w, row_height),
             Layout::left_to_right(Align::Center),
             |ui| add_left(ui, avail_w),
         );
-        ui.add_space(4.0);
+        if left_resp.response.rect.height() > row_height {
+            ui.add_space(6.0);
+        } else {
+            ui.add_space(4.0);
+        }
         ui.allocate_ui_with_layout(
             vec2(avail_w, row_height),
             Layout::left_to_right(Align::Center),
@@ -415,7 +555,7 @@ pub fn split_row(
     }
 }
 
-/// Exact `30.0px` single-line text input box with focus ring and `0.0px` vertical baseline error.
+/// Exact `30.0px` single-line text input box with Macaron `10px` radius, focus ring and `0.0px` baseline error.
 pub fn text_input_box(
     ui: &mut Ui,
     value: &mut String,
@@ -443,7 +583,7 @@ pub fn text_input_box(
     );
 
     let border_col = if text_resp.has_focus() {
-        palette.accent
+        palette.accent_primary
     } else if text_resp.hovered() {
         palette.border_strong
     } else {
@@ -451,19 +591,19 @@ pub fn text_input_box(
     };
     ui.painter().set(
         bg_idx,
-        Shape::rect_filled(rect, CornerRadius::same(6), palette.bg_input),
+        Shape::rect_filled(rect, CornerRadius::same(10), palette.bg_input),
     );
     if text_resp.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(1.5),
-            CornerRadius::same(7),
-            Stroke::new(1.5_f32, tint_fill(palette.accent, 0.22)),
+            CornerRadius::same(11),
+            Stroke::new(1.5_f32, tint_fill(palette.accent_primary, 0.22)),
             StrokeKind::Outside,
         );
     }
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(6),
+        CornerRadius::same(10),
         Stroke::new(1.0_f32, border_col),
         StrokeKind::Inside,
     );
@@ -517,7 +657,7 @@ pub fn vector_search_capsule(
         if clear_resp.hovered() {
             child_ui.painter().rect_filled(
                 clear_rect,
-                CornerRadius::same(4),
+                CornerRadius::same(6),
                 palette.bg_card_hover,
             );
         }
@@ -537,7 +677,7 @@ pub fn vector_search_capsule(
     }
 
     let border_col = if text_resp.has_focus() {
-        palette.accent
+        palette.accent_primary
     } else if text_resp.hovered() {
         palette.border_strong
     } else {
@@ -545,19 +685,19 @@ pub fn vector_search_capsule(
     };
     ui.painter().set(
         bg_idx,
-        Shape::rect_filled(rect, CornerRadius::same(6), palette.bg_input),
+        Shape::rect_filled(rect, CornerRadius::same(10), palette.bg_input),
     );
     if text_resp.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(1.5),
-            CornerRadius::same(7),
-            Stroke::new(1.5_f32, tint_fill(palette.accent, 0.22)),
+            CornerRadius::same(11),
+            Stroke::new(1.5_f32, tint_fill(palette.accent_primary, 0.22)),
             StrokeKind::Outside,
         );
     }
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(6),
+        CornerRadius::same(10),
         Stroke::new(1.0_f32, border_col),
         StrokeKind::Inside,
     );
@@ -565,7 +705,7 @@ pub fn vector_search_capsule(
     text_resp
 }
 
-/// Restrained macOS / Shadcn / Linear neutral segmented selector locked to exact `30.0px` outer height.
+/// Restrained Macaron segmented selector locked to exact `30.0px` outer height.
 pub fn segmented_control<T: Copy + PartialEq>(
     ui: &mut Ui,
     current: T,
@@ -573,10 +713,10 @@ pub fn segmented_control<T: Copy + PartialEq>(
     palette: &ThemePalette,
 ) -> Option<T> {
     let mut selected_next = None;
-    egui::Frame::new()
+    Frame::new()
         .fill(palette.bg_panel)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(6))
+        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+        .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -586,17 +726,29 @@ pub fn segmented_control<T: Copy + PartialEq>(
                 |ui| {
                     for &(val, label) in options {
                         let active = current == val;
-                        let galley = egui::WidgetText::from(if active {
-                            RichText::new(label).size(FONT_CAPTION).strong()
+                        let init_fg = if active {
+                            palette.text_primary
                         } else {
-                            RichText::new(label).size(FONT_CAPTION)
-                        })
-                        .into_galley(
-                            ui,
-                            Some(egui::TextWrapMode::Extend),
-                            f32::INFINITY,
-                            egui::TextStyle::Button,
-                        );
+                            palette.text_secondary
+                        };
+                        let build_galley = |ui: &Ui, color: Color32| {
+                            let rt = if active {
+                                RichText::new(label)
+                                    .size(FONT_CAPTION)
+                                    .strong()
+                                    .color(color)
+                            } else {
+                                RichText::new(label).size(FONT_CAPTION).color(color)
+                            };
+                            egui::WidgetText::from(rt).into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Extend),
+                                f32::INFINITY,
+                                egui::TextStyle::Button,
+                            )
+                        };
+
+                        let mut galley = build_galley(ui, init_fg);
                         let seg_w = (galley.size().x + 20.0).ceil().max(48.0);
                         let (seg_rect, resp) =
                             ui.allocate_exact_size(vec2(seg_w, 24.0), Sense::click());
@@ -604,7 +756,7 @@ pub fn segmented_control<T: Copy + PartialEq>(
                             if active {
                                 ui.painter().rect(
                                     seg_rect,
-                                    CornerRadius::same(4),
+                                    CornerRadius::same(8),
                                     palette.bg_control,
                                     Stroke::new(1.0_f32, palette.border),
                                     StrokeKind::Inside,
@@ -612,7 +764,7 @@ pub fn segmented_control<T: Copy + PartialEq>(
                             } else if resp.hovered() {
                                 ui.painter().rect_filled(
                                     seg_rect,
-                                    CornerRadius::same(4),
+                                    CornerRadius::same(8),
                                     palette.bg_card_hover,
                                 );
                             }
@@ -621,6 +773,9 @@ pub fn segmented_control<T: Copy + PartialEq>(
                             } else {
                                 palette.text_secondary
                             };
+                            if fg != init_fg {
+                                galley = build_galley(ui, fg);
+                            }
                             let text_pos = pos2(
                                 seg_rect.center().x - galley.size().x * 0.5,
                                 seg_rect.center().y - galley.size().y * 0.5,
@@ -635,4 +790,138 @@ pub fn segmented_control<T: Copy + PartialEq>(
             );
         });
     selected_next
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{apply_theme, build_system_font_definitions};
+    use cp_types::ThemeMode;
+
+    #[test]
+    fn split_row_multiline_chinese_subtitle_expands_without_vertical_clip() {
+        let ctx = egui::Context::default();
+        let (fonts, _) = build_system_font_definitions();
+        ctx.set_fonts(fonts);
+        let palette = apply_theme(&ctx, ThemeMode::Light);
+
+        let mut allocated_h = 0.0_f32;
+        let mut row_start_y = 0.0_f32;
+        let mut left_clip_rect = Rect::NOTHING;
+        let mut left_content_rect = Rect::NOTHING;
+        let mut right_widget_rect = Rect::NOTHING;
+        let mut next_row_y = 0.0_f32;
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0))),
+            ..Default::default()
+        };
+
+        let _ = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(320.0, 400.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_min_width(320.0);
+                        ui.set_max_width(320.0);
+                        row_start_y = ui.cursor().min.y;
+                        split_row(
+                            ui,
+                            "test_zh_multiline_row",
+                            CONTROL_HEIGHT,
+                            64.0,
+                            240.0,
+                            |ui, left_w| {
+                                left_clip_rect = ui.clip_rect();
+                                let v_resp = ui.vertical(|ui| {
+                                    ui.set_max_width(left_w);
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(
+                                        RichText::new("自动检查版本更新 (Auto Update)")
+                                            .size(FONT_BODY)
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "开启后将在应用启动时静默检查 GitHub Releases 最新版本，并提供一键升级与镜像加速下载体验。",
+                                        )
+                                        .size(FONT_CAPTION)
+                                        .color(palette.text_muted),
+                                    );
+                                });
+                                left_content_rect = v_resp.response.rect;
+                            },
+                            |ui| {
+                                let (r, _) =
+                                    ui.allocate_exact_size(vec2(36.0, 20.0), Sense::hover());
+                                right_widget_rect = r;
+                            },
+                        );
+                        next_row_y = ui.cursor().min.y;
+                        allocated_h = next_row_y - row_start_y - ui.spacing().item_spacing.y;
+                    },
+                );
+            });
+        });
+
+        assert!(
+            allocated_h > 36.0,
+            "multi-line Chinese subtitle split_row height ({allocated_h:.1}px) must strictly exceed 36.0px"
+        );
+        assert!(
+            left_content_rect.top() >= row_start_y - 0.5,
+            "left_content_rect.top() ({:.1}) must not shift above row_start_y ({:.1})",
+            left_content_rect.top(),
+            row_start_y
+        );
+        assert!(
+            left_content_rect.bottom() + 2.0 <= row_start_y + allocated_h + 0.5,
+            "row height ({:.1}) must provide bottom breathing room below left_content_rect ({:.1}..{:.1})",
+            allocated_h,
+            left_content_rect.top(),
+            left_content_rect.bottom()
+        );
+        assert!(
+            left_clip_rect.max.y >= left_content_rect.max.y,
+            "left_ui clip_rect.max.y ({:.1}) must NOT clip below left_content_rect.max.y ({:.1})",
+            left_clip_rect.max.y,
+            left_content_rect.max.y
+        );
+        let expected_mid_y = row_start_y + allocated_h * 0.5;
+        assert!(
+            (right_widget_rect.center().y - expected_mid_y).abs() <= 1.5,
+            "right control center_y ({:.1}) should be vertically centered inside row ({:.1})",
+            right_widget_rect.center().y,
+            expected_mid_y
+        );
+    }
+
+    #[test]
+    fn wavy_divider_and_macaron_pill_badge_render_in_light_and_dark() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let ctx = egui::Context::default();
+            let palette = apply_theme(&ctx, mode);
+
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    section_card(ui, &palette, |ui| {
+                        ui.horizontal(|ui| {
+                            macaron_pill_badge(ui, "Sky", palette.sky);
+                            macaron_pill_badge(ui, "Mint", palette.mint);
+                            macaron_pill_badge(ui, "Sakura", palette.sakura);
+                            macaron_pill_badge(ui, "Peach", palette.peach);
+                            macaron_pill_badge(ui, "Lavender", palette.lavender);
+                        });
+                        wavy_divider(ui, &palette);
+                    });
+                });
+            });
+
+            assert!(
+                !out.shapes.is_empty(),
+                "macaron primitives should emit shapes in {mode:?}"
+            );
+        }
+    }
 }

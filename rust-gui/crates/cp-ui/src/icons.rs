@@ -1,7 +1,7 @@
 use crate::theme::{tint_fill, ThemePalette, CONTROL_HEIGHT, FONT_CAPTION, FONT_MICRO};
 use egui::{
-    pos2, vec2, Align, Color32, CornerRadius, Layout, Margin, Painter, Pos2, Rect, Response,
-    RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
+    pos2, vec2, Align, Color32, CornerRadius, Layout, Painter, Pos2, Rect, Response, RichText,
+    Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
 };
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -47,6 +47,13 @@ pub enum VectorIcon {
     AlertTriangle,
     Info,
     DotFilled,
+    // Window Chrome & Updates
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    Download,
+    CheckCircle,
+    Sparkle,
     // Routing, Topology & Chevrons
     Topology,
     Server,
@@ -102,6 +109,12 @@ impl VectorIcon {
         Self::AlertTriangle,
         Self::Info,
         Self::DotFilled,
+        Self::WindowMinimize,
+        Self::WindowMaximize,
+        Self::WindowRestore,
+        Self::Download,
+        Self::CheckCircle,
+        Self::Sparkle,
         Self::Topology,
         Self::Server,
         Self::Funnel,
@@ -514,6 +527,72 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: VectorIcon, color: Color3
         VectorIcon::DotFilled => {
             painter.circle_filled(pt(12.0, 12.0), 4.6 * scale, color);
         }
+        VectorIcon::WindowMinimize => {
+            painter.line_segment([pt(5.5, 12.0), pt(18.5, 12.0)], stroke);
+        }
+        VectorIcon::WindowMaximize => {
+            let cr = CornerRadius::same((2.0 * scale).round().max(1.0) as u8);
+            painter.rect_stroke(
+                Rect::from_min_max(pt(5.5, 5.5), pt(18.5, 18.5)),
+                cr,
+                stroke,
+                StrokeKind::Inside,
+            );
+        }
+        VectorIcon::WindowRestore => {
+            let cr = CornerRadius::same((1.6 * scale).round().max(1.0) as u8);
+            painter.rect_stroke(
+                Rect::from_min_max(pt(4.8, 8.2), pt(15.6, 19.0)),
+                cr,
+                stroke,
+                StrokeKind::Inside,
+            );
+            painter.add(Shape::line(
+                vec![
+                    pt(8.4, 8.2),
+                    pt(8.4, 5.0),
+                    pt(19.2, 5.0),
+                    pt(19.2, 15.8),
+                    pt(15.6, 15.8),
+                ],
+                stroke,
+            ));
+        }
+        VectorIcon::Download => {
+            painter.line_segment([pt(12.0, 4.0), pt(12.0, 15.0)], stroke);
+            painter.add(Shape::line(
+                vec![pt(7.2, 10.6), pt(12.0, 15.4), pt(16.8, 10.6)],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![pt(4.5, 16.5), pt(4.5, 19.5), pt(19.5, 19.5), pt(19.5, 16.5)],
+                stroke,
+            ));
+        }
+        VectorIcon::CheckCircle => {
+            painter.circle_stroke(pt(12.0, 12.0), 9.0 * scale, stroke);
+            painter.add(Shape::line(
+                vec![pt(8.0, 12.4), pt(10.8, 15.2), pt(16.2, 9.2)],
+                Stroke::new(sw * 1.1, color),
+            ));
+        }
+        VectorIcon::Sparkle => {
+            // 4-point editorial sparkle star + small corner accent glint
+            let star = vec![
+                pt(11.0, 4.0),
+                pt(12.9, 10.1),
+                pt(19.0, 12.0),
+                pt(12.9, 13.9),
+                pt(11.0, 20.0),
+                pt(9.1, 13.9),
+                pt(3.0, 12.0),
+                pt(9.1, 10.1),
+            ];
+            painter.add(Shape::closed_line(star, stroke));
+            let glint_stroke = Stroke::new((sw * 0.85).max(1.0), color);
+            painter.line_segment([pt(18.5, 3.6), pt(18.5, 7.2)], glint_stroke);
+            painter.line_segment([pt(16.7, 5.4), pt(20.3, 5.4)], glint_stroke);
+        }
         VectorIcon::Topology => {
             painter.circle_stroke(pt(5.5, 12.0), 2.4 * scale, stroke);
             painter.circle_stroke(pt(18.5, 6.0), 2.4 * scale, stroke);
@@ -694,56 +773,161 @@ pub fn icon_title(
     );
 }
 
+enum BadgeLeading {
+    None,
+    Icon(VectorIcon, Color32),
+    Dot(Color32),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_pill_badge_inner(
+    ui: &mut Ui,
+    leading: BadgeLeading,
+    text: &str,
+    fg: Color32,
+    fill: Color32,
+    stroke: Stroke,
+    corner_radius: u8,
+    monospace: bool,
+) {
+    const PAD_X: f32 = 6.0;
+    const PILL_H: f32 = 20.0;
+
+    let leading_w = match leading {
+        BadgeLeading::None => 0.0,
+        BadgeLeading::Icon(_, _) => {
+            if text.is_empty() {
+                11.0
+            } else {
+                11.0 + 3.5
+            }
+        }
+        BadgeLeading::Dot(_) => {
+            if text.is_empty() {
+                6.0
+            } else {
+                6.0 + 4.5
+            }
+        }
+    };
+
+    let make_rt = || {
+        let rt = RichText::new(text).size(FONT_MICRO);
+        if monospace {
+            rt.monospace().color(fg)
+        } else {
+            rt.color(fg)
+        }
+    };
+    let text_style = if monospace {
+        TextStyle::Monospace
+    } else {
+        TextStyle::Small
+    };
+
+    let full_galley = WidgetText::from(make_rt()).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        text_style.clone(),
+    );
+
+    let avail = if ui.layout().main_wrap {
+        ui.max_rect().width()
+    } else {
+        ui.available_width()
+    };
+    let mut truncated = false;
+    let galley = if avail.is_finite()
+        && avail > 0.0
+        && PAD_X * 2.0 + leading_w + full_galley.size().x > avail
+    {
+        truncated = true;
+        let max_text_w = (avail - PAD_X * 2.0 - leading_w).max(20.0);
+        WidgetText::from(make_rt()).into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            max_text_w,
+            text_style,
+        )
+    } else {
+        full_galley
+    };
+
+    let mut pill_w = (PAD_X * 2.0 + leading_w + galley.size().x).ceil();
+    if avail.is_finite() && avail > 0.0 {
+        pill_w = pill_w.min(avail.max(24.0));
+    }
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(pill_w, PILL_H), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(corner_radius),
+            fill,
+            stroke,
+            StrokeKind::Inside,
+        );
+        match leading {
+            BadgeLeading::None => {}
+            BadgeLeading::Icon(ic, ic_col) => {
+                let icon_rect = Rect::from_center_size(
+                    pos2(rect.left() + PAD_X + 5.5, rect.center().y),
+                    vec2(11.0, 11.0),
+                );
+                paint_icon(ui.painter(), icon_rect, ic, ic_col);
+            }
+            BadgeLeading::Dot(dot_col) => {
+                ui.painter().circle_filled(
+                    pos2(rect.left() + PAD_X + 3.0, rect.center().y),
+                    2.75,
+                    dot_col,
+                );
+            }
+        }
+        if !text.is_empty() {
+            let text_pos = pos2(
+                rect.left() + PAD_X + leading_w,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, fg);
+        }
+    }
+    if truncated {
+        resp.on_hover_text(text);
+    }
+}
+
 /// Restrained neutral micro-tag (`REMOTE`, `LOCAL`, `YAML`, `TCP`, `SELECTOR`, `60m`).
 pub fn neutral_tag(ui: &mut Ui, icon: Option<VectorIcon>, text: &str, palette: &ThemePalette) {
-    egui::Frame::new()
-        .fill(palette.bg_panel)
-        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.allocate_ui_with_layout(
-                vec2(0.0, 14.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 3.5;
-                    if let Some(ic) = icon {
-                        ui_icon(ui, ic, 11.0, palette.text_muted);
-                    }
-                    ui.label(
-                        RichText::new(text)
-                            .size(FONT_MICRO)
-                            .monospace()
-                            .color(palette.text_secondary),
-                    );
-                },
-            );
-        });
+    let leading = match icon {
+        Some(ic) => BadgeLeading::Icon(ic, palette.text_muted),
+        None => BadgeLeading::None,
+    };
+    paint_pill_badge_inner(
+        ui,
+        leading,
+        text,
+        palette.text_secondary,
+        palette.bg_panel,
+        Stroke::new(1.0_f32, palette.border_subtle),
+        6,
+        true,
+    );
 }
 
 /// Restrained status badge with a subtle 5.5px semantic dot on a quiet neutral background.
 pub fn status_dot_badge(ui: &mut Ui, text: &str, dot_color: Color32, palette: &ThemePalette) {
-    egui::Frame::new()
-        .fill(palette.bg_panel)
-        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.allocate_ui_with_layout(
-                vec2(0.0, 14.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.5;
-                    let (d_rect, _) = ui.allocate_exact_size(vec2(6.0, 12.0), Sense::hover());
-                    ui.painter().circle_filled(d_rect.center(), 2.75, dot_color);
-                    ui.label(
-                        RichText::new(text)
-                            .size(FONT_MICRO)
-                            .color(palette.text_primary),
-                    );
-                },
-            );
-        });
+    paint_pill_badge_inner(
+        ui,
+        BadgeLeading::Dot(dot_color),
+        text,
+        palette.text_primary,
+        palette.bg_panel,
+        Stroke::new(1.0_f32, palette.border_subtle),
+        6,
+        false,
+    );
 }
 
 /// Compact rounded pill badge with optional leading [`VectorIcon`].
@@ -754,28 +938,56 @@ pub fn icon_pill_badge(
     fg: Color32,
     bg: Color32,
 ) {
-    egui::Frame::new()
-        .fill(bg)
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.allocate_ui_with_layout(
-                vec2(0.0, 14.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 3.5;
-                    if let Some(ic) = icon {
-                        ui_icon(ui, ic, 11.0, fg);
-                    }
-                    ui.label(RichText::new(text).size(FONT_MICRO).color(fg));
-                },
-            );
-        });
+    let leading = match icon {
+        Some(ic) => BadgeLeading::Icon(ic, fg),
+        None => BadgeLeading::None,
+    };
+    paint_pill_badge_inner(
+        ui,
+        leading,
+        text,
+        fg,
+        bg,
+        Stroke::new(1.0_f32, tint_fill(fg, 0.22)),
+        8,
+        false,
+    );
 }
 
-/// Deterministic fixed-height button primitive with optional leading [`VectorIcon`].
+/// Semantic visual variants for Studio Cream Macaron buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonStyle {
+    Primary,
+    Secondary,
+    Ghost,
+    Danger,
+    DangerConfirm,
+}
+
+fn build_button_galley(
+    ui: &Ui,
+    label: &str,
+    font_size: f32,
+    strong: bool,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    // Explicitly stamp `.color(color)` AFTER `.strong()` so egui 0.31 does not bake
+    // `visuals.strong_text_color()` (`text_primary`) into the Galley sections.
+    let rt = if strong {
+        RichText::new(label).size(font_size).strong().color(color)
+    } else {
+        RichText::new(label).size(font_size).color(color)
+    };
+    WidgetText::from(rt).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Button,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn custom_icon_button(
+fn custom_icon_button_inner(
     ui: &mut Ui,
     icon: Option<VectorIcon>,
     label: &str,
@@ -788,19 +1000,16 @@ pub fn custom_icon_button(
     hover_fill: Color32,
     hover_stroke: Stroke,
     height: f32,
+    corner_radius: CornerRadius,
+    disabled_palette: &ThemePalette,
 ) -> Response {
     let enabled = ui.is_enabled();
-    let rt = if strong {
-        RichText::new(label).size(font_size).strong()
+    let initial_fg = if enabled {
+        fg
     } else {
-        RichText::new(label).size(font_size)
+        disabled_palette.btn_disabled_fg
     };
-    let galley = WidgetText::from(rt).into_galley(
-        ui,
-        Some(TextWrapMode::Extend),
-        f32::INFINITY,
-        TextStyle::Button,
-    );
+    let mut galley = build_button_galley(ui, label, font_size, strong, initial_fg);
 
     let icon_sz = (font_size + 1.5).clamp(12.0, 14.5);
     let icon_w = if icon.is_some() {
@@ -827,24 +1036,35 @@ pub fn custom_icon_button(
     let (rect, resp) = ui.allocate_exact_size(vec2(desired_w, height), Sense::click());
     if ui.is_rect_visible(rect) {
         let hovered = enabled && (resp.hovered() || resp.has_focus());
-        let (bg, bd, active_fg) = if hovered {
+        let (eff_bg, eff_border, eff_fg) = if !enabled {
+            (
+                disabled_palette.btn_disabled_bg,
+                Stroke::new(1.0_f32, disabled_palette.btn_disabled_border),
+                disabled_palette.btn_disabled_fg,
+            )
+        } else if hovered {
             (hover_fill, hover_stroke, hover_fg)
         } else {
             (fill, stroke, fg)
         };
-        let eff_fg = if enabled {
-            active_fg
+
+        if !label.is_empty() && eff_fg != initial_fg {
+            galley = build_button_galley(ui, label, font_size, strong, eff_fg);
+        }
+
+        // Inside `ui.add_enabled_ui(false, ...)`, egui applies `fade_to_color` to `ui.painter()`,
+        // which double-washes disabled buttons into near-invisible white-on-white in Light mode.
+        // Use a clean unfaded layer painter clipped to `ui.clip_rect()` so opaque WCAG-verified
+        // `btn_disabled_bg/border/fg` tokens paint verbatim.
+        let painter = if enabled {
+            ui.painter().clone()
         } else {
-            tint_fill(active_fg, 0.45)
+            let mut p = ui.ctx().layer_painter(ui.layer_id());
+            p.set_clip_rect(ui.clip_rect());
+            p
         };
 
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(if height <= 25.0 { 5 } else { 6 }),
-            bg,
-            bd,
-            StrokeKind::Inside,
-        );
+        painter.rect(rect, corner_radius, eff_bg, eff_border, StrokeKind::Inside);
 
         let mut cursor_x = rect.left() + (rect.width() - (icon_w + text_w)) * 0.5;
         if let Some(ic) = icon {
@@ -852,37 +1072,184 @@ pub fn custom_icon_button(
                 pos2(cursor_x, rect.center().y - icon_sz * 0.5),
                 vec2(icon_sz, icon_sz),
             );
-            paint_icon(ui.painter(), ic_rect, ic, eff_fg);
+            paint_icon(&painter, ic_rect, ic, eff_fg);
             cursor_x += icon_w;
         }
         if !label.is_empty() {
             let text_pos = pos2(cursor_x, rect.center().y - galley.size().y * 0.5);
-            ui.painter().galley(text_pos, galley, eff_fg);
+            painter.galley(text_pos, galley, eff_fg);
         }
     }
     resp
 }
 
-/// Primary CTA button (use at most ONCE per toolbar/form section). Exact `30.0px` height.
+/// Deterministic fixed-height button primitive with optional leading [`VectorIcon`].
+#[allow(clippy::too_many_arguments)]
+pub fn custom_icon_button(
+    ui: &mut Ui,
+    icon: Option<VectorIcon>,
+    label: &str,
+    font_size: f32,
+    strong: bool,
+    fg: Color32,
+    hover_fg: Color32,
+    fill: Color32,
+    stroke: Stroke,
+    hover_fill: Color32,
+    hover_stroke: Stroke,
+    height: f32,
+) -> Response {
+    let disabled_palette = ThemePalette::for_dark_flag(ui.visuals().dark_mode);
+    let corner_radius = CornerRadius::same(if height <= 25.0 { 8 } else { 10 });
+    custom_icon_button_inner(
+        ui,
+        icon,
+        label,
+        font_size,
+        strong,
+        fg,
+        hover_fg,
+        fill,
+        stroke,
+        hover_fill,
+        hover_stroke,
+        height,
+        corner_radius,
+        &disabled_palette,
+    )
+}
+
+/// Semantic Macaron button styled by [`ButtonStyle`] at an explicit height.
+pub fn styled_icon_button(
+    ui: &mut Ui,
+    style: ButtonStyle,
+    icon: Option<VectorIcon>,
+    label: &str,
+    height: f32,
+    palette: &ThemePalette,
+) -> Response {
+    let font_size = if height <= 25.0 {
+        FONT_MICRO
+    } else {
+        FONT_CAPTION
+    };
+    let standard_radius = CornerRadius::same(if height <= 25.0 { 8 } else { 10 });
+    match style {
+        ButtonStyle::Primary => {
+            let pill_radius = CornerRadius::same((height * 0.45).round().clamp(11.0, 15.0) as u8);
+            custom_icon_button_inner(
+                ui,
+                icon,
+                label,
+                font_size,
+                true,
+                palette.accent_primary_fg,
+                palette.accent_primary_fg,
+                palette.accent_primary,
+                Stroke::new(1.0_f32, palette.accent_primary),
+                palette.accent_primary_hover,
+                Stroke::new(1.0_f32, palette.accent_primary_hover),
+                height,
+                pill_radius,
+                palette,
+            )
+        }
+        ButtonStyle::Secondary => custom_icon_button_inner(
+            ui,
+            icon,
+            label,
+            font_size,
+            false,
+            palette.text_primary,
+            palette.text_primary,
+            palette.bg_control,
+            Stroke::new(1.0_f32, palette.border),
+            palette.bg_card_hover,
+            Stroke::new(1.0_f32, palette.border_strong),
+            height,
+            standard_radius,
+            palette,
+        ),
+        ButtonStyle::Ghost => custom_icon_button_inner(
+            ui,
+            icon,
+            label,
+            font_size,
+            false,
+            palette.text_secondary,
+            palette.text_primary,
+            Color32::TRANSPARENT,
+            Stroke::NONE,
+            palette.bg_card_hover,
+            Stroke::new(1.0_f32, palette.border_subtle),
+            height,
+            standard_radius,
+            palette,
+        ),
+        ButtonStyle::Danger => custom_icon_button_inner(
+            ui,
+            icon,
+            label,
+            font_size,
+            false,
+            if height <= 25.0 {
+                palette.text_muted
+            } else {
+                palette.text_secondary
+            },
+            palette.accent_danger,
+            Color32::TRANSPARENT,
+            if height <= 25.0 {
+                Stroke::NONE
+            } else {
+                Stroke::new(1.0_f32, palette.border_subtle)
+            },
+            palette.sakura.wash,
+            Stroke::new(1.0_f32, palette.sakura.border),
+            height,
+            standard_radius,
+            palette,
+        ),
+        ButtonStyle::DangerConfirm => {
+            let confirm_fg = if palette.is_dark {
+                palette.bg_canvas
+            } else {
+                palette.accent_primary_fg
+            };
+            custom_icon_button_inner(
+                ui,
+                icon,
+                label,
+                font_size,
+                true,
+                confirm_fg,
+                confirm_fg,
+                palette.accent_danger,
+                Stroke::new(1.0_f32, palette.accent_danger),
+                tint_fill(palette.accent_danger, 0.90),
+                Stroke::new(1.0_f32, palette.accent_danger),
+                height,
+                standard_radius,
+                palette,
+            )
+        }
+    }
+}
+
+/// Primary pill CTA button (use at most ONCE per toolbar/form section). Exact `30.0px` height.
 pub fn icon_primary_button(
     ui: &mut Ui,
     icon: Option<VectorIcon>,
     label: &str,
     palette: &ThemePalette,
 ) -> Response {
-    custom_icon_button(
+    styled_icon_button(
         ui,
+        ButtonStyle::Primary,
         icon,
         label,
-        FONT_CAPTION,
-        true,
-        Color32::WHITE,
-        Color32::WHITE,
-        palette.accent,
-        Stroke::new(1.0_f32, palette.accent),
-        palette.accent_hover,
-        Stroke::new(1.0_f32, palette.accent_hover),
         CONTROL_HEIGHT,
+        palette,
     )
 }
 
@@ -893,19 +1260,13 @@ pub fn icon_secondary_button(
     label: &str,
     palette: &ThemePalette,
 ) -> Response {
-    custom_icon_button(
+    styled_icon_button(
         ui,
+        ButtonStyle::Secondary,
         icon,
         label,
-        FONT_CAPTION,
-        false,
-        palette.text_primary,
-        palette.text_primary,
-        palette.bg_control,
-        Stroke::new(1.0_f32, palette.border),
-        palette.bg_card_hover,
-        Stroke::new(1.0_f32, palette.border_strong),
         CONTROL_HEIGHT,
+        palette,
     )
 }
 
@@ -916,23 +1277,10 @@ pub fn icon_ghost_button(
     label: &str,
     palette: &ThemePalette,
 ) -> Response {
-    custom_icon_button(
-        ui,
-        icon,
-        label,
-        FONT_CAPTION,
-        false,
-        palette.text_secondary,
-        palette.text_primary,
-        Color32::TRANSPARENT,
-        Stroke::NONE,
-        palette.bg_card_hover,
-        Stroke::new(1.0_f32, palette.border_subtle),
-        CONTROL_HEIGHT,
-    )
+    styled_icon_button(ui, ButtonStyle::Ghost, icon, label, CONTROL_HEIGHT, palette)
 }
 
-/// Restrained destructive button: quiet muted text at rest, soft danger on hover, solid red only when `confirming`.
+/// Restrained destructive button: quiet muted text at rest, soft sakura on hover, solid only when `confirming`.
 pub fn icon_danger_button(
     ui: &mut Ui,
     icon: Option<VectorIcon>,
@@ -940,60 +1288,28 @@ pub fn icon_danger_button(
     confirming: bool,
     palette: &ThemePalette,
 ) -> Response {
-    if confirming {
-        custom_icon_button(
-            ui,
-            icon,
-            label,
-            FONT_CAPTION,
-            true,
-            Color32::WHITE,
-            Color32::WHITE,
-            palette.danger,
-            Stroke::new(1.0_f32, palette.danger),
-            tint_fill(palette.danger, 0.90),
-            Stroke::new(1.0_f32, palette.danger),
-            CONTROL_HEIGHT,
-        )
-    } else {
-        custom_icon_button(
-            ui,
-            icon,
-            label,
-            FONT_CAPTION,
-            false,
-            palette.text_secondary,
-            palette.danger,
-            Color32::TRANSPARENT,
-            Stroke::new(1.0_f32, palette.border_subtle),
-            tint_fill(palette.danger, if palette.is_dark { 0.14 } else { 0.08 }),
-            Stroke::new(1.0_f32, tint_fill(palette.danger, 0.35)),
-            CONTROL_HEIGHT,
-        )
-    }
+    styled_icon_button(
+        ui,
+        if confirming {
+            ButtonStyle::DangerConfirm
+        } else {
+            ButtonStyle::Danger
+        },
+        icon,
+        label,
+        CONTROL_HEIGHT,
+        palette,
+    )
 }
 
-/// Compact `24.0px` secondary/ghost button for dense table cells and card footers.
+/// Compact `24.0px` secondary button for dense table cells and card footers.
 pub fn compact_secondary_button(
     ui: &mut Ui,
     icon: Option<VectorIcon>,
     label: &str,
     palette: &ThemePalette,
 ) -> Response {
-    custom_icon_button(
-        ui,
-        icon,
-        label,
-        FONT_MICRO,
-        false,
-        palette.text_primary,
-        palette.text_primary,
-        palette.bg_control,
-        Stroke::new(1.0_f32, palette.border),
-        palette.bg_card_hover,
-        Stroke::new(1.0_f32, palette.border_strong),
-        24.0,
-    )
+    styled_icon_button(ui, ButtonStyle::Secondary, icon, label, 24.0, palette)
 }
 
 /// Compact `24.0px` ghost button for dense table cells and card footers.
@@ -1003,20 +1319,7 @@ pub fn compact_ghost_button(
     label: &str,
     palette: &ThemePalette,
 ) -> Response {
-    custom_icon_button(
-        ui,
-        icon,
-        label,
-        FONT_MICRO,
-        false,
-        palette.text_secondary,
-        palette.text_primary,
-        Color32::TRANSPARENT,
-        Stroke::NONE,
-        palette.bg_card_hover,
-        Stroke::new(1.0_f32, palette.border_subtle),
-        24.0,
-    )
+    styled_icon_button(ui, ButtonStyle::Ghost, icon, label, 24.0, palette)
 }
 
 /// Compact `24.0px` restrained destructive button for card footers and table row close buttons.
@@ -1027,35 +1330,176 @@ pub fn compact_danger_button(
     confirming: bool,
     palette: &ThemePalette,
 ) -> Response {
-    if confirming {
-        custom_icon_button(
-            ui,
-            icon,
-            label,
-            FONT_MICRO,
-            true,
-            Color32::WHITE,
-            Color32::WHITE,
-            palette.danger,
-            Stroke::new(1.0_f32, palette.danger),
-            tint_fill(palette.danger, 0.90),
-            Stroke::new(1.0_f32, palette.danger),
-            24.0,
-        )
-    } else {
-        custom_icon_button(
-            ui,
-            icon,
-            label,
-            FONT_MICRO,
-            false,
-            palette.text_muted,
-            palette.danger,
-            Color32::TRANSPARENT,
-            Stroke::NONE,
-            tint_fill(palette.danger, if palette.is_dark { 0.14 } else { 0.08 }),
-            Stroke::new(1.0_f32, tint_fill(palette.danger, 0.30)),
-            24.0,
-        )
+    styled_icon_button(
+        ui,
+        if confirming {
+            ButtonStyle::DangerConfirm
+        } else {
+            ButtonStyle::Danger
+        },
+        icon,
+        label,
+        24.0,
+        palette,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::apply_theme;
+    use cp_types::ThemeMode;
+
+    fn collect_shapes<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
+        match shape {
+            Shape::Vec(children) => {
+                for ch in children {
+                    collect_shapes(ch, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+
+    #[test]
+    fn primary_button_stamps_explicit_foreground_color_into_galley() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let ctx = egui::Context::default();
+            let palette = apply_theme(&ctx, mode);
+
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = styled_icon_button(
+                        ui,
+                        ButtonStyle::Primary,
+                        Some(VectorIcon::Sparkle),
+                        "Save Now",
+                        CONTROL_HEIGHT,
+                        &palette,
+                    );
+                });
+            });
+
+            let mut flat = Vec::new();
+            for clipped in &out.shapes {
+                collect_shapes(&clipped.shape, &mut flat);
+            }
+
+            let text_shape = flat
+                .iter()
+                .find_map(|s| match s {
+                    Shape::Text(ts) if ts.galley.text() == "Save Now" => Some(ts),
+                    _ => None,
+                })
+                .expect("primary button text shape should be emitted");
+
+            assert!(!text_shape.galley.job.sections.is_empty());
+            for sec in &text_shape.galley.job.sections {
+                assert_eq!(
+                    sec.format.color, palette.accent_primary_fg,
+                    "primary button text must use accent_primary_fg, not visuals.strong_text_color() (mode={mode:?})"
+                );
+                assert_ne!(sec.format.color, palette.text_primary);
+            }
+            assert_eq!(text_shape.fallback_color, palette.accent_primary_fg);
+
+            let has_primary_fill = flat.iter().any(|s| match s {
+                Shape::Rect(rs) => rs.fill == palette.accent_primary,
+                _ => false,
+            });
+            assert!(
+                has_primary_fill,
+                "primary button rect should paint accent_primary fill (mode={mode:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_buttons_paint_opaque_wcag_tokens_without_fade_washout() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let ctx = egui::Context::default();
+            let palette = apply_theme(&ctx, mode);
+
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_enabled_ui(false, |ui| {
+                        let _ = icon_primary_button(
+                            ui,
+                            Some(VectorIcon::Download),
+                            "Disabled Primary",
+                            &palette,
+                        );
+                        let _ = icon_secondary_button(
+                            ui,
+                            Some(VectorIcon::CheckCircle),
+                            "Disabled Secondary",
+                            &palette,
+                        );
+                    });
+                });
+            });
+
+            let mut flat = Vec::new();
+            for clipped in &out.shapes {
+                collect_shapes(&clipped.shape, &mut flat);
+            }
+
+            for label in ["Disabled Primary", "Disabled Secondary"] {
+                let text_shape = flat
+                    .iter()
+                    .find_map(|s| match s {
+                        Shape::Text(ts) if ts.galley.text() == label => Some(ts),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing disabled button text '{label}'"));
+
+                for sec in &text_shape.galley.job.sections {
+                    assert_eq!(
+                        sec.format.color, palette.btn_disabled_fg,
+                        "disabled button '{label}' text must remain opaque btn_disabled_fg (mode={mode:?})"
+                    );
+                    assert_eq!(sec.format.color.a(), 255);
+                }
+            }
+
+            let disabled_rects: Vec<_> = flat
+                .iter()
+                .filter_map(|s| match s {
+                    Shape::Rect(rs) if rs.fill == palette.btn_disabled_bg => Some(rs),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                disabled_rects.len(),
+                2,
+                "both disabled buttons should paint opaque btn_disabled_bg (mode={mode:?})"
+            );
+            for rs in disabled_rects {
+                assert_eq!(rs.fill.a(), 255);
+                assert_eq!(rs.stroke.color, palette.btn_disabled_border);
+                assert_eq!(rs.stroke.color.a(), 255);
+            }
+        }
+    }
+
+    #[test]
+    fn all_vector_icons_including_macaron_additions_paint_cleanly() {
+        let ctx = egui::Context::default();
+        let palette = apply_theme(&ctx, ThemeMode::Light);
+
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for &icon in VectorIcon::ALL {
+                    ui_icon(ui, icon, 16.0, palette.text_primary);
+                }
+            });
+        });
+        assert!(!out.shapes.is_empty());
+        assert!(VectorIcon::ALL.contains(&VectorIcon::WindowMinimize));
+        assert!(VectorIcon::ALL.contains(&VectorIcon::WindowMaximize));
+        assert!(VectorIcon::ALL.contains(&VectorIcon::WindowRestore));
+        assert!(VectorIcon::ALL.contains(&VectorIcon::Download));
+        assert!(VectorIcon::ALL.contains(&VectorIcon::CheckCircle));
+        assert!(VectorIcon::ALL.contains(&VectorIcon::Sparkle));
     }
 }

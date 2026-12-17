@@ -10,6 +10,7 @@ anyhow.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
@@ -33,6 +34,7 @@ tracing.workspace = true
 url.workspace = true
 urlencoding.workspace = true
 webpki-roots.workspace = true
+zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

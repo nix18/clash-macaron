@@ -815,6 +815,7 @@ async fn start_core_runtime_and_command_dispatch_end_to_end() {
         startup_instant: Instant::now(),
         data_dir_override: Some(tmp.path().to_path_buf()),
         allow_external_attach: false,
+        ..CoreInitOptions::default()
     };
 
     let CoreHandle {
@@ -838,9 +839,14 @@ async fn start_core_runtime_and_command_dispatch_end_to_end() {
         .send(CoreCommand::UpdateAppPreferences {
             theme: ThemeMode::Dark,
             language: AppLanguage::EnUs,
+            use_window_frame: false,
             show_floating_window: false,
+            spin_floating_icon: true,
             release_window_on_close: true,
             hide_unavailable_proxies: true,
+            disable_animations: false,
+            auto_check_update: true,
+            github_proxy: String::new(),
             enable_smart_override: true,
             smart_use_light_gbm: true,
             smart_collect_data: false,
@@ -1275,6 +1281,7 @@ async fn runtime_backup_warning_yaml_revision_and_nonblocking_shutdown() {
             startup_instant: Instant::now(),
             data_dir_override: Some(tmp.path().to_path_buf()),
             allow_external_attach: false,
+            ..CoreInitOptions::default()
         },
         notify,
     )
@@ -1932,6 +1939,7 @@ async fn save_profile_raw_yaml_preserves_revision_on_rejection_and_advances_on_s
             allow_external_attach: false,
             display_version: "2.0.5.1".into(),
             upstream_version: "2.0.5".into(),
+            ..CoreInitOptions::default()
         },
         std::sync::Arc::new(|| {}),
     )
@@ -2038,6 +2046,7 @@ async fn shutdown_preempts_inflight_preflight_and_tracks_exit_cleanup_state() {
             allow_external_attach: false,
             display_version: "2.0.5.1".into(),
             upstream_version: "2.0.5".into(),
+            ..CoreInitOptions::default()
         },
         std::sync::Arc::new(|| {}),
     )
@@ -2237,6 +2246,7 @@ async fn five_field_cron_and_startup_auto_update_scheduler_refresh_saved_subscri
             allow_external_attach: false,
             display_version: "2.0.5.1".into(),
             upstream_version: "2.0.5".into(),
+            ..CoreInitOptions::default()
         },
         std::sync::Arc::new(|| {}),
     )
@@ -2431,6 +2441,8 @@ fn route_preview_engine_matches_cidr_domain_suffix_ports_and_outbound_chains() {
             all: Vec::new(),
             hidden: false,
             testing: false,
+            tested_count: 0,
+            total_test_count: 0,
         },
         ProxyGroupView {
             name: "🔍 Google".to_string(),
@@ -2439,6 +2451,8 @@ fn route_preview_engine_matches_cidr_domain_suffix_ports_and_outbound_chains() {
             all: Vec::new(),
             hidden: false,
             testing: false,
+            tested_count: 0,
+            total_test_count: 0,
         },
         ProxyGroupView {
             name: "MESL".to_string(),
@@ -2447,6 +2461,8 @@ fn route_preview_engine_matches_cidr_domain_suffix_ports_and_outbound_chains() {
             all: Vec::new(),
             hidden: false,
             testing: false,
+            tested_count: 0,
+            total_test_count: 0,
         },
         ProxyGroupView {
             name: "LoopA".to_string(),
@@ -2455,6 +2471,8 @@ fn route_preview_engine_matches_cidr_domain_suffix_ports_and_outbound_chains() {
             all: Vec::new(),
             hidden: false,
             testing: false,
+            tested_count: 0,
+            total_test_count: 0,
         },
         ProxyGroupView {
             name: "LoopB".to_string(),
@@ -2463,6 +2481,8 @@ fn route_preview_engine_matches_cidr_domain_suffix_ports_and_outbound_chains() {
             all: Vec::new(),
             hidden: false,
             testing: false,
+            tested_count: 0,
+            total_test_count: 0,
         },
     ];
 
@@ -2673,8 +2693,8 @@ fn private_memory_working_set_and_floating_window_state_roundtrip() {
     // 4. Floating window saved state & newly exported `dirs` helpers
     let tmp = TempTestDir::new("floating_state");
     let def_pill = load_floating_window_state(tmp.path());
-    assert_eq!(def_pill.width, 170);
-    assert_eq!(def_pill.height, 52);
+    assert_eq!(def_pill.width, 148);
+    assert_eq!(def_pill.height, 44);
 
     let mut saved_pill = FloatingWindowSavedState {
         width: 40,
@@ -3050,6 +3070,7 @@ async fn custom_rules_overrides_dns_sniffer_providers_and_connection_tracker_e2e
             startup_instant: Instant::now(),
             data_dir_override: Some(tmp.path().to_path_buf()),
             allow_external_attach: false,
+            ..CoreInitOptions::default()
         },
         Arc::new(|| {}),
     )
@@ -3323,6 +3344,7 @@ async fn custom_rules_loading_flag_and_quick_rule_snapshot_sync() {
             startup_instant: Instant::now(),
             data_dir_override: Some(tmp.path().to_path_buf()),
             allow_external_attach: false,
+            ..CoreInitOptions::default()
         },
         Arc::new(|| {}),
     )
@@ -3459,6 +3481,7 @@ async fn override_yaml_yml_extension_resolution_prevents_split_brain_files() {
             startup_instant: Instant::now(),
             data_dir_override: Some(tmp.path().to_path_buf()),
             allow_external_attach: false,
+            ..CoreInitOptions::default()
         },
         Arc::new(|| {}),
     )
@@ -3659,4 +3682,762 @@ fn probe_generation_ids_discard_stale_out_of_order_responses() {
         snap.network_probe.latency_results.get("https://a.test"),
         Some(&Some(42))
     );
+}
+
+#[test]
+fn route_preview_matches_mihomo_camelcase_rules_geoip_wildcards_logic_and_rulesets() {
+    use crate::controller::{
+        domain_regex_matches, domain_wildcard_matches, evaluate_route_preview,
+        evaluate_route_preview_with_context, normalize_rule_type, RouteMatchContext,
+    };
+    use crate::geoip::{self, MmdbReader, RuleProviderEntry};
+    use cp_types::{OutboundMode, ProxyGroupView, RoutePreviewQuery, RuleItem};
+    use std::sync::Arc;
+
+    // 1. Rule type normalization across YAML hyphenated & Mihomo `/rules` API CamelCase
+    assert_eq!(normalize_rule_type("DomainSuffix"), "DOMAINSUFFIX");
+    assert_eq!(normalize_rule_type("DOMAIN-SUFFIX"), "DOMAINSUFFIX");
+    assert_eq!(normalize_rule_type("IPCIDR"), "IPCIDR");
+    assert_eq!(normalize_rule_type("IP-CIDR"), "IPCIDR");
+    assert_eq!(normalize_rule_type("IPCIDR6"), "IPCIDR6");
+    assert_eq!(normalize_rule_type("IP-CIDR6"), "IPCIDR6");
+    assert_eq!(normalize_rule_type("GeoIP"), "GEOIP");
+    assert_eq!(normalize_rule_type("RuleSet"), "RULESET");
+    assert_eq!(normalize_rule_type("RULE-SET"), "RULESET");
+    assert_eq!(normalize_rule_type("DstPort"), "DSTPORT");
+    assert_eq!(normalize_rule_type("ProcessName"), "PROCESSNAME");
+
+    // 2. Helper to build a synthetic IPv6 24-bit MMDB where 128.0.0.0/1 (incl. 223.111.252.67) -> CN
+    //    and 0.0.0.0/1 (incl. 8.8.8.8) -> US.
+    let build_test_mmdb = || -> Arc<MmdbReader> {
+        let mut data = Vec::new();
+        // offset 0: {"country": {"iso_code": "CN"}}
+        let off_cn = data.len();
+        data.push((7u8 << 5) | 1);
+        data.push((2u8 << 5) | 7);
+        data.extend_from_slice(b"country");
+        data.push((7u8 << 5) | 1);
+        data.push((2u8 << 5) | 8);
+        data.extend_from_slice(b"iso_code");
+        data.push((2u8 << 5) | 2);
+        data.extend_from_slice(b"CN");
+
+        // offset off_us: direct MetaCubeX string "US"
+        let off_us = data.len();
+        data.push((2u8 << 5) | 2);
+        data.extend_from_slice(b"US");
+
+        let node_count: u32 = 97;
+        let rec = |off: usize| node_count + 16 + off as u32;
+        let mut raw = Vec::new();
+        for i in 0..96u32 {
+            let left = i + 1;
+            let right = node_count;
+            raw.extend_from_slice(&[
+                ((left >> 16) & 0xFF) as u8,
+                ((left >> 8) & 0xFF) as u8,
+                (left & 0xFF) as u8,
+                ((right >> 16) & 0xFF) as u8,
+                ((right >> 8) & 0xFF) as u8,
+                (right & 0xFF) as u8,
+            ]);
+        }
+        let left = rec(off_us);
+        let right = rec(off_cn);
+        raw.extend_from_slice(&[
+            ((left >> 16) & 0xFF) as u8,
+            ((left >> 8) & 0xFF) as u8,
+            (left & 0xFF) as u8,
+            ((right >> 16) & 0xFF) as u8,
+            ((right >> 8) & 0xFF) as u8,
+            (right & 0xFF) as u8,
+        ]);
+        raw.extend_from_slice(&[0u8; 16]);
+        raw.extend_from_slice(&data);
+        raw.extend_from_slice(b"\xAB\xCD\xEFMaxMind.com");
+        // Metadata map: node_count=97, record_size=24, ip_version=6
+        raw.push((7u8 << 5) | 3);
+        raw.push((2u8 << 5) | 10);
+        raw.extend_from_slice(b"node_count");
+        raw.push((6u8 << 5) | 1);
+        raw.push(97);
+        raw.push((2u8 << 5) | 11);
+        raw.extend_from_slice(b"record_size");
+        raw.push((5u8 << 5) | 1);
+        raw.push(24);
+        raw.push((2u8 << 5) | 10);
+        raw.extend_from_slice(b"ip_version");
+        raw.push((5u8 << 5) | 1);
+        raw.push(6);
+
+        Arc::new(MmdbReader::from_bytes(raw).expect("valid synthetic test mmdb"))
+    };
+
+    let mmdb = build_test_mmdb();
+    let groups = vec![ProxyGroupView {
+        name: "Final".to_string(),
+        group_type: "Selector".to_string(),
+        now: "HK-01".to_string(),
+        all: Vec::new(),
+        hidden: false,
+        testing: false,
+        tested_count: 0,
+        total_test_count: 0,
+    }];
+
+    // 3. CamelCase Mihomo API rules: `www.bilibili.com` MUST hit `DomainSuffix("bilibili.com")`,
+    //    NOT fall through to `Match -> Final`!
+    let camel_rules = vec![
+        RuleItem {
+            index: 0,
+            rule_type: "DomainSuffix".to_string(),
+            payload: "bilibili.com".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 1,
+            rule_type: "DomainKeyword".to_string(),
+            payload: "openai".to_string(),
+            proxy: "Final".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 2,
+            rule_type: "IPCIDR".to_string(),
+            payload: "1.1.1.0/24".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 3,
+            rule_type: "DstPort".to_string(),
+            payload: "8443,9000-9010".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 4,
+            rule_type: "ProcessName".to_string(),
+            payload: "git.exe".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 5,
+            rule_type: "GeoIP".to_string(),
+            payload: "CN".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 6,
+            rule_type: "Match".to_string(),
+            payload: String::new(),
+            proxy: "Final".to_string(),
+            size: None,
+            extra: None,
+        },
+    ];
+
+    let q_bili = RoutePreviewQuery {
+        host_or_ip: "www.bilibili.com".to_string(),
+        dst_port: 443,
+        network: "tcp".to_string(),
+        process_name: String::new(),
+    };
+    let out_bili_suffix = evaluate_route_preview(
+        &q_bili,
+        "www.bilibili.com",
+        443,
+        OutboundMode::Rule,
+        &camel_rules,
+        &groups,
+        Vec::new(),
+        vec!["223.111.252.67".to_string()],
+        None,
+    );
+    assert_eq!(out_bili_suffix.matched_rule_index, Some(0));
+    assert_eq!(out_bili_suffix.matched_rule_type, "DomainSuffix");
+    assert_eq!(out_bili_suffix.final_exit_node, "DIRECT");
+
+    // 4. Without a bilibili domain rule, `www.bilibili.com` with resolved IP `223.111.252.67`
+    //    MUST match `GeoIP("CN") -> DIRECT` instead of `Match -> Final`!
+    let geoip_only_rules = vec![
+        RuleItem {
+            index: 10,
+            rule_type: "DomainSuffix".to_string(),
+            payload: "google.com".to_string(),
+            proxy: "Final".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 11,
+            rule_type: "GeoIP".to_string(),
+            payload: "CN".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 12,
+            rule_type: "Match".to_string(),
+            payload: String::new(),
+            proxy: "Final".to_string(),
+            size: None,
+            extra: None,
+        },
+    ];
+    let ctx_with_mmdb = RouteMatchContext {
+        mmdb_override: Some(Arc::clone(&mmdb)),
+        ..RouteMatchContext::default()
+    };
+    let out_bili_geoip = evaluate_route_preview_with_context(
+        &q_bili,
+        "www.bilibili.com",
+        443,
+        OutboundMode::Rule,
+        &geoip_only_rules,
+        &groups,
+        Vec::new(),
+        vec!["223.111.252.67".to_string()],
+        None,
+        &ctx_with_mmdb,
+    );
+    assert_eq!(out_bili_geoip.matched_rule_index, Some(11));
+    assert_eq!(out_bili_geoip.matched_rule_type, "GeoIP");
+    assert_eq!(out_bili_geoip.matched_rule_payload, "CN");
+    assert_eq!(out_bili_geoip.final_exit_node, "DIRECT");
+
+    // US IP `8.8.8.8` does NOT match GeoIP("CN"), so it falls through to `Match -> Final`
+    let out_us_geoip = evaluate_route_preview_with_context(
+        &q_bili,
+        "example.org",
+        443,
+        OutboundMode::Rule,
+        &geoip_only_rules,
+        &groups,
+        Vec::new(),
+        vec!["8.8.8.8".to_string()],
+        None,
+        &ctx_with_mmdb,
+    );
+    assert_eq!(out_us_geoip.matched_rule_index, Some(12));
+    assert_eq!(out_us_geoip.matched_rule_type, "Match");
+    assert_eq!(out_us_geoip.final_exit_node, "HK-01");
+
+    // Verify other CamelCase rule types (`DomainKeyword`, `IPCIDR`, `DstPort`, `ProcessName`)
+    let out_kw = evaluate_route_preview(
+        &q_bili,
+        "api.openai.com",
+        443,
+        OutboundMode::Rule,
+        &camel_rules,
+        &groups,
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    assert_eq!(out_kw.matched_rule_index, Some(1));
+
+    let out_cidr = evaluate_route_preview(
+        &q_bili,
+        "1.1.1.1",
+        443,
+        OutboundMode::Rule,
+        &camel_rules,
+        &groups,
+        Vec::new(),
+        vec!["1.1.1.1".to_string()],
+        None,
+    );
+    assert_eq!(out_cidr.matched_rule_index, Some(2));
+
+    let out_port = evaluate_route_preview(
+        &q_bili,
+        "unmatched.example",
+        9005,
+        OutboundMode::Rule,
+        &camel_rules,
+        &groups,
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    assert_eq!(out_port.matched_rule_index, Some(3));
+
+    let q_proc = RoutePreviewQuery {
+        host_or_ip: "unmatched.example".to_string(),
+        dst_port: 443,
+        network: "tcp".to_string(),
+        process_name: r"C:\Program Files\Git\cmd\git.exe".to_string(),
+    };
+    let out_proc = evaluate_route_preview(
+        &q_proc,
+        "unmatched.example",
+        443,
+        OutboundMode::Rule,
+        &camel_rules,
+        &groups,
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    assert_eq!(out_proc.matched_rule_index, Some(4));
+
+    // 5. `GEOIP,LAN` and `GEOIP,PRIVATE`
+    let lan_rules = vec![
+        RuleItem {
+            index: 0,
+            rule_type: "GeoIP".to_string(),
+            payload: "LAN".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 1,
+            rule_type: "GEOIP".to_string(),
+            payload: "PRIVATE".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 2,
+            rule_type: "Match".to_string(),
+            payload: String::new(),
+            proxy: "Final".to_string(),
+            size: None,
+            extra: None,
+        },
+    ];
+    for lan_ip in ["192.168.1.1", "10.0.0.1", "127.0.0.1", "::1", "fc00::1"] {
+        let out = evaluate_route_preview(
+            &q_bili,
+            lan_ip,
+            443,
+            OutboundMode::Rule,
+            &lan_rules,
+            &groups,
+            Vec::new(),
+            vec![lan_ip.to_string()],
+            None,
+        );
+        assert_eq!(
+            out.matched_rule_index,
+            Some(0),
+            "expected {lan_ip} to match GEOIP,LAN"
+        );
+    }
+    let out_pub_lan = evaluate_route_preview(
+        &q_bili,
+        "8.8.8.8",
+        443,
+        OutboundMode::Rule,
+        &lan_rules,
+        &groups,
+        Vec::new(),
+        vec!["8.8.8.8".to_string()],
+        None,
+    );
+    assert_eq!(out_pub_lan.matched_rule_index, Some(2));
+
+    // 6. `no-resolve` semantics: domain skips `,no-resolve` before DNS resolution, IP literal matches
+    let no_resolve_rules = vec![
+        RuleItem {
+            index: 0,
+            rule_type: "IP-CIDR".to_string(),
+            payload: "223.111.0.0/16,no-resolve".to_string(),
+            proxy: "REJECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 1,
+            rule_type: "GeoIP".to_string(),
+            payload: "CN".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 2,
+            rule_type: "Match".to_string(),
+            payload: String::new(),
+            proxy: "Final".to_string(),
+            size: None,
+            extra: None,
+        },
+    ];
+    let out_dom_no_res = evaluate_route_preview_with_context(
+        &q_bili,
+        "cdn.example.cn",
+        443,
+        OutboundMode::Rule,
+        &no_resolve_rules,
+        &groups,
+        Vec::new(),
+        vec!["223.111.252.67".to_string()],
+        None,
+        &ctx_with_mmdb,
+    );
+    assert_eq!(
+        out_dom_no_res.matched_rule_index,
+        Some(1),
+        "domain target must skip IP-CIDR,no-resolve and proceed to GeoIP,CN"
+    );
+    let out_ip_no_res = evaluate_route_preview_with_context(
+        &q_bili,
+        "223.111.252.67",
+        443,
+        OutboundMode::Rule,
+        &no_resolve_rules,
+        &groups,
+        Vec::new(),
+        vec!["223.111.252.67".to_string()],
+        None,
+        &ctx_with_mmdb,
+    );
+    assert_eq!(
+        out_ip_no_res.matched_rule_index,
+        Some(0),
+        "IP literal target must match IP-CIDR,no-resolve immediately"
+    );
+
+    // 7. `DomainWildcard` & `DomainRegex`
+    assert!(domain_wildcard_matches("www.google.com", "*.google.com"));
+    assert!(!domain_wildcard_matches("a.b.google.com", "*.google.com"));
+    assert!(!domain_wildcard_matches("google.com", "*.google.com"));
+    assert!(domain_wildcard_matches("google.com", "+.google.com"));
+    assert!(domain_wildcard_matches("a.b.google.com", "+.google.com"));
+    assert!(domain_wildcard_matches("a.b.google.com", ".google.com"));
+    assert!(!domain_wildcard_matches("google.com", ".google.com"));
+    assert!(domain_wildcard_matches("img01.hdslb.com", "img*.hdslb.com"));
+    assert!(domain_wildcard_matches(
+        "a.b.c.example.com",
+        "a.+.example.com"
+    ));
+    assert!(domain_regex_matches(
+        "img123.hdslb.com",
+        r"^img\d+\.hdslb\.com$"
+    ));
+    assert!(!domain_regex_matches(
+        "imgabc.hdslb.com",
+        r"^img\d+\.hdslb\.com$"
+    ));
+    assert!(domain_regex_matches(
+        "api.v2.bilibili.com",
+        r"(?:^|\.)bilibili\.com$"
+    ));
+
+    // 8. `AND` / `OR` / `NOT` composite logic rules
+    let logic_rules = vec![
+        RuleItem {
+            index: 0,
+            rule_type: "AND".to_string(),
+            payload: "((DOMAIN-SUFFIX,google.com),(DST-PORT,443),(NOT,((DOMAIN,ads.google.com))))"
+                .to_string(),
+            proxy: "Final".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 1,
+            rule_type: "OR".to_string(),
+            payload: "((DomainWildcard,*.bilibili.com),(DomainRegex,^hdslb\\.com$))".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 2,
+            rule_type: "NOT".to_string(),
+            payload: "((NETWORK,udp))".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+    ];
+    let out_and_hit = evaluate_route_preview(
+        &q_bili,
+        "mail.google.com",
+        443,
+        OutboundMode::Rule,
+        &logic_rules,
+        &groups,
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    assert_eq!(out_and_hit.matched_rule_index, Some(0));
+
+    let out_and_negated = evaluate_route_preview(
+        &q_bili,
+        "ads.google.com",
+        443,
+        OutboundMode::Rule,
+        &logic_rules,
+        &groups,
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    assert_eq!(out_and_negated.matched_rule_index, Some(2));
+
+    let out_or_hit = evaluate_route_preview(
+        &q_bili,
+        "www.bilibili.com",
+        80,
+        OutboundMode::Rule,
+        &logic_rules,
+        &groups,
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    assert_eq!(out_or_hit.matched_rule_index, Some(1));
+
+    // 8b. `SrcPort` matching when `src_port` is provided in context
+    let src_port_rules = vec![
+        RuleItem {
+            index: 0,
+            rule_type: "SrcPort".to_string(),
+            payload: "50000-50010".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 1,
+            rule_type: "Match".to_string(),
+            payload: String::new(),
+            proxy: "Final".to_string(),
+            size: None,
+            extra: None,
+        },
+    ];
+    let ctx_src_port = RouteMatchContext {
+        src_port: Some(50005),
+        ..RouteMatchContext::default()
+    };
+    let out_src_port = evaluate_route_preview_with_context(
+        &q_bili,
+        "example.org",
+        443,
+        OutboundMode::Rule,
+        &src_port_rules,
+        &groups,
+        Vec::new(),
+        Vec::new(),
+        None,
+        &ctx_src_port,
+    );
+    assert_eq!(out_src_port.matched_rule_index, Some(0));
+
+    // 9. `RuleSet` evaluation over cached YAML, plain-text, classical, and binary `.mrs` files
+    let tmp = TempTestDir::new("ruleset_preview");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+    let ruleset_dir = dirs::work_dir(tmp.path()).join("ruleset");
+    fs::create_dir_all(&ruleset_dir).unwrap();
+
+    fs::write(
+        ruleset_dir.join("gfw.yaml"),
+        "payload:\n  - '+.youtube.com'\n  - '.subonly.org'\n  - 'exact.example.net'\n",
+    )
+    .unwrap();
+    fs::write(
+        ruleset_dir.join("custom_classical.txt"),
+        "# comment\nDOMAIN-SUFFIX,bilivideo.com\nIP-CIDR,198.51.100.0/24\n",
+    )
+    .unwrap();
+    fs::write(ruleset_dir.join("binary_only.mrs"), b"MRS\x00\x01\x02\xFF").unwrap();
+
+    let loaded_gfw = geoip::load_rule_provider_entries(tmp.path(), "gfw").expect("load gfw.yaml");
+    assert_eq!(
+        loaded_gfw,
+        vec![
+            RuleProviderEntry::DomainSuffix("youtube.com".to_string()),
+            RuleProviderEntry::DomainSubdomain("subonly.org".to_string()),
+            RuleProviderEntry::DomainExact("exact.example.net".to_string()),
+        ]
+    );
+    assert!(
+        geoip::load_rule_provider_entries(tmp.path(), "binary_only").is_none(),
+        "binary .mrs files must silently return None"
+    );
+
+    let ruleset_rules = vec![
+        RuleItem {
+            index: 0,
+            rule_type: "RuleSet".to_string(),
+            payload: "binary_only".to_string(),
+            proxy: "REJECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 1,
+            rule_type: "RuleSet".to_string(),
+            payload: "gfw".to_string(),
+            proxy: "Final".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 2,
+            rule_type: "RULE-SET".to_string(),
+            payload: "custom_classical".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 3,
+            rule_type: "Match".to_string(),
+            payload: String::new(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+    ];
+    let ctx_ruleset = RouteMatchContext::for_data_dir(tmp.path().to_path_buf());
+
+    let out_rs_yt = evaluate_route_preview_with_context(
+        &q_bili,
+        "www.youtube.com",
+        443,
+        OutboundMode::Rule,
+        &ruleset_rules,
+        &groups,
+        Vec::new(),
+        Vec::new(),
+        None,
+        &ctx_ruleset,
+    );
+    assert_eq!(out_rs_yt.matched_rule_index, Some(1));
+    assert_eq!(out_rs_yt.final_exit_node, "HK-01");
+
+    // `.subonly.org` matches subdomain `a.subonly.org` but NOT apex `subonly.org`
+    let out_rs_sub = evaluate_route_preview_with_context(
+        &q_bili,
+        "a.subonly.org",
+        443,
+        OutboundMode::Rule,
+        &ruleset_rules,
+        &groups,
+        Vec::new(),
+        Vec::new(),
+        None,
+        &ctx_ruleset,
+    );
+    assert_eq!(out_rs_sub.matched_rule_index, Some(1));
+
+    let out_rs_apex = evaluate_route_preview_with_context(
+        &q_bili,
+        "subonly.org",
+        443,
+        OutboundMode::Rule,
+        &ruleset_rules,
+        &groups,
+        Vec::new(),
+        Vec::new(),
+        None,
+        &ctx_ruleset,
+    );
+    assert_eq!(out_rs_apex.matched_rule_index, Some(3));
+
+    // Classical text ruleset matches both domain and IP-CIDR entries
+    let out_rs_classical_dom = evaluate_route_preview_with_context(
+        &q_bili,
+        "upos.bilivideo.com",
+        443,
+        OutboundMode::Rule,
+        &ruleset_rules,
+        &groups,
+        Vec::new(),
+        Vec::new(),
+        None,
+        &ctx_ruleset,
+    );
+    assert_eq!(out_rs_classical_dom.matched_rule_index, Some(2));
+
+    let out_rs_classical_ip = evaluate_route_preview_with_context(
+        &q_bili,
+        "198.51.100.42",
+        443,
+        OutboundMode::Rule,
+        &ruleset_rules,
+        &groups,
+        Vec::new(),
+        vec!["198.51.100.42".to_string()],
+        None,
+        &ctx_ruleset,
+    );
+    assert_eq!(out_rs_classical_ip.matched_rule_index, Some(2));
+}
+
+#[test]
+fn local_real_geoip_databases_parse_if_present() {
+    use crate::geoip::{self, MmdbReader};
+    use std::net::IpAddr;
+
+    let app_data_base = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let Some(base) = app_data_base else {
+        return;
+    };
+    let data_dir = base.join("mihomo-party");
+    let work = dirs::work_dir(&data_dir);
+    let cn_ip: IpAddr = "223.111.252.67".parse().unwrap();
+    let google_ip: IpAddr = "8.8.8.8".parse().unwrap();
+
+    let country_mmdb = work.join("country.mmdb");
+    if country_mmdb.is_file() {
+        let reader = MmdbReader::from_file(&country_mmdb)
+            .expect("local work/country.mmdb must parse cleanly");
+        let cn_codes = reader.lookup_country_codes(cn_ip);
+        assert!(
+            cn_codes.iter().any(|c| c == "CN"),
+            "expected country.mmdb to map 223.111.252.67 to CN, got {cn_codes:?}"
+        );
+    }
+
+    let geoip_metadb = work.join("geoip.metadb");
+    if geoip_metadb.is_file() {
+        let reader = MmdbReader::from_file(&geoip_metadb)
+            .expect("local work/geoip.metadb must parse cleanly");
+        let cn_codes = reader.lookup_country_codes(cn_ip);
+        assert!(
+            cn_codes.iter().any(|c| c == "CN"),
+            "expected geoip.metadb to map 223.111.252.67 to CN, got {cn_codes:?}"
+        );
+        let us_codes = reader.lookup_country_codes(google_ip);
+        assert!(
+            !us_codes.is_empty(),
+            "expected geoip.metadb to map 8.8.8.8 to a non-empty code list"
+        );
+    }
+
+    if country_mmdb.is_file() || geoip_metadb.is_file() {
+        assert!(geoip::lookup_ip_matches_geoip_code(&data_dir, cn_ip, "CN"));
+        assert!(
+            geoip::lookup_ip_matches_geoip_code(&data_dir, google_ip, "US")
+                || geoip::lookup_ip_matches_geoip_code(&data_dir, google_ip, "GOOGLE")
+        );
+    }
+
+    if work.join("ruleset").join("gfw.yaml").is_file() {
+        let entries = geoip::load_rule_provider_entries(&data_dir, "gfw")
+            .expect("local work/ruleset/gfw.yaml must parse cleanly");
+        assert!(!entries.is_empty());
+    }
 }
