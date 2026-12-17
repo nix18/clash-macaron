@@ -1,5 +1,6 @@
 pub mod app;
 pub mod command_palette;
+pub mod desktop_widget;
 pub mod floating_pill;
 pub mod fuzzy;
 pub mod i18n;
@@ -33,8 +34,9 @@ mod tests {
         profiles::normalize_epoch_secs, settings::is_valid_delay_test_url,
     };
     use cp_types::{
-        AppLanguage, CoreCommand, CoreVariant, NavPage, OutboundMode, ProxyGroupView,
-        ProxyNodeView, ShellEnvKind, ThemeMode, TrafficSample, UiSnapshot, WindowController,
+        AppLanguage, CoreCommand, CoreVariant, DesktopWidgetSize, NavPage, OutboundMode,
+        ProxyGroupView, ProxyNodeView, ShellEnvKind, ThemeMode, TrafficSample, UiSnapshot,
+        WindowController,
     };
     use egui::{CornerRadius, FontFamily, Theme};
     use std::sync::Arc;
@@ -153,6 +155,12 @@ mod tests {
         assert!(all_cmds
             .iter()
             .any(|e| e.action == PaletteAction::QuitWithoutCore));
+        assert!(all_cmds
+            .iter()
+            .any(|e| e.action == PaletteAction::ToggleDesktopWidget(true)));
+        assert!(all_cmds
+            .iter()
+            .any(|e| e.action == PaletteAction::CycleDesktopWidgetSize));
 
         for shell in ShellEnvKind::ALL {
             assert!(
@@ -262,6 +270,12 @@ mod tests {
             en.core_variant_label(CoreVariant::MihomoSpecific),
             "Mihomo Specific"
         );
+        assert_eq!(zh.widget_size_label(DesktopWidgetSize::Small), "小 170×170");
+        assert_eq!(
+            en.widget_size_label(DesktopWidgetSize::Medium),
+            "Medium 364×170"
+        );
+        assert_eq!(zh.widget_size_label(DesktopWidgetSize::Large), "大 364×364");
     }
 
     #[test]

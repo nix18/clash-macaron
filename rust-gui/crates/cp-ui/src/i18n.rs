@@ -1,4 +1,7 @@
-use cp_types::{AppLanguage, CoreVariant, NavPage, OutboundMode, SmartCoreStrategy, ThemeMode};
+use cp_types::{
+    AppLanguage, CoreVariant, DesktopWidgetSize, NavPage, OutboundMode, SmartCoreStrategy,
+    ThemeMode,
+};
 
 /// Strongly-typed translation keys covering all UI views, tray menus, and command palette actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -144,6 +147,26 @@ pub enum TextKey {
     CmdCopyPwshProxy,
     CmdCopyBashProxy,
     CopiedToClipboard,
+    // Desktop Widget
+    DesktopWidget,
+    DesktopWidgetShow,
+    DesktopWidgetHide,
+    DesktopWidgetSizeLabel,
+    DesktopWidgetSizeSmall,
+    DesktopWidgetSizeMedium,
+    DesktopWidgetSizeLarge,
+    DesktopWidgetPinDesktop,
+    DesktopWidgetAlwaysOnTop,
+    DesktopWidgetLockPosition,
+    DesktopWidgetUnlockPosition,
+    DesktopWidgetProtected,
+    DesktopWidgetStandby,
+    DesktopWidgetOpenMain,
+    DesktopWidgetClose,
+    DesktopWidgetCycleSize,
+    DesktopWidgetNoNodes,
+    DesktopWidgetDirectNotice,
+    DesktopWidgetConnections,
 }
 
 impl TextKey {
@@ -282,6 +305,25 @@ impl TextKey {
         Self::CmdCopyPwshProxy,
         Self::CmdCopyBashProxy,
         Self::CopiedToClipboard,
+        Self::DesktopWidget,
+        Self::DesktopWidgetShow,
+        Self::DesktopWidgetHide,
+        Self::DesktopWidgetSizeLabel,
+        Self::DesktopWidgetSizeSmall,
+        Self::DesktopWidgetSizeMedium,
+        Self::DesktopWidgetSizeLarge,
+        Self::DesktopWidgetPinDesktop,
+        Self::DesktopWidgetAlwaysOnTop,
+        Self::DesktopWidgetLockPosition,
+        Self::DesktopWidgetUnlockPosition,
+        Self::DesktopWidgetProtected,
+        Self::DesktopWidgetStandby,
+        Self::DesktopWidgetOpenMain,
+        Self::DesktopWidgetClose,
+        Self::DesktopWidgetCycleSize,
+        Self::DesktopWidgetNoNodes,
+        Self::DesktopWidgetDirectNotice,
+        Self::DesktopWidgetConnections,
     ];
 }
 
@@ -510,9 +552,21 @@ impl I18n {
             (AppLanguage::EnUs, TextKey::PortableMode) => "Portable",
             (AppLanguage::ZhCn, TextKey::StandardMode) => "标准模式",
             (AppLanguage::EnUs, TextKey::StandardMode) => "Standard",
+            #[cfg(target_os = "macos")]
+            (AppLanguage::ZhCn, TextKey::PrivilegeElevated) => "内核已授权 (TUN 就绪)",
+            #[cfg(target_os = "macos")]
+            (AppLanguage::EnUs, TextKey::PrivilegeElevated) => "Core Authorized (TUN Ready)",
+            #[cfg(not(target_os = "macos"))]
             (AppLanguage::ZhCn, TextKey::PrivilegeElevated) => "管理员权限",
+            #[cfg(not(target_os = "macos"))]
             (AppLanguage::EnUs, TextKey::PrivilegeElevated) => "Administrator",
+            #[cfg(target_os = "macos")]
+            (AppLanguage::ZhCn, TextKey::PrivilegeStandard) => "内核未授权 (TUN 待授权)",
+            #[cfg(target_os = "macos")]
+            (AppLanguage::EnUs, TextKey::PrivilegeStandard) => "Core Unauthorized",
+            #[cfg(not(target_os = "macos"))]
             (AppLanguage::ZhCn, TextKey::PrivilegeStandard) => "标准用户权限",
+            #[cfg(not(target_os = "macos"))]
             (AppLanguage::EnUs, TextKey::PrivilegeStandard) => "Standard User",
             (AppLanguage::ZhCn, TextKey::IpcEndpointLabel) => "控制接口",
             (AppLanguage::EnUs, TextKey::IpcEndpointLabel) => "IPC Endpoint",
@@ -531,7 +585,13 @@ impl I18n {
             (AppLanguage::EnUs, TextKey::AllowLan) => "Allow LAN",
             (AppLanguage::ZhCn, TextKey::ApplyPorts) => "保存端口",
             (AppLanguage::EnUs, TextKey::ApplyPorts) => "Save Ports",
+            #[cfg(target_os = "macos")]
+            (AppLanguage::ZhCn, TextKey::RestartAsAdmin) => "授权内核 TUN 权限",
+            #[cfg(target_os = "macos")]
+            (AppLanguage::EnUs, TextKey::RestartAsAdmin) => "Authorize Core (TUN)",
+            #[cfg(not(target_os = "macos"))]
             (AppLanguage::ZhCn, TextKey::RestartAsAdmin) => "以管理员身份重启",
+            #[cfg(not(target_os = "macos"))]
             (AppLanguage::EnUs, TextKey::RestartAsAdmin) => "Restart as Administrator",
 
             (AppLanguage::ZhCn, TextKey::CoreSmartSection) => "内核与 Smart 路由",
@@ -609,6 +669,46 @@ impl I18n {
             (AppLanguage::EnUs, TextKey::CmdCopyBashProxy) => "Copy Bash / Zsh Proxy Env",
             (AppLanguage::ZhCn, TextKey::CopiedToClipboard) => "已复制到剪贴板",
             (AppLanguage::EnUs, TextKey::CopiedToClipboard) => "Copied to clipboard",
+
+            // Desktop Widget
+            (AppLanguage::ZhCn, TextKey::DesktopWidget) => "桌面小组件",
+            (AppLanguage::EnUs, TextKey::DesktopWidget) => "Desktop Widget",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetShow) => "显示桌面小组件",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetShow) => "Show Desktop Widget",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetHide) => "隐藏桌面小组件",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetHide) => "Hide Desktop Widget",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetSizeLabel) => "小组件尺寸",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetSizeLabel) => "Widget Size",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetSizeSmall) => "小 170×170",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetSizeSmall) => "Small 170×170",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetSizeMedium) => "中 364×170",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetSizeMedium) => "Medium 364×170",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetSizeLarge) => "大 364×364",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetSizeLarge) => "Large 364×364",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetPinDesktop) => "贴靠桌面壁纸层",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetPinDesktop) => "Pin to Desktop Layer",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetAlwaysOnTop) => "悬浮置顶显示",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetAlwaysOnTop) => "Float Always on Top",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetLockPosition) => "锁定小组件位置",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetLockPosition) => "Lock Widget Position",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetUnlockPosition) => "解锁小组件位置",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetUnlockPosition) => "Unlock Widget Position",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetProtected) => "已保护",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetProtected) => "Protected",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetStandby) => "待机",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetStandby) => "Standby",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetOpenMain) => "打开主界面",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetOpenMain) => "Open Main Window",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetClose) => "关闭桌面小组件",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetClose) => "Close Desktop Widget",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetCycleSize) => "切换小组件尺寸",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetCycleSize) => "Cycle Widget Size",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetNoNodes) => "暂无可用代理节点",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetNoNodes) => "No proxy nodes available",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetDirectNotice) => "当前为直连模式",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetDirectNotice) => "Direct routing active",
+            (AppLanguage::ZhCn, TextKey::DesktopWidgetConnections) => "连接",
+            (AppLanguage::EnUs, TextKey::DesktopWidgetConnections) => "conn",
         }
     }
 
@@ -660,6 +760,14 @@ impl I18n {
             (AppLanguage::EnUs, SmartCoreStrategy::StickySessions) => "Sticky Sessions",
             (AppLanguage::ZhCn, SmartCoreStrategy::RoundRobin) => "均衡轮询",
             (AppLanguage::EnUs, SmartCoreStrategy::RoundRobin) => "Round Robin",
+        }
+    }
+
+    pub const fn widget_size_label(self, size: DesktopWidgetSize) -> &'static str {
+        match size {
+            DesktopWidgetSize::Small => self.tr(TextKey::DesktopWidgetSizeSmall),
+            DesktopWidgetSize::Medium => self.tr(TextKey::DesktopWidgetSizeMedium),
+            DesktopWidgetSize::Large => self.tr(TextKey::DesktopWidgetSizeLarge),
         }
     }
 }

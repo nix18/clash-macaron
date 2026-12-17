@@ -29,6 +29,7 @@ struct CliOptions {
     replace_running: bool,
     data_dir: Option<PathBuf>,
     deep_link_subscription: Option<(String, String)>,
+    widget_action: Option<cp_types::WidgetAction>,
 }
 
 fn print_version() {
@@ -57,84 +58,35 @@ fn print_help() {
     );
 }
 
-/// Decodes RFC 3986 `%XX` percent-encoded octets WITHOUT turning `+` into ASCII space,
-/// preserving Base64/signature `+` tokens in subscription URLs.
-fn percent_decode_rfc3986(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%' && idx + 2 < bytes.len() {
-            let hi = (bytes[idx + 1] as char).to_digit(16);
-            let lo = (bytes[idx + 2] as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push(((h << 4) | l) as u8);
-                idx += 3;
-                continue;
-            }
-        }
-        out.push(bytes[idx]);
-        idx += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn parse_deep_link_url(raw: &str) -> Option<(String, String)> {
     let trimmed = raw.trim();
-    let parsed = url::Url::parse(trimmed).ok()?;
+    let (name, url) = cp_types::parse_subscription_deep_link(trimmed).or_else(|| {
+        if !trimmed.contains("://") {
+            let (scheme, rest) = trimmed.split_once(':')?;
+            let normalized = format!("{scheme}://{rest}");
+            cp_types::parse_subscription_deep_link(&normalized)
+        } else {
+            None
+        }
+    })?;
+    let resolved_name = name.unwrap_or_else(|| "Imported Subscription".to_string());
+    Some((resolved_name, url))
+}
 
-    if !parsed.scheme().eq_ignore_ascii_case("clash")
-        && !parsed.scheme().eq_ignore_ascii_case("mihomo")
+#[cfg(any(target_os = "macos", test))]
+fn is_valid_saved_window_position_for_macos(x: i32, y: i32) -> bool {
+    (-4_000..=16_000).contains(&x) && (0..=8_000).contains(&y)
+}
+
+fn is_valid_saved_window_position(x: i32, y: i32) -> bool {
+    #[cfg(target_os = "macos")]
     {
-        return None;
+        is_valid_saved_window_position_for_macos(x, y)
     }
-
-    let action_ok = match parsed.host_str() {
-        Some(host) if !host.is_empty() => {
-            host.eq_ignore_ascii_case("install-config")
-                && parsed.path().trim_matches('/').is_empty()
-        }
-        _ => {
-            let mut segments = parsed.path().split('/').filter(|seg| !seg.is_empty());
-            matches!(segments.next(), Some(first) if first.eq_ignore_ascii_case("install-config"))
-                && segments.next().is_none()
-        }
-    };
-    if !action_ok {
-        return None;
+    #[cfg(not(target_os = "macos"))]
+    {
+        x > -16_000 && y > -16_000
     }
-
-    let query = parsed.query()?;
-    let mut sub_url: Option<String> = None;
-    let mut sub_name: Option<String> = None;
-
-    for pair in query.split('&') {
-        let Some((raw_k, raw_v)) = pair.split_once('=') else {
-            continue;
-        };
-        let key = percent_decode_rfc3986(raw_k.trim());
-        match key.as_str() {
-            "url" => {
-                let decoded = percent_decode_rfc3986(raw_v.trim());
-                let clean = decoded.trim();
-                if !clean.is_empty() {
-                    sub_url = Some(clean.to_string());
-                }
-            }
-            "name" => {
-                let decoded = percent_decode_rfc3986(raw_v.trim());
-                let clean = decoded.trim();
-                if !clean.is_empty() {
-                    sub_name = Some(clean.to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let url = sub_url?;
-    let name = sub_name.unwrap_or_else(|| "Imported Subscription".to_string());
-    Some((name, url))
 }
 
 enum CliParseOutcome {
@@ -191,7 +143,9 @@ where
                 ));
             }
             other => {
-                if let Some(sub) = parse_deep_link_url(other) {
+                if let Some(action) = cp_core::widget_bridge::parse_widget_action_url(other) {
+                    opts.widget_action = Some(action);
+                } else if let Some(sub) = parse_deep_link_url(other) {
                     opts.deep_link_subscription = Some(sub);
                 }
             }
@@ -226,6 +180,18 @@ fn compute_initial_window_visible(
     disable_tray: bool,
 ) -> bool {
     !force_silent && (replace_running || !silent_start || disable_tray)
+}
+
+fn compute_handoff_wake(cli: &CliOptions) -> bool {
+    if let Some(ref action) = cli.widget_action {
+        if cli.deep_link_subscription.is_some() {
+            !cli.force_silent || action.wakes_main_window()
+        } else {
+            action.wakes_main_window()
+        }
+    } else {
+        !cli.force_silent
+    }
 }
 
 fn resolve_effective_data_dir(cli: &CliOptions) -> (PathBuf, bool) {
@@ -488,12 +454,15 @@ fn apply_win11_rounded_corners(hwnd_raw: isize) {
 
 #[cfg(target_os = "macos")]
 mod macos_native {
-    use super::WindowController;
+    use super::{parse_deep_link_url, WindowController};
+    use cp_types::{CoreCommand, DESKTOP_WIDGET_WINDOW_TITLE, FLOATING_PILL_WINDOW_TITLE};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    use tokio::sync::mpsc;
 
     #[cfg(target_arch = "aarch64")]
     type ObjcBool = bool;
@@ -515,23 +484,102 @@ mod macos_native {
         v == OBJC_NO
     }
 
+    const K_CG_DESKTOP_ICON_WINDOW_LEVEL_KEY: i32 = 18;
+    const K_CG_FLOATING_WINDOW_LEVEL_KEY: i32 = 5;
+    const NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+    const NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY: usize = 1 << 4;
+    const NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE: usize = 1 << 6;
+
+    const NS_WINDOW_STYLE_MASK_TITLED: usize = 1 << 0;
+    const NS_WINDOW_STYLE_MASK_CLOSABLE: usize = 1 << 1;
+    const NS_WINDOW_STYLE_MASK_MINIATURIZABLE: usize = 1 << 2;
+    const NS_WINDOW_STYLE_MASK_RESIZABLE: usize = 1 << 3;
+    const NS_WINDOW_STYLE_MASK_FULL_SIZE_CONTENT_VIEW: usize = 1 << 15;
+    const NS_WINDOW_BASE_CHROME_MASK: usize = NS_WINDOW_STYLE_MASK_TITLED
+        | NS_WINDOW_STYLE_MASK_CLOSABLE
+        | NS_WINDOW_STYLE_MASK_MINIATURIZABLE
+        | NS_WINDOW_STYLE_MASK_RESIZABLE;
+    const NS_WINDOW_TITLE_VISIBLE: isize = 0;
+    const NS_WINDOW_TITLE_HIDDEN: isize = 1;
+
+    const K_INTERNET_EVENT_CLASS: u32 = 0x4755_524C; // 'GURL'
+    const K_AE_GET_URL: u32 = 0x4755_524C; // 'GURL'
+    const KEY_DIRECT_OBJECT: u32 = 0x2D2D_2D2D; // '----'
+    const URL_DEDUP_WINDOW: Duration = Duration::from_millis(500);
+
     type MsgSend0 = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
+    type MsgSend0Bool = unsafe extern "C" fn(*mut c_void, *const c_void) -> ObjcBool;
+    type MsgSend0Isize = unsafe extern "C" fn(*mut c_void, *const c_void) -> isize;
+    type MsgSend0Usize = unsafe extern "C" fn(*mut c_void, *const c_void) -> usize;
+    type MsgSend0CStr = unsafe extern "C" fn(*mut c_void, *const c_void) -> *const c_char;
     type MsgSend1Ptr = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void);
+    type MsgSend1PtrRetPtr =
+        unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void) -> *mut c_void;
+    type MsgSend1CStrRetPtr =
+        unsafe extern "C" fn(*mut c_void, *const c_void, *const c_char) -> *mut c_void;
     type MsgSend1Isize = unsafe extern "C" fn(*mut c_void, *const c_void, isize) -> ObjcBool;
+    type MsgSend1IsizeVoid = unsafe extern "C" fn(*mut c_void, *const c_void, isize);
+    type MsgSend1UsizeVoid = unsafe extern "C" fn(*mut c_void, *const c_void, usize);
+    type MsgSend1UsizeRetPtr =
+        unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void;
+    type MsgSend1F64Void = unsafe extern "C" fn(*mut c_void, *const c_void, f64);
+    type MsgSend1U32RetPtr = unsafe extern "C" fn(*mut c_void, *const c_void, u32) -> *mut c_void;
     type MsgSend1Bool = unsafe extern "C" fn(*mut c_void, *const c_void, ObjcBool);
+    type MsgSend2PtrRetBool =
+        unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, *mut c_void) -> ObjcBool;
+    type MsgSend2PtrU32U32Void =
+        unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, *const c_void, u32, u32);
+    type MsgSend3PtrSelPtrRetPtr = unsafe extern "C" fn(
+        *mut c_void,
+        *const c_void,
+        *mut c_void,
+        *const c_void,
+        *mut c_void,
+    ) -> *mut c_void;
+    type MsgSend3SelPtrPtrRetBool = unsafe extern "C" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+    ) -> ObjcBool;
     type MsgSendVoid = unsafe extern "C" fn(*mut c_void, *const c_void);
     type ReopenImp =
         unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, ObjcBool) -> ObjcBool;
+    type OpenUrlsImp = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, *mut c_void);
 
     #[cfg(target_arch = "aarch64")]
     const REOPEN_METHOD_TYPES: &CStr = c"B@:@B";
     #[cfg(not(target_arch = "aarch64"))]
     const REOPEN_METHOD_TYPES: &CStr = c"c@:@c";
+    const OPEN_URLS_METHOD_TYPES: &CStr = c"v@:@@";
+    const EDIT_ACTION_METHOD_TYPES: &CStr = c"v@:@";
+
+    enum PendingMacEditEvent {
+        Paste(String),
+        Copy,
+        Cut,
+        SelectAll,
+    }
 
     static DOCK_REOPEN_WAKER: OnceLock<Arc<dyn WindowController>> = OnceLock::new();
+    static URL_EVENT_CMD_TX: OnceLock<mpsc::UnboundedSender<CoreCommand>> = OnceLock::new();
     static MAIN_NS_WINDOW: AtomicIsize = AtomicIsize::new(0);
     static ORIG_REOPEN_IMP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+    static ORIG_OPEN_URLS_IMP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+    static DESIRED_WIDGET_PIN_DESKTOP: AtomicBool = AtomicBool::new(true);
+    static DESIRED_USE_WINDOW_FRAME: AtomicBool = AtomicBool::new(false);
+
+    static PENDING_EDIT_EVENTS: Mutex<Vec<PendingMacEditEvent>> = Mutex::new(Vec::new());
+    static EDIT_EVENT_EGUI_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
+    static EDIT_MENU_INSTALL_SCHEDULED: AtomicBool = AtomicBool::new(false);
+    static EDIT_MENU_TARGET: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+    static PENDING_MACOS_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static RECENT_MACOS_URL: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+    static EARLY_URL_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
+    static URL_EVENT_TARGET: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
     #[repr(C)]
     struct DispatchObject {
@@ -541,6 +589,13 @@ mod macos_native {
     #[link(name = "objc", kind = "dylib")]
     extern "C" {
         fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn objc_lookUpClass(name: *const c_char) -> *mut c_void;
+        fn objc_allocateClassPair(
+            superclass: *mut c_void,
+            name: *const c_char,
+            extra_bytes: usize,
+        ) -> *mut c_void;
+        fn objc_registerClassPair(cls: *mut c_void);
         fn sel_registerName(name: *const c_char) -> *const c_void;
         fn object_getClass(obj: *mut c_void) -> *mut c_void;
         fn class_getInstanceMethod(cls: *mut c_void, sel: *const c_void) -> *mut c_void;
@@ -557,6 +612,11 @@ mod macos_native {
 
     #[link(name = "AppKit", kind = "framework")]
     extern "C" {}
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowLevelForKey(key: i32) -> i32;
+    }
 
     #[link(name = "System", kind = "dylib")]
     extern "C" {
@@ -585,6 +645,647 @@ mod macos_native {
         MAIN_NS_WINDOW.load(Ordering::Acquire) != 0
     }
 
+    pub(super) fn set_edit_egui_ctx(ctx: egui::Context) {
+        if let Ok(mut guard) = EDIT_EVENT_EGUI_CTX.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
+    pub(super) fn clear_edit_egui_ctx() {
+        if let Ok(mut guard) = EDIT_EVENT_EGUI_CTX.lock() {
+            *guard = None;
+        }
+    }
+
+    fn push_edit_event(event: PendingMacEditEvent) {
+        if let Ok(mut queue) = PENDING_EDIT_EVENTS.lock() {
+            queue.push(event);
+        }
+        if let Ok(guard) = EDIT_EVENT_EGUI_CTX.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    pub(super) fn drain_pending_edit_events() -> Vec<egui::Event> {
+        let pending = match PENDING_EDIT_EVENTS.lock() {
+            Ok(mut queue) if !queue.is_empty() => std::mem::take(&mut *queue),
+            _ => return Vec::new(),
+        };
+        let mut out = Vec::with_capacity(pending.len());
+        for ev in pending {
+            match ev {
+                PendingMacEditEvent::Paste(text) => out.push(egui::Event::Paste(text)),
+                PendingMacEditEvent::Copy => out.push(egui::Event::Copy),
+                PendingMacEditEvent::Cut => out.push(egui::Event::Cut),
+                PendingMacEditEvent::SelectAll => out.push(egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: Some(egui::Key::A),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers {
+                        mac_cmd: true,
+                        command: true,
+                        ..egui::Modifiers::NONE
+                    },
+                }),
+            }
+        }
+        out
+    }
+
+    unsafe fn read_nspasteboard_string() -> Option<String> {
+        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let ns_str_cls = objc_getClass(c"NSString".as_ptr());
+        if pb_cls.is_null() || ns_str_cls.is_null() {
+            return None;
+        }
+        let msg_send_0 = std::mem::transmute::<*const (), MsgSend0>(objc_msgSend as *const ());
+        let msg_send_0_cstr =
+            std::mem::transmute::<*const (), MsgSend0CStr>(objc_msgSend as *const ());
+        let msg_send_1_cstr_ret_ptr =
+            std::mem::transmute::<*const (), MsgSend1CStrRetPtr>(objc_msgSend as *const ());
+        let msg_send_1_ptr_ret_ptr =
+            std::mem::transmute::<*const (), MsgSend1PtrRetPtr>(objc_msgSend as *const ());
+
+        let pb = msg_send_0(pb_cls, sel_registerName(c"generalPasteboard".as_ptr()));
+        if pb.is_null() {
+            return None;
+        }
+
+        let sel_str_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+        let sel_string_for_type = sel_registerName(c"stringForType:".as_ptr());
+        let sel_utf8_string = sel_registerName(c"UTF8String".as_ptr());
+
+        const PASTEBOARD_TYPES: [&CStr; 3] = [
+            c"public.utf8-plain-text",
+            c"NSStringPboardType",
+            c"public.url",
+        ];
+
+        for ptype in PASTEBOARD_TYPES {
+            let ns_type = msg_send_1_cstr_ret_ptr(ns_str_cls, sel_str_utf8, ptype.as_ptr());
+            if ns_type.is_null() {
+                continue;
+            }
+            let ns_val = msg_send_1_ptr_ret_ptr(pb, sel_string_for_type, ns_type);
+            if ns_val.is_null() {
+                continue;
+            }
+            let utf8_ptr = msg_send_0_cstr(ns_val, sel_utf8_string);
+            if utf8_ptr.is_null() {
+                continue;
+            }
+            let text = CStr::from_ptr(utf8_ptr).to_string_lossy();
+            if !text.is_empty() {
+                return Some(text.replace("\r\n", "\n"));
+            }
+        }
+        None
+    }
+
+    pub(super) fn write_nspasteboard_string(text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let clean = if text.as_bytes().contains(&0) {
+            text.replace('\0', "")
+        } else {
+            text.to_string()
+        };
+        let Ok(c_text) = CString::new(clean) else {
+            return;
+        };
+        // SAFETY: Invoked on the macOS main thread from `eframe::App::update`.
+        // All Objective-C selectors use exact fixed-argument signatures and null-checks.
+        unsafe {
+            let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+            let ns_str_cls = objc_getClass(c"NSString".as_ptr());
+            if pb_cls.is_null() || ns_str_cls.is_null() {
+                return;
+            }
+            let msg_send_0 = std::mem::transmute::<*const (), MsgSend0>(objc_msgSend as *const ());
+            let msg_send_0_isize =
+                std::mem::transmute::<*const (), MsgSend0Isize>(objc_msgSend as *const ());
+            let msg_send_1_cstr_ret_ptr =
+                std::mem::transmute::<*const (), MsgSend1CStrRetPtr>(objc_msgSend as *const ());
+            let msg_send_2_ptr_ret_bool =
+                std::mem::transmute::<*const (), MsgSend2PtrRetBool>(objc_msgSend as *const ());
+
+            let pb = msg_send_0(pb_cls, sel_registerName(c"generalPasteboard".as_ptr()));
+            if pb.is_null() {
+                return;
+            }
+            let sel_str_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+            let ns_value = msg_send_1_cstr_ret_ptr(ns_str_cls, sel_str_utf8, c_text.as_ptr());
+            let ns_type = msg_send_1_cstr_ret_ptr(
+                ns_str_cls,
+                sel_str_utf8,
+                c"public.utf8-plain-text".as_ptr(),
+            );
+            if ns_value.is_null() || ns_type.is_null() {
+                return;
+            }
+            let _ = msg_send_0_isize(pb, sel_registerName(c"clearContents".as_ptr()));
+            let _ = msg_send_2_ptr_ret_bool(
+                pb,
+                sel_registerName(c"setString:forType:".as_ptr()),
+                ns_value,
+                ns_type,
+            );
+        }
+    }
+
+    unsafe fn forward_edit_to_native_panel_if_key(
+        std_selector: &CStr,
+        sender: *mut c_void,
+    ) -> bool {
+        let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+        if ns_app_cls.is_null() {
+            return false;
+        }
+        let msg_send_0 = std::mem::transmute::<*const (), MsgSend0>(objc_msgSend as *const ());
+        let ns_app = msg_send_0(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+        if ns_app.is_null() {
+            return false;
+        }
+        let key_win = msg_send_0(ns_app, sel_registerName(c"keyWindow".as_ptr()));
+        let main_win = MAIN_NS_WINDOW.load(Ordering::Acquire) as *mut c_void;
+        // When a native macOS sheet/panel (e.g. NSOpenPanel / NSSavePanel) is key, route standard
+        // Edit actions through the Cocoa responder chain instead of intercepting them for egui.
+        if !key_win.is_null() && !main_win.is_null() && key_win != main_win {
+            let msg_send_action = std::mem::transmute::<*const (), MsgSend3SelPtrPtrRetBool>(
+                objc_msgSend as *const (),
+            );
+            let _ = msg_send_action(
+                ns_app,
+                sel_registerName(c"sendAction:to:from:".as_ptr()),
+                sel_registerName(std_selector.as_ptr()),
+                ptr::null_mut(),
+                sender,
+            );
+            return true;
+        }
+        false
+    }
+
+    extern "C" fn handle_edit_cut(_this: *mut c_void, _cmd: *const c_void, sender: *mut c_void) {
+        // SAFETY: Invoked by AppKit on the macOS main thread.
+        if unsafe { forward_edit_to_native_panel_if_key(c"cut:", sender) } {
+            return;
+        }
+        push_edit_event(PendingMacEditEvent::Cut);
+    }
+
+    extern "C" fn handle_edit_copy(_this: *mut c_void, _cmd: *const c_void, sender: *mut c_void) {
+        // SAFETY: Invoked by AppKit on the macOS main thread.
+        if unsafe { forward_edit_to_native_panel_if_key(c"copy:", sender) } {
+            return;
+        }
+        push_edit_event(PendingMacEditEvent::Copy);
+    }
+
+    extern "C" fn handle_edit_paste(_this: *mut c_void, _cmd: *const c_void, sender: *mut c_void) {
+        // SAFETY: Invoked by AppKit on the macOS main thread when Cmd+V / Edit->Paste triggers.
+        if unsafe { forward_edit_to_native_panel_if_key(c"paste:", sender) } {
+            return;
+        }
+        if let Some(text) = unsafe { read_nspasteboard_string() } {
+            push_edit_event(PendingMacEditEvent::Paste(text));
+        }
+    }
+
+    extern "C" fn handle_edit_select_all(
+        _this: *mut c_void,
+        _cmd: *const c_void,
+        sender: *mut c_void,
+    ) {
+        // SAFETY: Invoked by AppKit on the macOS main thread.
+        if unsafe { forward_edit_to_native_panel_if_key(c"selectAll:", sender) } {
+            return;
+        }
+        push_edit_event(PendingMacEditEvent::SelectAll);
+    }
+
+    unsafe fn get_or_create_edit_menu_target() -> *mut c_void {
+        let existing = EDIT_MENU_TARGET.load(Ordering::Acquire);
+        if !existing.is_null() {
+            return existing;
+        }
+        let ns_obj_cls = objc_getClass(c"NSObject".as_ptr());
+        if ns_obj_cls.is_null() {
+            return ptr::null_mut();
+        }
+        let cls_name = c"ClashMacaronEditMenuTarget";
+        let mut target_cls = objc_lookUpClass(cls_name.as_ptr());
+        if target_cls.is_null() {
+            target_cls = objc_allocateClassPair(ns_obj_cls, cls_name.as_ptr(), 0);
+            if target_cls.is_null() {
+                return ptr::null_mut();
+            }
+            let methods: [(&CStr, *mut c_void); 4] = [
+                (c"cpCut:", handle_edit_cut as *const () as *mut c_void),
+                (c"cpCopy:", handle_edit_copy as *const () as *mut c_void),
+                (c"cpPaste:", handle_edit_paste as *const () as *mut c_void),
+                (
+                    c"cpSelectAll:",
+                    handle_edit_select_all as *const () as *mut c_void,
+                ),
+            ];
+            for (sel_name, imp) in methods {
+                let sel = sel_registerName(sel_name.as_ptr());
+                let _ = class_addMethod(target_cls, sel, imp, EDIT_ACTION_METHOD_TYPES.as_ptr());
+            }
+            objc_registerClassPair(target_cls);
+        }
+
+        let msg_send_0 = std::mem::transmute::<*const (), MsgSend0>(objc_msgSend as *const ());
+        let alloc = msg_send_0(target_cls, sel_registerName(c"alloc".as_ptr()));
+        if alloc.is_null() {
+            return ptr::null_mut();
+        }
+        let instance = msg_send_0(alloc, sel_registerName(c"init".as_ptr()));
+        if !instance.is_null() {
+            EDIT_MENU_TARGET.store(instance, Ordering::Release);
+        }
+        instance
+    }
+
+    unsafe fn install_edit_menu_on_main_thread() {
+        let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+        let ns_menu_cls = objc_getClass(c"NSMenu".as_ptr());
+        let ns_menu_item_cls = objc_getClass(c"NSMenuItem".as_ptr());
+        let ns_str_cls = objc_getClass(c"NSString".as_ptr());
+        if ns_app_cls.is_null()
+            || ns_menu_cls.is_null()
+            || ns_menu_item_cls.is_null()
+            || ns_str_cls.is_null()
+        {
+            return;
+        }
+
+        let msg_send_0 = std::mem::transmute::<*const (), MsgSend0>(objc_msgSend as *const ());
+        let msg_send_0_usize =
+            std::mem::transmute::<*const (), MsgSend0Usize>(objc_msgSend as *const ());
+        let msg_send_0_cstr =
+            std::mem::transmute::<*const (), MsgSend0CStr>(objc_msgSend as *const ());
+        let msg_send_1_ptr =
+            std::mem::transmute::<*const (), MsgSend1Ptr>(objc_msgSend as *const ());
+        let msg_send_1_ptr_ret_ptr =
+            std::mem::transmute::<*const (), MsgSend1PtrRetPtr>(objc_msgSend as *const ());
+        let msg_send_1_cstr_ret_ptr =
+            std::mem::transmute::<*const (), MsgSend1CStrRetPtr>(objc_msgSend as *const ());
+        let msg_send_1_usize_ret_ptr =
+            std::mem::transmute::<*const (), MsgSend1UsizeRetPtr>(objc_msgSend as *const ());
+        let msg_send_3_ptr_sel_ptr_ret_ptr =
+            std::mem::transmute::<*const (), MsgSend3PtrSelPtrRetPtr>(objc_msgSend as *const ());
+        let msg_send_void =
+            std::mem::transmute::<*const (), MsgSendVoid>(objc_msgSend as *const ());
+
+        let ns_app = msg_send_0(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+        if ns_app.is_null() {
+            return;
+        }
+
+        let sel_str_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+        let sel_alloc = sel_registerName(c"alloc".as_ptr());
+        let sel_release = sel_registerName(c"release".as_ptr());
+        let sel_init_with_title = sel_registerName(c"initWithTitle:".as_ptr());
+        let sel_title = sel_registerName(c"title".as_ptr());
+        let sel_utf8 = sel_registerName(c"UTF8String".as_ptr());
+        let sel_submenu = sel_registerName(c"submenu".as_ptr());
+
+        let empty_str = msg_send_1_cstr_ret_ptr(ns_str_cls, sel_str_utf8, c"".as_ptr());
+        let edit_title = msg_send_1_cstr_ret_ptr(ns_str_cls, sel_str_utf8, c"Edit".as_ptr());
+        if empty_str.is_null() || edit_title.is_null() {
+            return;
+        }
+
+        let mut main_menu = msg_send_0(ns_app, sel_registerName(c"mainMenu".as_ptr()));
+        if main_menu.is_null() {
+            let menu_alloc = msg_send_0(ns_menu_cls, sel_alloc);
+            if menu_alloc.is_null() {
+                return;
+            }
+            let created_menu = msg_send_1_ptr_ret_ptr(menu_alloc, sel_init_with_title, empty_str);
+            if created_menu.is_null() {
+                return;
+            }
+            msg_send_1_ptr(
+                ns_app,
+                sel_registerName(c"setMainMenu:".as_ptr()),
+                created_menu,
+            );
+            msg_send_void(created_menu, sel_release);
+            main_menu = created_menu;
+        }
+
+        let item_array = msg_send_0(main_menu, sel_registerName(c"itemArray".as_ptr()));
+        if !item_array.is_null() {
+            let sel_count = sel_registerName(c"count".as_ptr());
+            let sel_object_at_index = sel_registerName(c"objectAtIndex:".as_ptr());
+            let count = msg_send_0_usize(item_array, sel_count);
+            for idx in 0..count {
+                let item = msg_send_1_usize_ret_ptr(item_array, sel_object_at_index, idx);
+                if item.is_null() {
+                    continue;
+                }
+                let title_ns = msg_send_0(item, sel_title);
+                if !title_ns.is_null() {
+                    let utf8_ptr = msg_send_0_cstr(title_ns, sel_utf8);
+                    if !utf8_ptr.is_null() && CStr::from_ptr(utf8_ptr).to_bytes() == b"Edit" {
+                        return;
+                    }
+                }
+                let sub = msg_send_0(item, sel_submenu);
+                if !sub.is_null() {
+                    let sub_title = msg_send_0(sub, sel_title);
+                    if !sub_title.is_null() {
+                        let utf8_ptr = msg_send_0_cstr(sub_title, sel_utf8);
+                        if !utf8_ptr.is_null() && CStr::from_ptr(utf8_ptr).to_bytes() == b"Edit" {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        let target = get_or_create_edit_menu_target();
+        if target.is_null() {
+            return;
+        }
+
+        let edit_item_alloc = msg_send_0(ns_menu_item_cls, sel_alloc);
+        if edit_item_alloc.is_null() {
+            return;
+        }
+        let edit_item = msg_send_3_ptr_sel_ptr_ret_ptr(
+            edit_item_alloc,
+            sel_registerName(c"initWithTitle:action:keyEquivalent:".as_ptr()),
+            edit_title,
+            ptr::null(),
+            empty_str,
+        );
+        if edit_item.is_null() {
+            return;
+        }
+        let edit_menu_alloc = msg_send_0(ns_menu_cls, sel_alloc);
+        if edit_menu_alloc.is_null() {
+            msg_send_void(edit_item, sel_release);
+            return;
+        }
+        let edit_menu = msg_send_1_ptr_ret_ptr(edit_menu_alloc, sel_init_with_title, edit_title);
+        if edit_menu.is_null() {
+            msg_send_void(edit_item, sel_release);
+            return;
+        }
+
+        let sel_add_item_with_title =
+            sel_registerName(c"addItemWithTitle:action:keyEquivalent:".as_ptr());
+        let sel_set_target = sel_registerName(c"setTarget:".as_ptr());
+
+        let entries: [(&CStr, &CStr, &CStr); 4] = [
+            (c"Cut", c"cpCut:", c"x"),
+            (c"Copy", c"cpCopy:", c"c"),
+            (c"Paste", c"cpPaste:", c"v"),
+            (c"Select All", c"cpSelectAll:", c"a"),
+        ];
+        for (label, sel_name, key_eq) in entries {
+            let ns_label = msg_send_1_cstr_ret_ptr(ns_str_cls, sel_str_utf8, label.as_ptr());
+            let ns_key = msg_send_1_cstr_ret_ptr(ns_str_cls, sel_str_utf8, key_eq.as_ptr());
+            if ns_label.is_null() || ns_key.is_null() {
+                continue;
+            }
+            let item = msg_send_3_ptr_sel_ptr_ret_ptr(
+                edit_menu,
+                sel_add_item_with_title,
+                ns_label,
+                sel_registerName(sel_name.as_ptr()),
+                ns_key,
+            );
+            if !item.is_null() {
+                msg_send_1_ptr(item, sel_set_target, target);
+            }
+        }
+
+        msg_send_1_ptr(
+            edit_item,
+            sel_registerName(c"setSubmenu:".as_ptr()),
+            edit_menu,
+        );
+        msg_send_1_ptr(main_menu, sel_registerName(c"addItem:".as_ptr()), edit_item);
+        msg_send_void(edit_menu, sel_release);
+        msg_send_void(edit_item, sel_release);
+        tracing::debug!("installed macOS Edit menu (Cut/Copy/Paste/Select All)");
+    }
+
+    extern "C" fn install_edit_menu_trampoline(_ctx: *mut c_void) {
+        // SAFETY: Runs on `_dispatch_main_q` after `winit` finishes initializing its default menu.
+        unsafe {
+            install_edit_menu_on_main_thread();
+        }
+    }
+
+    /// Defers installation of an AppKit `Edit` menu (`Cmd+X/C/V/A`) bound to our explicit
+    /// `ClashMacaronEditMenuTarget` so shortcuts work across all IMEs and bypass `arboard`.
+    pub(super) fn install_edit_menu() {
+        if EDIT_MENU_INSTALL_SCHEDULED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // SAFETY: Schedules one-shot menu installation onto `_dispatch_main_q`.
+        unsafe {
+            dispatch_async_f(
+                ptr::addr_of!(_dispatch_main_q).cast_mut().cast::<c_void>(),
+                ptr::null_mut(),
+                install_edit_menu_trampoline,
+            );
+        }
+    }
+
+    fn should_dedup_macos_url(trimmed_url: &str) -> bool {
+        let now = Instant::now();
+        if let Ok(mut guard) = RECENT_MACOS_URL.lock() {
+            if let Some((ref prev_url, prev_time)) = *guard {
+                if prev_url == trimmed_url
+                    && now.saturating_duration_since(prev_time) < URL_DEDUP_WINDOW
+                {
+                    return true;
+                }
+            }
+            *guard = Some((trimmed_url.to_string(), now));
+        }
+        false
+    }
+
+    fn dispatch_parsed_macos_url(
+        raw_url: &str,
+        tx: &mpsc::UnboundedSender<CoreCommand>,
+        waker: Option<&Arc<dyn WindowController>>,
+    ) {
+        if let Some(action) = cp_core::widget_bridge::parse_widget_action_url(raw_url) {
+            let wakes = action.wakes_main_window();
+            let _ = tx.send(CoreCommand::ExecuteWidgetAction(action));
+            if wakes {
+                if let Some(w) = waker {
+                    w.show_and_focus();
+                }
+            }
+        } else if let Some((name, url)) = parse_deep_link_url(raw_url) {
+            let _ = tx.send(CoreCommand::AddRemoteProfile { name, url });
+            if let Some(w) = waker {
+                w.show_and_focus();
+            }
+        }
+    }
+
+    fn dispatch_or_buffer_macos_url(raw_url: &str) {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() || should_dedup_macos_url(trimmed) {
+            return;
+        }
+        if let Some(tx) = URL_EVENT_CMD_TX.get() {
+            dispatch_parsed_macos_url(trimmed, tx, DOCK_REOPEN_WAKER.get());
+        } else if let Ok(mut pending) = PENDING_MACOS_URLS.lock() {
+            pending.push(trimmed.to_string());
+        }
+    }
+
+    fn flush_pending_macos_urls() {
+        let Some(tx) = URL_EVENT_CMD_TX.get() else {
+            return;
+        };
+        let buffered = match PENDING_MACOS_URLS.lock() {
+            Ok(mut pending) if !pending.is_empty() => std::mem::take(&mut *pending),
+            _ => return,
+        };
+        let waker = DOCK_REOPEN_WAKER.get();
+        for raw_url in buffered {
+            dispatch_parsed_macos_url(&raw_url, tx, waker);
+        }
+    }
+
+    extern "C" fn handle_get_url_event(
+        _this: *mut c_void,
+        _cmd: *const c_void,
+        event: *mut c_void,
+        _reply_event: *mut c_void,
+    ) {
+        if event.is_null() {
+            return;
+        }
+        // SAFETY: Invoked by `NSAppleEventManager` on the macOS main thread with a live
+        // `NSAppleEventDescriptor*`. Every Objective-C call uses an exact fixed-argument ABI.
+        unsafe {
+            let msg_send_0 = std::mem::transmute::<*const (), MsgSend0>(objc_msgSend as *const ());
+            let msg_send_0_cstr =
+                std::mem::transmute::<*const (), MsgSend0CStr>(objc_msgSend as *const ());
+            let msg_send_1_u32_ret_ptr =
+                std::mem::transmute::<*const (), MsgSend1U32RetPtr>(objc_msgSend as *const ());
+
+            let desc = msg_send_1_u32_ret_ptr(
+                event,
+                sel_registerName(c"paramDescriptorForKeyword:".as_ptr()),
+                KEY_DIRECT_OBJECT,
+            );
+            if desc.is_null() {
+                return;
+            }
+            let str_val = msg_send_0(desc, sel_registerName(c"stringValue".as_ptr()));
+            if str_val.is_null() {
+                return;
+            }
+            let utf8_ptr = msg_send_0_cstr(str_val, sel_registerName(c"UTF8String".as_ptr()));
+            if utf8_ptr.is_null() {
+                return;
+            }
+            if let Ok(raw_url) = CStr::from_ptr(utf8_ptr).to_str() {
+                dispatch_or_buffer_macos_url(raw_url);
+            }
+        }
+    }
+
+    /// Installs an early `NSAppleEventManager` (`kInternetEventClass` / `kAEGetURL`) handler
+    /// before `eframe::run_native` boots AppKit so cold-launch `clash://install-config?...` URLs
+    /// delivered during startup are captured and replayed once the command channel is ready.
+    pub(super) fn install_early_url_event_handler() {
+        if EARLY_URL_HANDLER_INSTALLED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // SAFETY: Invoked once on the macOS main thread before `eframe::run_native`.
+        // Allocates a process-lifetime Objective-C target (`ClashMacaronUrlEventTarget`) and
+        // registers it on `NSAppleEventManager.sharedAppleEventManager`.
+        unsafe {
+            let mgr_cls = objc_getClass(c"NSAppleEventManager".as_ptr());
+            let ns_obj_cls = objc_getClass(c"NSObject".as_ptr());
+            if mgr_cls.is_null() || ns_obj_cls.is_null() {
+                EARLY_URL_HANDLER_INSTALLED.store(false, Ordering::Release);
+                return;
+            }
+
+            let cls_name = c"ClashMacaronUrlEventTarget";
+            let mut target_cls = objc_lookUpClass(cls_name.as_ptr());
+            if target_cls.is_null() {
+                target_cls = objc_allocateClassPair(ns_obj_cls, cls_name.as_ptr(), 0);
+                if target_cls.is_null() {
+                    EARLY_URL_HANDLER_INSTALLED.store(false, Ordering::Release);
+                    return;
+                }
+                let sel_handle = sel_registerName(c"handleGetURLEvent:withReplyEvent:".as_ptr());
+                let imp = handle_get_url_event as *const () as *mut c_void;
+                let _ =
+                    class_addMethod(target_cls, sel_handle, imp, OPEN_URLS_METHOD_TYPES.as_ptr());
+                objc_registerClassPair(target_cls);
+            }
+
+            let msg_send_0 = std::mem::transmute::<*const (), MsgSend0>(objc_msgSend as *const ());
+            let msg_send_2_ptr_u32_u32 =
+                std::mem::transmute::<*const (), MsgSend2PtrU32U32Void>(objc_msgSend as *const ());
+
+            let target = {
+                let existing = URL_EVENT_TARGET.load(Ordering::Acquire);
+                if !existing.is_null() {
+                    existing
+                } else {
+                    let alloc = msg_send_0(target_cls, sel_registerName(c"alloc".as_ptr()));
+                    if alloc.is_null() {
+                        EARLY_URL_HANDLER_INSTALLED.store(false, Ordering::Release);
+                        return;
+                    }
+                    let init = msg_send_0(alloc, sel_registerName(c"init".as_ptr()));
+                    if init.is_null() {
+                        EARLY_URL_HANDLER_INSTALLED.store(false, Ordering::Release);
+                        return;
+                    }
+                    URL_EVENT_TARGET.store(init, Ordering::Release);
+                    init
+                }
+            };
+
+            let mgr = msg_send_0(
+                mgr_cls,
+                sel_registerName(c"sharedAppleEventManager".as_ptr()),
+            );
+            if mgr.is_null() {
+                EARLY_URL_HANDLER_INSTALLED.store(false, Ordering::Release);
+                return;
+            }
+
+            let sel_set_handler =
+                sel_registerName(c"setEventHandler:andSelector:forEventClass:andEventID:".as_ptr());
+            let sel_handle = sel_registerName(c"handleGetURLEvent:withReplyEvent:".as_ptr());
+            msg_send_2_ptr_u32_u32(
+                mgr,
+                sel_set_handler,
+                target,
+                sel_handle,
+                K_INTERNET_EVENT_CLASS,
+                K_AE_GET_URL,
+            );
+            tracing::debug!("installed early macOS NSAppleEventManager kAEGetURL handler");
+        }
+    }
+
     /// Extracts the main `NSWindow*` address (`isize`, or `0` if unavailable) from
     /// `eframe::CreationContext` via `raw-window-handle` (`[ns_view window]`).
     pub(super) fn extract_macos_ns_window(cc: &eframe::CreationContext<'_>) -> isize {
@@ -605,6 +1306,26 @@ mod macos_native {
         }
     }
 
+    pub(super) fn query_main_window_visible_on_main_thread() -> Option<bool> {
+        let ns_window_raw = MAIN_NS_WINDOW.load(Ordering::Acquire);
+        if ns_window_raw == 0 {
+            return None;
+        }
+        // SAFETY: `pthread_main_np()` is thread-safe; we only invoke AppKit `NSWindow` getters
+        // on the macOS main thread with a live `MAIN_NS_WINDOW`.
+        unsafe {
+            if pthread_main_np() == 0 {
+                return None;
+            }
+            let win = ns_window_raw as *mut c_void;
+            let msg_send_0_bool =
+                std::mem::transmute::<*const (), MsgSend0Bool>(objc_msgSend as *const ());
+            let visible = msg_send_0_bool(win, sel_registerName(c"isVisible".as_ptr()));
+            let miniaturized = msg_send_0_bool(win, sel_registerName(c"isMiniaturized".as_ptr()));
+            Some(!objc_bool_is_false(visible) && objc_bool_is_false(miniaturized))
+        }
+    }
+
     extern "C" fn handle_reopen_trampoline(
         this: *mut c_void,
         cmd: *const c_void,
@@ -612,9 +1333,7 @@ mod macos_native {
         has_visible_windows: ObjcBool,
     ) -> ObjcBool {
         if let Some(waker) = DOCK_REOPEN_WAKER.get() {
-            if objc_bool_is_false(has_visible_windows) || !waker.is_visible() {
-                waker.show_and_focus();
-            }
+            waker.show_and_focus();
         }
         let orig = ORIG_REOPEN_IMP.load(Ordering::Acquire);
         if !orig.is_null() {
@@ -629,14 +1348,115 @@ mod macos_native {
         }
     }
 
-    /// Hooks `applicationShouldHandleReopen:hasVisibleWindows:` on `winit`'s live
-    /// `NSApplication` delegate so clicking the Dock icon or launching the app bundle from
-    /// Finder/Spotlight restores the hidden main window.
-    pub(super) fn install_dock_reopen_hook(waker: Arc<dyn WindowController>) {
+    extern "C" fn handle_open_urls_trampoline(
+        this: *mut c_void,
+        cmd: *const c_void,
+        application: *mut c_void,
+        urls: *mut c_void,
+    ) {
+        if !urls.is_null() {
+            // SAFETY: Invoked by AppKit on the macOS main thread with a live `NSArray<NSURL *>`.
+            // All `objc_msgSend` casts use exact fixed-argument signatures and null-check every object.
+            unsafe {
+                let msg_send_0 =
+                    std::mem::transmute::<*const (), MsgSend0>(objc_msgSend as *const ());
+                let msg_send_0_usize =
+                    std::mem::transmute::<*const (), MsgSend0Usize>(objc_msgSend as *const ());
+                let msg_send_0_cstr =
+                    std::mem::transmute::<*const (), MsgSend0CStr>(objc_msgSend as *const ());
+                let msg_send_1_usize_ret_ptr = std::mem::transmute::<*const (), MsgSend1UsizeRetPtr>(
+                    objc_msgSend as *const (),
+                );
+                let sel_count = sel_registerName(c"count".as_ptr());
+                let sel_object_at_index = sel_registerName(c"objectAtIndex:".as_ptr());
+                let sel_absolute_string = sel_registerName(c"absoluteString".as_ptr());
+                let sel_utf8_string = sel_registerName(c"UTF8String".as_ptr());
+
+                let count = msg_send_0_usize(urls, sel_count);
+                for idx in 0..count {
+                    let url_obj = msg_send_1_usize_ret_ptr(urls, sel_object_at_index, idx);
+                    if url_obj.is_null() {
+                        continue;
+                    }
+                    let abs_str = msg_send_0(url_obj, sel_absolute_string);
+                    if abs_str.is_null() {
+                        continue;
+                    }
+                    let utf8_ptr = msg_send_0_cstr(abs_str, sel_utf8_string);
+                    if utf8_ptr.is_null() {
+                        continue;
+                    }
+                    let Ok(raw_url) = CStr::from_ptr(utf8_ptr).to_str() else {
+                        continue;
+                    };
+                    dispatch_or_buffer_macos_url(raw_url);
+                }
+            }
+        }
+
+        let orig = ORIG_OPEN_URLS_IMP.load(Ordering::Acquire);
+        if !orig.is_null() {
+            // SAFETY: `orig` was captured from `method_getImplementation` for
+            // `application:openURLs:` with identical C/ObjC ABI.
+            unsafe {
+                let orig_fn = std::mem::transmute::<*mut c_void, OpenUrlsImp>(orig);
+                orig_fn(this, cmd, application, urls);
+            }
+        }
+    }
+
+    extern "C" fn refresh_delegate_conformance_trampoline(_ctx: *mut c_void) {
+        // SAFETY: Runs on `_dispatch_main_q` AFTER `applicationDidFinishLaunching:` returns so
+        // winit startup notification delivery is never interrupted. Re-queries `[NSApp delegate]`,
+        // retains it across `setDelegate:nil` -> `setDelegate:retained`, and releases it cleanly.
+        unsafe {
+            let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+            if ns_app_cls.is_null() {
+                return;
+            }
+            let msg_send_0 = std::mem::transmute::<*const (), MsgSend0>(objc_msgSend as *const ());
+            let msg_send_1_ptr =
+                std::mem::transmute::<*const (), MsgSend1Ptr>(objc_msgSend as *const ());
+            let msg_send_void =
+                std::mem::transmute::<*const (), MsgSendVoid>(objc_msgSend as *const ());
+
+            let ns_app = msg_send_0(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+            if ns_app.is_null() {
+                return;
+            }
+            let delegate = msg_send_0(ns_app, sel_registerName(c"delegate".as_ptr()));
+            if delegate.is_null() {
+                return;
+            }
+            let sel_retain = sel_registerName(c"retain".as_ptr());
+            let sel_release = sel_registerName(c"release".as_ptr());
+            let sel_set_delegate = sel_registerName(c"setDelegate:".as_ptr());
+
+            let retained = msg_send_0(delegate, sel_retain);
+            if retained.is_null() {
+                return;
+            }
+            msg_send_1_ptr(ns_app, sel_set_delegate, ptr::null_mut());
+            msg_send_1_ptr(ns_app, sel_set_delegate, retained);
+            msg_send_void(retained, sel_release);
+        }
+    }
+
+    /// Hooks `applicationShouldHandleReopen:hasVisibleWindows:` and `application:openURLs:` on
+    /// `winit`'s live `NSApplication` delegate so clicking the Dock icon restores the hidden main
+    /// window and custom URL schemes (`clash-macaron://widget/...`, `clash://install-config?...`)
+    /// dispatch directly to the running instance.
+    pub(super) fn install_dock_reopen_hook(
+        waker: Arc<dyn WindowController>,
+        cmd_tx: mpsc::UnboundedSender<CoreCommand>,
+    ) {
+        let _ = DOCK_REOPEN_WAKER.set(waker);
+        let _ = URL_EVENT_CMD_TX.set(cmd_tx);
+        flush_pending_macos_urls();
+
         if HOOK_INSTALLED.load(Ordering::Acquire) {
             return;
         }
-        let _ = DOCK_REOPEN_WAKER.set(waker);
 
         // SAFETY: Called once on the macOS main thread after `winit` has created `NSApplication`
         // and installed its delegate. All `objc_msgSend` calls use exact fixed-argument signatures
@@ -696,13 +1516,35 @@ mod macos_native {
                 return;
             }
 
-            // Refresh AppKit's cached delegate selector conformance flags so `NSApplication`
-            // immediately dispatches Dock reopen clicks to the newly registered method.
-            let msg_send_1_ptr =
-                std::mem::transmute::<*const (), MsgSend1Ptr>(objc_msgSend as *const ());
-            let sel_set_delegate = sel_registerName(c"setDelegate:".as_ptr());
-            msg_send_1_ptr(ns_app, sel_set_delegate, ptr::null_mut());
-            msg_send_1_ptr(ns_app, sel_set_delegate, delegate);
+            let sel_open_urls = sel_registerName(c"application:openURLs:".as_ptr());
+            let open_urls_imp = handle_open_urls_trampoline as *const () as *mut c_void;
+            let existing_open_urls = class_getInstanceMethod(cls, sel_open_urls);
+            if !existing_open_urls.is_null() {
+                let orig = method_getImplementation(existing_open_urls);
+                ORIG_OPEN_URLS_IMP.store(orig, Ordering::Release);
+            }
+            let added_open_urls = class_addMethod(
+                cls,
+                sel_open_urls,
+                open_urls_imp,
+                OPEN_URLS_METHOD_TYPES.as_ptr(),
+            );
+            if !objc_bool_is_false(added_open_urls) {
+                tracing::debug!("installed macOS application:openURLs: hook via class_addMethod");
+            } else if !existing_open_urls.is_null() {
+                let _ = method_setImplementation(existing_open_urls, open_urls_imp);
+                tracing::debug!("installed macOS application:openURLs: hook via method swizzle");
+            } else {
+                tracing::warn!("class_addMethod failed for application:openURLs:");
+            }
+
+            // Defer AppKit delegate conformance refresh to the next main-queue turn (with explicit
+            // retain/release) so `applicationDidFinishLaunching:` finishes cleanly for `winit`.
+            dispatch_async_f(
+                ptr::addr_of!(_dispatch_main_q).cast_mut().cast::<c_void>(),
+                ptr::null_mut(),
+                refresh_delegate_conformance_trampoline,
+            );
         }
     }
 
@@ -738,6 +1580,13 @@ mod macos_native {
 
         if ns_window_raw != 0 {
             let win = ns_window_raw as *mut c_void;
+            // If the window ended up off-screen (disconnected external monitor / stale coordinates),
+            // pull it cleanly back onto the primary display before ordering it front.
+            let screen = msg_send_0(win, sel_registerName(c"screen".as_ptr()));
+            if screen.is_null() {
+                msg_send_void(win, sel_registerName(c"center".as_ptr()));
+            }
+
             let sel_deminiaturize = sel_registerName(c"deminiaturize:".as_ptr());
             msg_send_1_ptr(win, sel_deminiaturize, ptr::null_mut());
 
@@ -775,6 +1624,281 @@ mod macos_native {
             }
         }
     }
+
+    unsafe fn sync_main_window_chrome_on_main_thread(use_window_frame: bool) {
+        let ns_window_raw = MAIN_NS_WINDOW.load(Ordering::Acquire);
+        if ns_window_raw == 0 {
+            return;
+        }
+        let win = ns_window_raw as *mut c_void;
+        let msg_send_0_usize =
+            std::mem::transmute::<*const (), MsgSend0Usize>(objc_msgSend as *const ());
+        let msg_send_1_usize_void =
+            std::mem::transmute::<*const (), MsgSend1UsizeVoid>(objc_msgSend as *const ());
+        let msg_send_1_isize_void =
+            std::mem::transmute::<*const (), MsgSend1IsizeVoid>(objc_msgSend as *const ());
+        let msg_send_1_usize_ret_ptr =
+            std::mem::transmute::<*const (), MsgSend1UsizeRetPtr>(objc_msgSend as *const ());
+        let msg_send_1_bool =
+            std::mem::transmute::<*const (), MsgSend1Bool>(objc_msgSend as *const ());
+
+        let current_mask = msg_send_0_usize(win, sel_registerName(c"styleMask".as_ptr()));
+        let mut next_mask = current_mask | NS_WINDOW_BASE_CHROME_MASK;
+        if !use_window_frame {
+            next_mask |= NS_WINDOW_STYLE_MASK_FULL_SIZE_CONTENT_VIEW;
+        } else {
+            next_mask &= !NS_WINDOW_STYLE_MASK_FULL_SIZE_CONTENT_VIEW;
+        }
+        if next_mask != current_mask {
+            msg_send_1_usize_void(win, sel_registerName(c"setStyleMask:".as_ptr()), next_mask);
+        }
+
+        let hide_chrome = !use_window_frame;
+        let hide_bool = if hide_chrome { OBJC_YES } else { OBJC_NO };
+        msg_send_1_bool(
+            win,
+            sel_registerName(c"setTitlebarAppearsTransparent:".as_ptr()),
+            hide_bool,
+        );
+        msg_send_1_isize_void(
+            win,
+            sel_registerName(c"setTitleVisibility:".as_ptr()),
+            if hide_chrome {
+                NS_WINDOW_TITLE_HIDDEN
+            } else {
+                NS_WINDOW_TITLE_VISIBLE
+            },
+        );
+
+        let sel_standard_button = sel_registerName(c"standardWindowButton:".as_ptr());
+        let sel_set_hidden = sel_registerName(c"setHidden:".as_ptr());
+        for button_kind in 0usize..3usize {
+            let btn = msg_send_1_usize_ret_ptr(win, sel_standard_button, button_kind);
+            if !btn.is_null() {
+                msg_send_1_bool(btn, sel_set_hidden, hide_bool);
+            }
+        }
+    }
+
+    extern "C" fn sync_main_window_chrome_dispatch_trampoline(_ctx: *mut c_void) {
+        let use_frame = DESIRED_USE_WINDOW_FRAME.load(Ordering::Acquire);
+        // SAFETY: Invoked on `_dispatch_main_q` (macOS main thread) by `dispatch_async_f`.
+        unsafe {
+            sync_main_window_chrome_on_main_thread(use_frame);
+        }
+    }
+
+    /// Toggles the main `NSWindow`'s native titlebar chrome while always preserving
+    /// `NSWindowStyleMaskTitled` so native macOS outer rounded corners and resize handles never disappear.
+    pub(super) fn sync_main_window_chrome(use_window_frame: bool) {
+        DESIRED_USE_WINDOW_FRAME.store(use_window_frame, Ordering::Release);
+        // SAFETY: Marshals AppKit window style mutation onto `_dispatch_main_q` when off main thread.
+        unsafe {
+            if pthread_main_np() != 0 {
+                sync_main_window_chrome_on_main_thread(use_window_frame);
+            } else {
+                dispatch_async_f(
+                    ptr::addr_of!(_dispatch_main_q).cast_mut().cast::<c_void>(),
+                    ptr::null_mut(),
+                    sync_main_window_chrome_dispatch_trampoline,
+                );
+            }
+        }
+    }
+
+    unsafe fn configure_rounded_transparent_ns_window(win: *mut c_void, corner_radius: f64) {
+        if win.is_null() {
+            return;
+        }
+        let msg_send_0 = std::mem::transmute::<*const (), MsgSend0>(objc_msgSend as *const ());
+        let msg_send_1_bool =
+            std::mem::transmute::<*const (), MsgSend1Bool>(objc_msgSend as *const ());
+        let msg_send_1_ptr =
+            std::mem::transmute::<*const (), MsgSend1Ptr>(objc_msgSend as *const ());
+        let msg_send_1_f64_void =
+            std::mem::transmute::<*const (), MsgSend1F64Void>(objc_msgSend as *const ());
+
+        let sel_set_opaque = sel_registerName(c"setOpaque:".as_ptr());
+        let sel_set_background_color = sel_registerName(c"setBackgroundColor:".as_ptr());
+        let sel_set_has_shadow = sel_registerName(c"setHasShadow:".as_ptr());
+
+        msg_send_1_bool(win, sel_set_opaque, OBJC_NO);
+        let ns_color_cls = objc_getClass(c"NSColor".as_ptr());
+        if !ns_color_cls.is_null() {
+            let clear_color = msg_send_0(ns_color_cls, sel_registerName(c"clearColor".as_ptr()));
+            if !clear_color.is_null() {
+                msg_send_1_ptr(win, sel_set_background_color, clear_color);
+            }
+        }
+        msg_send_1_bool(win, sel_set_has_shadow, OBJC_NO);
+
+        let content_view = msg_send_0(win, sel_registerName(c"contentView".as_ptr()));
+        if !content_view.is_null() {
+            msg_send_1_bool(
+                content_view,
+                sel_registerName(c"setWantsLayer:".as_ptr()),
+                OBJC_YES,
+            );
+            let layer = msg_send_0(content_view, sel_registerName(c"layer".as_ptr()));
+            if !layer.is_null() {
+                msg_send_1_bool(layer, sel_set_opaque, OBJC_NO);
+                msg_send_1_ptr(layer, sel_set_background_color, ptr::null_mut());
+                msg_send_1_f64_void(
+                    layer,
+                    sel_registerName(c"setCornerRadius:".as_ptr()),
+                    corner_radius,
+                );
+                msg_send_1_bool(
+                    layer,
+                    sel_registerName(c"setMasksToBounds:".as_ptr()),
+                    OBJC_YES,
+                );
+            }
+        }
+    }
+
+    unsafe fn find_secondary_ns_window_by_title(target_title: &str) -> *mut c_void {
+        let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+        if ns_app_cls.is_null() {
+            return ptr::null_mut();
+        }
+        let msg_send_0 = std::mem::transmute::<*const (), MsgSend0>(objc_msgSend as *const ());
+        let msg_send_0_usize =
+            std::mem::transmute::<*const (), MsgSend0Usize>(objc_msgSend as *const ());
+        let msg_send_0_cstr =
+            std::mem::transmute::<*const (), MsgSend0CStr>(objc_msgSend as *const ());
+        let msg_send_1_usize_ret_ptr =
+            std::mem::transmute::<*const (), MsgSend1UsizeRetPtr>(objc_msgSend as *const ());
+
+        let ns_app = msg_send_0(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+        if ns_app.is_null() {
+            return ptr::null_mut();
+        }
+        let windows = msg_send_0(ns_app, sel_registerName(c"windows".as_ptr()));
+        if windows.is_null() {
+            return ptr::null_mut();
+        }
+
+        let sel_count = sel_registerName(c"count".as_ptr());
+        let sel_object_at_index = sel_registerName(c"objectAtIndex:".as_ptr());
+        let sel_title = sel_registerName(c"title".as_ptr());
+        let sel_utf8_string = sel_registerName(c"UTF8String".as_ptr());
+
+        let target_bytes = target_title.as_bytes();
+        let main_win = MAIN_NS_WINDOW.load(Ordering::Acquire) as *mut c_void;
+        let count = msg_send_0_usize(windows, sel_count);
+        for idx in 0..count {
+            let win = msg_send_1_usize_ret_ptr(windows, sel_object_at_index, idx);
+            if win.is_null() || win == main_win {
+                continue;
+            }
+            let title_ns = msg_send_0(win, sel_title);
+            if title_ns.is_null() {
+                continue;
+            }
+            let utf8_ptr = msg_send_0_cstr(title_ns, sel_utf8_string);
+            if utf8_ptr.is_null() {
+                continue;
+            }
+            if CStr::from_ptr(utf8_ptr).to_bytes() == target_bytes {
+                return win;
+            }
+        }
+        ptr::null_mut()
+    }
+
+    unsafe fn sync_desktop_widget_on_main_thread(pin_to_desktop: bool) {
+        let win = find_secondary_ns_window_by_title(DESKTOP_WIDGET_WINDOW_TITLE);
+        if win.is_null() {
+            return;
+        }
+        let msg_send_1_isize_void =
+            std::mem::transmute::<*const (), MsgSend1IsizeVoid>(objc_msgSend as *const ());
+        let msg_send_1_usize_void =
+            std::mem::transmute::<*const (), MsgSend1UsizeVoid>(objc_msgSend as *const ());
+
+        let level: isize = if pin_to_desktop {
+            (CGWindowLevelForKey(K_CG_DESKTOP_ICON_WINDOW_LEVEL_KEY) + 1) as isize
+        } else {
+            CGWindowLevelForKey(K_CG_FLOATING_WINDOW_LEVEL_KEY) as isize
+        };
+        let behavior: usize = if pin_to_desktop {
+            NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES
+                | NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY
+                | NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE
+        } else {
+            NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES
+                | NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE
+        };
+
+        msg_send_1_isize_void(win, sel_registerName(c"setLevel:".as_ptr()), level);
+        msg_send_1_usize_void(
+            win,
+            sel_registerName(c"setCollectionBehavior:".as_ptr()),
+            behavior,
+        );
+        configure_rounded_transparent_ns_window(win, 22.0);
+    }
+
+    extern "C" fn sync_desktop_widget_dispatch_trampoline(_ctx: *mut c_void) {
+        let pin = DESIRED_WIDGET_PIN_DESKTOP.load(Ordering::Acquire);
+        // SAFETY: Invoked on `_dispatch_main_q` (macOS main thread) by `dispatch_async_f`.
+        unsafe {
+            sync_desktop_widget_on_main_thread(pin);
+        }
+    }
+
+    /// Configures the macOS Desktop Widget `NSWindow` (strictly matched by
+    /// [`DESKTOP_WIDGET_WINDOW_TITLE`]) to anchor at the desktop wallpaper layer (`pin_to_desktop`)
+    /// or float cleanly above windows with CoreAnimation rounded transparent clipping.
+    pub(super) fn sync_desktop_widget_window(pin_to_desktop: bool) {
+        DESIRED_WIDGET_PIN_DESKTOP.store(pin_to_desktop, Ordering::Release);
+        // SAFETY: `pthread_main_np()` is thread-safe on Darwin. Off-main-thread calls hop onto
+        // `_dispatch_main_q` and apply the latest `DESIRED_WIDGET_PIN_DESKTOP` value.
+        unsafe {
+            if pthread_main_np() != 0 {
+                sync_desktop_widget_on_main_thread(pin_to_desktop);
+            } else {
+                dispatch_async_f(
+                    ptr::addr_of!(_dispatch_main_q).cast_mut().cast::<c_void>(),
+                    ptr::null_mut(),
+                    sync_desktop_widget_dispatch_trampoline,
+                );
+            }
+        }
+    }
+
+    unsafe fn sync_floating_pill_on_main_thread() {
+        let win = find_secondary_ns_window_by_title(FLOATING_PILL_WINDOW_TITLE);
+        if !win.is_null() {
+            configure_rounded_transparent_ns_window(win, 24.0);
+        }
+    }
+
+    extern "C" fn sync_floating_pill_dispatch_trampoline(_ctx: *mut c_void) {
+        // SAFETY: Invoked on `_dispatch_main_q` (macOS main thread) by `dispatch_async_f`.
+        unsafe {
+            sync_floating_pill_on_main_thread();
+        }
+    }
+
+    /// Configures the macOS Floating Traffic Pill `NSWindow` (strictly matched by
+    /// [`FLOATING_PILL_WINDOW_TITLE`]) with transparent background and CoreAnimation rounded
+    /// layer clipping (`cornerRadius = 24.0`) to eliminate outer black corners.
+    pub(super) fn sync_floating_pill_window() {
+        // SAFETY: Marshals AppKit floating-pill configuration onto `_dispatch_main_q` when off main thread.
+        unsafe {
+            if pthread_main_np() != 0 {
+                sync_floating_pill_on_main_thread();
+            } else {
+                dispatch_async_f(
+                    ptr::addr_of!(_dispatch_main_q).cast_mut().cast::<c_void>(),
+                    ptr::null_mut(),
+                    sync_floating_pill_dispatch_trampoline,
+                );
+            }
+        }
+    }
 }
 
 /// Thread-safe native OS window & clipboard bridge solving Win32 hidden-window `WM_PAINT`
@@ -788,6 +1912,8 @@ struct NativeWindowWaker {
     ui_hibernating: Arc<AtomicBool>,
     trim_generation: Arc<AtomicU64>,
     cached_system_theme: AtomicU8,
+    #[cfg(target_os = "macos")]
+    macos_hibernated_shrunk: AtomicBool,
     #[cfg(not(any(windows, target_os = "linux")))]
     tray_sync_pending: AtomicBool,
     rt_handle: Option<tokio::runtime::Handle>,
@@ -810,6 +1936,8 @@ impl NativeWindowWaker {
             ui_hibernating,
             trim_generation: Arc::new(AtomicU64::new(0)),
             cached_system_theme: AtomicU8::new(0),
+            #[cfg(target_os = "macos")]
+            macos_hibernated_shrunk: AtomicBool::new(false),
             #[cfg(not(any(windows, target_os = "linux")))]
             tray_sync_pending: AtomicBool::new(false),
             rt_handle,
@@ -846,12 +1974,16 @@ impl NativeWindowWaker {
         self.cache_system_theme(ctx.system_theme());
         #[cfg(not(any(windows, target_os = "linux")))]
         self.tray_sync_pending.store(false, Ordering::Release);
+        #[cfg(target_os = "macos")]
+        macos_native::set_edit_egui_ctx(ctx.clone());
         if let Ok(mut guard) = self.egui_ctx.lock() {
             *guard = Some(ctx);
         }
     }
 
     fn clear_egui_ctx(&self) {
+        #[cfg(target_os = "macos")]
+        macos_native::clear_edit_egui_ctx();
         if let Ok(mut guard) = self.egui_ctx.lock() {
             *guard = None;
         }
@@ -974,17 +2106,24 @@ impl WindowController for NativeWindowWaker {
         }
 
         #[cfg(target_os = "macos")]
+        let deferred_for_unshrink = self.macos_hibernated_shrunk.load(Ordering::Acquire);
+        #[cfg(not(target_os = "macos"))]
+        let deferred_for_unshrink = false;
+
+        #[cfg(target_os = "macos")]
+        if !deferred_for_unshrink
+            && (macos_native::has_main_ns_window() || macos_native::is_hook_installed())
         {
-            if macos_native::has_main_ns_window() || macos_native::is_hook_installed() {
-                macos_native::activate_and_raise_window();
-            }
+            macos_native::activate_and_raise_window();
         }
 
         if let Ok(guard) = self.egui_ctx.lock() {
             if let Some(ctx) = guard.as_ref() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                if !deferred_for_unshrink {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
                 ctx.request_repaint();
             }
         }
@@ -999,7 +2138,8 @@ impl WindowController for NativeWindowWaker {
             w.show_window_requested = false;
             w.open_command_palette_requested = false;
             w.hide_window_requested = true;
-            cfg!(windows) || !w.app_config.show_floating_window
+            !w.app_config.show_desktop_widget
+                && (cfg!(windows) || !w.app_config.show_floating_window)
         };
         self.ui_hibernating
             .store(should_hibernate, Ordering::Release);
@@ -1062,20 +2202,34 @@ impl WindowController for NativeWindowWaker {
                 };
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            let since_show =
+                now_unix_ms().saturating_sub(self.last_show_ms.load(Ordering::Acquire));
+            if since_show < 500 {
+                return true;
+            }
+            if let Some(native_visible) = macos_native::query_main_window_visible_on_main_thread() {
+                return native_visible;
+            }
+        }
         true
     }
 
     fn request_repaint(&self) {
-        let (should_force_wake, needs_fallback_pill) = {
+        let (should_force_wake, needs_secondary_viewport) = {
             let s = self.snapshot.read();
             (
                 s.show_window_requested || s.open_command_palette_requested || s.quit_requested,
-                !cfg!(windows) && s.app_config.show_floating_window,
+                s.app_config.show_desktop_widget
+                    || (!cfg!(windows) && s.app_config.show_floating_window),
             )
         };
         if should_force_wake {
             self.ui_hibernating.store(false, Ordering::Release);
             self.trim_generation.fetch_add(1, Ordering::AcqRel);
+        } else if needs_secondary_viewport {
+            self.ui_hibernating.store(false, Ordering::Release);
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         let tray_sync_wake = self.ui_hibernating.load(Ordering::Acquire)
@@ -1084,7 +2238,7 @@ impl WindowController for NativeWindowWaker {
         let tray_sync_wake = false;
 
         if should_force_wake
-            || needs_fallback_pill
+            || needs_secondary_viewport
             || tray_sync_wake
             || !self.ui_hibernating.load(Ordering::Acquire)
         {
@@ -1257,6 +2411,37 @@ impl WindowController for NativeWindowWaker {
             false
         }
     }
+
+    fn sync_desktop_widget_layer(&self, pin_to_desktop: bool) {
+        #[cfg(target_os = "macos")]
+        macos_native::sync_desktop_widget_window(pin_to_desktop);
+        #[cfg(not(target_os = "macos"))]
+        let _ = pin_to_desktop;
+    }
+
+    fn sync_floating_pill_window(&self) {
+        #[cfg(target_os = "macos")]
+        macos_native::sync_floating_pill_window();
+    }
+
+    fn sync_window_frame_chrome(&self, use_window_frame: bool) {
+        #[cfg(target_os = "macos")]
+        macos_native::sync_main_window_chrome(use_window_frame);
+        #[cfg(not(target_os = "macos"))]
+        let _ = use_window_frame;
+    }
+
+    fn trim_memory(&self) {
+        cp_core::trim_current_process_working_set();
+    }
+
+    fn set_hibernated_shrink(&self, shrunk: bool) {
+        #[cfg(target_os = "macos")]
+        self.macos_hibernated_shrunk
+            .store(shrunk, Ordering::Release);
+        #[cfg(not(target_os = "macos"))]
+        let _ = shrunk;
+    }
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -1304,10 +2489,14 @@ impl ClashPartyAppShell {
                 if let Some(outer_rect) = vp.outer_rect {
                     let x = outer_rect.min.x.round();
                     let y = outer_rect.min.y.round();
-                    // Filter out off-screen Win32 minimized coordinates (-32000, -32000)
-                    if x > -16_000.0 && y > -16_000.0 {
-                        self.last_window_state.x = Some(x as i32);
-                        self.last_window_state.y = Some(y as i32);
+                    if x.is_finite() && y.is_finite() {
+                        let xi = x as i32;
+                        let yi = y as i32;
+                        // Filter out off-screen minimized / stale multi-monitor coordinates
+                        if is_valid_saved_window_position(xi, yi) {
+                            self.last_window_state.x = Some(xi);
+                            self.last_window_state.y = Some(yi);
+                        }
                     }
                 }
             }
@@ -1413,6 +2602,19 @@ impl eframe::App for ClashPartyAppShell {
             self.quit_dispatched = true;
             self.win_waker.request_close();
         }
+
+        #[cfg(target_os = "macos")]
+        {
+            let copied_text: Option<String> = ctx.output(|o| {
+                o.commands.iter().rev().find_map(|cmd| match cmd {
+                    egui::OutputCommand::CopyText(text) if !text.is_empty() => Some(text.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(text) = copied_text {
+                macos_native::write_nspasteboard_string(&text);
+            }
+        }
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
@@ -1426,6 +2628,13 @@ impl eframe::App for ClashPartyAppShell {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(target_os = "macos")]
+        {
+            let edit_events = macos_native::drain_pending_edit_events();
+            if !edit_events.is_empty() {
+                raw_input.events.extend(edit_events);
+            }
+        }
         eframe::App::raw_input_hook(&mut self.inner, ctx, raw_input);
     }
 
@@ -1464,9 +2673,10 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     let mut primary_instance_guard = match cp_core::acquire_or_handoff(
         &data_dir,
         cp_core::InstanceHandoffPayload {
-            wake: !cli.force_silent,
+            wake: compute_handoff_wake(&cli),
             deep_link: cli.deep_link_subscription.clone(),
             replace_running: cli.replace_running,
+            widget_action: cli.widget_action.clone(),
         },
     )? {
         cp_core::InstanceAcquireOutcome::Primary(guard) => guard,
@@ -1510,7 +2720,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         force_portable: is_portable,
         startup_instant,
         data_dir_override: Some(data_dir.clone()),
-        allow_external_attach: true,
+        allow_external_attach: !cli.replace_running,
         ui_hibernating: Arc::clone(&ui_hibernating),
     };
 
@@ -1525,14 +2735,29 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     let app_cfg = core.snapshot.read().app_config.clone();
 
     let disable_tray = app_cfg.disable_tray;
-    let force_silent = cli.force_silent;
-    let initial_visible = compute_initial_window_visible(
-        force_silent,
-        cli.replace_running,
-        app_cfg.silent_start,
-        disable_tray,
-    );
-    let initial_hibernating = !initial_visible && (cfg!(windows) || !app_cfg.show_floating_window);
+    let silent_widget_launch = cli
+        .widget_action
+        .as_ref()
+        .is_some_and(|a| !a.wakes_main_window())
+        && !disable_tray;
+    let force_silent = cli.force_silent || silent_widget_launch;
+    let initial_visible = if cli
+        .widget_action
+        .as_ref()
+        .is_some_and(cp_types::WidgetAction::wakes_main_window)
+    {
+        true
+    } else {
+        compute_initial_window_visible(
+            force_silent,
+            cli.replace_running,
+            app_cfg.silent_start,
+            disable_tray,
+        )
+    };
+    let initial_hibernating = !initial_visible
+        && !app_cfg.show_desktop_widget
+        && (cfg!(windows) || !app_cfg.show_floating_window);
     ui_hibernating.store(initial_hibernating, Ordering::Release);
 
     let win_waker = Arc::new(NativeWindowWaker::new(
@@ -1564,13 +2789,14 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         let tray_slot_ref = Arc::clone(&shared_tray_slot);
 
         Arc::new(move || {
-            let (show_req, palette_req, quit_req, show_floating, theme_mode) = {
+            let (show_req, palette_req, quit_req, show_floating, show_desktop_widget, theme_mode) = {
                 let s = snap_ref.read();
                 (
                     s.show_window_requested,
                     s.open_command_palette_requested,
                     s.quit_requested,
                     s.app_config.show_floating_window,
+                    s.app_config.show_desktop_widget,
                     s.app_config.app_theme,
                 )
             };
@@ -1591,6 +2817,9 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 waker_ref.request_close();
             } else if show_req || palette_req {
                 waker_ref.show_and_focus();
+            } else if show_desktop_widget {
+                hibernating_ref.store(false, Ordering::Release);
+                waker_ref.request_repaint();
             } else if !hibernating_ref.load(Ordering::Acquire)
                 || !cfg!(any(windows, target_os = "linux"))
             {
@@ -1606,10 +2835,13 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         let waker_ref = Arc::clone(&win_waker);
         let bg_ref = Arc::clone(&background_sync);
         Arc::new(move || {
-            let quit_req = snap_ref.read().quit_requested;
+            let (quit_req, show_req) = {
+                let s = snap_ref.read();
+                (s.quit_requested, s.show_window_requested)
+            };
             if quit_req {
                 waker_ref.request_close();
-            } else {
+            } else if show_req {
                 waker_ref.show_and_focus();
             }
             bg_ref();
@@ -1625,14 +2857,18 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         .context("failed to start single-instance handoff server")?;
 
     // Lightweight background heartbeat while hidden in tray so direct snapshot mutations
-    // (such as toggling floating capsule from tray while core is offline/idle) sync promptly
-    // without touching egui pages, cloning UiSnapshot, or waking tray threads when idle.
+    // (such as toggling floating capsule or desktop widget from tray while core is offline/idle)
+    // sync promptly without touching egui pages, cloning UiSnapshot, or waking tray threads when idle.
     {
         let bg_watchdog = Arc::clone(&background_sync);
         let hib_watchdog = Arc::clone(&ui_hibernating);
         let snap_watchdog = Arc::clone(&core.snapshot);
         let mut done_rx = core.shutdown_done_rx.clone();
-        let initial_watchdog_state = (app_cfg.show_floating_window, app_cfg.app_theme);
+        let initial_watchdog_state = (
+            app_cfg.show_floating_window,
+            app_cfg.show_desktop_widget,
+            app_cfg.app_theme,
+        );
         rt.spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(500));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1644,20 +2880,21 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                         if !hib_watchdog.load(Ordering::Acquire) {
                             continue;
                         }
-                        let (show_req, palette_req, quit_req, show_floating, theme_mode) = {
+                        let (show_req, palette_req, quit_req, show_floating, show_desktop_widget, theme_mode) = {
                             let s = snap_watchdog.read();
                             (
                                 s.show_window_requested,
                                 s.open_command_palette_requested,
                                 s.quit_requested,
                                 s.app_config.show_floating_window,
+                                s.app_config.show_desktop_widget,
                                 s.app_config.app_theme,
                             )
                         };
-                        let cur_state = (show_floating, theme_mode);
+                        let cur_state = (show_floating, show_desktop_widget, theme_mode);
                         let state_changed = cur_state != last_state;
                         last_state = cur_state;
-                        if show_req || palette_req || quit_req || state_changed {
+                        if show_req || palette_req || quit_req || show_desktop_widget || state_changed {
                             bg_watchdog();
                         }
                     }
@@ -1671,21 +2908,45 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
             .cmd_tx
             .send(CoreCommand::AddRemoteProfile { name, url });
     }
+    if let Some(action) = cli.widget_action {
+        let _ = core.cmd_tx.send(CoreCommand::ExecuteWidgetAction(action));
+    }
 
     let init_width = (saved_win.width.max(840)) as f32;
     let init_height = (saved_win.height.max(560)) as f32;
+    #[cfg(target_os = "macos")]
+    let initial_use_window_frame = app_cfg.use_window_frame;
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("Clash Macaron v{DISPLAY_VERSION}"))
         .with_app_id("clash-macaron")
-        .with_decorations(app_cfg.use_window_frame)
         .with_visible(initial_visible)
         .with_inner_size([init_width, init_height])
         .with_min_inner_size([840.0, 560.0])
         .with_maximized(saved_win.is_maximized);
 
+    #[cfg(target_os = "macos")]
+    {
+        // Keep `transparent(true)` so glutin sets `kCGLCPSurfaceOpacity = 0` on the shared
+        // OpenGL context (eliminating dark corners on floating pill & desktop widget viewports),
+        // while keeping `decorations(true)` so macOS renders native outer rounded corners.
+        viewport = viewport.with_transparent(true).with_decorations(true);
+        if !app_cfg.use_window_frame {
+            // Omit `with_titlebar_shown(false)` so winit constructs `Titled | FullSizeContentView`
+            // directly without a startup `Borderless -> Titled` styleMask flip.
+            viewport = viewport
+                .with_fullsize_content_view(true)
+                .with_title_shown(false)
+                .with_titlebar_buttons_shown(false);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        viewport = viewport.with_decorations(app_cfg.use_window_frame);
+    }
+
     if let (Some(x), Some(y)) = (saved_win.x, saved_win.y) {
-        if x > -16_000 && y > -16_000 {
+        if is_valid_saved_window_position(x, y) {
             viewport = viewport.with_position([x as f32, y as f32]);
         }
     }
@@ -1715,6 +2976,9 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     #[cfg(any(windows, target_os = "linux"))]
     let tray_slot_for_creator = Arc::clone(&shared_tray_slot);
 
+    #[cfg(target_os = "macos")]
+    macos_native::install_early_url_event_handler();
+
     let run_res = eframe::run_native(
         "Clash Macaron",
         native_options,
@@ -1725,11 +2989,17 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
             {
                 let ns_window = macos_native::extract_macos_ns_window(cc);
                 waker_for_creator.set_macos_ns_window(ns_window);
-                macos_native::install_dock_reopen_hook(Arc::clone(&win_ctrl_for_creator));
+                macos_native::sync_main_window_chrome(initial_use_window_frame);
+                macos_native::install_dock_reopen_hook(
+                    Arc::clone(&win_ctrl_for_creator),
+                    core.cmd_tx.clone(),
+                );
+                macos_native::install_edit_menu();
             }
             waker_for_creator.set_egui_ctx(cc.egui_ctx.clone());
 
-            let mut initial_hidden = !initial_visible;
+            let mut initial_hidden =
+                !initial_visible && !core.snapshot.read().show_window_requested;
 
             let tray_opt = if !disable_tray {
                 match cp_ui::tray::init_system_tray(
@@ -1766,10 +3036,11 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 win_ctrl_for_creator.show_and_focus();
             }
 
-            let (init_floating, init_theme, init_release_on_close) = {
+            let (init_floating, init_desktop_widget, init_theme, init_release_on_close) = {
                 let s = core.snapshot.read();
                 (
                     s.app_config.show_floating_window,
+                    s.app_config.show_desktop_widget,
                     s.app_config.app_theme,
                     s.app_config.release_window_on_close,
                 )
@@ -1804,7 +3075,10 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 0
             };
             if initial_hide_guard_frames > 0 {
-                hibernating_for_creator.store(cfg!(windows) || !init_floating, Ordering::Release);
+                hibernating_for_creator.store(
+                    !init_desktop_widget && (cfg!(windows) || !init_floating),
+                    Ordering::Release,
+                );
                 win_ctrl_for_creator.hide_to_tray(init_release_on_close);
             }
 
@@ -1825,13 +3099,18 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     )
     .map_err(|err| anyhow!("eframe native window loop terminated with error: {err}"));
 
+    // Immediately reject new handoffs and release `single-instance.lock` + loopback listener
+    // BEFORE waiting for core/runtime teardown so rapid relaunches are never swallowed or blocked.
+    primary_instance_guard.stop_accepting_handoffs();
+    drop(primary_instance_guard);
+
     #[cfg(target_os = "macos")]
     win_waker.clear_macos_ns_window();
     win_waker.clear_egui_ctx();
     let _ = shutdown_tx.send(CoreCommand::Shutdown);
     let completed_cleanly = rt.block_on(async {
         tokio::time::timeout(
-            Duration::from_secs(6),
+            Duration::from_secs(4),
             shutdown_done_rx.wait_for(|done| *done),
         )
         .await
@@ -1844,6 +3123,11 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     }
     emergency_cleanup.run_if_needed();
 
+    // Explicitly shut down the Tokio runtime with a bounded timeout instead of relying on
+    // `Runtime::drop` (which blocks indefinitely on any stalled `spawn_blocking` task).
+    drop(_rt_guard);
+    rt.shutdown_timeout(Duration::from_secs(2));
+
     run_res
 }
 
@@ -1855,6 +3139,9 @@ fn main() {
         eprintln!("Error: {err:#}");
         std::process::exit(1);
     }
+    // Exit explicitly so detached platform tray/menu listener threads never keep a windowless
+    // zombie process alive after clean teardown.
+    std::process::exit(0);
 }
 
 #[cfg(test)]
@@ -1883,6 +3170,16 @@ mod tests {
         .expect("opaque-path install-config deep link");
         assert_eq!(name3, "机场");
         assert_eq!(sub_url3, "https://example.org/sub");
+
+        let (name4, sub_url4) = parse_deep_link_url(
+            "clash-macaron://install-config?url=https://sub.example.com/v1?token=abc+1&flag=clash&name=Macaron%20Sub",
+        )
+        .expect("clash-macaron deep link with unencoded inner query parameters");
+        assert_eq!(name4, "Macaron Sub");
+        assert_eq!(
+            sub_url4,
+            "https://sub.example.com/v1?token=abc+1&flag=clash"
+        );
     }
 
     #[test]
@@ -1899,6 +3196,29 @@ mod tests {
             parse_deep_link_url("https://install-config?url=https%3A%2F%2Fexample.com").is_none()
         );
         assert!(parse_deep_link_url("clash://install-config?name=MissingUrl").is_none());
+        assert!(parse_deep_link_url(
+            "clash://install-config?url=file%3A%2F%2F%2Fetc%2Fpasswd&name=LocalFile"
+        )
+        .is_none());
+        assert!(
+            parse_deep_link_url("clash-macaron://install-config?url=javascript%3Aalert(1)")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn macos_saved_window_position_rejects_negative_y_and_offscreen_bounds() {
+        assert!(is_valid_saved_window_position_for_macos(0, 0));
+        assert!(is_valid_saved_window_position_for_macos(120, 80));
+        assert!(is_valid_saved_window_position_for_macos(-4_000, 0));
+        assert!(is_valid_saved_window_position_for_macos(16_000, 8_000));
+        assert!(is_valid_saved_window_position_for_macos(-1_920, 120));
+
+        assert!(!is_valid_saved_window_position_for_macos(100, -1));
+        assert!(!is_valid_saved_window_position_for_macos(100, -32_000));
+        assert!(!is_valid_saved_window_position_for_macos(-4_001, 100));
+        assert!(!is_valid_saved_window_position_for_macos(16_001, 100));
+        assert!(!is_valid_saved_window_position_for_macos(100, 8_001));
     }
 
     #[test]
@@ -2299,5 +3619,94 @@ mod tests {
                 "mismatch for force_silent={force_silent}, replace_running={replace_running}, silent_start={silent_start}, disable_tray={disable_tray}"
             );
         }
+    }
+
+    #[test]
+    fn cli_parser_extracts_widget_actions_and_respects_silent_handoff_wake_policy() {
+        use cp_types::{OutboundMode, WidgetAction};
+
+        let CliParseOutcome::Options(toggle_opts) =
+            parse_cli_args_from(vec!["clash-macaron://widget/toggle-primary".to_string()])
+                .expect("parse toggle-primary widget URL")
+        else {
+            panic!("expected Options outcome");
+        };
+        assert_eq!(
+            toggle_opts.widget_action,
+            Some(WidgetAction::TogglePrimaryProxy)
+        );
+        assert!(toggle_opts.deep_link_subscription.is_none());
+        assert!(!toggle_opts
+            .widget_action
+            .as_ref()
+            .unwrap()
+            .wakes_main_window());
+        assert!(!compute_handoff_wake(&toggle_opts));
+
+        let CliParseOutcome::Options(mode_opts) =
+            parse_cli_args_from(vec!["clash://widget/mode?value=global".to_string()])
+                .expect("parse mode widget URL")
+        else {
+            panic!("expected Options outcome");
+        };
+        assert_eq!(
+            mode_opts.widget_action,
+            Some(WidgetAction::SetMode {
+                mode: OutboundMode::Global,
+            })
+        );
+        assert!(!mode_opts
+            .widget_action
+            .as_ref()
+            .unwrap()
+            .wakes_main_window());
+        assert!(!compute_handoff_wake(&mode_opts));
+
+        let CliParseOutcome::Options(open_opts) =
+            parse_cli_args_from(vec!["clash-macaron://widget/open".to_string()])
+                .expect("parse open widget URL")
+        else {
+            panic!("expected Options outcome");
+        };
+        assert_eq!(open_opts.widget_action, Some(WidgetAction::OpenMainWindow));
+        assert!(open_opts
+            .widget_action
+            .as_ref()
+            .unwrap()
+            .wakes_main_window());
+        assert!(compute_handoff_wake(&open_opts));
+
+        let CliParseOutcome::Options(normal_opts) =
+            parse_cli_args_from(Vec::<String>::new()).expect("parse empty cli")
+        else {
+            panic!("expected Options outcome");
+        };
+        assert!(normal_opts.widget_action.is_none());
+        assert!(compute_handoff_wake(&normal_opts));
+    }
+
+    #[test]
+    fn desktop_widget_keeps_ui_awake_when_main_window_hides_to_tray() {
+        let snap = cp_ui::tray::SharedUiSnapshot::default();
+        snap.write().app_config.show_desktop_widget = true;
+        let hib = Arc::new(AtomicBool::new(false));
+        let waker = NativeWindowWaker::new(true, Arc::clone(&hib), Arc::clone(&snap), None);
+
+        waker.hide_to_tray(false);
+        assert!(waker.is_main_window_hidden());
+        assert!(
+            !hib.load(Ordering::Acquire),
+            "ui_hibernating must remain false while desktop widget is enabled"
+        );
+
+        // Even if hibernation had been entered before enabling desktop widget, request_repaint wakes it
+        hib.store(true, Ordering::Release);
+        waker.request_repaint();
+        assert!(!hib.load(Ordering::Acquire));
+
+        // Disabling desktop widget allows normal hibernation on next hide
+        snap.write().app_config.show_desktop_widget = false;
+        waker.hide_to_tray(false);
+        assert!(hib.load(Ordering::Acquire));
     }
 }

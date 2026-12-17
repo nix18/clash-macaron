@@ -159,26 +159,7 @@ fn escape_mnemonic(raw: &str) -> String {
 }
 
 fn build_update_prefs_cmd(cfg: &AppConfig) -> CoreCommand {
-    CoreCommand::UpdateAppPreferences {
-        theme: cfg.app_theme,
-        language: cfg.language,
-        silent_start: cfg.silent_start,
-        use_window_frame: cfg.use_window_frame,
-        show_floating_window: cfg.show_floating_window,
-        spin_floating_icon: cfg.spin_floating_icon,
-        release_window_on_close: cfg.release_window_on_close,
-        hide_unavailable_proxies: cfg.hide_unavailable_proxies,
-        disable_animations: cfg.disable_animations,
-        auto_check_update: cfg.auto_check_update,
-        github_proxy: cfg.github_proxy.clone(),
-        enable_smart_override: cfg.enable_smart_override,
-        smart_use_light_gbm: cfg.smart_core_use_light_gbm,
-        smart_collect_data: cfg.smart_core_collect_data,
-        smart_strategy: cfg.smart_core_strategy,
-        delay_test_url: cfg.delay_test_url.clone(),
-        delay_test_timeout: cfg.delay_test_timeout,
-        delay_test_concurrency: cfg.delay_test_concurrency,
-    }
+    crate::views::prefs_command_from_config(cfg)
 }
 
 /// Deterministic action dispatched when a tray menu item is activated.
@@ -186,6 +167,7 @@ fn build_update_prefs_cmd(cfg: &AppConfig) -> CoreCommand {
 pub enum TrayAction {
     ToggleOrShowWindow,
     ToggleFloatingCapsule,
+    ToggleDesktopWidget,
     OpenCommandPalette,
     SetMode(OutboundMode),
     ToggleSysProxy,
@@ -279,6 +261,7 @@ pub struct TrayMenuData {
     pub sys_proxy: bool,
     pub tun: bool,
     pub floating: bool,
+    pub desktop_widget: bool,
     pub is_elevated: bool,
     pub proxy_in_tray: bool,
     pub show_current_proxy_in_tray: bool,
@@ -338,6 +321,7 @@ impl TrayMenuData {
             sys_proxy: snap.app_config.sys_proxy.enable,
             tun: snap.mihomo_config.tun.enable,
             floating: snap.app_config.show_floating_window,
+            desktop_widget: snap.app_config.show_desktop_widget,
             is_elevated: snap.metrics.is_elevated,
             proxy_in_tray: snap.app_config.proxy_in_tray,
             show_current_proxy_in_tray: snap.app_config.show_current_proxy_in_tray,
@@ -447,6 +431,19 @@ pub fn build_native_menu_plan(data: &TrayMenuData) -> (Vec<MenuEntry>, Vec<TrayA
         .to_string(),
         enabled: floating_id.is_some(),
         check_state: Some(data.floating),
+    });
+
+    // 2b. Show / Hide Desktop Widget
+    let widget_id = alloc_command_id(
+        &mut actions,
+        TrayAction::ToggleDesktopWidget,
+        MAX_NATIVE_MENU_COMMANDS,
+    );
+    entries.push(MenuEntry::Item {
+        command_id: widget_id,
+        label: i18n.tr(TextKey::DesktopWidgetShow).to_string(),
+        enabled: widget_id.is_some(),
+        check_state: Some(data.desktop_widget),
     });
 
     // 3. Command Palette (Ctrl+K)
@@ -810,21 +807,27 @@ pub fn build_native_menu_plan(data: &TrayMenuData) -> (Vec<MenuEntry>, Vec<TrayA
         check_state: None,
     });
 
-    // 17. Restart as Administrator (shown only when not elevated)
+    // 17. Restart as Administrator / Authorize Core (macOS setuid) (shown only when not elevated)
     if !data.is_elevated {
         let admin_cmd = alloc_command_id(
             &mut actions,
             TrayAction::RestartAsAdmin,
             MAX_NATIVE_MENU_COMMANDS,
         );
+        let admin_label = if cfg!(target_os = "macos") {
+            if zh {
+                "授权内核 TUN 权限"
+            } else {
+                "Authorize Core (TUN)"
+            }
+        } else if zh {
+            "以管理员身份重启"
+        } else {
+            "Restart as Administrator"
+        };
         entries.push(MenuEntry::Item {
             command_id: admin_cmd,
-            label: if zh {
-                "以管理员身份重启"
-            } else {
-                "Restart as Administrator"
-            }
-            .to_string(),
+            label: admin_label.to_string(),
             enabled: admin_cmd.is_some(),
             check_state: None,
         });
@@ -908,6 +911,15 @@ fn dispatch_tray_action(
                 cfg.show_floating_window,
                 cfg.app_theme,
             );
+            win_ctrl.request_repaint();
+        }
+        TrayAction::ToggleDesktopWidget => {
+            let cfg = {
+                let mut w = snapshot.write();
+                w.app_config.show_desktop_widget = !w.app_config.show_desktop_widget;
+                w.app_config.clone()
+            };
+            let _ = cmd_tx.send(build_update_prefs_cmd(&cfg));
             win_ctrl.request_repaint();
         }
         TrayAction::OpenCommandPalette => {
@@ -2147,6 +2159,7 @@ mod tests {
         visible: AtomicBool,
         show_calls: std::sync::atomic::AtomicUsize,
         hide_calls: std::sync::atomic::AtomicUsize,
+        repaint_calls: std::sync::atomic::AtomicUsize,
         close_calls: std::sync::atomic::AtomicUsize,
         clipboard: Mutex<Option<String>>,
     }
@@ -2157,6 +2170,7 @@ mod tests {
                 visible: AtomicBool::new(initial_visible),
                 show_calls: std::sync::atomic::AtomicUsize::new(0),
                 hide_calls: std::sync::atomic::AtomicUsize::new(0),
+                repaint_calls: std::sync::atomic::AtomicUsize::new(0),
                 close_calls: std::sync::atomic::AtomicUsize::new(0),
                 clipboard: Mutex::new(None),
             }
@@ -2186,7 +2200,9 @@ mod tests {
             self.visible.load(Ordering::Acquire)
         }
 
-        fn request_repaint(&self) {}
+        fn request_repaint(&self) {
+            self.repaint_calls.fetch_add(1, Ordering::AcqRel);
+        }
 
         fn request_close(&self) {
             self.close_calls.fetch_add(1, Ordering::AcqRel);
@@ -2232,6 +2248,10 @@ mod tests {
         snap.app_config.auto_check_update = false;
         snap.app_config.github_proxy = "https://gh-proxy.test".to_string();
         snap.app_config.show_floating_window = false;
+        snap.app_config.show_desktop_widget = false;
+        snap.app_config.desktop_widget_size = cp_types::DesktopWidgetSize::Large;
+        snap.app_config.desktop_widget_pin_desktop = false;
+        snap.app_config.desktop_widget_locked = true;
         snap.mihomo_config.mixed_port = 7897;
 
         Arc::make_mut(&mut snap.groups).push(ProxyGroupView {
@@ -2299,7 +2319,13 @@ mod tests {
                 (actions[(*id - 1) as usize] == TrayAction::ToggleFloatingCapsule).then_some(*id)
             })
             .expect("ToggleFloatingCapsule must exist");
-        assert!(main_id >= 1 && float_id >= 1);
+        let widget_id = cmd_entries
+            .iter()
+            .find_map(|(id, _, _)| {
+                (actions[(*id - 1) as usize] == TrayAction::ToggleDesktopWidget).then_some(*id)
+            })
+            .expect("ToggleDesktopWidget must exist");
+        assert!(main_id >= 1 && float_id >= 1 && widget_id >= 1);
 
         // Verify core actions (modes, toggles, env copy, open dir, lifecycle) exist
         assert!(actions.contains(&TrayAction::SetMode(OutboundMode::Rule)));
@@ -2376,6 +2402,35 @@ mod tests {
                 assert!(disable_animations);
                 assert!(!auto_check_update);
                 assert_eq!(github_proxy, "https://gh-proxy.test");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Toggle desktop widget -> must emit UpdateAppPreferences preserving all 22 fields and request repaint
+        let repaints_before = mock_ctrl.repaint_calls.load(Ordering::Acquire);
+        dispatch_tray_action(
+            actions[(widget_id - 1) as usize].clone(),
+            &snapshot,
+            &cmd_tx,
+            &win_ctrl,
+        );
+        assert!(snapshot.read().app_config.show_desktop_widget);
+        assert!(
+            mock_ctrl.repaint_calls.load(Ordering::Acquire) > repaints_before,
+            "toggling desktop widget from tray must wake event loop via request_repaint"
+        );
+        match cmd_rx.try_recv().expect("UpdateAppPreferences emitted") {
+            CoreCommand::UpdateAppPreferences {
+                show_desktop_widget,
+                desktop_widget_size,
+                desktop_widget_pin_desktop,
+                desktop_widget_locked,
+                ..
+            } => {
+                assert!(show_desktop_widget);
+                assert_eq!(desktop_widget_size, cp_types::DesktopWidgetSize::Large);
+                assert!(!desktop_widget_pin_desktop);
+                assert!(desktop_widget_locked);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -2467,6 +2522,7 @@ mod tests {
             // Core footer items must still be present with valid 1-based IDs
             assert!(actions.contains(&TrayAction::ToggleOrShowWindow));
             assert!(actions.contains(&TrayAction::ToggleFloatingCapsule));
+            assert!(actions.contains(&TrayAction::ToggleDesktopWidget));
             assert!(actions.contains(&TrayAction::QuitApp));
         }
     }

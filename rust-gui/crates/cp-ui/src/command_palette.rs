@@ -21,6 +21,8 @@ pub enum PaletteAction {
     ToggleAutoLaunch(bool),
     ToggleSilentStart(bool),
     ToggleFloatingPill(bool),
+    ToggleDesktopWidget(bool),
+    CycleDesktopWidgetSize,
     ToggleLightweightTrayMode(bool),
     ToggleWindowFrame(bool),
     CheckAppUpdate,
@@ -123,6 +125,14 @@ fn icon_for_palette_action(action: &PaletteAction) -> VectorIcon {
                 VectorIcon::EyeOff
             }
         }
+        PaletteAction::ToggleDesktopWidget(on) => {
+            if *on {
+                VectorIcon::Grid
+            } else {
+                VectorIcon::EyeOff
+            }
+        }
+        PaletteAction::CycleDesktopWidgetSize => VectorIcon::Grid,
         PaletteAction::ToggleLightweightTrayMode(_) => VectorIcon::Sliders,
         PaletteAction::ToggleWindowFrame(_) => VectorIcon::WindowMaximize,
         PaletteAction::CheckAppUpdate => VectorIcon::Download,
@@ -168,6 +178,8 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
     let auto_launch_on = snap.auto_launch_enabled;
     let silent_start_on = snap.app_config.silent_start;
     let pill_on = snap.app_config.show_floating_window;
+    let widget_on = snap.app_config.show_desktop_widget;
+    let widget_size = snap.app_config.desktop_widget_size;
     let light_close_on = snap.app_config.release_window_on_close;
     let use_frame = snap.app_config.use_window_frame;
     let host = snap.app_config.sys_proxy.resolved_host().to_string();
@@ -309,6 +321,47 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
             pill_on,
             "floating pill window 悬浮窗 流量",
             PaletteAction::ToggleFloatingPill(!pill_on),
+        ),
+        RawCommandSpec::new(
+            if i18n.is_zh() {
+                format!(
+                    "{}桌面小组件 (Desktop Widget)",
+                    if widget_on { "隐藏" } else { "显示" }
+                )
+            } else {
+                format!("{} Desktop Widget", if widget_on { "Hide" } else { "Show" })
+            },
+            if i18n.is_zh() {
+                "Shadowrocket 风格马卡龙桌面控制小组件".to_string()
+            } else {
+                "Shadowrocket-inspired Macaron desktop control widget".to_string()
+            },
+            Some(if widget_on { "ON" } else { "OFF" }),
+            widget_on,
+            "desktop widget shadowrocket macaron 桌面 小组件 卡片",
+            PaletteAction::ToggleDesktopWidget(!widget_on),
+        ),
+        RawCommandSpec::new(
+            if i18n.is_zh() {
+                format!(
+                    "切换桌面小组件尺寸 (S/M/L · 当前: {})",
+                    i18n.widget_size_label(widget_size)
+                )
+            } else {
+                format!(
+                    "Cycle Desktop Widget Size (S/M/L · Current: {})",
+                    i18n.widget_size_label(widget_size)
+                )
+            },
+            if i18n.is_zh() {
+                "在小 170×170 / 中 364×170 / 大 364×364 之间循环切换".to_string()
+            } else {
+                "Cycle between Small 170×170, Medium 364×170, and Large 364×364".to_string()
+            },
+            Some("WIDGET"),
+            false,
+            "desktop widget size small medium large cycle 桌面 小组件 尺寸 大小 切换",
+            PaletteAction::CycleDesktopWidgetSize,
         ),
         RawCommandSpec::new(
             if i18n.is_zh() {
@@ -671,26 +724,7 @@ pub fn bash_proxy_env_snippet(port: u16) -> String {
 }
 
 fn build_update_prefs_cmd(cfg: &AppConfig) -> CoreCommand {
-    CoreCommand::UpdateAppPreferences {
-        theme: cfg.app_theme,
-        language: cfg.language,
-        silent_start: cfg.silent_start,
-        use_window_frame: cfg.use_window_frame,
-        show_floating_window: cfg.show_floating_window,
-        spin_floating_icon: cfg.spin_floating_icon,
-        release_window_on_close: cfg.release_window_on_close,
-        hide_unavailable_proxies: cfg.hide_unavailable_proxies,
-        disable_animations: cfg.disable_animations,
-        auto_check_update: cfg.auto_check_update,
-        github_proxy: cfg.github_proxy.clone(),
-        enable_smart_override: cfg.enable_smart_override,
-        smart_use_light_gbm: cfg.smart_core_use_light_gbm,
-        smart_collect_data: cfg.smart_core_collect_data,
-        smart_strategy: cfg.smart_core_strategy,
-        delay_test_url: cfg.delay_test_url.clone(),
-        delay_test_timeout: cfg.delay_test_timeout,
-        delay_test_concurrency: cfg.delay_test_concurrency,
-    }
+    crate::views::prefs_command_from_config(cfg)
 }
 
 #[derive(Debug, Default)]
@@ -1212,6 +1246,16 @@ fn execute_palette_action(
             cfg.show_floating_window = *on;
             PaletteOutcome::DispatchCommand(Box::new(build_update_prefs_cmd(&cfg)))
         }
+        PaletteAction::ToggleDesktopWidget(on) => {
+            let mut cfg = snap.app_config.clone();
+            cfg.show_desktop_widget = *on;
+            PaletteOutcome::DispatchCommand(Box::new(build_update_prefs_cmd(&cfg)))
+        }
+        PaletteAction::CycleDesktopWidgetSize => {
+            let mut cfg = snap.app_config.clone();
+            cfg.desktop_widget_size = cfg.desktop_widget_size.cycle_next();
+            PaletteOutcome::DispatchCommand(Box::new(build_update_prefs_cmd(&cfg)))
+        }
         PaletteAction::ToggleLightweightTrayMode(on) => {
             let mut cfg = snap.app_config.clone();
             cfg.release_window_on_close = *on;
@@ -1405,6 +1449,38 @@ mod tests {
                 other => panic!("unexpected command: {other:?}"),
             },
             _ => panic!("ToggleWindowFrame must dispatch UpdateAppPreferences"),
+        }
+
+        match execute_palette_action(&ctx, &PaletteAction::ToggleDesktopWidget(true), &snap) {
+            PaletteOutcome::DispatchCommand(cmd) => match *cmd {
+                CoreCommand::UpdateAppPreferences {
+                    show_desktop_widget,
+                    desktop_widget_size,
+                    desktop_widget_pin_desktop,
+                    desktop_widget_locked,
+                    ..
+                } => {
+                    assert!(show_desktop_widget);
+                    assert_eq!(desktop_widget_size, cp_types::DesktopWidgetSize::Medium);
+                    assert!(desktop_widget_pin_desktop);
+                    assert!(!desktop_widget_locked);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            _ => panic!("ToggleDesktopWidget must dispatch UpdateAppPreferences"),
+        }
+
+        match execute_palette_action(&ctx, &PaletteAction::CycleDesktopWidgetSize, &snap) {
+            PaletteOutcome::DispatchCommand(cmd) => match *cmd {
+                CoreCommand::UpdateAppPreferences {
+                    desktop_widget_size,
+                    ..
+                } => {
+                    assert_eq!(desktop_widget_size, cp_types::DesktopWidgetSize::Large);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            _ => panic!("CycleDesktopWidgetSize must dispatch UpdateAppPreferences"),
         }
     }
 

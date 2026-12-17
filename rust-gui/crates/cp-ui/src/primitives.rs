@@ -6,7 +6,7 @@ use crate::theme::{
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Label, Layout, Margin,
     Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, TextStyle, TextWrapMode,
-    Ui, UiBuilder, WidgetText,
+    Ui, UiBuilder, ViewportCommand, WidgetText,
 };
 use std::f32::consts::TAU;
 use std::hash::Hash;
@@ -825,6 +825,114 @@ pub fn split_row(
     }
 }
 
+fn select_all_text_edit(ctx: &egui::Context, id: Id, text: &str) {
+    let char_len = text.chars().count();
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(char_len),
+        )));
+    state.store(ctx, id);
+}
+
+fn ensure_text_edit_selection(ctx: &egui::Context, id: Id, text: &str) {
+    let has_selection = egui::text_edit::TextEditState::load(ctx, id)
+        .and_then(|s| s.cursor.char_range())
+        .is_some_and(|r| r.primary.index != r.secondary.index);
+    if !has_selection && !text.is_empty() {
+        select_all_text_edit(ctx, id, text);
+    }
+}
+
+fn capture_pre_secondary_selection(ui: &Ui, text_id: Id) -> Option<egui::text::CCursorRange> {
+    ui.input(|i| i.pointer.secondary_pressed())
+        .then(|| {
+            egui::text_edit::TextEditState::load(ui.ctx(), text_id)
+                .and_then(|s| s.cursor.char_range())
+                .filter(|r| r.primary.index != r.secondary.index)
+        })
+        .flatten()
+}
+
+fn restore_pre_secondary_selection(
+    text_resp: &Response,
+    saved_range: Option<egui::text::CCursorRange>,
+) {
+    if text_resp.hovered() {
+        if let Some(range) = saved_range {
+            let mut state = egui::text_edit::TextEditState::load(&text_resp.ctx, text_resp.id)
+                .unwrap_or_default();
+            state.cursor.set_char_range(Some(range));
+            state.store(&text_resp.ctx, text_resp.id);
+        }
+    }
+}
+
+fn attach_text_edit_context_menu(text_resp: &Response, value: &mut String) -> bool {
+    let mut cleared = false;
+    text_resp.context_menu(|ui| {
+        ui.set_min_width(96.0);
+        let has_text = !value.is_empty();
+
+        if ui
+            .add_enabled(has_text, egui::Button::new("剪切"))
+            .clicked()
+        {
+            ensure_text_edit_selection(ui.ctx(), text_resp.id, value);
+            ui.ctx().memory_mut(|m| m.request_focus(text_resp.id));
+            ui.ctx().send_viewport_cmd(ViewportCommand::RequestCut);
+            ui.ctx().request_repaint();
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(has_text, egui::Button::new("复制"))
+            .clicked()
+        {
+            ensure_text_edit_selection(ui.ctx(), text_resp.id, value);
+            ui.ctx().memory_mut(|m| m.request_focus(text_resp.id));
+            ui.ctx().send_viewport_cmd(ViewportCommand::RequestCopy);
+            ui.ctx().request_repaint();
+            ui.close_menu();
+        }
+        if ui.button("粘贴").clicked() {
+            ui.ctx().memory_mut(|m| m.request_focus(text_resp.id));
+            ui.ctx().send_viewport_cmd(ViewportCommand::RequestPaste);
+            ui.ctx().request_repaint();
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(has_text, egui::Button::new("全选"))
+            .clicked()
+        {
+            select_all_text_edit(ui.ctx(), text_resp.id, value);
+            ui.ctx().memory_mut(|m| m.request_focus(text_resp.id));
+            ui.ctx().request_repaint();
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(has_text, egui::Button::new("清空"))
+            .clicked()
+        {
+            value.clear();
+            let mut state =
+                egui::text_edit::TextEditState::load(ui.ctx(), text_resp.id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(0),
+                )));
+            state.store(ui.ctx(), text_resp.id);
+            ui.ctx().memory_mut(|m| m.request_focus(text_resp.id));
+            cleared = true;
+            ui.close_menu();
+        }
+    });
+    cleared
+}
+
 /// Exact `30.0px` single-line text input box with Macaron `10px` radius, focus ring and `0.0px` baseline error.
 pub fn text_input_box(
     ui: &mut Ui,
@@ -845,12 +953,17 @@ pub fn text_input_box(
     );
     child_ui.spacing_mut().interact_size.y = 20.0;
 
-    let text_resp = child_ui.add(
+    let pre_selection = capture_pre_secondary_selection(&child_ui, child_ui.next_auto_id());
+    let mut text_resp = child_ui.add(
         TextEdit::singleline(value)
             .hint_text(hint)
             .desired_width(inner_rect.width().max(32.0))
             .frame(false),
     );
+    restore_pre_secondary_selection(&text_resp, pre_selection);
+    if attach_text_edit_context_menu(&text_resp, value) {
+        text_resp.mark_changed();
+    }
 
     let border_col = if text_resp.has_focus() {
         palette.accent_primary
@@ -914,12 +1027,14 @@ pub fn vector_search_capsule(
     let clear_reserve = if has_clear { 24.0 } else { 0.0 };
     let edit_w = (inner_rect.width() - 20.0 - clear_reserve).max(36.0);
 
-    let text_resp = child_ui.add(
+    let pre_selection = capture_pre_secondary_selection(&child_ui, child_ui.next_auto_id());
+    let mut text_resp = child_ui.add(
         TextEdit::singleline(query)
             .hint_text(hint)
             .desired_width(edit_w)
             .frame(false),
     );
+    restore_pre_secondary_selection(&text_resp, pre_selection);
 
     if has_clear {
         let (clear_rect, clear_resp) =
@@ -943,7 +1058,12 @@ pub fn vector_search_capsule(
         );
         if clear_resp.clicked() {
             query.clear();
+            text_resp.mark_changed();
         }
+    }
+
+    if attach_text_edit_context_menu(&text_resp, query) {
+        text_resp.mark_changed();
     }
 
     let border_col = if text_resp.has_focus() {
@@ -1557,5 +1677,145 @@ mod tests {
         assert!(!tracker.is_dismissed());
         assert_eq!(tracker.shown_at(), Some(22.0));
         assert_eq!(tracker.elapsed_unhovered(), 0.0);
+    }
+
+    #[test]
+    fn text_input_and_search_capsule_context_menu_supports_clipboard_select_and_clear() {
+        let ctx = egui::Context::default();
+        let (fonts, _) = build_system_font_definitions();
+        ctx.set_fonts(fonts);
+        let palette = apply_theme(&ctx, ThemeMode::Light);
+
+        let find_text_center =
+            |shapes: &[egui::epaint::ClippedShape], label: &str| -> Option<egui::Pos2> {
+                let mut flat = Vec::new();
+                for clipped in shapes {
+                    collect_flat_shapes(&clipped.shape, &mut flat);
+                }
+                flat.into_iter().find_map(|s| match s {
+                    Shape::Text(ts) if ts.galley.text() == label => Some(pos2(
+                        ts.pos.x + ts.galley.size().x * 0.5,
+                        ts.pos.y + ts.galley.size().y * 0.5,
+                    )),
+                    _ => None,
+                })
+            };
+
+        let mut now = 1.0_f64;
+        let mut make_input = |events: Vec<egui::Event>| {
+            now += 1.0;
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 320.0))),
+                time: Some(now),
+                events,
+                ..Default::default()
+            }
+        };
+
+        let mut value = "https://sub.example.com/profile".to_string();
+        let mut query = "tokyo".to_string();
+        let mut input_rect = Rect::NOTHING;
+        let mut search_rect = Rect::NOTHING;
+        let mut input_id = Id::NULL;
+
+        // Frame 1: measure rects
+        let _ = ctx.run(make_input(Vec::new()), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let r1 = text_input_box(ui, &mut value, "https://...", 260.0, &palette);
+                input_rect = r1.rect;
+                input_id = r1.id;
+                let r2 = vector_search_capsule(ui, &mut query, "Search", 220.0, &palette);
+                search_rect = r2.rect;
+            });
+        });
+
+        let mut open_and_click_item =
+            |target_rect: Rect, label: &str, value: &mut String, query: &mut String| {
+                let pt = target_rect.center();
+                let _ = ctx.run(
+                    make_input(vec![
+                        egui::Event::PointerMoved(pt),
+                        egui::Event::PointerButton {
+                            pos: pt,
+                            button: egui::PointerButton::Secondary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        egui::Event::PointerButton {
+                            pos: pt,
+                            button: egui::PointerButton::Secondary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]),
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = text_input_box(ui, value, "https://...", 260.0, &palette);
+                            let _ = vector_search_capsule(ui, query, "Search", 220.0, &palette);
+                        });
+                    },
+                );
+                let settle = ctx.run(make_input(Vec::new()), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = text_input_box(ui, value, "https://...", 260.0, &palette);
+                        let _ = vector_search_capsule(ui, query, "Search", 220.0, &palette);
+                    });
+                });
+                let btn_pos = find_text_center(&settle.shapes, label)
+                    .unwrap_or_else(|| panic!("context menu item '{label}' must be visible"));
+                ctx.run(
+                    make_input(vec![
+                        egui::Event::PointerMoved(btn_pos),
+                        egui::Event::PointerButton {
+                            pos: btn_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        egui::Event::PointerButton {
+                            pos: btn_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]),
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = text_input_box(ui, value, "https://...", 260.0, &palette);
+                            let _ = vector_search_capsule(ui, query, "Search", 220.0, &palette);
+                        });
+                    },
+                )
+            };
+
+        // Paste on text_input_box emits ViewportCommand::RequestPaste
+        let out_paste = open_and_click_item(input_rect, "粘贴", &mut value, &mut query);
+        assert!(out_paste.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::RequestPaste));
+
+        // Copy on text_input_box emits ViewportCommand::RequestCopy and selects text when unselected
+        let out_copy = open_and_click_item(input_rect, "复制", &mut value, &mut query);
+        assert!(out_copy.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::RequestCopy));
+
+        // Cut on text_input_box emits ViewportCommand::RequestCut
+        let out_cut = open_and_click_item(input_rect, "剪切", &mut value, &mut query);
+        assert!(out_cut.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::RequestCut));
+
+        // Select All selects the full character range of text_input_box
+        let _ = open_and_click_item(input_rect, "全选", &mut value, &mut query);
+        let sel = egui::text_edit::TextEditState::load(&ctx, input_id)
+            .and_then(|s| s.cursor.char_range())
+            .expect("select all must persist char range");
+        assert_eq!(sel.secondary.index, 0);
+        assert_eq!(sel.primary.index, value.chars().count());
+
+        // Clear on vector_search_capsule empties the query string
+        let _ = open_and_click_item(search_rect, "清空", &mut value, &mut query);
+        assert!(query.is_empty(), "Clear context menu item must empty query");
     }
 }

@@ -10,13 +10,14 @@ use crate::manager::CoreProcessManager;
 use crate::platform;
 use crate::profile;
 use crate::updater;
+use crate::widget_bridge;
 use anyhow::{Context, Result};
 use cp_types::{
     AppConfig, AppLanguage, AppUpdateStatus, ControledMihomoConfig, CoreCommand, CoreVariant,
     IpGeoInfo, IpProviderKind, LogEntry, LogLevel, MihomoDnsAnswer, NetworkLatencyTarget,
     OpenDirTarget, OutboundMode, OverrideConfig, OverrideItem, ProfileConfig, ProfileCustomRules,
     ProxyGroupView, ResourceMetrics, RoutePreviewOutcome, RoutePreviewQuery, RuleExtraInfo,
-    RuleItem, SysProxyConfig, ToastLevel, ToastMessage, UiSnapshot,
+    RuleItem, SysProxyConfig, ToastLevel, ToastMessage, UiSnapshot, WidgetAction,
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -33,6 +34,166 @@ const MAX_ACTIVE_TOASTS: usize = 6;
 const TOAST_TTL_MS: u64 = 6_000;
 const DELAY_BATCH_MAX_ITEMS: usize = 6;
 const DELAY_BATCH_FLUSH_MS: u64 = 40;
+const WIDGET_SNAPSHOT_THROTTLE: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WidgetCriticalState {
+    core_running: bool,
+    proxy_active: bool,
+    mode: String,
+    active_proxy: Option<String>,
+}
+
+impl WidgetCriticalState {
+    fn from_payload(payload: &widget_bridge::WidgetSnapshotPayload) -> Self {
+        Self {
+            core_running: payload.core_running,
+            proxy_active: payload.proxy_active,
+            mode: payload.mode.clone(),
+            active_proxy: payload.active_proxy.clone(),
+        }
+    }
+}
+
+struct WidgetPublisherInner {
+    data_dir: PathBuf,
+    snapshot: Arc<RwLock<UiSnapshot>>,
+    immediate_pending: AtomicBool,
+    throttled_pending: AtomicBool,
+    wakeup: tokio::sync::Notify,
+    write_gate: tokio::sync::Mutex<()>,
+}
+
+/// Non-blocking, single-writer, throttled publisher for `<data_dir>/widget-snapshot.json`.
+/// Critical state transitions flush immediately; 1Hz traffic/connection telemetry is throttled
+/// to at least [`WIDGET_SNAPSHOT_THROTTLE`] (2s) intervals off the Tokio event loop.
+#[derive(Clone)]
+struct WidgetSnapshotPublisher {
+    inner: Arc<WidgetPublisherInner>,
+}
+
+impl WidgetSnapshotPublisher {
+    fn spawn(
+        data_dir: PathBuf,
+        snapshot: Arc<RwLock<UiSnapshot>>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> Self {
+        let inner = Arc::new(WidgetPublisherInner {
+            data_dir,
+            snapshot,
+            immediate_pending: AtomicBool::new(false),
+            throttled_pending: AtomicBool::new(false),
+            wakeup: tokio::sync::Notify::new(),
+            write_gate: tokio::sync::Mutex::new(()),
+        });
+
+        let worker = Arc::clone(&inner);
+        tokio::spawn(async move {
+            let mut last_written_at: Option<Instant> = None;
+            let mut last_critical: Option<WidgetCriticalState> = None;
+
+            loop {
+                let immediate = worker.immediate_pending.swap(false, Ordering::AcqRel);
+                let throttled = worker.throttled_pending.swap(false, Ordering::AcqRel);
+
+                if immediate || throttled {
+                    let payload = {
+                        let snap = worker.snapshot.read();
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        widget_bridge::build_widget_snapshot(&snap, now_ms)
+                    };
+                    let critical = WidgetCriticalState::from_payload(&payload);
+                    let critical_changed = last_critical.as_ref() != Some(&critical);
+                    let throttle_elapsed =
+                        last_written_at.is_none_or(|t| t.elapsed() >= WIDGET_SNAPSHOT_THROTTLE);
+
+                    if immediate || critical_changed || throttle_elapsed {
+                        let _write_guard = worker.write_gate.lock().await;
+                        let dir = worker.data_dir.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            widget_bridge::write_widget_snapshot(&dir, &payload)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(())) => {
+                                last_written_at = Some(Instant::now());
+                                last_critical = Some(critical);
+                            }
+                            Ok(Err(err)) => {
+                                tracing::debug!(
+                                    error = %err,
+                                    "failed to persist widget-snapshot.json"
+                                );
+                            }
+                            Err(join_err) => {
+                                tracing::debug!(
+                                    error = %join_err,
+                                    "widget-snapshot.json writer task aborted"
+                                );
+                            }
+                        }
+                        continue;
+                    } else if let Some(last_at) = last_written_at {
+                        let remaining = WIDGET_SNAPSHOT_THROTTLE.saturating_sub(last_at.elapsed());
+                        tokio::select! {
+                            biased;
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = worker.wakeup.notified() => {}
+                            _ = tokio::time::sleep(remaining) => {
+                                worker.throttled_pending.store(true, Ordering::Release);
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = worker.wakeup.notified() => {}
+                }
+            }
+        });
+
+        Self { inner }
+    }
+
+    fn notify_immediate(&self) {
+        self.inner.immediate_pending.store(true, Ordering::Release);
+        self.inner.wakeup.notify_one();
+    }
+
+    fn notify_throttled(&self) {
+        self.inner.throttled_pending.store(true, Ordering::Release);
+        self.inner.wakeup.notify_one();
+    }
+
+    async fn flush_final(&self) {
+        let _write_guard = self.inner.write_gate.lock().await;
+        let payload = {
+            let snap = self.inner.snapshot.read();
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            widget_bridge::build_widget_snapshot(&snap, now_ms)
+        };
+        let dir = self.inner.data_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = widget_bridge::write_widget_snapshot(&dir, &payload);
+        })
+        .await;
+    }
+}
 
 macro_rules! abort_on_shutdown {
     ($rx:expr, $fut:expr) => {{
@@ -198,6 +359,7 @@ enum InternalEvent {
         is_windows_nsis: bool,
     },
     AppUpdateDownloadFailed(String),
+    DelayedInitialRefresh,
 }
 
 /// Pure Rust IPv4/IPv6 CIDR containment test (`"192.168.0.0/16"`, `"1.1.1.1/32,no-resolve"`, `"2001:db8::/32"`).
@@ -1965,6 +2127,7 @@ pub(crate) struct ControllerState {
     exit_ip_probe_seq: Arc<AtomicU64>,
     latency_probe_seq: Arc<AtomicU64>,
     pending_app_update: Option<updater::CheckedAppUpdate>,
+    widget_publisher: WidgetSnapshotPublisher,
 }
 
 /// Returns `true` when the refreshed proxy group list's visible structure `(group.name, group.hidden)`
@@ -2228,6 +2391,14 @@ impl ControllerState {
         Self::resolve_active_sys_proxy_port(self.live_listener_ports, &self.mihomo_cfg)
     }
 
+    fn effective_tun_enabled(&self) -> bool {
+        if self.process_mgr.is_attached_external() {
+            self.live_tun_enabled.unwrap_or(self.mihomo_cfg.tun.enable)
+        } else {
+            self.mihomo_cfg.tun.enable
+        }
+    }
+
     fn is_shutdown_requested(&self) -> bool {
         *self.shutdown_req_rx.borrow()
     }
@@ -2316,7 +2487,10 @@ impl ControllerState {
 
     fn sync_active_core_path_to_snapshot(&self) {
         let active_path = crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core);
-        self.snapshot.write().active_core_path = active_path;
+        let is_elevated = platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core);
+        let mut snap = self.snapshot.write();
+        snap.active_core_path = active_path;
+        snap.metrics.is_elevated = is_elevated;
     }
 
     fn sync_configs_to_snapshot(&self) {
@@ -2343,6 +2517,7 @@ impl ControllerState {
             snap.overrides = self.override_cfg.clone();
         }
         (self.repaint_notify)();
+        self.widget_publisher.notify_immediate();
     }
 
     fn toast(&self, level: ToastLevel, text: impl Into<String>) {
@@ -2628,15 +2803,64 @@ impl ControllerState {
             old.stop();
         }
         self.conn_tracker.lock().reset();
+        let base_notify = Arc::clone(&self.repaint_notify);
+        let widget_pub = self.widget_publisher.clone();
+        let stream_notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            base_notify();
+            widget_pub.notify_throttled();
+        });
         let guard = spawn_realtime_streams_with_hibernation(
             client.clone(),
             self.mihomo_cfg.log_level.clone(),
             Arc::clone(&self.snapshot),
             Arc::clone(&self.conn_tracker),
             Arc::clone(&self.ui_hibernating),
-            Arc::clone(&self.repaint_notify),
+            stream_notify,
         );
         self.streams_guard = Some(guard);
+    }
+
+    /// Re-polls `GET /proxies` once (and, on a managed core with compiled `proxy-groups`, issues
+    /// `PUT /configs?force=true` once) when initial startup hydration races ahead of Mihomo loading
+    /// proxy groups/providers. Returns the hydrated `(groups, did_reload)`.
+    pub(crate) async fn recover_empty_initial_proxy_groups(
+        client: &MihomoClient,
+        data_dir: &Path,
+        compiled_path: &Path,
+        mode: OutboundMode,
+        was_attached: bool,
+        retry_wait: Duration,
+        shutdown_req_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> (Vec<ProxyGroupView>, bool) {
+        let group_order = configured_group_order_from_work_config(data_dir);
+        let _ = abort_on_shutdown!(shutdown_req_rx, async {
+            tokio::time::sleep(retry_wait).await;
+            Ok::<(), anyhow::Error>(())
+        });
+        if *shutdown_req_rx.borrow() {
+            return (Vec::new(), false);
+        }
+
+        if let Ok(groups) = client.get_proxies_with_context(mode, &group_order).await {
+            if !groups.is_empty() {
+                return (groups, false);
+            }
+        }
+
+        if !was_attached && !group_order.is_empty() && !*shutdown_req_rx.borrow() {
+            tracing::info!(
+                "initial proxy groups empty after startup hydration; forcing PUT /configs reload"
+            );
+            let _ = abort_on_shutdown!(shutdown_req_rx, client.reload_configs(true, compiled_path));
+            if !*shutdown_req_rx.borrow() {
+                if let Ok(groups) = client.get_proxies_with_context(mode, &group_order).await {
+                    return (groups, true);
+                }
+            }
+            return (Vec::new(), true);
+        }
+
+        (Vec::new(), false)
     }
 
     async fn initial_connect_or_start(&mut self) {
@@ -2654,18 +2878,49 @@ impl ControllerState {
             }
         };
 
-        let connect_res = abort_on_shutdown!(
-            self.shutdown_req_rx,
-            self.process_mgr.connect_or_start(
-                &self.data_dir,
-                &self.app_cfg,
-                &self.mihomo_cfg,
-                &compiled_path,
-                self.allow_external_attach,
-            )
-        );
-        if self.is_shutdown_requested() {
-            return;
+        let has_local_core =
+            crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core).is_some();
+        let retry_delays_ms: &[u64] = if has_local_core {
+            &[0, 800, 1_500]
+        } else {
+            &[0]
+        };
+        let mut connect_res: Result<(MihomoClient, String)> =
+            Err(anyhow::anyhow!("未尝试启动 Mihomo 内核"));
+        for (attempt_idx, delay_ms) in retry_delays_ms.iter().enumerate() {
+            if *delay_ms > 0 {
+                let _ = abort_on_shutdown!(self.shutdown_req_rx, async {
+                    tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+                    Ok::<(), anyhow::Error>(())
+                });
+                if self.is_shutdown_requested() {
+                    return;
+                }
+            }
+
+            connect_res = abort_on_shutdown!(
+                self.shutdown_req_rx,
+                self.process_mgr.connect_or_start(
+                    &self.data_dir,
+                    &self.app_cfg,
+                    &self.mihomo_cfg,
+                    &compiled_path,
+                    self.allow_external_attach,
+                )
+            );
+            if self.is_shutdown_requested() {
+                return;
+            }
+            if connect_res.is_ok() {
+                break;
+            }
+            if attempt_idx + 1 < retry_delays_ms.len() {
+                tracing::warn!(
+                    attempt = attempt_idx + 1,
+                    error = ?connect_res.as_ref().err(),
+                    "initial connect_or_start failed transiently; retrying"
+                );
+            }
         }
 
         match connect_res {
@@ -2674,18 +2929,69 @@ impl ControllerState {
                 let was_attached = self.process_mgr.is_attached_external();
                 let active_core_path =
                     crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core);
+                let is_elevated =
+                    platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core);
                 {
                     let mut snap = self.snapshot.write();
                     snap.core_running = true;
                     snap.core_version = version.clone();
                     snap.active_core_path = active_core_path;
                     snap.metrics.ipc_endpoint = ep_name.clone();
+                    snap.metrics.is_elevated = is_elevated;
                 }
                 self.live_listener_ports = None;
                 self.live_tun_enabled = None;
                 self.live_outbound_mode = None;
                 self.restart_realtime_streams(&client);
                 self.refresh_core_views(&client).await;
+
+                // After a restart/relaunch, Mihomo's `/version` endpoint may respond before proxy
+                // groups or providers finish hydrating. Re-poll once and, if a valid compiled
+                // profile still yields empty groups on a managed core, issue `PUT /configs` once.
+                let has_active_profile =
+                    self.profile_cfg.current.is_some() && !self.profile_cfg.items.is_empty();
+                if has_active_profile
+                    && self.snapshot.read().groups.is_empty()
+                    && !self.is_shutdown_requested()
+                {
+                    let mode = self.snapshot.read().mihomo_config.mode;
+                    let (recovered_groups, did_reload) = Self::recover_empty_initial_proxy_groups(
+                        &client,
+                        &self.data_dir,
+                        &compiled_path,
+                        mode,
+                        was_attached,
+                        Duration::from_millis(800),
+                        &mut self.shutdown_req_rx,
+                    )
+                    .await;
+                    if (!recovered_groups.is_empty() || did_reload) && !self.is_shutdown_requested()
+                    {
+                        self.refresh_core_views(&client).await;
+                    }
+                }
+
+                // Schedule one non-blocking delayed refresh when proxy-providers exist or groups
+                // are still warming up asynchronously so provider-backed nodes appear without
+                // requiring a manual subscription update.
+                let needs_delayed_refresh = {
+                    let snap = self.snapshot.read();
+                    !snap.proxy_providers.is_empty()
+                        || (has_active_profile && snap.groups.is_empty())
+                };
+                if needs_delayed_refresh && !self.is_shutdown_requested() {
+                    let tx = self.internal_tx.clone();
+                    let mut shutdown_rx = self.shutdown_req_rx.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(2_500)) => {
+                                let _ = tx.send(InternalEvent::DelayedInitialRefresh);
+                            }
+                            _ = shutdown_rx.changed() => {}
+                        }
+                    });
+                }
+
                 self.sync_exit_cleanup_state();
 
                 if !was_attached {
@@ -2708,6 +3014,7 @@ impl ControllerState {
                     snap.core_running = false;
                     snap.metrics.ipc_endpoint.clear();
                 }
+                self.widget_publisher.notify_immediate();
                 self.toast(
                     ToastLevel::Warning,
                     format!("暂未连接 Mihomo 内核（离线配置模式可用）: {err}"),
@@ -2863,6 +3170,7 @@ impl ControllerState {
             }
         }
         (self.repaint_notify)();
+        self.widget_publisher.notify_immediate();
     }
 
     fn reload_configs_from_disk(&mut self) {
@@ -3781,8 +4089,378 @@ impl ControllerState {
                 }
                 self.toast(ToastLevel::Error, format!("下载或校验更新包失败: {msg}"));
             }
+
+            InternalEvent::DelayedInitialRefresh => {
+                if !self.is_shutdown_requested() {
+                    if let Some(client) = self.process_mgr.client().cloned() {
+                        self.refresh_core_views(&client).await;
+                    }
+                }
+            }
         }
         true
+    }
+
+    async fn set_outbound_mode(&mut self, mode: OutboundMode) {
+        let prev_mode = self.mihomo_cfg.mode;
+        let prev_live_mode = self.live_outbound_mode;
+        self.mihomo_cfg.mode = mode;
+        if let Err(err) = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg) {
+            self.mihomo_cfg.mode = prev_mode;
+            self.toast(ToastLevel::Error, format!("保存出站模式失败: {err:#}"));
+            return;
+        }
+        if self.process_mgr.is_attached_external() {
+            self.live_outbound_mode = Some(mode);
+        }
+        let _ = self.compile_work_config();
+        self.sync_configs_to_snapshot();
+
+        if let Some(client) = self
+            .process_mgr
+            .client()
+            .cloned()
+            .filter(|_| !self.is_shutdown_requested())
+        {
+            let patch = serde_json::json!({ "mode": mode.as_api_str() });
+            match abort_on_shutdown!(self.shutdown_req_rx, client.patch_configs(&patch)) {
+                Ok(()) => {
+                    self.live_outbound_mode = Some(mode);
+                    if self.app_cfg.auto_close_connection {
+                        let _ = abort_on_shutdown!(
+                            self.shutdown_req_rx,
+                            client.close_all_connections()
+                        );
+                    }
+                    self.refresh_core_views(&client).await;
+                    self.toast(
+                        ToastLevel::Success,
+                        format!("已切换出站模式为 {}", mode.as_api_str().to_uppercase()),
+                    );
+                }
+                Err(err) => {
+                    self.mihomo_cfg.mode = prev_mode;
+                    self.live_outbound_mode = prev_live_mode;
+                    let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
+                    let _ = self.compile_work_config();
+                    self.sync_configs_to_snapshot();
+                    self.toast(ToastLevel::Error, format!("切换内核出站模式失败: {err:#}"));
+                }
+            }
+        } else {
+            self.toast(
+                ToastLevel::Info,
+                format!("已保存出站模式 {}（待内核启动后生效）", mode.as_api_str()),
+            );
+        }
+    }
+
+    async fn select_proxy(&mut self, group: String, proxy: String) {
+        let Some(client) = self.process_mgr.client().cloned() else {
+            self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法切换代理节点");
+            return;
+        };
+        match abort_on_shutdown!(self.shutdown_req_rx, client.select_proxy(&group, &proxy)) {
+            Ok(()) => {
+                {
+                    let mut snap = self.snapshot.write();
+                    if let Some(g) = Arc::make_mut(&mut snap.groups)
+                        .iter_mut()
+                        .find(|g| g.name == group)
+                    {
+                        g.now = proxy.clone();
+                    }
+                }
+                if self.app_cfg.auto_close_connection {
+                    let _ =
+                        abort_on_shutdown!(self.shutdown_req_rx, client.close_all_connections());
+                }
+                self.refresh_core_views(&client).await;
+                self.toast(ToastLevel::Success, format!("[{group}] 已切换至 {proxy}"));
+            }
+            Err(err) => {
+                self.toast(
+                    ToastLevel::Error,
+                    format!("切换策略组 [{group}] 节点失败: {err:#}"),
+                );
+            }
+        }
+    }
+
+    fn test_group_delay(&mut self, group: String) {
+        let Some(client) = self.process_mgr.client().cloned() else {
+            self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法执行组测速");
+            return;
+        };
+
+        let nodes: Vec<(String, Option<String>)> = {
+            let mut snap = self.snapshot.write();
+            if let Some(g) = Arc::make_mut(&mut snap.groups)
+                .iter_mut()
+                .find(|g| g.name == group)
+            {
+                if g.testing {
+                    return;
+                }
+                let mut seen = HashSet::new();
+                let unique_nodes: Vec<(String, Option<String>)> = g
+                    .all
+                    .iter()
+                    .filter(|n| seen.insert(n.name.clone()))
+                    .map(|n| (n.name.clone(), n.provider_name.clone()))
+                    .collect();
+                if !unique_nodes.is_empty() {
+                    g.testing = true;
+                    g.tested_count = 0;
+                    g.total_test_count = unique_nodes.len();
+                }
+                unique_nodes
+            } else {
+                Vec::new()
+            }
+        };
+        (self.repaint_notify)();
+
+        if nodes.is_empty() {
+            self.toast(
+                ToastLevel::Warning,
+                format!("策略组 [{group}] 为空或不存在"),
+            );
+            return;
+        }
+
+        let test_url = self.app_cfg.delay_test_url.clone();
+        let timeout_ms = self.app_cfg.delay_test_timeout;
+        let concurrency = self.app_cfg.delay_test_concurrency;
+        let snap_clone = Arc::clone(&self.snapshot);
+        let notify_clone = Arc::clone(&self.repaint_notify);
+        let widget_pub = self.widget_publisher.clone();
+
+        tokio::spawn(async move {
+            let (total_done, ok_count, best) = stream_group_delay_results(
+                client,
+                &group,
+                nodes,
+                test_url,
+                timeout_ms,
+                concurrency,
+                &snap_clone,
+                &notify_clone,
+            )
+            .await;
+            widget_pub.notify_immediate();
+            let summary = match best {
+                Some((best_name, best_ms)) => format!(
+                    "[{group}] 测速完成: {ok_count}/{total_done} 可用，最快 {best_name} ({best_ms} ms)"
+                ),
+                None => format!("[{group}] 测速完成: 所有节点均超时或不可达"),
+            };
+            let level = if ok_count > 0 {
+                ToastLevel::Success
+            } else {
+                ToastLevel::Warning
+            };
+            push_toast_and_notify(&snap_clone, &notify_clone, level, summary);
+        });
+    }
+
+    async fn toggle_system_proxy(&mut self, enable: bool) {
+        let resolved_port = self.active_system_proxy_port();
+        if enable && resolved_port.is_none() {
+            self.toast(
+                ToastLevel::Warning,
+                "开启系统代理需要先启用 Mixed 混合端口或 HTTP 端口",
+            );
+            return;
+        }
+        let port = resolved_port.unwrap_or(7890);
+        let sys_cfg = self.app_cfg.sys_proxy.clone();
+        let apply_res = self.run_system_proxy_op(enable, port, sys_cfg).await;
+
+        match apply_res {
+            Ok(Ok(())) => {
+                self.app_cfg.sys_proxy.enable = enable;
+                if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
+                    self.toast(ToastLevel::Error, format!("保存系统代理配置失败: {err:#}"));
+                } else {
+                    self.sync_configs_to_snapshot();
+                    let label = if enable { "已开启" } else { "已关闭" };
+                    let mode_tag = if self.app_cfg.sys_proxy.is_auto_mode() {
+                        " [PAC]"
+                    } else {
+                        ""
+                    };
+                    let host = self.app_cfg.sys_proxy.resolved_host();
+                    let endpoint = if host.contains(':') && !host.starts_with('[') {
+                        format!("[{host}]:{port}")
+                    } else {
+                        format!("{host}:{port}")
+                    };
+                    self.toast(
+                        ToastLevel::Success,
+                        format!("系统代理{label}{mode_tag} ({endpoint})"),
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                self.toast(ToastLevel::Error, format!("设置系统代理失败: {err:#}"));
+            }
+            Err(join_err) => {
+                self.toast(
+                    ToastLevel::Error,
+                    format!("系统代理后台任务异常: {join_err}"),
+                );
+            }
+        }
+    }
+
+    async fn toggle_tun(&mut self, enable: bool) {
+        #[cfg(target_os = "macos")]
+        let mut macos_core_just_authorized = false;
+        #[cfg(target_os = "macos")]
+        if enable
+            && !platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core)
+            && !self.process_mgr.is_attached_external()
+        {
+            self.toast(
+                ToastLevel::Info,
+                "正在请求一次性授予 Mihomo 内核 TUN 权限（授权后永久默认生效）...",
+            );
+            let dir_for_grant = self.data_dir.clone();
+            let variant = self.app_cfg.core;
+            match tokio::task::spawn_blocking(move || {
+                platform::grant_macos_core_privileges(&dir_for_grant, variant)
+            })
+            .await
+            {
+                Ok(Ok(granted)) => {
+                    self.sync_active_core_path_to_snapshot();
+                    macos_core_just_authorized = granted;
+                }
+                Ok(Err(err)) => {
+                    self.toast(ToastLevel::Warning, format!("{err:#}"));
+                    return;
+                }
+                Err(join_err) => {
+                    self.toast(
+                        ToastLevel::Error,
+                        format!("执行 macOS 内核权限授权任务异常: {join_err}"),
+                    );
+                    return;
+                }
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if enable && !platform::is_process_elevated() && !self.process_mgr.is_attached_external() {
+            self.toast(
+                ToastLevel::Warning,
+                "开启 TUN 虚拟网卡需要管理员/Root 权限，请先点击「以管理员重启」",
+            );
+            return;
+        }
+
+        let prev = self.mihomo_cfg.tun.enable;
+        let prev_live_tun = self.live_tun_enabled;
+        self.mihomo_cfg.tun.enable = enable;
+        if let Err(err) = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg) {
+            self.mihomo_cfg.tun.enable = prev;
+            self.toast(ToastLevel::Error, format!("写入 TUN 配置失败: {err:#}"));
+            return;
+        }
+        if self.process_mgr.is_attached_external() {
+            self.live_tun_enabled = Some(enable);
+        }
+        self.sync_configs_to_snapshot();
+
+        #[cfg(target_os = "macos")]
+        if macos_core_just_authorized && !self.is_shutdown_requested() {
+            match self.apply_compiled_config(true).await {
+                Ok(()) => {
+                    self.live_tun_enabled = Some(enable);
+                    self.toast(
+                        ToastLevel::Success,
+                        "已永久授权 Mihomo 内核并启用 TUN 虚拟网卡模式",
+                    );
+                }
+                Err(err) => {
+                    self.mihomo_cfg.tun.enable = prev;
+                    self.live_tun_enabled = prev_live_tun;
+                    let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
+                    let _ = self.compile_work_config();
+                    self.sync_configs_to_snapshot();
+                    self.toast(ToastLevel::Error, format!("启动已授权内核失败: {err:#}"));
+                }
+            }
+            return;
+        }
+
+        if let Some(client) = self
+            .process_mgr
+            .client()
+            .cloned()
+            .filter(|_| !self.is_shutdown_requested())
+        {
+            let prev_sys_port = self.active_system_proxy_port();
+            let compiled_opt = self.compile_work_config().ok();
+            let is_full_reload = !self.process_mgr.is_attached_external()
+                && compiled_opt.is_some()
+                && enable
+                && self.app_cfg.core == CoreVariant::MihomoSmart
+                && self.app_cfg.enable_smart_override;
+            let apply_res = abort_on_shutdown!(self.shutdown_req_rx, async {
+                match compiled_opt.as_deref().filter(|_| is_full_reload) {
+                    Some(compiled_path) => client.reload_configs(true, compiled_path).await,
+                    None => {
+                        let patch = serde_json::json!({ "tun": { "enable": enable } });
+                        client.patch_configs(&patch).await
+                    }
+                }
+            });
+
+            match apply_res {
+                Ok(()) => {
+                    self.live_tun_enabled = Some(enable);
+                    if is_full_reload {
+                        self.live_listener_ports = None;
+                        self.live_tun_enabled = None;
+                        self.live_outbound_mode = None;
+                        self.refresh_core_views(&client).await;
+                        let _ = self
+                            .reconcile_enabled_system_proxy(prev_sys_port, false)
+                            .await;
+                    } else {
+                        self.widget_publisher.notify_immediate();
+                    }
+                    let label = if enable { "已启用" } else { "已关闭" };
+                    self.toast(ToastLevel::Success, format!("TUN 虚拟网卡模式{label}"));
+                }
+                Err(err) => {
+                    self.mihomo_cfg.tun.enable = prev;
+                    self.live_tun_enabled = prev_live_tun;
+                    let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
+                    let _ = self.compile_work_config();
+                    self.sync_configs_to_snapshot();
+                    #[cfg(target_os = "linux")]
+                    let err_msg = if enable && !platform::is_process_elevated() {
+                        format!(
+                            "启用 TUN 模式失败（可能需要内核网络权限，请点击提权授权按钮授予 cap_net_admin）: {err:#}"
+                        )
+                    } else {
+                        format!("切换 TUN 模式失败: {err:#}")
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let err_msg = format!("切换 TUN 模式失败: {err:#}");
+                    self.toast(ToastLevel::Error, err_msg);
+                }
+            }
+        } else {
+            let label = if enable { "启用" } else { "关闭" };
+            self.toast(
+                ToastLevel::Info,
+                format!("已保存 TUN {label}设置（待内核启动后生效）"),
+            );
+        }
     }
 
     async fn handle_command(&mut self, cmd: CoreCommand) -> bool {
@@ -3829,97 +4507,17 @@ impl ControllerState {
                 Ok(()) => self.toast(ToastLevel::Success, "Mihomo 内核已完成配置重载与重启"),
                 Err(err) => {
                     self.snapshot.write().core_running = false;
+                    self.widget_publisher.notify_immediate();
                     self.toast(ToastLevel::Error, format!("重启 Mihomo 内核失败: {err:#}"));
                 }
             },
 
             CoreCommand::SetOutboundMode(mode) => {
-                let prev_mode = self.mihomo_cfg.mode;
-                let prev_live_mode = self.live_outbound_mode;
-                self.mihomo_cfg.mode = mode;
-                if let Err(err) = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg) {
-                    self.mihomo_cfg.mode = prev_mode;
-                    self.toast(ToastLevel::Error, format!("保存出站模式失败: {err:#}"));
-                    return true;
-                }
-                if self.process_mgr.is_attached_external() {
-                    self.live_outbound_mode = Some(mode);
-                }
-                let _ = self.compile_work_config();
-                self.sync_configs_to_snapshot();
-
-                if let Some(client) = self
-                    .process_mgr
-                    .client()
-                    .cloned()
-                    .filter(|_| !self.is_shutdown_requested())
-                {
-                    let patch = serde_json::json!({ "mode": mode.as_api_str() });
-                    match abort_on_shutdown!(self.shutdown_req_rx, client.patch_configs(&patch)) {
-                        Ok(()) => {
-                            self.live_outbound_mode = Some(mode);
-                            if self.app_cfg.auto_close_connection {
-                                let _ = abort_on_shutdown!(
-                                    self.shutdown_req_rx,
-                                    client.close_all_connections()
-                                );
-                            }
-                            self.refresh_core_views(&client).await;
-                            self.toast(
-                                ToastLevel::Success,
-                                format!("已切换出站模式为 {}", mode.as_api_str().to_uppercase()),
-                            );
-                        }
-                        Err(err) => {
-                            self.mihomo_cfg.mode = prev_mode;
-                            self.live_outbound_mode = prev_live_mode;
-                            let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
-                            let _ = self.compile_work_config();
-                            self.sync_configs_to_snapshot();
-                            self.toast(ToastLevel::Error, format!("切换内核出站模式失败: {err:#}"));
-                        }
-                    }
-                } else {
-                    self.toast(
-                        ToastLevel::Info,
-                        format!("已保存出站模式 {}（待内核启动后生效）", mode.as_api_str()),
-                    );
-                }
+                self.set_outbound_mode(mode).await;
             }
 
             CoreCommand::SelectProxy { group, proxy } => {
-                let Some(client) = self.process_mgr.client().cloned() else {
-                    self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法切换代理节点");
-                    return true;
-                };
-                match abort_on_shutdown!(self.shutdown_req_rx, client.select_proxy(&group, &proxy))
-                {
-                    Ok(()) => {
-                        {
-                            let mut snap = self.snapshot.write();
-                            if let Some(g) = Arc::make_mut(&mut snap.groups)
-                                .iter_mut()
-                                .find(|g| g.name == group)
-                            {
-                                g.now = proxy.clone();
-                            }
-                        }
-                        if self.app_cfg.auto_close_connection {
-                            let _ = abort_on_shutdown!(
-                                self.shutdown_req_rx,
-                                client.close_all_connections()
-                            );
-                        }
-                        self.refresh_core_views(&client).await;
-                        self.toast(ToastLevel::Success, format!("[{group}] 已切换至 {proxy}"));
-                    }
-                    Err(err) => {
-                        self.toast(
-                            ToastLevel::Error,
-                            format!("切换策略组 [{group}] 节点失败: {err:#}"),
-                        );
-                    }
-                }
+                self.select_proxy(group, proxy).await;
             }
 
             CoreCommand::UnfixProxy { group } => {
@@ -3945,78 +4543,7 @@ impl ControllerState {
             }
 
             CoreCommand::TestGroupDelay { group } => {
-                let Some(client) = self.process_mgr.client().cloned() else {
-                    self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法执行组测速");
-                    return true;
-                };
-
-                let nodes: Vec<(String, Option<String>)> = {
-                    let mut snap = self.snapshot.write();
-                    if let Some(g) = Arc::make_mut(&mut snap.groups)
-                        .iter_mut()
-                        .find(|g| g.name == group)
-                    {
-                        if g.testing {
-                            return true;
-                        }
-                        let mut seen = HashSet::new();
-                        let unique_nodes: Vec<(String, Option<String>)> = g
-                            .all
-                            .iter()
-                            .filter(|n| seen.insert(n.name.clone()))
-                            .map(|n| (n.name.clone(), n.provider_name.clone()))
-                            .collect();
-                        if !unique_nodes.is_empty() {
-                            g.testing = true;
-                            g.tested_count = 0;
-                            g.total_test_count = unique_nodes.len();
-                        }
-                        unique_nodes
-                    } else {
-                        Vec::new()
-                    }
-                };
-                (self.repaint_notify)();
-
-                if nodes.is_empty() {
-                    self.toast(
-                        ToastLevel::Warning,
-                        format!("策略组 [{group}] 为空或不存在"),
-                    );
-                    return true;
-                }
-
-                let test_url = self.app_cfg.delay_test_url.clone();
-                let timeout_ms = self.app_cfg.delay_test_timeout;
-                let concurrency = self.app_cfg.delay_test_concurrency;
-                let snap_clone = Arc::clone(&self.snapshot);
-                let notify_clone = Arc::clone(&self.repaint_notify);
-
-                tokio::spawn(async move {
-                    let (total_done, ok_count, best) = stream_group_delay_results(
-                        client,
-                        &group,
-                        nodes,
-                        test_url,
-                        timeout_ms,
-                        concurrency,
-                        &snap_clone,
-                        &notify_clone,
-                    )
-                    .await;
-                    let summary = match best {
-                        Some((best_name, best_ms)) => format!(
-                            "[{group}] 测速完成: {ok_count}/{total_done} 可用，最快 {best_name} ({best_ms} ms)"
-                        ),
-                        None => format!("[{group}] 测速完成: 所有节点均超时或不可达"),
-                    };
-                    let level = if ok_count > 0 {
-                        ToastLevel::Success
-                    } else {
-                        ToastLevel::Warning
-                    };
-                    push_toast_and_notify(&snap_clone, &notify_clone, level, summary);
-                });
+                self.test_group_delay(group);
             }
 
             CoreCommand::AutoSelectBestInGroup { group } => {
@@ -4076,6 +4603,7 @@ impl ControllerState {
                 let mode = self.snapshot.read().mihomo_config.mode;
                 let snap_clone = Arc::clone(&self.snapshot);
                 let notify_clone = Arc::clone(&self.repaint_notify);
+                let widget_pub = self.widget_publisher.clone();
 
                 tokio::spawn(async move {
                     let chosen = if let Some(pair) = existing_best {
@@ -4116,6 +4644,7 @@ impl ControllerState {
                                             g.now = best_node.clone();
                                         }
                                     }
+                                    widget_pub.notify_immediate();
                                     push_toast_and_notify(
                                         &snap_clone,
                                         &notify_clone,
@@ -4126,6 +4655,7 @@ impl ControllerState {
                                     );
                                 }
                                 Err(err) => {
+                                    widget_pub.notify_immediate();
                                     push_toast_and_notify(
                                         &snap_clone,
                                         &notify_clone,
@@ -4136,6 +4666,7 @@ impl ControllerState {
                             }
                         }
                         None => {
+                            widget_pub.notify_immediate();
                             push_toast_and_notify(
                                 &snap_clone,
                                 &notify_clone,
@@ -4168,6 +4699,7 @@ impl ControllerState {
                 let timeout_ms = self.app_cfg.delay_test_timeout;
                 let snap_clone = Arc::clone(&self.snapshot);
                 let notify_clone = Arc::clone(&self.repaint_notify);
+                let widget_pub = self.widget_publisher.clone();
 
                 tokio::spawn(async move {
                     match client
@@ -4192,6 +4724,7 @@ impl ControllerState {
                                     }
                                 }
                             }
+                            widget_pub.notify_immediate();
                             push_toast_and_notify(
                                 &snap_clone,
                                 &notify_clone,
@@ -4212,6 +4745,7 @@ impl ControllerState {
                                     }
                                 }
                             }
+                            widget_pub.notify_immediate();
                             push_toast_and_notify(
                                 &snap_clone,
                                 &notify_clone,
@@ -4224,145 +4758,11 @@ impl ControllerState {
             }
 
             CoreCommand::ToggleSystemProxy(enable) => {
-                let resolved_port = self.active_system_proxy_port();
-                if enable && resolved_port.is_none() {
-                    self.toast(
-                        ToastLevel::Warning,
-                        "开启系统代理需要先启用 Mixed 混合端口或 HTTP 端口",
-                    );
-                    return true;
-                }
-                let port = resolved_port.unwrap_or(7890);
-                let sys_cfg = self.app_cfg.sys_proxy.clone();
-                let apply_res = self.run_system_proxy_op(enable, port, sys_cfg).await;
-
-                match apply_res {
-                    Ok(Ok(())) => {
-                        self.app_cfg.sys_proxy.enable = enable;
-                        if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
-                            self.toast(ToastLevel::Error, format!("保存系统代理配置失败: {err:#}"));
-                        } else {
-                            self.sync_configs_to_snapshot();
-                            let label = if enable { "已开启" } else { "已关闭" };
-                            let mode_tag = if self.app_cfg.sys_proxy.is_auto_mode() {
-                                " [PAC]"
-                            } else {
-                                ""
-                            };
-                            let host = self.app_cfg.sys_proxy.resolved_host();
-                            let endpoint = if host.contains(':') && !host.starts_with('[') {
-                                format!("[{host}]:{port}")
-                            } else {
-                                format!("{host}:{port}")
-                            };
-                            self.toast(
-                                ToastLevel::Success,
-                                format!("系统代理{label}{mode_tag} ({endpoint})"),
-                            );
-                        }
-                    }
-                    Ok(Err(err)) => {
-                        self.toast(ToastLevel::Error, format!("设置系统代理失败: {err:#}"));
-                    }
-                    Err(join_err) => {
-                        self.toast(
-                            ToastLevel::Error,
-                            format!("系统代理后台任务异常: {join_err}"),
-                        );
-                    }
-                }
+                self.toggle_system_proxy(enable).await;
             }
 
             CoreCommand::ToggleTun(enable) => {
-                #[cfg(not(target_os = "linux"))]
-                if enable
-                    && !platform::is_process_elevated()
-                    && !self.process_mgr.is_attached_external()
-                {
-                    self.toast(
-                        ToastLevel::Warning,
-                        "开启 TUN 虚拟网卡需要管理员/Root 权限，请先点击「以管理员重启」",
-                    );
-                    return true;
-                }
-
-                let prev = self.mihomo_cfg.tun.enable;
-                let prev_live_tun = self.live_tun_enabled;
-                self.mihomo_cfg.tun.enable = enable;
-                if let Err(err) = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg) {
-                    self.mihomo_cfg.tun.enable = prev;
-                    self.toast(ToastLevel::Error, format!("写入 TUN 配置失败: {err:#}"));
-                    return true;
-                }
-                if self.process_mgr.is_attached_external() {
-                    self.live_tun_enabled = Some(enable);
-                }
-                self.sync_configs_to_snapshot();
-
-                if let Some(client) = self
-                    .process_mgr
-                    .client()
-                    .cloned()
-                    .filter(|_| !self.is_shutdown_requested())
-                {
-                    let prev_sys_port = self.active_system_proxy_port();
-                    let compiled_opt = self.compile_work_config().ok();
-                    let is_full_reload = !self.process_mgr.is_attached_external()
-                        && compiled_opt.is_some()
-                        && enable
-                        && self.app_cfg.core == CoreVariant::MihomoSmart
-                        && self.app_cfg.enable_smart_override;
-                    let apply_res = abort_on_shutdown!(self.shutdown_req_rx, async {
-                        match compiled_opt.as_deref().filter(|_| is_full_reload) {
-                            Some(compiled_path) => client.reload_configs(true, compiled_path).await,
-                            None => {
-                                let patch = serde_json::json!({ "tun": { "enable": enable } });
-                                client.patch_configs(&patch).await
-                            }
-                        }
-                    });
-
-                    match apply_res {
-                        Ok(()) => {
-                            self.live_tun_enabled = Some(enable);
-                            if is_full_reload {
-                                self.live_listener_ports = None;
-                                self.live_tun_enabled = None;
-                                self.live_outbound_mode = None;
-                                self.refresh_core_views(&client).await;
-                                let _ = self
-                                    .reconcile_enabled_system_proxy(prev_sys_port, false)
-                                    .await;
-                            }
-                            let label = if enable { "已启用" } else { "已关闭" };
-                            self.toast(ToastLevel::Success, format!("TUN 虚拟网卡模式{label}"));
-                        }
-                        Err(err) => {
-                            self.mihomo_cfg.tun.enable = prev;
-                            self.live_tun_enabled = prev_live_tun;
-                            let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
-                            let _ = self.compile_work_config();
-                            self.sync_configs_to_snapshot();
-                            #[cfg(target_os = "linux")]
-                            let err_msg = if enable && !platform::is_process_elevated() {
-                                format!(
-                                    "启用 TUN 模式失败（可能需要内核网络权限，请点击提权授权按钮授予 cap_net_admin）: {err:#}"
-                                )
-                            } else {
-                                format!("切换 TUN 模式失败: {err:#}")
-                            };
-                            #[cfg(not(target_os = "linux"))]
-                            let err_msg = format!("切换 TUN 模式失败: {err:#}");
-                            self.toast(ToastLevel::Error, err_msg);
-                        }
-                    }
-                } else {
-                    let label = if enable { "启用" } else { "关闭" };
-                    self.toast(
-                        ToastLevel::Info,
-                        format!("已保存 TUN {label}设置（待内核启动后生效）"),
-                    );
-                }
+                self.toggle_tun(enable).await;
             }
 
             CoreCommand::ToggleAutoLaunch(enable) => {
@@ -4465,7 +4865,62 @@ impl ControllerState {
                     }
                 }
 
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(target_os = "macos")]
+                {
+                    if platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core) {
+                        self.sync_active_core_path_to_snapshot();
+                        self.toast(
+                            ToastLevel::Info,
+                            "Mihomo 内核已具备永久 TUN 权限，无需重复授权或管理员重启",
+                        );
+                        return true;
+                    }
+
+                    self.toast(
+                        ToastLevel::Info,
+                        "正在请求一次性授予 Mihomo 内核 TUN 权限（界面保持当前用户运行，托盘与 Dock 完全正常）...",
+                    );
+                    let dir_for_grant = self.data_dir.clone();
+                    let variant = self.app_cfg.core;
+                    let grant_res = tokio::task::spawn_blocking(move || {
+                        platform::grant_macos_core_privileges(&dir_for_grant, variant)
+                    })
+                    .await;
+
+                    match grant_res {
+                        Ok(Ok(granted)) => {
+                            self.sync_active_core_path_to_snapshot();
+                            if granted {
+                                match self.apply_compiled_config(true).await {
+                                    Ok(()) => self.toast(
+                                        ToastLevel::Success,
+                                        "已为 Mihomo 内核授予永久 TUN 权限，今后启动默认生效（无需以管理员重启界面）",
+                                    ),
+                                    Err(err) => self.toast(
+                                        ToastLevel::Warning,
+                                        format!("内核权限已授予，但重启内核时出现提示: {err:#}"),
+                                    ),
+                                }
+                            } else {
+                                self.toast(
+                                    ToastLevel::Success,
+                                    "Mihomo 内核已具备永久 TUN 权限，今后启动默认生效",
+                                );
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            self.toast(ToastLevel::Warning, format!("{err:#}"));
+                        }
+                        Err(join_err) => {
+                            self.toast(
+                                ToastLevel::Error,
+                                format!("执行 macOS 内核权限授权任务异常: {join_err}"),
+                            );
+                        }
+                    }
+                }
+
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
                     if platform::is_process_elevated() {
                         self.toast(ToastLevel::Info, "当前进程已具备管理员/Root 权限");
@@ -4997,7 +5452,20 @@ impl ControllerState {
                 }
             }
 
-            CoreCommand::AddRemoteProfile { name, url } => {
+            CoreCommand::AddRemoteProfile { mut name, mut url } => {
+                if let Some((dl_name, real_url)) = cp_types::parse_subscription_deep_link(&url) {
+                    url = real_url;
+                    let trimmed_name = name.trim();
+                    let is_placeholder_name = trimmed_name.is_empty()
+                        || trimmed_name.eq_ignore_ascii_case("install-config")
+                        || trimmed_name.eq_ignore_ascii_case("Imported Subscription")
+                        || trimmed_name.eq_ignore_ascii_case("Remote Profile");
+                    if is_placeholder_name {
+                        if let Some(extracted_name) = dl_name {
+                            name = extracted_name;
+                        }
+                    }
+                }
                 self.toast(ToastLevel::Info, "正在拉取并校验远程订阅配置...");
                 let upstream_ver = self.upstream_version.clone();
                 let display_ver = self.display_version.clone();
@@ -6028,6 +6496,7 @@ impl ControllerState {
                 let snap_clone = Arc::clone(&self.snapshot);
                 let seq_clone = Arc::clone(&self.exit_ip_probe_seq);
                 let notify_clone = Arc::clone(&self.repaint_notify);
+                let widget_pub = self.widget_publisher.clone();
                 tokio::spawn(async move {
                     let probe_res = async {
                         let builder = reqwest::Client::builder()
@@ -6069,6 +6538,7 @@ impl ControllerState {
                     };
                     if committed {
                         notify_clone();
+                        widget_pub.notify_immediate();
                     }
                 });
             }
@@ -7039,7 +7509,43 @@ impl ControllerState {
                 auto_detect_interface,
                 dns_hijack,
             } => {
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(target_os = "macos")]
+                let mut macos_core_just_authorized = false;
+                #[cfg(target_os = "macos")]
+                if enable
+                    && !platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core)
+                    && !self.process_mgr.is_attached_external()
+                {
+                    self.toast(
+                        ToastLevel::Info,
+                        "正在请求一次性授予 Mihomo 内核 TUN 权限（授权后永久默认生效）...",
+                    );
+                    let dir_for_grant = self.data_dir.clone();
+                    let variant = self.app_cfg.core;
+                    match tokio::task::spawn_blocking(move || {
+                        platform::grant_macos_core_privileges(&dir_for_grant, variant)
+                    })
+                    .await
+                    {
+                        Ok(Ok(granted)) => {
+                            self.sync_active_core_path_to_snapshot();
+                            macos_core_just_authorized = granted;
+                        }
+                        Ok(Err(err)) => {
+                            self.toast(ToastLevel::Warning, format!("{err:#}"));
+                            return true;
+                        }
+                        Err(join_err) => {
+                            self.toast(
+                                ToastLevel::Error,
+                                format!("执行 macOS 内核权限授权任务异常: {join_err}"),
+                            );
+                            return true;
+                        }
+                    }
+                }
+
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 if enable
                     && !platform::is_process_elevated()
                     && !self.process_mgr.is_attached_external()
@@ -7080,8 +7586,13 @@ impl ControllerState {
                 }
                 self.sync_configs_to_snapshot();
 
+                #[cfg(target_os = "macos")]
+                let force_restart_tun = macos_core_just_authorized;
+                #[cfg(not(target_os = "macos"))]
+                let force_restart_tun = false;
+
                 if !self.is_shutdown_requested() && self.process_mgr.client().is_some() {
-                    if let Err(err) = self.apply_compiled_config(false).await {
+                    if let Err(err) = self.apply_compiled_config(force_restart_tun).await {
                         self.mihomo_cfg.tun = prev_tun;
                         self.live_tun_enabled = prev_live_tun;
                         let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
@@ -7181,6 +7692,10 @@ impl ControllerState {
                 use_window_frame,
                 show_floating_window,
                 spin_floating_icon,
+                show_desktop_widget,
+                desktop_widget_size,
+                desktop_widget_pin_desktop,
+                desktop_widget_locked,
                 release_window_on_close,
                 hide_unavailable_proxies,
                 disable_animations,
@@ -7206,6 +7721,10 @@ impl ControllerState {
                 self.app_cfg.use_window_frame = use_window_frame;
                 self.app_cfg.show_floating_window = show_floating_window;
                 self.app_cfg.spin_floating_icon = spin_floating_icon;
+                self.app_cfg.show_desktop_widget = show_desktop_widget;
+                self.app_cfg.desktop_widget_size = desktop_widget_size;
+                self.app_cfg.desktop_widget_pin_desktop = desktop_widget_pin_desktop;
+                self.app_cfg.desktop_widget_locked = desktop_widget_locked;
                 self.app_cfg.release_window_on_close = release_window_on_close;
                 self.app_cfg.hide_unavailable_proxies = hide_unavailable_proxies;
                 self.app_cfg.disable_animations = disable_animations;
@@ -7272,6 +7791,47 @@ impl ControllerState {
                     }
                 }
                 self.toast(ToastLevel::Success, "偏好设置已保存");
+            }
+
+            CoreCommand::ExecuteWidgetAction(action) => {
+                match action {
+                    WidgetAction::TogglePrimaryProxy => {
+                        let sys_enabled = self.app_cfg.sys_proxy.enable;
+                        let tun_enabled = self.effective_tun_enabled();
+                        if sys_enabled || tun_enabled {
+                            if sys_enabled {
+                                self.toggle_system_proxy(false).await;
+                            }
+                            if tun_enabled {
+                                self.toggle_tun(false).await;
+                            }
+                        } else {
+                            self.toggle_system_proxy(true).await;
+                        }
+                    }
+                    WidgetAction::ToggleSysProxy => {
+                        let next_enable = !self.app_cfg.sys_proxy.enable;
+                        self.toggle_system_proxy(next_enable).await;
+                    }
+                    WidgetAction::ToggleTun => {
+                        let next_enable = !self.effective_tun_enabled();
+                        self.toggle_tun(next_enable).await;
+                    }
+                    WidgetAction::SetMode { mode } => {
+                        self.set_outbound_mode(mode).await;
+                    }
+                    WidgetAction::SelectProxy { group, proxy } => {
+                        self.select_proxy(group, proxy).await;
+                    }
+                    WidgetAction::TestGroupDelay { group } => {
+                        self.test_group_delay(group);
+                    }
+                    WidgetAction::OpenMainWindow => {
+                        self.snapshot.write().show_window_requested = true;
+                        (self.repaint_notify)();
+                    }
+                }
+                self.widget_publisher.notify_immediate();
             }
 
             CoreCommand::ClearLogs => {
@@ -7368,7 +7928,14 @@ impl ControllerState {
             guard.stop();
         }
         if let Some(inflight) = self.inflight_sys_proxy_task.take() {
-            let _ = inflight.await;
+            if tokio::time::timeout(Duration::from_secs(3), inflight)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "timed out waiting for inflight system proxy task during shutdown; continuing exit"
+                );
+            }
         }
 
         if !self.elevated_handoff_exit {
@@ -7422,6 +7989,7 @@ impl ControllerState {
             snap.custom_rules_loading = false;
             snap.quit_requested = true;
         }
+        self.widget_publisher.flush_final().await;
         (self.repaint_notify)();
         self.shutdown_done_tx.send_replace(true);
     }
@@ -7477,7 +8045,7 @@ pub async fn start_core_runtime(
         &mut init_warnings,
     );
 
-    let is_elevated = platform::is_process_elevated();
+    let is_elevated = platform::is_core_tun_authorized(&data_dir, app_cfg.core);
     let auto_launch_enabled = tokio::task::spawn_blocking(platform::check_auto_launch)
         .await
         .unwrap_or(false);
@@ -7534,6 +8102,13 @@ pub async fn start_core_runtime(
     let (shutdown_req_tx, shutdown_req_rx) = watch::channel(false);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let (shutdown_done_tx, shutdown_done_rx) = watch::channel(false);
+
+    let widget_publisher = WidgetSnapshotPublisher::spawn(
+        data_dir.clone(),
+        Arc::clone(&snapshot),
+        shutdown_rx.clone(),
+    );
+    widget_publisher.notify_immediate();
 
     let initial_proxy_port = ControllerState::resolve_active_sys_proxy_port(None, &mihomo_cfg);
     let emergency_cleanup = EmergencyExitCleanup::new(
@@ -7658,6 +8233,7 @@ pub async fn start_core_runtime(
             exit_ip_probe_seq: Arc::new(AtomicU64::new(0)),
             latency_probe_seq: Arc::new(AtomicU64::new(0)),
             pending_app_update: None,
+            widget_publisher,
         };
 
         tokio::spawn(async move {

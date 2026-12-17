@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(not(windows))]
-use cp_types::format_speed;
+use cp_types::{format_speed, FLOATING_PILL_WINDOW_TITLE};
 #[cfg(not(windows))]
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Frame, Id, Order, Pos2, Rect, Sense, Shape,
@@ -298,26 +298,7 @@ const fn resolve_pill_status_badge(
 }
 
 fn build_update_prefs_cmd(cfg: &AppConfig) -> CoreCommand {
-    CoreCommand::UpdateAppPreferences {
-        theme: cfg.app_theme,
-        language: cfg.language,
-        silent_start: cfg.silent_start,
-        use_window_frame: cfg.use_window_frame,
-        show_floating_window: cfg.show_floating_window,
-        spin_floating_icon: cfg.spin_floating_icon,
-        release_window_on_close: cfg.release_window_on_close,
-        hide_unavailable_proxies: cfg.hide_unavailable_proxies,
-        disable_animations: cfg.disable_animations,
-        auto_check_update: cfg.auto_check_update,
-        github_proxy: cfg.github_proxy.clone(),
-        enable_smart_override: cfg.enable_smart_override,
-        smart_use_light_gbm: cfg.smart_core_use_light_gbm,
-        smart_collect_data: cfg.smart_core_collect_data,
-        smart_strategy: cfg.smart_core_strategy,
-        delay_test_url: cfg.delay_test_url.clone(),
-        delay_test_timeout: cfg.delay_test_timeout,
-        delay_test_concurrency: cfg.delay_test_concurrency,
-    }
+    crate::views::prefs_command_from_config(cfg)
 }
 
 /// Computes the mascot medallion's angular velocity (rad/s) proportional to `log10(total_bps + 1)`.
@@ -437,7 +418,7 @@ pub fn show_floating_pill(
 
     let vp_id = ViewportId::from_hash_of("clash_party_floating_pill");
     let builder = ViewportBuilder::default()
-        .with_title("Clash Macaron Traffic Pill")
+        .with_title(FLOATING_PILL_WINDOW_TITLE)
         .with_position([1200.0, 72.0])
         .with_inner_size([PILL_WIDTH, PILL_HEIGHT])
         .with_min_inner_size([PILL_WIDTH, PILL_HEIGHT])
@@ -2703,6 +2684,10 @@ mod tests {
             use_window_frame: true,
             show_floating_window: false,
             spin_floating_icon: false,
+            show_desktop_widget: true,
+            desktop_widget_size: cp_types::DesktopWidgetSize::Large,
+            desktop_widget_pin_desktop: false,
+            desktop_widget_locked: true,
             disable_animations: true,
             auto_check_update: false,
             github_proxy: "https://mirror.example.com".to_string(),
@@ -2715,6 +2700,10 @@ mod tests {
                 use_window_frame,
                 show_floating_window,
                 spin_floating_icon,
+                show_desktop_widget,
+                desktop_widget_size,
+                desktop_widget_pin_desktop,
+                desktop_widget_locked,
                 disable_animations,
                 auto_check_update,
                 github_proxy,
@@ -2724,6 +2713,10 @@ mod tests {
                 assert!(use_window_frame);
                 assert!(!show_floating_window);
                 assert!(!spin_floating_icon);
+                assert!(show_desktop_widget);
+                assert_eq!(desktop_widget_size, cp_types::DesktopWidgetSize::Large);
+                assert!(!desktop_widget_pin_desktop);
+                assert!(desktop_widget_locked);
                 assert!(disable_animations);
                 assert!(!auto_check_update);
                 assert_eq!(github_proxy, "https://mirror.example.com");
@@ -2856,6 +2849,11 @@ mod tests {
     fn pill_dimensions_and_static_hygiene_enforce_compact_layout_without_emoji_or_rtl() {
         assert_eq!(PILL_WIDTH, 196.0);
         assert_eq!(PILL_HEIGHT, 48.0);
+        assert_eq!((PILL_HEIGHT * 0.5).round() as u8, 24);
+        assert_eq!(
+            cp_types::FLOATING_PILL_WINDOW_TITLE,
+            "Clash Macaron Traffic Pill"
+        );
 
         let src = include_str!("floating_pill.rs");
         let forbidden_rtl = ["Layout::", "right_", "to_", "left"].concat();

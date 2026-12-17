@@ -32,12 +32,23 @@
 
 **Clash Macaron** 是基于 [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) 的纯 Rust 原生马卡龙美学重构版（本仓库默认主分支 `rust-native`），使用 `eframe` / `egui` (`glow`) + `tokio` 构建，彻底移除 Chromium 与 Node.js 运行时，同时 **100% 无损兼容 Clash Party 配置目录与 YAML 格式**，随时可与原版双向无缝切换。
 
-- **版本号规范**：遵循四段式版本号 `上游版本.N`（当前 `v2.0.5.6`），持续跟进上游 `smart_core` 特性迭代并保持原生桌面端快速演进。
-- **100% 无损兼容 Clash Party 配置**：默认读写 `%APPDATA%\mihomo-party`（Windows）/ `~/Library/Application Support/mihomo-party`（macOS）/ `~/.config/mihomo-party`（Linux），通过 `#[serde(flatten)]` 完整保留上游全部扩展 YAML 字段，并原生承接 `clash://` 与 `mihomo://` 订阅协议。
+- **版本号规范**：遵循四段式版本号 `上游版本.N`（当前 `v2.0.5.7`），持续跟进上游 `smart_core` 特性迭代并保持原生桌面端快速演进。
+- **100% 无损兼容 Clash Party 配置**：默认读写 `%APPDATA%\mihomo-party`（Windows）/ `~/Library/Application Support/mihomo-party`（macOS）/ `~/.config/mihomo-party`（Linux），通过 `#[serde(flatten)]` 完整保留上游全部扩展 YAML 字段，并原生承接 `clash://`、`mihomo://` 与 `clash-macaron://` 协议。
 
 <p align="center">
   <img width="88%" src="./images/macaron-pill-preview.svg" alt="Macaron Floating Capsule & Resource Footprint">
 </p>
+
+## macOS 桌面小组件（Shadowrocket × 马卡龙风格）
+
+<p align="center">
+  <img width="92%" src="./images/macaron-desktop-widget-preview.svg" alt="Clash Macaron — Shadowrocket × Macaron macOS Desktop Widgets (Small, Medium, Large)">
+</p>
+
+Clash Macaron 在 `v2.0.5.7` 起引入 **双轨桌面小组件架构**，将 Shadowrocket 的直觉操作效率与马卡龙柔和配色融为一体（提供 `Small 170×170`、`Medium 364×170`、`Large 364×364` 三种规格）：
+
+- **Track 1 — 零证书开箱即用的桌面壁纸层马卡龙小组件**：内置于纯 Rust 主程序，无需 Apple Developer 证书即可在 macOS 立即使用（并支持 Windows / Linux 跨平台复用）。在 macOS 上自动锚定于**桌面壁纸图标层上方且位于普通应用窗口下方**，支持自由拖拽、位置锁定及「桌面层 / 置顶浮窗」一键切换；关闭主窗口退居托盘后仍保持 `1 Hz` 独立低耗保活，随时一键启停代理、切换规则/全局/直连模式、查看双曲线流量与快速切换节点。
+- **Track 2 — 原生 SwiftUI `WidgetKit` + `AppIntents` 扩展工程（[`rust-gui/macos-widget/`](./rust-gui/macos-widget/README.md)）**：零第三方 Swift 依赖，完整支持 macOS 14+ 通知中心与桌面小组件库；通过原子同步的 `widget-snapshot.json` 实时桥接状态，并以 `clash-macaron://widget/...` 静默 URL 指令（不抢占前台焦点）驱动电源开关、系统代理/TUN 切换、出站模式、策略组节点快切与一键测速；支持通过仓库可选密钥 `APPLE_SIGNING_IDENTITY` 自动签名嵌入 `ClashMacaronWidget.appex`。
 
 ## 核心特性
 

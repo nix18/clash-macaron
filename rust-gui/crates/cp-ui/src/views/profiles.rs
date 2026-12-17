@@ -314,13 +314,9 @@ impl ProfilesViewState {
             );
 
             if submit_remote {
-                let url = self.input_url.trim().to_string();
-                if !url.is_empty() {
-                    let name = if self.input_name.trim().is_empty() {
-                        derive_name_from_url(&url)
-                    } else {
-                        self.input_name.trim().to_string()
-                    };
+                if let Some((name, url)) =
+                    resolve_remote_profile_submission(&self.input_name, &self.input_url)
+                {
                     let _ = cmd_tx.send(CoreCommand::AddRemoteProfile { name, url });
                     self.input_name.clear();
                     self.input_url.clear();
@@ -1152,11 +1148,11 @@ impl ProfilesViewState {
                                 )
                                 .clicked()
                                 {
-                                    let clean_url = self.meta_url.trim().to_string();
+                                    let resolved_url = unwrap_remote_profile_url(&self.meta_url);
                                     let _ = cmd_tx.send(CoreCommand::UpdateProfileMeta {
                                         id: profile_id.clone(),
                                         name: self.meta_name.trim().to_string(),
-                                        url: (!clean_url.is_empty()).then_some(clean_url),
+                                        url: resolved_url,
                                         auto_update: self.meta_auto_update,
                                         interval: parsed_interval.unwrap_or(None),
                                         overrides: self.meta_overrides.clone(),
@@ -1949,12 +1945,52 @@ fn parse_interval_input(raw: &str) -> Result<Option<ProfileInterval>, &'static s
     Err("请输入正整数分钟数（如 60）或标准 5 字段 Cron 表达式（如 0 */6 * * *）")
 }
 
+fn unwrap_remote_profile_url(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((_dl_name, unwrapped)) = cp_types::parse_subscription_deep_link(trimmed) {
+        Some(unwrapped)
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn resolve_remote_profile_submission(raw_name: &str, raw_url: &str) -> Option<(String, String)> {
+    let trimmed_url = raw_url.trim();
+    if trimmed_url.is_empty() {
+        return None;
+    }
+    let manual_name = raw_name.trim();
+    if let Some((dl_name, unwrapped_url)) = cp_types::parse_subscription_deep_link(trimmed_url) {
+        let name = if !manual_name.is_empty() {
+            manual_name.to_string()
+        } else if let Some(n) = dl_name.filter(|s| !s.trim().is_empty()) {
+            n.trim().to_string()
+        } else {
+            derive_name_from_url(&unwrapped_url)
+        };
+        Some((name, unwrapped_url))
+    } else {
+        let name = if manual_name.is_empty() {
+            derive_name_from_url(trimmed_url)
+        } else {
+            manual_name.to_string()
+        };
+        Some((name, trimmed_url.to_string()))
+    }
+}
+
 fn derive_name_from_url(url: &str) -> String {
     let stripped = url
         .trim()
         .trim_start_matches("https://")
         .trim_start_matches("http://");
-    let host = stripped.split('/').next().unwrap_or("Remote Profile");
+    let host = stripped
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("Remote Profile");
     if host.is_empty() {
         "Remote Profile".to_string()
     } else {
@@ -2106,5 +2142,87 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn resolve_remote_profile_submission_handles_plain_https_and_unwraps_deep_links() {
+        assert_eq!(resolve_remote_profile_submission("", "   "), None);
+
+        // Plain HTTPS URL without manual name derives hostname
+        assert_eq!(
+            resolve_remote_profile_submission("", "https://sub.example.com/api/v1/subscribe?t=1"),
+            Some((
+                "sub.example.com".to_string(),
+                "https://sub.example.com/api/v1/subscribe?t=1".to_string()
+            ))
+        );
+
+        // Plain HTTPS URL with explicit manual name preserves manual name
+        assert_eq!(
+            resolve_remote_profile_submission("主力订阅", "  https://sub.example.com/link  "),
+            Some((
+                "主力订阅".to_string(),
+                "https://sub.example.com/link".to_string()
+            ))
+        );
+
+        // clash://install-config?url=... without name derives unwrapped host (never "install-config")
+        assert_eq!(
+            resolve_remote_profile_submission(
+                "",
+                "clash://install-config?url=https%3A%2F%2Fedge.example.org%2Fsub%3Ftoken%3Dabc%2B1"
+            ),
+            Some((
+                "edge.example.org".to_string(),
+                "https://edge.example.org/sub?token=abc+1".to_string()
+            ))
+        );
+
+        // Deep-link with &name= uses decoded name when manual input_name is empty
+        assert_eq!(
+            resolve_remote_profile_submission(
+                "",
+                "clash://install-config?url=https%3A%2F%2Fedge.example.org%2Fsub&name=Macaron%20Airport"
+            ),
+            Some((
+                "Macaron Airport".to_string(),
+                "https://edge.example.org/sub".to_string()
+            ))
+        );
+
+        // Manual name always overrides deep-link &name= across mihomo:// and clash-macaron://
+        assert_eq!(
+            resolve_remote_profile_submission(
+                "自定义名称",
+                "mihomo://install-config?url=https%3A%2F%2Fnode.example.net%2Fyaml&name=Ignored"
+            ),
+            Some((
+                "自定义名称".to_string(),
+                "https://node.example.net/yaml".to_string()
+            ))
+        );
+        assert_eq!(
+            resolve_remote_profile_submission(
+                "",
+                "clash-macaron://install-config?url=https%3A%2F%2Fcdn.example.io%2Fclash&name=CDN%20Sub"
+            ),
+            Some((
+                "CDN Sub".to_string(),
+                "https://cdn.example.io/clash".to_string()
+            ))
+        );
+
+        // Metadata modal URL unwrapping helper unwraps deep-links and clears empty strings
+        assert_eq!(unwrap_remote_profile_url("   "), None);
+        assert_eq!(
+            unwrap_remote_profile_url(
+                "clash://install-config?url=https%3A%2F%2Fedge.example.org%2Fsub&name=Ignored"
+            ),
+            Some("https://edge.example.org/sub".to_string())
+        );
+        assert_eq!(
+            unwrap_remote_profile_url("https://direct.example.com/sub.yaml"),
+            Some("https://direct.example.com/sub.yaml".to_string())
+        );
     }
 }

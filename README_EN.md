@@ -32,12 +32,23 @@
 
 **Clash Macaron** is a pure Rust native desktop rebuild of [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) with eye-friendly soft Macaron aesthetics, built on `eframe` / `egui` (`glow`) and `tokio`. By removing Chromium and Node.js completely, it delivers instant native startup, ultra-low background RAM usage, and **100% lossless compatibility with Clash Party configuration directories and YAML formats**.
 
-- **Four-Part Versioning**: Tracks upstream releases as `UPSTREAM.N` (currently `v2.0.5.6`), enabling clean upstream `smart_core` merges alongside rapid Rust-native iterations.
-- **100% Lossless Clash Party Config Interop**: Reads and writes the standard `%APPDATA%\mihomo-party` (Windows), `~/Library/Application Support/mihomo-party` (macOS), and `~/.config/mihomo-party` (Linux) directories while preserving all unknown upstream YAML keys losslessly via `#[serde(flatten)]` and registering `clash://` & `mihomo://` URI handlers.
+- **Four-Part Versioning**: Tracks upstream releases as `UPSTREAM.N` (currently `v2.0.5.7`), enabling clean upstream `smart_core` merges alongside rapid Rust-native iterations.
+- **100% Lossless Clash Party Config Interop**: Reads and writes the standard `%APPDATA%\mihomo-party` (Windows), `~/Library/Application Support/mihomo-party` (macOS), and `~/.config/mihomo-party` (Linux) directories while preserving all unknown upstream YAML keys losslessly via `#[serde(flatten)]` and registering `clash://`, `mihomo://`, and `clash-macaron://` URI handlers.
 
 <p align="center">
   <img width="88%" src="./images/macaron-pill-preview.svg" alt="Macaron Floating Capsule & Resource Footprint">
 </p>
+
+## macOS Desktop Widgets (Shadowrocket × Macaron Style)
+
+<p align="center">
+  <img width="92%" src="./images/macaron-desktop-widget-preview.svg" alt="Clash Macaron — Shadowrocket × Macaron macOS Desktop Widgets (Small, Medium, Large)">
+</p>
+
+Starting with `v2.0.5.7`, Clash Macaron ships a **dual-track desktop widget architecture** combining Shadowrocket-inspired tactile proxy controls with Vanilla Oat Light & Midnight Cocoa Dark aesthetics across `Small (170×170)`, `Medium (364×170)`, and `Large (364×364)` layouts:
+
+- **Track 1 — Zero-Certificate Desktop Wallpaper-Layer Macaron Widget**: Built directly into the pure Rust binary and ready out of the box with zero Apple Developer certificate requirements (also reusable on Windows & Linux). On macOS, it anchors cleanly **above desktop wallpaper icons and beneath normal windows**, supporting free drag positioning, position lock, and instant **Desktop Layer / Always-on-Top** switching while staying alive independently at `1 Hz` even after closing the main GUI window to the tray.
+- **Track 2 — Native Apple SwiftUI `WidgetKit` + `AppIntents` Extension ([`rust-gui/macos-widget/`](./rust-gui/macos-widget/README.md))**: Zero external Swift Package dependencies targeting macOS 14+ Notification Center & Desktop Widget Gallery, synchronized atomically via `widget-snapshot.json` and dispatching silent, non-focus-stealing `clash-macaron://widget/...` commands for proxy toggles, System Proxy/TUN chips, outbound mode switching, quick node selection, and one-tap group latency probes (automatically signed and embedded as `ClashMacaronWidget.appex` in CI whenever `APPLE_SIGNING_IDENTITY` is configured).
 
 ## Highlights
 

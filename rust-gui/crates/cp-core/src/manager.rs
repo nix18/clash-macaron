@@ -992,8 +992,30 @@ impl CoreProcessManager {
     /// Terminates ONLY a locally spawned or reclaimed own Mihomo process; never touches an externally attached foreign core.
     pub async fn stop_managed(&mut self) {
         if let Some(mut child) = self.managed_child.take() {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            #[cfg(unix)]
+            if let Some(pid) = child.id().filter(|&p| p > 1 && p != std::process::id()) {
+                // SAFETY: `pid` is our own live child process; send SIGINT first so Mihomo cleanly
+                // restores TUN/DNS routes before falling back to SIGKILL.
+                unsafe {
+                    let _ = libc::kill(pid as libc::pid_t, libc::SIGINT);
+                }
+                if tokio::time::timeout(Duration::from_millis(2_500), child.wait())
+                    .await
+                    .is_err()
+                {
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(1_000), child.wait()).await;
+                }
+            } else {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            }
+
+            #[cfg(not(unix))]
+            {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            }
         }
         if let Some(pid) = self.reclaimed_pid.take() {
             terminate_reclaimed_pid(pid).await;

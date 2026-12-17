@@ -157,7 +157,7 @@ pub(crate) fn measure_macaron_pill_width(ui: &Ui, text: &str) -> f32 {
     (18.0 + galley.size().x).ceil() + 2.0
 }
 
-/// Builds `CoreCommand::UpdateAppPreferences` from an `AppConfig` snapshot (forwarding all 18 fields).
+/// Builds `CoreCommand::UpdateAppPreferences` from an `AppConfig` snapshot (forwarding all 22 fields).
 pub fn prefs_command_from_config(cfg: &AppConfig) -> CoreCommand {
     CoreCommand::UpdateAppPreferences {
         theme: cfg.app_theme,
@@ -166,6 +166,10 @@ pub fn prefs_command_from_config(cfg: &AppConfig) -> CoreCommand {
         use_window_frame: cfg.use_window_frame,
         show_floating_window: cfg.show_floating_window,
         spin_floating_icon: cfg.spin_floating_icon,
+        show_desktop_widget: cfg.show_desktop_widget,
+        desktop_widget_size: cfg.desktop_widget_size,
+        desktop_widget_pin_desktop: cfg.desktop_widget_pin_desktop,
+        desktop_widget_locked: cfg.desktop_widget_locked,
         release_window_on_close: cfg.release_window_on_close,
         hide_unavailable_proxies: cfg.hide_unavailable_proxies,
         disable_animations: cfg.disable_animations,
@@ -212,10 +216,10 @@ pub fn is_unfixable_group(group_type: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cp_types::{AppLanguage, SmartCoreStrategy, ThemeMode};
+    use cp_types::{AppLanguage, DesktopWidgetSize, SmartCoreStrategy, ThemeMode};
 
     #[test]
-    fn prefs_command_from_config_forwards_all_18_fields() {
+    fn prefs_command_from_config_forwards_all_22_fields() {
         let cfg = AppConfig {
             app_theme: ThemeMode::Light,
             language: AppLanguage::EnUs,
@@ -223,6 +227,10 @@ mod tests {
             use_window_frame: true,
             show_floating_window: true,
             spin_floating_icon: false,
+            show_desktop_widget: true,
+            desktop_widget_size: DesktopWidgetSize::Large,
+            desktop_widget_pin_desktop: false,
+            desktop_widget_locked: true,
             release_window_on_close: false,
             hide_unavailable_proxies: true,
             disable_animations: true,
@@ -246,6 +254,10 @@ mod tests {
                 use_window_frame,
                 show_floating_window,
                 spin_floating_icon,
+                show_desktop_widget,
+                desktop_widget_size,
+                desktop_widget_pin_desktop,
+                desktop_widget_locked,
                 release_window_on_close,
                 hide_unavailable_proxies,
                 disable_animations,
@@ -265,6 +277,10 @@ mod tests {
                 assert!(use_window_frame);
                 assert!(show_floating_window);
                 assert!(!spin_floating_icon);
+                assert!(show_desktop_widget);
+                assert_eq!(desktop_widget_size, DesktopWidgetSize::Large);
+                assert!(!desktop_widget_pin_desktop);
+                assert!(desktop_widget_locked);
                 assert!(!release_window_on_close);
                 assert!(hide_unavailable_proxies);
                 assert!(disable_animations);

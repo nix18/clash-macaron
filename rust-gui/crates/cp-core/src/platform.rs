@@ -892,6 +892,21 @@ pub fn trim_current_process_working_set() {
             let _ = malloc_trim(0);
         }
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(
+                zone: *mut std::ffi::c_void,
+                goal: libc::size_t,
+            ) -> libc::size_t;
+        }
+        // SAFETY: Passing NULL inspects all libmalloc zones with goal=0 (maximum relief),
+        // advising XNU to reclaim unused heap pages immediately when hiding GUI to tray.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
 }
 
 /// Resets Windows Defender Firewall inbound allow rules for bundled and `cores/` Mihomo binaries
@@ -1179,7 +1194,11 @@ where
             continue;
         }
         let lower = arg.trim().to_ascii_lowercase();
-        if lower.starts_with("clash:") || lower.starts_with("mihomo:") {
+        if lower.starts_with("clash:")
+            || lower.starts_with("mihomo:")
+            || lower.starts_with("clash-macaron:")
+            || lower.starts_with("-psn_")
+        {
             continue;
         }
         out.push(arg);
@@ -1202,12 +1221,205 @@ pub(crate) fn build_macos_admin_osascript(exe_path: &Path, args: &[String]) -> S
     for arg in args {
         tokens.push(single_quote(arg));
     }
-    let shell_cmd = format!("{} >/dev/null 2>&1 &", tokens.join(" "));
+    let shell_cmd = format!("nohup {} </dev/null >/dev/null 2>&1 &", tokens.join(" "));
     let applescript_escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
         "do shell script \"{}\" with administrator privileges",
         applescript_escaped
     )
+}
+
+/// Returns `true` on macOS when `path` is a regular file owned by `root` (`uid == 0`) with the
+/// setuid bit (`0o4000`) enabled, allowing the Mihomo core to manage `utun` while the GUI remains
+/// a normal logged-in user process (preserving menu bar tray icon, Dock reopen, and Force Quit).
+pub fn is_macos_binary_setuid_root(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.uid() == 0 && (meta.mode() & 0o4000) != 0)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Returns `true` when TUN mode has the required OS privileges for `variant`:
+/// - Windows: GUI process is elevated (Administrator).
+/// - macOS: GUI process is elevated OR the active Mihomo core binary is persistently `setuid root`.
+/// - Linux: GUI process is elevated (`euid == 0`).
+pub fn is_core_tun_authorized(data_dir: &Path, variant: cp_types::CoreVariant) -> bool {
+    if is_process_elevated() {
+        return true;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        crate::manager::locate_core_binary(data_dir, variant)
+            .is_some_and(|bin| is_macos_binary_setuid_root(&bin))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (data_dir, variant);
+        false
+    }
+}
+
+/// Builds a single macOS AppleScript `do shell script ... with administrator privileges` command
+/// that grants persistent `setuid root` (`chown root:admin && chmod 4755`) to Mihomo core binaries
+/// (falling back to `<cores_dir>/<filename>` if macOS App Management TCC blocks modifying files
+/// inside `.app/Contents/Resources/sidecar/`), and repairs any leftover root-owned files in
+/// `data_dir` (excluding `cores_dir`) left behind by previous root-GUI sessions.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn build_macos_grant_core_osascript(
+    target_bins: &[std::path::PathBuf],
+    cores_dir: &Path,
+    data_dir: &Path,
+    owner_uid_gid: Option<(u32, u32)>,
+) -> String {
+    let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let norm_posix = |p: &Path| -> String {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let trimmed = s.trim_end_matches('/');
+        if trimmed.is_empty() && s.starts_with('/') {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let escape_find_glob = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            if matches!(ch, '\\' | '*' | '?' | '[') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out
+    };
+
+    let cores_dir_norm = norm_posix(cores_dir);
+    let data_dir_norm = norm_posix(data_dir);
+    let cores_dir_q = sq(&cores_dir_norm);
+    let cores_dir_glob_q = sq(&escape_find_glob(&cores_dir_norm));
+    let data_dir_q = sq(&data_dir_norm);
+
+    let mut steps: Vec<String> = Vec::new();
+    for bin in target_bins {
+        let bin_norm = norm_posix(bin);
+        let bin_q = sq(&bin_norm);
+        let fname = bin_norm
+            .rsplit('/')
+            .next()
+            .filter(|n| !n.is_empty())
+            .unwrap_or("mihomo");
+        let fallback_str = format!("{cores_dir_norm}/{fname}");
+        if bin_norm == fallback_str {
+            steps.push(format!("chown root:admin {bin_q} && chmod 4755 {bin_q}"));
+        } else {
+            let fallback_q = sq(&fallback_str);
+            // Use `rm -f` + `/usr/bin/install -o root -g admin -m 4755` so fallback staging never
+            // follows pre-existing symlinks or truncates a live executing binary inode.
+            steps.push(format!(
+                "if chown root:admin {bin_q} 2>/dev/null && chmod 4755 {bin_q} 2>/dev/null; then true; else mkdir -p {cores_dir_q} && rm -f {fallback_q} && /usr/bin/install -o root -g admin -m 4755 {bin_q} {fallback_q}; fi"
+            ));
+        }
+    }
+
+    if let Some((uid, gid)) = owner_uid_gid.filter(|(uid, _)| *uid != 0) {
+        steps.push(format!(
+            "if [ -d {cores_dir_q} ]; then chown -h {uid}:{gid} {cores_dir_q} 2>/dev/null || true; fi"
+        ));
+        steps.push(format!(
+            "if [ -d {data_dir_q} ]; then find {data_dir_q} -path {cores_dir_glob_q} -prune -o -user 0 -exec chown -h {uid}:{gid} {{}} + 2>/dev/null || true; fi"
+        ));
+    }
+
+    let shell_cmd = steps.join(" && ");
+    let applescript_escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        "do shell script \"{}\" with administrator privileges",
+        applescript_escaped
+    )
+}
+
+/// Grants persistent `setuid root` TUN privileges to macOS Mihomo core binaries without ever
+/// restarting the Cocoa GUI process as `root`. Returns `Ok(true)` if authorization was applied
+/// now, or `Ok(false)` if the active core binary was already `setuid root`.
+pub fn grant_macos_core_privileges(
+    data_dir: &Path,
+    active_variant: cp_types::CoreVariant,
+) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut target_bins: Vec<std::path::PathBuf> = Vec::new();
+        for variant in [
+            active_variant,
+            cp_types::CoreVariant::Mihomo,
+            cp_types::CoreVariant::MihomoSmart,
+            cp_types::CoreVariant::MihomoAlpha,
+            cp_types::CoreVariant::MihomoSpecific,
+        ] {
+            if let Some(bin) = crate::manager::locate_core_binary(data_dir, variant) {
+                if !target_bins.contains(&bin) {
+                    target_bins.push(bin);
+                }
+            }
+        }
+
+        if target_bins.is_empty() {
+            anyhow::bail!("未找到可授权的 Mihomo 内核文件，请检查应用包内 sidecar 或 cores 目录");
+        }
+
+        let active_bin = crate::manager::locate_core_binary(data_dir, active_variant);
+        let active_already_suid = active_bin
+            .as_deref()
+            .is_some_and(is_macos_binary_setuid_root);
+        let all_already_suid = target_bins.iter().all(|p| is_macos_binary_setuid_root(p));
+        if active_already_suid && all_already_suid {
+            return Ok(false);
+        }
+
+        let cores_dir = dirs::cores_dir(data_dir);
+        // SAFETY: `getuid`/`getgid` are thread-safe POSIX syscalls taking no pointers.
+        let owner_uid_gid = unsafe { Some((libc::getuid(), libc::getgid())) };
+        let script =
+            build_macos_grant_core_osascript(&target_bins, &cores_dir, data_dir, owner_uid_gid);
+        let output = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .output()
+            .context("调用 osascript 请求 macOS 内核权限授权失败")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                anyhow::bail!("macOS 管理员授权已被取消或执行失败");
+            }
+            anyhow::bail!("macOS 内核权限授权失败: {detail}");
+        }
+
+        let post_active = crate::manager::locate_core_binary(data_dir, active_variant);
+        if !post_active
+            .as_deref()
+            .is_some_and(is_macos_binary_setuid_root)
+        {
+            anyhow::bail!(
+                "授权命令已返回，但当前内核尚未具备 setuid root 权限，请确认应用已移入 /Applications 目录"
+            );
+        }
+
+        Ok(true)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (data_dir, active_variant);
+        anyhow::bail!("macOS 内核 setuid 授权仅在 macOS 平台可用")
+    }
 }
 
 /// Relaunches the current executable with administrative privileges (`ShellExecuteW` `"runas"` on Windows,

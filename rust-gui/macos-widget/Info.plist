@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>Clash Macaron Widget</string>
+  <key>CFBundleExecutable</key>
+  <string>ClashMacaronWidget</string>
+  <key>CFBundleIdentifier</key>
+  <string>org.nix18.clash-macaron.widget</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>ClashMacaronWidget</string>
+  <key>CFBundlePackageType</key>
+  <string>XPC!</string>
+  <key>CFBundleShortVersionString</key>
+  <string>$(APP_VERSION)</string>
+  <key>CFBundleVersion</key>
+  <string>$(APP_VERSION)</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSHumanReadableCopyright</key>
+  <string>Copyright © Clash Macaron Contributors (GPL-3.0-only)</string>
+  <key>ClashMacaronAppGroup</key>
+  <string>$(APP_GROUP_ID)</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionPointIdentifier</key>
+    <string>com.apple.widgetkit-extension</string>
+  </dict>
+</dict>
+</plist>

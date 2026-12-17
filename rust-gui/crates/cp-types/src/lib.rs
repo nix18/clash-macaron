@@ -563,6 +563,21 @@ pub trait WindowController: Send + Sync {
     fn request_close(&self);
     /// Copies UTF-8 text directly to the OS system clipboard from any thread.
     fn copy_to_clipboard(&self, text: &str) -> bool;
+    /// Configures the native OS desktop-widget window layer (e.g. macOS desktop wallpaper layer
+    /// vs floating panel). Default no-op on platforms without custom native window-level hooks.
+    fn sync_desktop_widget_layer(&self, _pin_to_desktop: bool) {}
+    /// Configures the native OS floating pill viewport (e.g. macOS clear background & rounded
+    /// CoreAnimation layer clipping so zero black corners appear outside the capsule).
+    fn sync_floating_pill_window(&self) {}
+    /// Updates native OS main-window titlebar chrome when `use_window_frame` toggles without
+    /// stripping macOS native rounded corners (`NSWindowStyleMaskTitled`).
+    fn sync_window_frame_chrome(&self, _use_window_frame: bool) {}
+    /// Requests the OS allocator / VM layer to reclaim idle working-set pages immediately
+    /// (e.g. `malloc_zone_pressure_relief` on macOS, `K32EmptyWorkingSet` on Windows, `malloc_trim` on Linux).
+    fn trim_memory(&self) {}
+    /// Tracks whether the hidden macOS main window has been temporarily shrunk for hibernation
+    /// so external Dock/Tray wakes defer `makeKeyAndOrderFront:` until the saved size is restored.
+    fn set_hibernated_shrink(&self, _shrunk: bool) {}
 }
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -761,6 +776,152 @@ impl Default for SysProxyConfig {
     }
 }
 
+/// Canonical OS window title for the Clash Macaron Desktop Widget viewport (shared between
+/// `cp-ui` viewport creation and `cp-app` native macOS `NSWindow` desktop-layer anchoring).
+pub const DESKTOP_WIDGET_WINDOW_TITLE: &str = "Clash Macaron Desktop Widget";
+
+/// Canonical OS window title for the non-Windows floating traffic capsule viewport (shared between
+/// `cp-ui` viewport creation and `cp-app` native macOS rounded transparent layer configuration).
+pub const FLOATING_PILL_WINDOW_TITLE: &str = "Clash Macaron Traffic Pill";
+
+/// Decodes RFC 3986 percent-encoding (`%XX` -> byte) while preserving literal `+` characters
+/// (important for base64 tokens inside subscription URLs).
+pub fn percent_decode_rfc3986(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses a Clash / Mihomo / Clash Macaron subscription import deep-link such as:
+/// - `clash://install-config?url=https%3A%2F%2Fexample.com%2Fsub&name=MySub`
+/// - `mihomo:///install-config?url=https%3A%2F%2Fexample.com%2Fsub`
+/// - `clash-macaron://install-config?url=https://example.com/sub?token=abc&flag=clash&name=MySub`
+///
+/// Returns `Some((optional_name, decoded_http_or_https_url))` only for valid `install-config`
+/// deep-links targeting `http://` or `https://` URLs. Rejects `install-plugin`, unknown actions,
+/// and non-HTTP(S) schemes.
+pub fn parse_subscription_deep_link(raw: &str) -> Option<(Option<String>, String)> {
+    let trimmed = raw.trim();
+    let scheme_end = trimmed.find("://")?;
+    let scheme = &trimmed[..scheme_end];
+    if !scheme.eq_ignore_ascii_case("clash")
+        && !scheme.eq_ignore_ascii_case("mihomo")
+        && !scheme.eq_ignore_ascii_case("clash-macaron")
+    {
+        return None;
+    }
+
+    let after_scheme = &trimmed[scheme_end + 3..];
+    let without_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
+    let (authority_and_path, raw_query) = without_frag.split_once('?')?;
+
+    let mut segments = authority_and_path.split('/').filter(|seg| !seg.is_empty());
+    let action = segments.next()?;
+    if !action.eq_ignore_ascii_case("install-config") || segments.next().is_some() {
+        return None;
+    }
+
+    let mut sub_url: Option<String> = None;
+    let mut sub_name: Option<String> = None;
+    let mut capturing_unencoded_url = false;
+
+    for pair in raw_query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((raw_k, raw_v)) = pair.split_once('=') {
+            let key = percent_decode_rfc3986(raw_k.trim());
+            if key.eq_ignore_ascii_case("url") {
+                let decoded = percent_decode_rfc3986(raw_v.trim());
+                let clean = decoded.trim();
+                if !clean.is_empty() {
+                    // If the caller passed a raw unencoded http(s) URL containing `?a=1&b=2`,
+                    // subsequent non-`name` `&k=v` pairs belong to the inner URL's query string.
+                    capturing_unencoded_url =
+                        raw_v.trim().starts_with("http://") || raw_v.trim().starts_with("https://");
+                    sub_url = Some(clean.to_string());
+                } else {
+                    capturing_unencoded_url = false;
+                }
+                continue;
+            }
+            if key.eq_ignore_ascii_case("name") {
+                capturing_unencoded_url = false;
+                let decoded = percent_decode_rfc3986(raw_v.trim());
+                let clean = decoded.trim();
+                if !clean.is_empty() {
+                    sub_name = Some(clean.to_string());
+                }
+                continue;
+            }
+        }
+        if capturing_unencoded_url {
+            if let Some(ref mut current_url) = sub_url {
+                current_url.push('&');
+                current_url.push_str(pair);
+            }
+        }
+    }
+
+    let url = sub_url?;
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return None;
+    }
+    Some((sub_name, url))
+}
+
+/// Shadowrocket-inspired macOS Desktop Widget geometry presets (`170x170`, `364x170`, `364x364`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DesktopWidgetSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl DesktopWidgetSize {
+    /// Logical `(width, height)` matching Apple Sonoma/Sequoia desktop widget metrics.
+    pub const fn dimensions(self) -> (f32, f32) {
+        match self {
+            Self::Small => (170.0, 170.0),
+            Self::Medium => (364.0, 170.0),
+            Self::Large => (364.0, 364.0),
+        }
+    }
+
+    pub const fn cycle_next(self) -> Self {
+        match self {
+            Self::Small => Self::Medium,
+            Self::Medium => Self::Large,
+            Self::Large => Self::Small,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+}
+
 /// Lossless model of `%APPDATA%/mihomo-party/config.yaml` (`IAppConfig`).
 /// Unknown upstream fields are preserved via `extra` so switching between Electron and Rust never loses data.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -870,6 +1031,14 @@ pub struct AppConfig {
     pub specific_core_version: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub disable_animations: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub show_desktop_widget: bool,
+    #[serde(default, deserialize_with = "deserialize_desktop_widget_size")]
+    pub desktop_widget_size: DesktopWidgetSize,
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    pub desktop_widget_pin_desktop: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub desktop_widget_locked: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -980,6 +1149,17 @@ fn deserialize_sider_width<'de, D: serde::Deserializer<'de>>(
         .unwrap_or_else(default_sider_width))
 }
 
+fn deserialize_desktop_widget_size<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<DesktopWidgetSize, D::Error> {
+    let raw = Option::<String>::deserialize(deserializer).unwrap_or(None);
+    Ok(match raw.as_deref().map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("small") => DesktopWidgetSize::Small,
+        Some(s) if s.eq_ignore_ascii_case("large") => DesktopWidgetSize::Large,
+        _ => DesktopWidgetSize::Medium,
+    })
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -1020,6 +1200,10 @@ impl Default for AppConfig {
             spin_floating_icon: true,
             specific_core_version: None,
             disable_animations: false,
+            show_desktop_widget: false,
+            desktop_widget_size: DesktopWidgetSize::Medium,
+            desktop_widget_pin_desktop: true,
+            desktop_widget_locked: false,
             extra: BTreeMap::new(),
         }
     }
@@ -1688,6 +1872,46 @@ impl Default for FloatingWindowSavedState {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopWidgetSavedState {
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+/// Action dispatched by the macOS Desktop Widget, WidgetKit `AppIntent`, or
+/// `clash-macaron://widget/...` URL scheme.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum WidgetAction {
+    /// Mirrors Shadowrocket's main power switch: turns off SysProxy+TUN when either is active,
+    /// otherwise enables SysProxy.
+    TogglePrimaryProxy,
+    ToggleSysProxy,
+    ToggleTun,
+    SetMode {
+        mode: OutboundMode,
+    },
+    SelectProxy {
+        group: String,
+        proxy: String,
+    },
+    TestGroupDelay {
+        group: String,
+    },
+    OpenMainWindow,
+}
+
+impl WidgetAction {
+    pub const fn wakes_main_window(&self) -> bool {
+        matches!(self, Self::OpenMainWindow)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProxyNodeView {
     pub name: String,
     pub proxy_type: String,
@@ -2270,6 +2494,10 @@ pub enum CoreCommand {
         use_window_frame: bool,
         show_floating_window: bool,
         spin_floating_icon: bool,
+        show_desktop_widget: bool,
+        desktop_widget_size: DesktopWidgetSize,
+        desktop_widget_pin_desktop: bool,
+        desktop_widget_locked: bool,
         release_window_on_close: bool,
         hide_unavailable_proxies: bool,
         disable_animations: bool,
@@ -2283,6 +2511,7 @@ pub enum CoreCommand {
         delay_test_timeout: u32,
         delay_test_concurrency: usize,
     },
+    ExecuteWidgetAction(WidgetAction),
     ClearLogs,
     DismissToast(u64),
     OpenDataDir,
@@ -2350,7 +2579,7 @@ pub struct UiSnapshot {
 impl Default for UiSnapshot {
     fn default() -> Self {
         Self {
-            display_version: "2.0.5.6".to_string(),
+            display_version: "2.0.5.7".to_string(),
             upstream_version: "2.0.5".to_string(),
             release_repo: "nix18/clash-macaron".to_string(),
             core_version: String::new(),
@@ -2578,5 +2807,92 @@ items:
             !serialized.contains("extraInfo"),
             "must not emit extraInfo key into profile.yaml"
         );
+    }
+
+    #[test]
+    fn desktop_widget_types_and_backward_compat_defaults() {
+        assert_eq!(DesktopWidgetSize::Small.dimensions(), (170.0, 170.0));
+        assert_eq!(DesktopWidgetSize::Medium.dimensions(), (364.0, 170.0));
+        assert_eq!(DesktopWidgetSize::Large.dimensions(), (364.0, 364.0));
+        assert_eq!(
+            DesktopWidgetSize::Small.cycle_next(),
+            DesktopWidgetSize::Medium
+        );
+        assert_eq!(
+            DesktopWidgetSize::Medium.cycle_next(),
+            DesktopWidgetSize::Large
+        );
+        assert_eq!(
+            DesktopWidgetSize::Large.cycle_next(),
+            DesktopWidgetSize::Small
+        );
+
+        assert!(WidgetAction::OpenMainWindow.wakes_main_window());
+        assert!(!WidgetAction::TogglePrimaryProxy.wakes_main_window());
+        assert!(!WidgetAction::ToggleSysProxy.wakes_main_window());
+        assert!(!WidgetAction::ToggleTun.wakes_main_window());
+        assert!(!WidgetAction::SetMode {
+            mode: OutboundMode::Global,
+        }
+        .wakes_main_window());
+
+        // Existing Clash Party config.yaml without desktop widget keys must deserialize cleanly
+        let legacy_yaml = "core: mihomo\nshowFloatingWindow: true\n";
+        let cfg: AppConfig = serde_yaml_ng::from_str(legacy_yaml).expect("parse legacy yaml");
+        assert!(!cfg.show_desktop_widget);
+        assert_eq!(cfg.desktop_widget_size, DesktopWidgetSize::Medium);
+        assert!(cfg.desktop_widget_pin_desktop);
+        assert!(!cfg.desktop_widget_locked);
+
+        // Null / unknown values must fall back gracefully
+        let edge_yaml = "desktopWidgetSize: null\ndesktopWidgetPinDesktop: null\n";
+        let edge: AppConfig = serde_yaml_ng::from_str(edge_yaml).expect("parse edge yaml");
+        assert_eq!(edge.desktop_widget_size, DesktopWidgetSize::Medium);
+        assert!(edge.desktop_widget_pin_desktop);
+
+        // Explicit values round-trip cleanly
+        let full_yaml = "showDesktopWidget: true\ndesktopWidgetSize: large\ndesktopWidgetPinDesktop: false\ndesktopWidgetLocked: true\n";
+        let full: AppConfig = serde_yaml_ng::from_str(full_yaml).expect("parse full yaml");
+        assert!(full.show_desktop_widget);
+        assert_eq!(full.desktop_widget_size, DesktopWidgetSize::Large);
+        assert!(!full.desktop_widget_pin_desktop);
+        assert!(full.desktop_widget_locked);
+    }
+
+    #[test]
+    fn subscription_deep_link_parser_handles_encoded_unencoded_and_rejects_unsafe() {
+        let (name, url) = parse_subscription_deep_link(
+            "CLASH://install-config?url=https%3A%2F%2Fsub.example.com%2Fapi%3Fsig%3Dab+cd%2Bef%3D%3D&name=My%20Airport+Pro#frag",
+        )
+        .expect("encoded clash link");
+        assert_eq!(name.as_deref(), Some("My Airport+Pro"));
+        assert_eq!(url, "https://sub.example.com/api?sig=ab+cd+ef==");
+
+        let (name2, url2) = parse_subscription_deep_link(
+            "clash-macaron://install-config/?url=https://sub.example.com/api?token=abc&flag=clash&name=DirectName",
+        )
+        .expect("unencoded clash-macaron link");
+        assert_eq!(name2.as_deref(), Some("DirectName"));
+        assert_eq!(url2, "https://sub.example.com/api?token=abc&flag=clash");
+
+        let (name3, url3) = parse_subscription_deep_link(
+            "mihomo:///install-config?url=https%3A%2F%2Fexample.org%2Fsub",
+        )
+        .expect("triple-slash mihomo link");
+        assert_eq!(name3, None);
+        assert_eq!(url3, "https://example.org/sub");
+
+        assert!(parse_subscription_deep_link(
+            "clash://install-plugin?url=https%3A%2F%2Fexample.com%2Fevil.js"
+        )
+        .is_none());
+        assert!(parse_subscription_deep_link(
+            "clash://install-config?url=file%3A%2F%2F%2Fetc%2Fpasswd"
+        )
+        .is_none());
+        assert!(parse_subscription_deep_link(
+            "https://install-config?url=https%3A%2F%2Fexample.com"
+        )
+        .is_none());
     }
 }

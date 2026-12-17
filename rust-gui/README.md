@@ -34,16 +34,17 @@ rust-gui/
 ├── Cargo.toml                  # Workspace 统一依赖与 LTO/Strip Release 编译优化配置
 ├── installer/
 │   └── clash-party-rust.nsi    # Windows Unicode NSIS 四段式版本安装包脚本
+├── macos-widget/               # macOS 14+ 原生 SwiftUI WidgetKit + AppIntents 扩展工程与签名脚本
 └── crates/
     ├── cp-types/               # [Layer 1] 纯数据模型、无损 YAML Schema、四段版本号、UI 快照与命令契约
-    ├── cp-core/                # [Layer 2] Tokio 异步运行时、Mihomo 守护进程、IPC/WS 流、订阅与 Smart Core 合成
-    ├── cp-ui/                  # [Layer 3] egui/eframe 60 FPS 原生界面、Ctrl+K 命令面板、悬浮胶囊与系统托盘
+    ├── cp-core/                # [Layer 2] Tokio 异步运行时、Mihomo 守护进程、IPC/WS 流、Widget 快照桥接与 Smart Core 合成
+    ├── cp-ui/                  # [Layer 3] egui/eframe 60 FPS 原生界面、Ctrl+K 命令面板、悬浮胶囊、桌面小组件与系统托盘
     └── cp-app/                 # [Layer 4] 可执行程序入口、build.rs Windows PE 资源注入、CLI 诊断与生命周期桥接
 ```
 
 - **`cp-types`（领域模型与契约层 / Domain Models & Contracts）**
   - 定义与上游 `config.yaml`、`mihomo.yaml`、`profile.yaml`、`override.yaml` 一一对应的无损结构体（`AppConfig`、`ControledMihomoConfig`、`ProfileConfig`、`OverrideConfig`）。
-  - 提供四段式版本类型 `FourPartVersion`（`X.Y.Z.N`），统一处理展示版本号（`2.0.5.6`）、Cargo SemVer（`2.0.5+6`）、Git Tag（`v2.0.5.6`）、订阅兼容 `User-Agent` 基线版本（`2.0.5`）及 Windows PE 64 位整数版本号打包。
+  - 提供四段式版本类型 `FourPartVersion`（`X.Y.Z.N`），统一处理展示版本号（`2.0.5.7`）、Cargo SemVer（`2.0.5+7`）、Git Tag（`v2.0.5.7`）、订阅兼容 `User-Agent` 基线版本（`2.0.5`）及 Windows PE 64 位整数版本号打包。
   - 定义无锁/读写锁共享快照 `UiSnapshot` 与异步指令集 `CoreCommand`，彻底消除 UI 线程阻塞。
 - **`cp-core`（异步运行时与内核控制层 / Async Runtime & Core Engine）**
   - 负责数据目录定位（标准安装目录与 `PORTABLE` 便携模式）、窗口状态持久化及运行时配置合成（`check_and_compile_runtime_config`）。
@@ -85,6 +86,10 @@ Clash Macaron shares the exact same `mihomo-party` data directory and YAML schem
   - 内核守护采用状态驱动编排，启停与内核热切换稳定可控；应用双击默认直接展示主界面，可在设置页开启「静默启动」或传入 `--minimized` 静默驻留系统托盘。
 - **零进程 `196×48` 代理状态悬浮胶囊与侧栏实时流量图 (Zero-Extra-Process Macaron Capsule & Sidebar Sparkline)**
   - 无需额外拉起外部 `TrafficMonitor.exe` 进程，直接在单进程内绘制 `196×48` Vanilla Oat / Midnight Cocoa 悬浮胶囊（流量驱动旋转吉祥物、实时上下行速率、右侧代理接管状态与出站模式双行徽标、静止 0Hz 零重绘），主窗口侧栏左下角同步呈现实时双曲线流量图。
+- **双轨 macOS 桌面小组件：Shadowrocket × 马卡龙风格 (Dual-Track macOS Desktop Widgets)**
+  - ![macOS Desktop Widgets Preview](../images/macaron-desktop-widget-preview.svg)
+  - **Track 1（零证书壁纸层小组件）**：内置 Small (`170×170`) / Medium (`364×170`) / Large (`364×364`) 三种规格，macOS 下自动锚定在壁纸图标层上方且位于普通窗口下方，支持自由拖拽、位置锁定与置顶切换，关闭主窗口后保持 `1 Hz` 独立低耗保活，并支持 Windows/Linux 复用。
+  - **Track 2（原生 SwiftUI `WidgetKit` + `AppIntents` 扩展）**：完整工程位于 [`rust-gui/macos-widget/`](./macos-widget/README.md)，通过 `widget-snapshot.json` 实时桥接与 `clash-macaron://widget/...` 静默快捷指令实现不抢焦点的原生交互；CI 每次 macOS 发版均自动运行 `build-widget-extension.sh --typecheck-only`，并在配置 `APPLE_SIGNING_IDENTITY` 后自动签名嵌入 `ClashMacaronWidget.appex`。
 - **延迟休眠工作集裁剪 (`releaseWindowOnClose`)**
   - 关闭主窗口退入系统托盘时自动暂停重型连接/日志采集并在 `+450ms` / `+2000ms` 执行代次保护的延迟工作集裁剪，托盘常驻内存稳定回落至约 `4–6 MB`，点击托盘图标或悬浮窗即可瞬时唤醒。
 
@@ -135,10 +140,10 @@ cargo build --release -p cp-app
 
 ```powershell
 makensis /NOCD `
-  /DVERSION=2.0.5.6 `
+  /DVERSION=2.0.5.7 `
   /DARCH=x64 `
   /DDIST_DIR="C:\path\to\dist-stage" `
-  /DOUT_FILE="C:\path\to\clash-macaron-windows-2.0.5.6-x64-setup.exe" `
+  /DOUT_FILE="C:\path\to\clash-macaron-windows-2.0.5.7-x64-setup.exe" `
   rust-gui/installer/clash-party-rust.nsi
 ```
 
@@ -155,17 +160,17 @@ makensis /NOCD `
 ```json
 {
   "upstreamBase": "2.0.5",
-  "forkPatch": 6,
-  "releaseVersion": "2.0.5.6",
-  "cargoVersion": "2.0.5+6",
+  "forkPatch": 7,
+  "releaseVersion": "2.0.5.7",
+  "cargoVersion": "2.0.5+7",
   "releaseRepo": "nix18/clash-macaron",
   "lastSyncedUpstreamCommit": "89740f42"
 }
 ```
 
-- **同基线 Rust 迭代（`.1` → `.2` → `.3`）**：当上游 `upstreamBase` 仍为 `2.0.5`，仅修复或增强 Clash Macaron 功能时，将 `forkPatch` 递增（如 `6`），同步更新 `releaseVersion` 为 `"2.0.5.6"`、`cargoVersion`（及 `rust-gui/Cargo.toml` 中的 `[workspace.package].version`）为 `"2.0.5+6"`。
+- **同基线 Rust 迭代（`.1` → `.2` → `.3`）**：当上游 `upstreamBase` 仍为 `2.0.5`，仅修复或增强 Clash Macaron 功能时，将 `forkPatch` 递增（如 `7`），同步更新 `releaseVersion` 为 `"2.0.5.7"`、`cargoVersion`（及 `rust-gui/Cargo.toml` 中的 `[workspace.package].version`）为 `"2.0.5+7"`。
 - **上游版本升级（`2.0.5.N` → `2.0.6.1`）**：当上游 `mihomo-party-org/clash-party`（`smart_core` 分支）发布新版本（如 `2.0.6`）时，`upstreamBase` 更新为 `"2.0.6"`，`forkPatch` 重置为 `1`，对应 `releaseVersion = "2.0.6.1"`、`cargoVersion = "2.0.6+1"`。
-- **兼容性保障**：订阅拉取请求中的 `User-Agent` 始终保留上游三段式 `CP_UPSTREAM_VERSION` 主前缀（`mihomo.party/v2.0.5 (clash.meta; clash-macaron/2.0.5.6)`），确保订阅网关兼容性不受四段版本号影响；而 Windows `.exe` 属性、NSIS 注册表卸载项（默认安装至 `C:\Program Files\Clash Macaron` 以避免覆盖原版客户端，数据目录共享 `%APPDATA%\mihomo-party`）、macOS `Clash Macaron.app` 与 GitHub Release Tag（`v2.0.5.6`）均清晰展示四段版本号。
+- **兼容性保障**：订阅拉取请求中的 `User-Agent` 始终保留上游三段式 `CP_UPSTREAM_VERSION` 主前缀（`mihomo.party/v2.0.5 (clash.meta; clash-macaron/2.0.5.7)`），确保订阅网关兼容性不受四段版本号影响；而 Windows `.exe` 属性、NSIS 注册表卸载项（默认安装至 `C:\Program Files\Clash Macaron` 以避免覆盖原版客户端，数据目录共享 `%APPDATA%\mihomo-party`）、macOS `Clash Macaron.app` 与 GitHub Release Tag（`v2.0.5.7`）均清晰展示四段版本号。
 
 ### 从上游 `smart_core` 自动同步新特性步骤 / Automated Upstream `smart_core` Sync Workflow
 
@@ -192,6 +197,6 @@ makensis /NOCD `
    cargo build --manifest-path rust-gui/Cargo.toml --release --locked -p cp-app
 
    # 打上四段式版本 Tag 触发 release-rust.yml 多平台构建与 GitHub Release 发布（不会触发原版 build.yml）
-   git tag -a v2.0.5.6 -m "Release Clash Macaron v2.0.5.6"
+   git tag -a v2.0.5.7 -m "Release Clash Macaron v2.0.5.7"
    git push fork rust-native --tags
    ```

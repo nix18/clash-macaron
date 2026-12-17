@@ -269,6 +269,8 @@ jobs:
       - name: Build & Package signed macOS arm64 & x64 .dmg + .app.tar.gz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_APP_GROUP: ${{ secrets.APPLE_APP_GROUP }}
         run: |
           set -euo pipefail
           rm -rf dist
@@ -280,9 +282,11 @@ jobs:
             if [[ "${TARGET_ARCH}" == "arm64" ]]; then
               RUST_TARGET="aarch64-apple-darwin"
               EXPECTED_MACHO="arm64"
+              SWIFT_ARCH="arm64"
             else
               RUST_TARGET="x86_64-apple-darwin"
               EXPECTED_MACHO="x86_64"
+              SWIFT_ARCH="x86_64"
             fi
 
             echo "=== Building Clash Macaron macOS (${TARGET_ARCH} / ${RUST_TARGET}) ==="
@@ -375,6 +379,7 @@ jobs:
                 "      <array>",
                 "        <string>clash</string>",
                 "        <string>mihomo</string>",
+                "        <string>clash-macaron</string>",
                 "      </array>",
                 "    </dict>",
                 "  </array>",
@@ -385,13 +390,30 @@ jobs:
               fs.writeFileSync(path.join(process.env.APP_DIR_ENV, "Contents", "Info.plist"), plist, "utf8");
             '
 
-            # Sign nested Mach-O binaries bottom-up with ad-hoc signature so macOS Gatekeeper/AMFI accepts bundle structure
-            for core_bin in mihomo mihomo-smart mihomo-alpha; do
-              codesign --force --sign - "${APP_DIR}/Contents/Resources/sidecar/${core_bin}"
-            done
-            codesign --force --sign - "${APP_DIR}/Contents/MacOS/clash-macaron"
-            codesign --force --sign - "${APP_DIR}"
-            codesign --verify --deep --strict "${APP_DIR}"
+            # Always typecheck native macOS SwiftUI WidgetKit extension sources (zero certificate required)
+            echo "=== Typechecking macOS WidgetKit extension (${SWIFT_ARCH}) ==="
+            bash rust-gui/macos-widget/build-widget-extension.sh \
+              --typecheck-only \
+              --arch "${SWIFT_ARCH}"
+
+            if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+              # Build, embed ClashMacaronWidget.appex, and sign nested Mach-O binaries bottom-up with Apple Developer certificate
+              echo "=== Embedding & signing ClashMacaronWidget.appex (${SWIFT_ARCH}) ==="
+              bash rust-gui/macos-widget/build-widget-extension.sh \
+                --app-dir "${APP_DIR}" \
+                --arch "${SWIFT_ARCH}" \
+                --version "${VERSION}" \
+                --signing-identity "${APPLE_SIGNING_IDENTITY}" \
+                --app-group "${APPLE_APP_GROUP:-group.org.nix18.clash-macaron}"
+            else
+              # Sign nested Mach-O binaries bottom-up with ad-hoc signature so macOS Gatekeeper/AMFI accepts bundle structure
+              for core_bin in mihomo mihomo-smart mihomo-alpha; do
+                codesign --force --sign - "${APP_DIR}/Contents/Resources/sidecar/${core_bin}"
+              done
+              codesign --force --sign - "${APP_DIR}/Contents/MacOS/clash-macaron"
+              codesign --force --sign - "${APP_DIR}"
+              codesign --verify --deep --strict "${APP_DIR}"
+            fi
 
             # 1) Create .app.tar.gz archive
             APP_TAR="dist/clash-macaron-macos-${VERSION}-${TARGET_ARCH}.app.tar.gz"
@@ -593,7 +615,7 @@ jobs:
           Terminal=false
           Type=Application
           Categories=Network;Utility;
-          MimeType=x-scheme-handler/clash;x-scheme-handler/mihomo;
+          MimeType=x-scheme-handler/clash;x-scheme-handler/mihomo;x-scheme-handler/clash-macaron;
           StartupWMClass=clash-macaron
           EOF
           chmod 644 "${FHS_ROOT}/usr/share/applications/clash-macaron.desktop"

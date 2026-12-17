@@ -1,4 +1,5 @@
 use crate::command_palette::{CommandPaletteState, PaletteOutcome};
+use crate::desktop_widget::{show_desktop_widget, DesktopWidgetState, DesktopWidgetUiAction};
 use crate::floating_pill::{apply_pill_action, show_floating_pill};
 use crate::i18n::{I18n, TextKey};
 use crate::icons::{icon_ghost_button, paint_icon, ui_icon, VectorIcon};
@@ -34,6 +35,13 @@ use tokio::sync::mpsc::UnboundedSender;
 
 const WAKE_MINIMIZE_GRACE: Duration = Duration::from_millis(700);
 
+const fn has_active_secondary_viewport(
+    show_desktop_widget: bool,
+    show_floating_window: bool,
+) -> bool {
+    show_desktop_widget || (!cfg!(windows) && show_floating_window)
+}
+
 struct LocalUiToast {
     text: String,
     expires_unix_ms: u64,
@@ -43,18 +51,26 @@ struct LocalUiToast {
 pub struct ClashPartyNativeApp {
     snapshot: Arc<RwLock<UiSnapshot>>,
     cmd_tx: UnboundedSender<CoreCommand>,
-    #[allow(dead_code)]
     data_dir: PathBuf,
     current_page: NavPage,
     palette: ThemePalette,
     applied_theme_key: Option<(ThemeMode, bool)>,
     last_use_window_frame: Option<bool>,
+    floating_pill_was_visible: bool,
+    floating_pill_layer_sync_frames: u8,
+    fonts_purged_for_hibernation: bool,
+    hibernation_memory_purged: bool,
+    hibernation_purge_flush_frames: u8,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    macos_pre_hibernate_size: Option<egui::Vec2>,
+    macos_pending_show_after_resize: bool,
     tray_available: bool,
     hidden_to_tray: bool,
     last_wake_at: Option<Instant>,
     ui_hibernating: Arc<AtomicBool>,
     win_ctrl: Arc<dyn WindowController>,
     shutdown_dispatched: bool,
+    desktop_widget: DesktopWidgetState,
     command_palette: CommandPaletteState,
     proxies_view: ProxiesViewState,
     profiles_view: ProfilesViewState,
@@ -81,16 +97,23 @@ impl ClashPartyNativeApp {
         win_ctrl: Arc<dyn WindowController>,
     ) -> Self {
         install_system_fonts(&cc.egui_ctx);
+        cc.egui_ctx
+            .options_mut(|opts| opts.reduce_texture_memory = true);
 
-        let (initial_theme_mode, initial_show_floating) = {
+        let (initial_theme_mode, initial_show_floating, initial_show_desktop_widget) = {
             let s = snapshot.read();
-            (s.app_config.app_theme, s.app_config.show_floating_window)
+            (
+                s.app_config.app_theme,
+                s.app_config.show_floating_window,
+                s.app_config.show_desktop_widget,
+            )
         };
         let is_dark = resolve_is_dark(initial_theme_mode, cc.egui_ctx.system_theme());
         let palette = apply_theme(&cc.egui_ctx, initial_theme_mode);
 
         let effective_hidden = initial_hidden && tray_available;
-        let initial_hibernating = effective_hidden && (cfg!(windows) || !initial_show_floating);
+        let initial_hibernating = effective_hidden
+            && !has_active_secondary_viewport(initial_show_desktop_widget, initial_show_floating);
         ui_hibernating.store(initial_hibernating, Ordering::Release);
 
         Self {
@@ -101,12 +124,20 @@ impl ClashPartyNativeApp {
             palette,
             applied_theme_key: Some((initial_theme_mode, is_dark)),
             last_use_window_frame: None,
+            floating_pill_was_visible: false,
+            floating_pill_layer_sync_frames: 0,
+            fonts_purged_for_hibernation: false,
+            hibernation_memory_purged: false,
+            hibernation_purge_flush_frames: 0,
+            macos_pre_hibernate_size: None,
+            macos_pending_show_after_resize: false,
             tray_available,
             hidden_to_tray: effective_hidden,
             last_wake_at: None,
             ui_hibernating,
             win_ctrl,
             shutdown_dispatched: false,
+            desktop_widget: DesktopWidgetState::default(),
             command_palette: CommandPaletteState::default(),
             proxies_view: ProxiesViewState::default(),
             profiles_view: ProfilesViewState::default(),
@@ -132,8 +163,90 @@ impl ClashPartyNativeApp {
 
     fn sync_window_frame_if_needed(&mut self, ctx: &egui::Context, use_window_frame: bool) {
         if self.last_use_window_frame != Some(use_window_frame) {
-            ctx.send_viewport_cmd(ViewportCommand::Decorations(use_window_frame));
+            #[cfg(target_os = "macos")]
+            {
+                let _ = ctx;
+                self.win_ctrl.sync_window_frame_chrome(use_window_frame);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                ctx.send_viewport_cmd(ViewportCommand::Decorations(use_window_frame));
+            }
             self.last_use_window_frame = Some(use_window_frame);
+        }
+    }
+
+    fn sync_floating_pill_native_layer(&mut self, ctx: &egui::Context, visible: bool) {
+        if cfg!(windows) || !visible {
+            self.floating_pill_was_visible = false;
+            self.floating_pill_layer_sync_frames = 0;
+            return;
+        }
+        if !self.floating_pill_was_visible {
+            self.floating_pill_was_visible = true;
+            self.floating_pill_layer_sync_frames = 6;
+        }
+        if self.floating_pill_layer_sync_frames > 0 {
+            self.win_ctrl.sync_floating_pill_window();
+            self.floating_pill_layer_sync_frames -= 1;
+            if self.floating_pill_layer_sync_frames > 0 {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+        }
+    }
+
+    fn ensure_fonts_loaded(&mut self, ctx: &egui::Context) {
+        if self.fonts_purged_for_hibernation {
+            install_system_fonts(ctx);
+            self.fonts_purged_for_hibernation = false;
+        }
+    }
+
+    fn purge_resources_for_hibernation(
+        &mut self,
+        ctx: &egui::Context,
+        release_window_on_close: bool,
+    ) {
+        if self.hibernation_memory_purged {
+            return;
+        }
+        self.hibernation_memory_purged = true;
+        ctx.forget_all_images();
+        ctx.memory_mut(|mem| {
+            let _ = std::mem::take(&mut mem.caches);
+        });
+
+        if release_window_on_close {
+            if !self.fonts_purged_for_hibernation {
+                // Replace heavy CJK glyph atlas with the tiny built-in fallback while hidden so
+                // epaint/egui_glow frees the 2x Retina CJK texture (32-64 MB) on the next flush.
+                ctx.set_fonts(egui::FontDefinitions::default());
+                self.fonts_purged_for_hibernation = true;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let cur_size = ctx.input(|i| {
+                    i.viewport()
+                        .inner_rect
+                        .map(|r| r.size())
+                        .unwrap_or_else(|| i.screen_rect().size())
+                });
+                if self.macos_pre_hibernate_size.is_none()
+                    && cur_size.x >= 320.0
+                    && cur_size.y >= 240.0
+                {
+                    self.macos_pre_hibernate_size = Some(cur_size);
+                }
+                // Lower min_inner_size first so AppKit does not clamp 64x64 back to 840x560,
+                // shrinking the hidden macOS Retina OpenGL/IOSurface backing store from ~45 MB to ~64 KB.
+                self.win_ctrl.set_hibernated_shrink(true);
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(64.0, 64.0)));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(64.0, 64.0)));
+            }
+            self.hibernation_purge_flush_frames = 2;
+            ctx.request_repaint_after(Duration::from_millis(80));
+        } else {
+            self.win_ctrl.trim_memory();
         }
     }
 
@@ -151,12 +264,19 @@ impl ClashPartyNativeApp {
             }
             self.hidden_to_tray = true;
             self.last_wake_at = None;
+            self.macos_pending_show_after_resize = false;
             self.command_palette.close();
             self.win_ctrl
                 .hide_to_tray(snap.app_config.release_window_on_close);
             self.snapshot.write().hide_window_requested = false;
             snap.hide_window_requested = false;
-            let should_hibernate = cfg!(windows) || !snap.app_config.show_floating_window;
+            let should_hibernate = !has_active_secondary_viewport(
+                snap.app_config.show_desktop_widget,
+                snap.app_config.show_floating_window,
+            );
+            if should_hibernate {
+                self.purge_resources_for_hibernation(ctx, snap.app_config.release_window_on_close);
+            }
             self.ui_hibernating
                 .store(should_hibernate, Ordering::Release);
         } else {
@@ -172,9 +292,29 @@ impl ClashPartyNativeApp {
     }
 
     fn wake_main_window(&mut self, ctx: &egui::Context) {
-        // Restore OS window visibility & focus first, then clear wake request flags so
-        // `WindowController::show_and_focus` setting `show_window_requested = true` is consumed once.
-        self.win_ctrl.show_and_focus();
+        self.ensure_fonts_loaded(ctx);
+        self.hibernation_memory_purged = false;
+        self.hibernation_purge_flush_frames = 0;
+
+        #[cfg(target_os = "macos")]
+        let deferred_show = if let Some(saved_size) = self.macos_pre_hibernate_size.take() {
+            self.win_ctrl.set_hibernated_shrink(false);
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(840.0, 560.0)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(saved_size));
+            self.macos_pending_show_after_resize = true;
+            true
+        } else {
+            self.win_ctrl.set_hibernated_shrink(false);
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let deferred_show = false;
+
+        if !deferred_show {
+            // Restore OS window visibility & focus first, then clear wake request flags so
+            // `WindowController::show_and_focus` setting `show_window_requested = true` is consumed once.
+            self.win_ctrl.show_and_focus();
+        }
         {
             let mut w = self.snapshot.write();
             w.show_window_requested = false;
@@ -184,9 +324,13 @@ impl ClashPartyNativeApp {
         self.hidden_to_tray = false;
         self.last_wake_at = Some(Instant::now());
         self.ui_hibernating.store(false, Ordering::Release);
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        if deferred_show {
+            ctx.request_repaint();
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
     }
 
     fn is_minimized_for_hibernation(&self, is_minimized: bool) -> bool {
@@ -196,12 +340,90 @@ impl ClashPartyNativeApp {
                 .is_some_and(|t| t.elapsed() < WAKE_MINIMIZE_GRACE)
     }
 
+    fn apply_desktop_widget_actions(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &mut UiSnapshot,
+        actions: Vec<DesktopWidgetUiAction>,
+    ) -> bool {
+        let mut woke = false;
+        let mut prefs_dirty = false;
+        let mut next_cfg = snap.app_config.clone();
+
+        for action in actions {
+            match action {
+                DesktopWidgetUiAction::CoreWidget(wa) => {
+                    let wakes = wa.wakes_main_window();
+                    let _ = self.cmd_tx.send(CoreCommand::ExecuteWidgetAction(wa));
+                    if wakes {
+                        self.wake_main_window(ctx);
+                        woke = true;
+                    }
+                }
+                DesktopWidgetUiAction::SetSize(sz) => {
+                    if next_cfg.desktop_widget_size != sz {
+                        next_cfg.desktop_widget_size = sz;
+                        prefs_dirty = true;
+                    }
+                }
+                DesktopWidgetUiAction::CycleSize => {
+                    next_cfg.desktop_widget_size = next_cfg.desktop_widget_size.cycle_next();
+                    prefs_dirty = true;
+                }
+                DesktopWidgetUiAction::SetPinToDesktop(pin) => {
+                    if next_cfg.desktop_widget_pin_desktop != pin {
+                        next_cfg.desktop_widget_pin_desktop = pin;
+                        prefs_dirty = true;
+                    }
+                }
+                DesktopWidgetUiAction::SetLocked(locked) => {
+                    if next_cfg.desktop_widget_locked != locked {
+                        next_cfg.desktop_widget_locked = locked;
+                        prefs_dirty = true;
+                    }
+                }
+                DesktopWidgetUiAction::CloseWidget => {
+                    if next_cfg.show_desktop_widget {
+                        next_cfg.show_desktop_widget = false;
+                        prefs_dirty = true;
+                    }
+                    self.desktop_widget.close_viewport(ctx);
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        if prefs_dirty {
+            snap.app_config = next_cfg.clone();
+            if let Some(mut w) = self.snapshot.try_write() {
+                w.app_config = next_cfg.clone();
+            }
+            let _ = self.cmd_tx.send(prefs_command_from_config(&next_cfg));
+        }
+
+        woke
+    }
+
     fn apply_external_hide_to_tray(&mut self, ctx: &egui::Context) {
-        self.snapshot.write().hide_window_requested = false;
+        let (release_window_on_close, has_secondary) = {
+            let mut w = self.snapshot.write();
+            w.hide_window_requested = false;
+            (
+                w.app_config.release_window_on_close,
+                has_active_secondary_viewport(
+                    w.app_config.show_desktop_widget,
+                    w.app_config.show_floating_window,
+                ),
+            )
+        };
         self.hidden_to_tray = true;
         self.last_wake_at = None;
+        self.macos_pending_show_after_resize = false;
         self.command_palette.close();
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        if !has_secondary {
+            self.purge_resources_for_hibernation(ctx, release_window_on_close);
+        }
     }
 
     fn handle_window_lifecycle(&mut self, ctx: &egui::Context, snap: &mut UiSnapshot) -> bool {
@@ -1149,7 +1371,9 @@ impl eframe::App for ClashPartyNativeApp {
             open_palette_req,
             quit_req,
             show_floating_window,
+            show_desktop_widget_enabled,
             disable_tray,
+            release_window_on_close,
         ) = {
             let s = self.snapshot.read();
             (
@@ -1158,13 +1382,26 @@ impl eframe::App for ClashPartyNativeApp {
                 s.open_command_palette_requested,
                 s.quit_requested,
                 s.app_config.show_floating_window,
+                s.app_config.show_desktop_widget,
                 s.app_config.disable_tray,
+                s.app_config.release_window_on_close,
             )
         };
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let mut woke_this_frame = show_window_req || open_palette_req;
 
-        if woke_this_frame {
+        if self.macos_pending_show_after_resize && !self.hidden_to_tray && !quit_req {
+            self.macos_pending_show_after_resize = false;
+            self.win_ctrl.set_hibernated_shrink(false);
+            self.win_ctrl.show_and_focus();
+            self.snapshot.write().show_window_requested = false;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            woke_this_frame = true;
+        }
+
+        if woke_this_frame && (show_window_req || open_palette_req) {
             self.wake_main_window(ctx);
             if open_palette_req {
                 self.command_palette.open_fresh();
@@ -1174,15 +1411,31 @@ impl eframe::App for ClashPartyNativeApp {
         }
 
         let effective_minimized = self.is_minimized_for_hibernation(is_minimized);
-        let needs_egui_pill = !cfg!(windows) && show_floating_window;
+        let needs_secondary_viewport =
+            has_active_secondary_viewport(show_desktop_widget_enabled, show_floating_window)
+                || self.desktop_widget.is_open();
         if !woke_this_frame
             && (self.hidden_to_tray || effective_minimized)
-            && !needs_egui_pill
+            && !needs_secondary_viewport
             && !quit_req
         {
+            if self.hidden_to_tray {
+                self.purge_resources_for_hibernation(ctx, release_window_on_close);
+            }
+            if self.hibernation_purge_flush_frames > 0 {
+                self.hibernation_purge_flush_frames -= 1;
+                if self.hibernation_purge_flush_frames == 0 {
+                    self.win_ctrl.trim_memory();
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+            }
             self.ui_hibernating.store(true, Ordering::Release);
             return;
         }
+        self.ensure_fonts_loaded(ctx);
+        self.hibernation_memory_purged = false;
+        self.hibernation_purge_flush_frames = 0;
         self.ui_hibernating.store(false, Ordering::Release);
 
         let mut snap = self.snapshot.read().clone();
@@ -1207,15 +1460,35 @@ impl eframe::App for ClashPartyNativeApp {
                 w.app_config.show_floating_window = false;
             }
         }
+        self.sync_floating_pill_native_layer(ctx, snap.app_config.show_floating_window);
         if apply_pill_action(pill_action, &self.cmd_tx) {
             self.wake_main_window(ctx);
+            woke_this_frame = true;
+        }
+
+        // Shadowrocket-inspired Macaron Desktop Widget secondary viewport (cross-platform; pins to desktop layer on macOS)
+        let widget_actions = show_desktop_widget(
+            ctx,
+            &snap,
+            &self.palette,
+            i18n,
+            &self.data_dir,
+            &mut self.desktop_widget,
+            &self.win_ctrl,
+        );
+        if !widget_actions.is_empty()
+            && self.apply_desktop_widget_actions(ctx, &mut snap, widget_actions)
+        {
             woke_this_frame = true;
         }
 
         // Zero-repaint hibernation when main window is closed to tray or minimized
         let effective_minimized = self.is_minimized_for_hibernation(is_minimized);
         if !woke_this_frame && (self.hidden_to_tray || effective_minimized) {
-            if !cfg!(windows) && snap.app_config.show_floating_window {
+            if has_active_secondary_viewport(
+                snap.app_config.show_desktop_widget,
+                snap.app_config.show_floating_window,
+            ) {
                 ctx.request_repaint_after(Duration::from_millis(1000));
             } else {
                 self.ui_hibernating.store(true, Ordering::Release);
@@ -1243,6 +1516,10 @@ impl eframe::App for ClashPartyNativeApp {
                     silent_start,
                     use_window_frame,
                     show_floating_window,
+                    show_desktop_widget,
+                    desktop_widget_size,
+                    desktop_widget_pin_desktop,
+                    desktop_widget_locked,
                     release_window_on_close,
                     ..
                 } = *cmd
@@ -1251,6 +1528,10 @@ impl eframe::App for ClashPartyNativeApp {
                         w.app_config.silent_start = silent_start;
                         w.app_config.use_window_frame = use_window_frame;
                         w.app_config.show_floating_window = show_floating_window;
+                        w.app_config.show_desktop_widget = show_desktop_widget;
+                        w.app_config.desktop_widget_size = desktop_widget_size;
+                        w.app_config.desktop_widget_pin_desktop = desktop_widget_pin_desktop;
+                        w.app_config.desktop_widget_locked = desktop_widget_locked;
                         w.app_config.release_window_on_close = release_window_on_close;
                     }
                     self.sync_window_frame_if_needed(ctx, use_window_frame);
@@ -1278,15 +1559,16 @@ impl eframe::App for ClashPartyNativeApp {
             }
         }
 
-        // Invisible 5px 8-way resize overlay + 1px hairline border when frameless
-        if !snap.app_config.use_window_frame {
+        // Invisible 5px 8-way resize overlay + 1px hairline border when frameless on Windows/Linux
+        // (macOS keeps native `NSWindowStyleMaskTitled` rounded outer corners and native resize handles)
+        if !cfg!(target_os = "macos") && !snap.app_config.use_window_frame {
             self.render_frameless_resize_borders(ctx, is_maximized);
         }
 
         // Bottom-right auto-dismissing Toast notification stack
         self.render_toasts(ctx, &snap);
 
-        // Gentle 1s heartbeat only while live-telemetry pages or toasts are active
+        // Gentle 1s heartbeat only while live-telemetry pages, secondary viewports, or toasts are active
         let has_toasts = !snap.toasts.is_empty() || self.local_toast.is_some();
         if (!self.hidden_to_tray
             && (has_toasts
@@ -1297,7 +1579,10 @@ impl eframe::App for ClashPartyNativeApp {
                         | NavPage::TrafficLogs
                         | NavPage::Settings
                 )))
-            || (!cfg!(windows) && snap.app_config.show_floating_window)
+            || has_active_secondary_viewport(
+                snap.app_config.show_desktop_widget,
+                snap.app_config.show_floating_window,
+            )
         {
             ctx.request_repaint_after(Duration::from_millis(1000));
         }
@@ -2187,6 +2472,10 @@ mod tests {
         visible: AtomicBool,
         last_trim: AtomicBool,
         close_requested_flag: AtomicBool,
+        frame_chrome_syncs: parking_lot::Mutex<Vec<bool>>,
+        floating_pill_sync_count: std::sync::atomic::AtomicUsize,
+        trim_memory_count: std::sync::atomic::AtomicUsize,
+        hibernated_shrink: AtomicBool,
     }
 
     impl HeadlessWinCtrl {
@@ -2195,6 +2484,10 @@ mod tests {
                 visible: AtomicBool::new(visible),
                 last_trim: AtomicBool::new(false),
                 close_requested_flag: AtomicBool::new(false),
+                frame_chrome_syncs: parking_lot::Mutex::new(Vec::new()),
+                floating_pill_sync_count: std::sync::atomic::AtomicUsize::new(0),
+                trim_memory_count: std::sync::atomic::AtomicUsize::new(0),
+                hibernated_shrink: AtomicBool::new(false),
             }
         }
     }
@@ -2223,6 +2516,18 @@ mod tests {
         }
         fn copy_to_clipboard(&self, _text: &str) -> bool {
             true
+        }
+        fn sync_floating_pill_window(&self) {
+            self.floating_pill_sync_count.fetch_add(1, Ordering::AcqRel);
+        }
+        fn sync_window_frame_chrome(&self, use_window_frame: bool) {
+            self.frame_chrome_syncs.lock().push(use_window_frame);
+        }
+        fn trim_memory(&self) {
+            self.trim_memory_count.fetch_add(1, Ordering::AcqRel);
+        }
+        fn set_hibernated_shrink(&self, shrunk: bool) {
+            self.hibernated_shrink.store(shrunk, Ordering::Release);
         }
     }
 
@@ -2363,12 +2668,20 @@ items:
             palette,
             applied_theme_key: Some((ThemeMode::Dark, true)),
             last_use_window_frame: None,
+            floating_pill_was_visible: false,
+            floating_pill_layer_sync_frames: 0,
+            fonts_purged_for_hibernation: false,
+            hibernation_memory_purged: false,
+            hibernation_purge_flush_frames: 0,
+            macos_pre_hibernate_size: None,
+            macos_pending_show_after_resize: false,
             tray_available: true,
             hidden_to_tray: false,
             last_wake_at: None,
             ui_hibernating: Arc::clone(&ui_hibernating),
             win_ctrl: Arc::clone(&win_ctrl),
             shutdown_dispatched: false,
+            desktop_widget: DesktopWidgetState::default(),
             command_palette: CommandPaletteState::default(),
             proxies_view: ProxiesViewState::default(),
             profiles_view: ProfilesViewState::default(),
@@ -2465,12 +2778,20 @@ items:
             palette,
             applied_theme_key: Some((ThemeMode::Light, false)),
             last_use_window_frame: None,
+            floating_pill_was_visible: false,
+            floating_pill_layer_sync_frames: 0,
+            fonts_purged_for_hibernation: false,
+            hibernation_memory_purged: false,
+            hibernation_purge_flush_frames: 0,
+            macos_pre_hibernate_size: None,
+            macos_pending_show_after_resize: false,
             tray_available: true,
             hidden_to_tray: false,
             last_wake_at: None,
             ui_hibernating: Arc::clone(&ui_hibernating),
             win_ctrl,
             shutdown_dispatched: false,
+            desktop_widget: DesktopWidgetState::default(),
             command_palette: CommandPaletteState::default(),
             proxies_view: ProxiesViewState::default(),
             profiles_view: ProfilesViewState::default(),
@@ -2484,7 +2805,8 @@ items:
             local_toast: None,
         };
 
-        // 1. Initial sync emits Decorations(false); repeat emits nothing; toggle emits Decorations(true)
+        // 1. Initial sync updates window chrome (native hook on macOS without stripping rounded
+        // corners via Decorations(false); ViewportCommand::Decorations on Windows/Linux).
         let out1 = ctx.run(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1080.0, 720.0))),
@@ -2501,7 +2823,21 @@ items:
             },
         );
         let cmds1 = &out1.viewport_output[&egui::ViewportId::ROOT].commands;
-        assert!(cmds1.contains(&ViewportCommand::Decorations(false)));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                !cmds1
+                    .iter()
+                    .any(|c| matches!(c, ViewportCommand::Decorations(_))),
+                "macOS must never emit ViewportCommand::Decorations to preserve native rounded corners"
+            );
+            assert_eq!(ctrl_concrete.frame_chrome_syncs.lock().as_slice(), &[false]);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(cmds1.contains(&ViewportCommand::Decorations(false)));
+            assert!(ctrl_concrete.frame_chrome_syncs.lock().is_empty());
+        }
         assert_eq!(app.last_use_window_frame, Some(false));
 
         let out2 = ctx.run(egui::RawInput::default(), |ctx| {
@@ -2511,13 +2847,59 @@ items:
         assert!(!cmds2
             .iter()
             .any(|c| matches!(c, ViewportCommand::Decorations(_))));
+        #[cfg(target_os = "macos")]
+        assert_eq!(ctrl_concrete.frame_chrome_syncs.lock().as_slice(), &[false]);
 
         let out3 = ctx.run(egui::RawInput::default(), |ctx| {
             app.sync_window_frame_if_needed(ctx, true);
         });
         let cmds3 = &out3.viewport_output[&egui::ViewportId::ROOT].commands;
-        assert!(cmds3.contains(&ViewportCommand::Decorations(true)));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!cmds3
+                .iter()
+                .any(|c| matches!(c, ViewportCommand::Decorations(_))));
+            assert_eq!(
+                ctrl_concrete.frame_chrome_syncs.lock().as_slice(),
+                &[false, true]
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(cmds3.contains(&ViewportCommand::Decorations(true)));
+            assert!(ctrl_concrete.frame_chrome_syncs.lock().is_empty());
+        }
         assert_eq!(app.last_use_window_frame, Some(true));
+
+        // 1b. Floating pill native layer sync fires 6 frames on non-Windows when toggled on, then rests
+        for _ in 0..8 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                app.sync_floating_pill_native_layer(ctx, true);
+            });
+        }
+        let expected_after_open = if cfg!(windows) { 0 } else { 6 };
+        assert_eq!(
+            ctrl_concrete
+                .floating_pill_sync_count
+                .load(Ordering::Acquire),
+            expected_after_open
+        );
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.sync_floating_pill_native_layer(ctx, false);
+        });
+        assert!(!app.floating_pill_was_visible);
+        assert_eq!(app.floating_pill_layer_sync_frames, 0);
+        for _ in 0..6 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                app.sync_floating_pill_native_layer(ctx, true);
+            });
+        }
+        assert_eq!(
+            ctrl_concrete
+                .floating_pill_sync_count
+                .load(Ordering::Acquire),
+            expected_after_open * 2
+        );
 
         // 2. Custom X close hides to tray with release_window_on_close trim + hibernation
         let out_hide = ctx.run(egui::RawInput::default(), |ctx| {
@@ -2567,12 +2949,20 @@ items:
             palette,
             applied_theme_key: Some((ThemeMode::Light, false)),
             last_use_window_frame: None,
+            floating_pill_was_visible: false,
+            floating_pill_layer_sync_frames: 0,
+            fonts_purged_for_hibernation: false,
+            hibernation_memory_purged: false,
+            hibernation_purge_flush_frames: 0,
+            macos_pre_hibernate_size: None,
+            macos_pending_show_after_resize: false,
             tray_available: true,
             hidden_to_tray: true,
             last_wake_at: None,
             ui_hibernating: Arc::clone(&ui_hibernating),
             win_ctrl,
             shutdown_dispatched: false,
+            desktop_widget: DesktopWidgetState::default(),
             command_palette: CommandPaletteState::default(),
             proxies_view: ProxiesViewState::default(),
             profiles_view: ProfilesViewState::default(),
@@ -2727,12 +3117,20 @@ items:
             palette: apply_theme(&ctx, ThemeMode::Light),
             applied_theme_key: Some((ThemeMode::Light, false)),
             last_use_window_frame: None,
+            floating_pill_was_visible: false,
+            floating_pill_layer_sync_frames: 0,
+            fonts_purged_for_hibernation: false,
+            hibernation_memory_purged: false,
+            hibernation_purge_flush_frames: 0,
+            macos_pre_hibernate_size: None,
+            macos_pending_show_after_resize: false,
             tray_available: true,
             hidden_to_tray: false,
             last_wake_at: None,
             ui_hibernating,
             win_ctrl,
             shutdown_dispatched: false,
+            desktop_widget: DesktopWidgetState::default(),
             command_palette: CommandPaletteState::default(),
             proxies_view: ProxiesViewState::default(),
             profiles_view: ProfilesViewState::default(),
@@ -2920,6 +3318,201 @@ items:
             NavPage::TrafficLogs,
             "clicking sidebar mini traffic card must navigate to TrafficLogs"
         );
+    }
+
+    #[test]
+    fn desktop_widget_prevents_hibernation_when_hidden_to_tray_and_applies_actions() {
+        let ctx = egui::Context::default();
+        let palette = apply_theme(&ctx, ThemeMode::Light);
+        let mut init_snap = build_rich_test_snapshot();
+        init_snap.app_config.show_floating_window = false;
+        init_snap.app_config.show_desktop_widget = true;
+        init_snap.app_config.desktop_widget_size = cp_types::DesktopWidgetSize::Medium;
+        let snapshot = Arc::new(RwLock::new(init_snap));
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ui_hibernating = Arc::new(AtomicBool::new(false));
+        let ctrl_concrete = Arc::new(HeadlessWinCtrl::new(true));
+        let win_ctrl: Arc<dyn WindowController> = ctrl_concrete.clone();
+
+        let mut app = ClashPartyNativeApp {
+            snapshot: Arc::clone(&snapshot),
+            cmd_tx,
+            data_dir: PathBuf::from("."),
+            current_page: NavPage::Proxies,
+            palette,
+            applied_theme_key: Some((ThemeMode::Light, false)),
+            last_use_window_frame: None,
+            floating_pill_was_visible: false,
+            floating_pill_layer_sync_frames: 0,
+            fonts_purged_for_hibernation: false,
+            hibernation_memory_purged: false,
+            hibernation_purge_flush_frames: 0,
+            macos_pre_hibernate_size: None,
+            macos_pending_show_after_resize: false,
+            tray_available: true,
+            hidden_to_tray: false,
+            last_wake_at: None,
+            ui_hibernating: Arc::clone(&ui_hibernating),
+            win_ctrl,
+            shutdown_dispatched: false,
+            desktop_widget: DesktopWidgetState::default(),
+            command_palette: CommandPaletteState::default(),
+            proxies_view: ProxiesViewState::default(),
+            profiles_view: ProfilesViewState::default(),
+            overrides_view: OverridesViewState::default(),
+            connections_view: ConnectionsViewState::default(),
+            rules_view: RulesViewState::default(),
+            network_view: NetworkViewState::default(),
+            traffic_logs_view: TrafficLogsViewState::default(),
+            settings_view: SettingsViewState::default(),
+            dismissed_toast_ids: HashSet::new(),
+            local_toast: None,
+        };
+
+        // Closing main window to tray while desktop widget is enabled must NOT hibernate on any OS
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut snap = app.snapshot.read().clone();
+            app.handle_close_action(ctx, &mut snap, false);
+        });
+        assert!(app.hidden_to_tray);
+        assert!(
+            !ui_hibernating.load(Ordering::Acquire),
+            "active desktop widget must keep ui_hibernating == false"
+        );
+
+        // Applying desktop widget actions updates snapshot optimistically and dispatches CoreCommands
+        let mut woke = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut snap = app.snapshot.read().clone();
+            woke = app.apply_desktop_widget_actions(
+                ctx,
+                &mut snap,
+                vec![
+                    DesktopWidgetUiAction::CoreWidget(cp_types::WidgetAction::TogglePrimaryProxy),
+                    DesktopWidgetUiAction::CycleSize,
+                    DesktopWidgetUiAction::SetPinToDesktop(false),
+                    DesktopWidgetUiAction::SetLocked(true),
+                    DesktopWidgetUiAction::CoreWidget(cp_types::WidgetAction::OpenMainWindow),
+                ],
+            );
+        });
+        assert!(woke, "OpenMainWindow widget action must wake main window");
+        assert!(!app.hidden_to_tray);
+        assert!(ctrl_concrete.is_visible());
+        assert_eq!(
+            snapshot.read().app_config.desktop_widget_size,
+            cp_types::DesktopWidgetSize::Large
+        );
+        assert!(!snapshot.read().app_config.desktop_widget_pin_desktop);
+        assert!(snapshot.read().app_config.desktop_widget_locked);
+
+        let mut emitted = Vec::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            emitted.push(cmd);
+        }
+        assert!(emitted.iter().any(|c| matches!(
+            c,
+            CoreCommand::ExecuteWidgetAction(cp_types::WidgetAction::TogglePrimaryProxy)
+        )));
+        assert!(emitted.iter().any(|c| matches!(
+            c,
+            CoreCommand::ExecuteWidgetAction(cp_types::WidgetAction::OpenMainWindow)
+        )));
+        assert!(emitted.iter().any(|c| matches!(
+            c,
+            CoreCommand::UpdateAppPreferences {
+                desktop_widget_size: cp_types::DesktopWidgetSize::Large,
+                desktop_widget_pin_desktop: false,
+                desktop_widget_locked: true,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn hibernation_purge_releases_fonts_trims_memory_and_restores_on_wake() {
+        let mut snap = build_rich_test_snapshot();
+        snap.app_config.release_window_on_close = true;
+        snap.app_config.show_desktop_widget = false;
+        snap.app_config.show_floating_window = false;
+        let snapshot = Arc::new(RwLock::new(snap));
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel::<CoreCommand>();
+        let ui_hibernating = Arc::new(AtomicBool::new(false));
+        let ctrl_concrete = Arc::new(HeadlessWinCtrl::new(true));
+        let win_ctrl: Arc<dyn WindowController> = ctrl_concrete.clone();
+
+        let ctx = egui::Context::default();
+        let mut app = ClashPartyNativeApp {
+            snapshot: Arc::clone(&snapshot),
+            cmd_tx,
+            data_dir: PathBuf::from("."),
+            current_page: NavPage::Proxies,
+            palette: ThemePalette::studio_cream_light(),
+            applied_theme_key: Some((ThemeMode::Light, false)),
+            last_use_window_frame: None,
+            floating_pill_was_visible: false,
+            floating_pill_layer_sync_frames: 0,
+            fonts_purged_for_hibernation: false,
+            hibernation_memory_purged: false,
+            hibernation_purge_flush_frames: 0,
+            macos_pre_hibernate_size: None,
+            macos_pending_show_after_resize: false,
+            tray_available: true,
+            hidden_to_tray: false,
+            last_wake_at: None,
+            ui_hibernating: Arc::clone(&ui_hibernating),
+            win_ctrl,
+            shutdown_dispatched: false,
+            desktop_widget: DesktopWidgetState::default(),
+            command_palette: CommandPaletteState::default(),
+            proxies_view: ProxiesViewState::default(),
+            profiles_view: ProfilesViewState::default(),
+            overrides_view: OverridesViewState::default(),
+            connections_view: ConnectionsViewState::default(),
+            rules_view: RulesViewState::default(),
+            network_view: NetworkViewState::default(),
+            traffic_logs_view: TrafficLogsViewState::default(),
+            settings_view: SettingsViewState::default(),
+            dismissed_toast_ids: HashSet::new(),
+            local_toast: None,
+        };
+
+        // 1. Hide with release_window_on_close = true purges CJK font atlas and arms 2-frame flush.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut snap_copy = app.snapshot.read().clone();
+            app.handle_close_action(ctx, &mut snap_copy, false);
+        });
+        assert!(app.hidden_to_tray);
+        assert!(app.hibernation_memory_purged);
+        assert!(app.fonts_purged_for_hibernation);
+        assert_eq!(app.hibernation_purge_flush_frames, 2);
+        assert_eq!(ctrl_concrete.trim_memory_count.load(Ordering::Acquire), 0);
+
+        // 2. Two idle hidden flush steps drain TexturesDelta and trigger trim_memory() exactly once.
+        for _ in 0..2 {
+            if app.hibernation_purge_flush_frames > 0 {
+                app.hibernation_purge_flush_frames -= 1;
+                if app.hibernation_purge_flush_frames == 0 {
+                    app.win_ctrl.trim_memory();
+                }
+            }
+        }
+        assert_eq!(ctrl_concrete.trim_memory_count.load(Ordering::Acquire), 1);
+
+        // 3. Re-calling purge while already purged is idempotent (no duplicate trim).
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.purge_resources_for_hibernation(ctx, true);
+        });
+        assert_eq!(ctrl_concrete.trim_memory_count.load(Ordering::Acquire), 1);
+
+        // 4. Wake restores fonts and resets purge flags cleanly.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.wake_main_window(ctx);
+        });
+        assert!(!app.hidden_to_tray);
+        assert!(!app.fonts_purged_for_hibernation);
+        assert!(!app.hibernation_memory_purged);
+        assert!(!ctrl_concrete.hibernated_shrink.load(Ordering::Acquire));
     }
 
     #[test]

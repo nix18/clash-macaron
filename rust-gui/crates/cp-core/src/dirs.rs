@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use cp_types::{
-    AppConfig, ControledMihomoConfig, FloatingWindowSavedState, OverrideConfig, ProfileConfig,
-    WindowSavedState,
+    AppConfig, ControledMihomoConfig, DesktopWidgetSavedState, FloatingWindowSavedState,
+    OverrideConfig, ProfileConfig, WindowSavedState,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::fs::{self, File};
@@ -128,6 +128,42 @@ pub fn ensure_data_subdirs(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// On Unix, when running elevated (`euid == 0`) inside a non-root user's data directory, restores
+/// the file's `(uid, gid)` to match its parent directory so subsequent normal-user launches can
+/// still read and replace config, profile, lock, and runtime files cleanly.
+#[cfg(unix)]
+pub fn preserve_parent_owner_if_root(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: `geteuid` is a thread-safe POSIX syscall taking no pointers.
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    let Ok(parent_meta) = fs::metadata(parent) else {
+        return;
+    };
+    let (target_uid, target_gid) = (parent_meta.uid(), parent_meta.gid());
+    if target_uid == 0 {
+        return;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path buffer; `lchown` avoids following symlinks
+    // and failure is intentionally non-fatal.
+    unsafe {
+        let _ = libc::lchown(c_path.as_ptr(), target_uid, target_gid);
+    }
+}
+
+#[cfg(not(unix))]
+pub fn preserve_parent_owner_if_root(_path: &Path) {}
+
 /// Atomically writes `bytes` to `path` using a sibling temporary file + `sync_all` + `rename`.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
@@ -159,6 +195,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
+
+    preserve_parent_owner_if_root(&tmp_path);
 
     if let Err(rename_err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
@@ -201,6 +239,14 @@ pub fn window_state_path(data_dir: &Path) -> PathBuf {
 
 pub fn floating_window_state_path(data_dir: &Path) -> PathBuf {
     data_dir.join("floating-window-state.json")
+}
+
+pub fn desktop_widget_state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("desktop-widget.yaml")
+}
+
+pub fn widget_snapshot_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("widget-snapshot.json")
 }
 
 pub fn profiles_dir(data_dir: &Path) -> PathBuf {
@@ -649,4 +695,33 @@ pub fn save_floating_window_state(data_dir: &Path, state: &FloatingWindowSavedSt
     let json = serde_json::to_vec_pretty(state)
         .context("failed to serialize FloatingWindowSavedState to JSON")?;
     atomic_write(&path, &json)
+}
+
+/// Loads saved desktop widget coordinates from `<data_dir>/desktop-widget.yaml`,
+/// safely falling back to defaults when missing, empty, or malformed.
+pub fn load_desktop_widget_state(data_dir: &Path) -> DesktopWidgetSavedState {
+    let path = desktop_widget_state_path(data_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return DesktopWidgetSavedState::default();
+    };
+    if raw.trim().is_empty() {
+        return DesktopWidgetSavedState::default();
+    }
+    match serde_yaml_ng::from_str::<Option<DesktopWidgetSavedState>>(&raw) {
+        Ok(Some(state)) => state,
+        Ok(None) => DesktopWidgetSavedState::default(),
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to parse desktop-widget.yaml, falling back to default"
+            );
+            DesktopWidgetSavedState::default()
+        }
+    }
+}
+
+/// Atomically persists desktop widget coordinates to `<data_dir>/desktop-widget.yaml`.
+pub fn save_desktop_widget_state(data_dir: &Path, state: &DesktopWidgetSavedState) -> Result<()> {
+    save_yaml(&desktop_widget_state_path(data_dir), state)
 }

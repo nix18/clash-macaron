@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -20,6 +21,8 @@ pub struct InstanceHandoffPayload {
     pub deep_link: Option<(String, String)>,
     #[serde(default)]
     pub replace_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widget_action: Option<cp_types::WidgetAction>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +52,7 @@ pub struct PrimaryInstanceGuard {
     metadata_path: PathBuf,
     std_listener: Option<TcpListener>,
     token: String,
+    accepting: Arc<AtomicBool>,
     stop_tx: Option<watch::Sender<bool>>,
     // Declared last so `metadata_path` is removed before the kernel lock handle closes on drop.
     _lock_file: File,
@@ -56,6 +60,7 @@ pub struct PrimaryInstanceGuard {
 
 impl Drop for PrimaryInstanceGuard {
     fn drop(&mut self) {
+        self.accepting.store(false, Ordering::Release);
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(true);
         }
@@ -110,6 +115,7 @@ fn try_open_exclusive_lock(lock_path: &Path) -> Result<Option<File>> {
         // kernel advisory lock that the OS automatically releases upon process termination.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
+            crate::dirs::preserve_parent_owner_if_root(lock_path);
             Ok(Some(file))
         } else {
             let err = std::io::Error::last_os_error();
@@ -176,6 +182,7 @@ fn write_restricted_endpoint_meta(metadata_path: &Path, meta: &InstanceEndpointM
             .with_context(|| format!("failed to create {}", tmp_path.display()))?;
         f.write_all(&serialized)?;
         f.sync_all()?;
+        crate::dirs::preserve_parent_owner_if_root(&tmp_path);
     }
 
     #[cfg(not(unix))]
@@ -229,12 +236,16 @@ fn build_primary_guard(
         metadata_path,
         std_listener: Some(listener),
         token,
+        accepting: Arc::new(AtomicBool::new(true)),
         stop_tx: None,
         _lock_file: lock_file,
     })
 }
 
-fn try_forward_to_primary(metadata_path: &Path, payload: &InstanceHandoffPayload) -> Result<()> {
+pub(crate) fn try_forward_to_primary(
+    metadata_path: &Path,
+    payload: &InstanceHandoffPayload,
+) -> Result<()> {
     let raw = fs::read_to_string(metadata_path)
         .with_context(|| format!("failed to read {}", metadata_path.display()))?;
     let meta: InstanceEndpointMeta =
@@ -326,6 +337,12 @@ pub fn acquire_or_handoff(
 }
 
 impl PrimaryInstanceGuard {
+    /// Marks this primary instance as shutting down so incoming loopback handoff requests
+    /// are immediately rejected with `ERR shutting_down` instead of swallowing a relaunch.
+    pub fn stop_accepting_handoffs(&self) {
+        self.accepting.store(false, Ordering::Release);
+    }
+
     /// Spawns the asynchronous loopback listener on the active Tokio runtime to receive deep links
     /// and focus-wakeup requests from subsequent executable launches.
     pub fn spawn_handoff_server(
@@ -340,6 +357,7 @@ impl PrimaryInstanceGuard {
         let listener = tokio::net::TcpListener::from_std(std_listener)
             .context("failed to register single-instance TcpListener with Tokio")?;
         let expected_token = self.token.clone();
+        let accepting_flag = Arc::clone(&self.accepting);
         let (stop_tx, mut stop_rx) = watch::channel(false);
         self.stop_tx = Some(stop_tx);
 
@@ -356,6 +374,7 @@ impl PrimaryInstanceGuard {
                             continue;
                         };
                         let token = expected_token.clone();
+                        let accepting = Arc::clone(&accepting_flag);
                         let tx = cmd_tx.clone();
                         let snap = Arc::clone(&snapshot);
                         let notify = Arc::clone(&wake_notify);
@@ -365,11 +384,32 @@ impl PrimaryInstanceGuard {
                             let limited = read_half.take(16 * 1024);
                             let mut lines = tokio::io::BufReader::new(limited).lines();
 
+                            if !accepting.load(Ordering::Acquire) {
+                                // Drain the already-sent request line briefly so closing does not
+                                // race an OS TCP RST against our shutdown error response.
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(50),
+                                    lines.next_line(),
+                                )
+                                .await;
+                                let _ = write_half.write_all(b"ERR shutting_down\n").await;
+                                let _ = write_half.flush().await;
+                                let _ = write_half.shutdown().await;
+                                return;
+                            }
+
                             let Ok(Ok(Some(raw_line))) =
                                 tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await
                             else {
                                 return;
                             };
+
+                            if !accepting.load(Ordering::Acquire) {
+                                let _ = write_half.write_all(b"ERR shutting_down\n").await;
+                                let _ = write_half.flush().await;
+                                let _ = write_half.shutdown().await;
+                                return;
+                            }
 
                             let Ok(req) = serde_json::from_str::<WireHandoffRequest>(&raw_line) else {
                                 let _ = write_half.write_all(b"ERR_INVALID\n").await;
@@ -386,10 +426,18 @@ impl PrimaryInstanceGuard {
                                 snap.write().quit_requested = true;
                                 notify();
                             } else {
+                                let has_deep_link = req.payload.deep_link.is_some();
                                 if let Some((name, url)) = req.payload.deep_link {
                                     let _ = tx.send(CoreCommand::AddRemoteProfile { name, url });
                                 }
-                                if req.payload.wake {
+                                let action_wakes = if let Some(action) = req.payload.widget_action {
+                                    let wakes = action.wakes_main_window();
+                                    let _ = tx.send(CoreCommand::ExecuteWidgetAction(action));
+                                    wakes
+                                } else {
+                                    false
+                                };
+                                if req.payload.wake || has_deep_link || action_wakes {
                                     snap.write().show_window_requested = true;
                                     notify();
                                 }

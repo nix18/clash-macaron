@@ -843,6 +843,10 @@ async fn start_core_runtime_and_command_dispatch_end_to_end() {
             use_window_frame: false,
             show_floating_window: false,
             spin_floating_icon: true,
+            show_desktop_widget: false,
+            desktop_widget_size: cp_types::DesktopWidgetSize::Medium,
+            desktop_widget_pin_desktop: true,
+            desktop_widget_locked: false,
             release_window_on_close: true,
             hide_unavailable_proxies: true,
             disable_animations: false,
@@ -1495,6 +1499,7 @@ async fn single_instance_guard_forwards_deep_links_and_wakes_primary() {
             wake: true,
             deep_link: None,
             replace_running: false,
+            widget_action: None,
         },
     )
     .expect("acquire primary instance");
@@ -1526,6 +1531,7 @@ async fn single_instance_guard_forwards_deep_links_and_wakes_primary() {
                     "https://sub.example.com/clash?token=a+b".to_string(),
                 )),
                 replace_running: false,
+                widget_action: None,
             },
         )
     })
@@ -1558,6 +1564,7 @@ async fn single_instance_guard_forwards_deep_links_and_wakes_primary() {
                 wake: true,
                 deep_link: None,
                 replace_running: true,
+                widget_action: None,
             },
         )
     });
@@ -4659,6 +4666,10 @@ async fn update_app_preferences_persists_silent_start_and_guards_uninstalled_spe
             use_window_frame: false,
             show_floating_window: false,
             spin_floating_icon: false,
+            show_desktop_widget: false,
+            desktop_widget_size: cp_types::DesktopWidgetSize::Medium,
+            desktop_widget_pin_desktop: true,
+            desktop_widget_locked: false,
             release_window_on_close: true,
             hide_unavailable_proxies: false,
             disable_animations: false,
@@ -4708,4 +4719,709 @@ async fn update_app_preferences_persists_silent_start_and_guards_uninstalled_spe
     let persisted = dirs::load_or_init_app_config(tmp.path()).expect("reload persisted config");
     assert!(persisted.silent_start);
     assert_eq!(persisted.core, CoreVariant::Mihomo);
+}
+
+#[test]
+fn desktop_widget_state_yaml_roundtrip_and_malformed_fallback() {
+    use cp_types::DesktopWidgetSavedState;
+
+    let tmp = TempTestDir::new("desktop_widget_state");
+    assert_eq!(
+        dirs::desktop_widget_state_path(tmp.path()),
+        tmp.path().join("desktop-widget.yaml")
+    );
+    assert_eq!(
+        dirs::widget_snapshot_path(tmp.path()),
+        tmp.path().join("widget-snapshot.json")
+    );
+
+    // Missing file returns default coordinates
+    let def = dirs::load_desktop_widget_state(tmp.path());
+    assert_eq!(def.x, None);
+    assert_eq!(def.y, None);
+
+    // Save & reload roundtrip preserving unknown keys
+    let mut saved = DesktopWidgetSavedState {
+        x: Some(1280),
+        y: Some(64),
+        extra: BTreeMap::new(),
+    };
+    saved
+        .extra
+        .insert("monitor".to_string(), Value::String("primary".to_string()));
+    dirs::save_desktop_widget_state(tmp.path(), &saved).expect("save desktop-widget.yaml");
+
+    let loaded = dirs::load_desktop_widget_state(tmp.path());
+    assert_eq!(loaded.x, Some(1280));
+    assert_eq!(loaded.y, Some(64));
+    assert_eq!(
+        loaded.extra.get("monitor"),
+        Some(&Value::String("primary".to_string()))
+    );
+
+    // Malformed YAML degrades cleanly to default without panicking
+    fs::write(dirs::desktop_widget_state_path(tmp.path()), "x: [broken").unwrap();
+    let fallback = dirs::load_desktop_widget_state(tmp.path());
+    assert_eq!(fallback.x, None);
+    assert_eq!(fallback.y, None);
+}
+
+#[tokio::test]
+async fn instance_handoff_supports_legacy_json_and_silent_widget_actions() {
+    use crate::instance::{acquire_or_handoff, InstanceAcquireOutcome, InstanceHandoffPayload};
+    use cp_types::{CoreCommand, UiSnapshot, WidgetAction};
+    use parking_lot::RwLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // 1. Legacy JSON payload without `widget_action` must deserialize cleanly
+    let legacy_json = r#"{"wake":true,"deep_link":null,"replace_running":false}"#;
+    let parsed_legacy: InstanceHandoffPayload =
+        serde_json::from_str(legacy_json).expect("deserialize legacy handoff JSON");
+    assert!(parsed_legacy.wake);
+    assert_eq!(parsed_legacy.deep_link, None);
+    assert!(!parsed_legacy.replace_running);
+    assert_eq!(parsed_legacy.widget_action, None);
+
+    // `widget_action: None` must be omitted from serialized wire JSON for backward compatibility
+    let encoded_legacy = serde_json::to_string(&parsed_legacy).expect("serialize legacy payload");
+    assert!(!encoded_legacy.contains("widget_action"));
+
+    // 2. End-to-end loopback handoff: silent TogglePrimaryProxy must NOT wake main window,
+    //    whereas OpenMainWindow MUST wake main window.
+    let tmp = TempTestDir::new("handoff_widget");
+    let data_dir = tmp.path().to_path_buf();
+    let first = acquire_or_handoff(
+        &data_dir,
+        InstanceHandoffPayload {
+            wake: true,
+            deep_link: None,
+            replace_running: false,
+            widget_action: None,
+        },
+    )
+    .expect("acquire primary instance");
+    let mut primary_guard = match first {
+        InstanceAcquireOutcome::Primary(g) => g,
+        InstanceAcquireOutcome::ForwardedToRunning => panic!("expected primary guard"),
+    };
+
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let snapshot = Arc::new(RwLock::new(UiSnapshot::default()));
+    let wake_hits = Arc::new(AtomicUsize::new(0));
+    let wake_hits_cb = Arc::clone(&wake_hits);
+    let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        wake_hits_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    primary_guard
+        .spawn_handoff_server(cmd_tx, Arc::clone(&snapshot), wake_cb)
+        .expect("start handoff server");
+
+    // Silent widget action (`wake: false`, `!wakes_main_window()`)
+    let dir_silent = data_dir.clone();
+    let silent_res = tokio::task::spawn_blocking(move || {
+        acquire_or_handoff(
+            &dir_silent,
+            InstanceHandoffPayload {
+                wake: false,
+                deep_link: None,
+                replace_running: false,
+                widget_action: Some(WidgetAction::TogglePrimaryProxy),
+            },
+        )
+    })
+    .await
+    .unwrap()
+    .expect("forward silent widget action");
+    assert!(matches!(
+        silent_res,
+        InstanceAcquireOutcome::ForwardedToRunning
+    ));
+
+    let cmd1 = tokio::time::timeout(std::time::Duration::from_secs(2), cmd_rx.recv())
+        .await
+        .expect("receive silent widget command")
+        .expect("channel open");
+    assert!(matches!(
+        cmd1,
+        CoreCommand::ExecuteWidgetAction(WidgetAction::TogglePrimaryProxy)
+    ));
+    assert!(
+        !snapshot.read().show_window_requested,
+        "silent widget action must not request main window focus"
+    );
+    assert_eq!(wake_hits.load(Ordering::SeqCst), 0);
+
+    // Waking widget action (`OpenMainWindow`)
+    let dir_open = data_dir.clone();
+    let open_res = tokio::task::spawn_blocking(move || {
+        acquire_or_handoff(
+            &dir_open,
+            InstanceHandoffPayload {
+                wake: false,
+                deep_link: None,
+                replace_running: false,
+                widget_action: Some(WidgetAction::OpenMainWindow),
+            },
+        )
+    })
+    .await
+    .unwrap()
+    .expect("forward open widget action");
+    assert!(matches!(
+        open_res,
+        InstanceAcquireOutcome::ForwardedToRunning
+    ));
+
+    let cmd2 = tokio::time::timeout(std::time::Duration::from_secs(2), cmd_rx.recv())
+        .await
+        .expect("receive open widget command")
+        .expect("channel open");
+    assert!(matches!(
+        cmd2,
+        CoreCommand::ExecuteWidgetAction(WidgetAction::OpenMainWindow)
+    ));
+    assert!(snapshot.read().show_window_requested);
+    assert_eq!(wake_hits.load(Ordering::SeqCst), 1);
+
+    drop(primary_guard);
+}
+
+#[tokio::test]
+async fn core_runtime_executes_widget_actions_and_persists_widget_snapshot() {
+    use crate::{start_core_runtime, widget_bridge, CoreHandle, CoreInitOptions};
+    use cp_types::{AppLanguage, CoreCommand, DesktopWidgetSize, ThemeMode, WidgetAction};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempTestDir::new("runtime_widget");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+    dirs::atomic_write_str(
+        &dirs::mihomo_config_path(tmp.path()),
+        "mixed-port: 0\nmode: rule\n",
+    )
+    .unwrap();
+
+    let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let CoreHandle {
+        cmd_tx,
+        snapshot,
+        mut shutdown_done_rx,
+        ..
+    } = start_core_runtime(
+        CoreInitOptions {
+            display_version: "2.0.5.7".to_string(),
+            upstream_version: "2.0.5".to_string(),
+            force_portable: true,
+            startup_instant: Instant::now(),
+            data_dir_override: Some(tmp.path().to_path_buf()),
+            allow_external_attach: false,
+            ..CoreInitOptions::default()
+        },
+        notify,
+    )
+    .await
+    .expect("start core runtime");
+
+    cmd_tx
+        .send(CoreCommand::UpdateAppPreferences {
+            theme: ThemeMode::Dark,
+            language: AppLanguage::EnUs,
+            silent_start: false,
+            use_window_frame: false,
+            show_floating_window: false,
+            spin_floating_icon: true,
+            show_desktop_widget: true,
+            desktop_widget_size: DesktopWidgetSize::Large,
+            desktop_widget_pin_desktop: false,
+            desktop_widget_locked: true,
+            release_window_on_close: true,
+            hide_unavailable_proxies: false,
+            disable_animations: false,
+            auto_check_update: false,
+            github_proxy: String::new(),
+            enable_smart_override: true,
+            smart_use_light_gbm: true,
+            smart_collect_data: false,
+            smart_strategy: SmartCoreStrategy::StickySessions,
+            delay_test_url: "https://www.gstatic.com/generate_204".to_string(),
+            delay_test_timeout: 5000,
+            delay_test_concurrency: 16,
+        })
+        .unwrap();
+
+    cmd_tx
+        .send(CoreCommand::ExecuteWidgetAction(WidgetAction::SetMode {
+            mode: OutboundMode::Global,
+        }))
+        .unwrap();
+    cmd_tx
+        .send(CoreCommand::ExecuteWidgetAction(
+            WidgetAction::OpenMainWindow,
+        ))
+        .unwrap();
+    cmd_tx.send(CoreCommand::Shutdown).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !*shutdown_done_rx.borrow_and_update() {
+            if shutdown_done_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("shutdown_done_rx must signal true promptly");
+
+    {
+        let snap = snapshot.read();
+        assert!(snap.app_config.show_desktop_widget);
+        assert_eq!(
+            snap.app_config.desktop_widget_size,
+            DesktopWidgetSize::Large
+        );
+        assert!(!snap.app_config.desktop_widget_pin_desktop);
+        assert!(snap.app_config.desktop_widget_locked);
+        assert_eq!(snap.mihomo_config.mode, OutboundMode::Global);
+        assert!(snap.show_window_requested);
+    }
+
+    let persisted_cfg = dirs::load_or_init_app_config(tmp.path()).expect("reload app config");
+    assert!(persisted_cfg.show_desktop_widget);
+    assert_eq!(persisted_cfg.desktop_widget_size, DesktopWidgetSize::Large);
+    assert!(!persisted_cfg.desktop_widget_pin_desktop);
+    assert!(persisted_cfg.desktop_widget_locked);
+
+    let raw_snap = fs::read_to_string(dirs::widget_snapshot_path(tmp.path()))
+        .expect("widget-snapshot.json must exist after runtime updates");
+    let parsed_snap: widget_bridge::WidgetSnapshotPayload =
+        serde_json::from_str(&raw_snap).expect("parse widget-snapshot.json");
+    assert_eq!(
+        parsed_snap.schema_version,
+        widget_bridge::WIDGET_SNAPSHOT_SCHEMA_VERSION
+    );
+    assert_eq!(parsed_snap.app_version, "2.0.5.7");
+    assert_eq!(parsed_snap.mode, "global");
+    assert_eq!(parsed_snap.theme, "dark");
+    assert_eq!(parsed_snap.language, "en-US");
+    assert!(!parsed_snap.core_running);
+}
+
+#[tokio::test]
+async fn primary_instance_guard_rejects_handoffs_after_stop_accepting() {
+    use crate::instance::{
+        acquire_or_handoff, try_forward_to_primary, InstanceAcquireOutcome, InstanceHandoffPayload,
+    };
+    use cp_types::UiSnapshot;
+    use parking_lot::RwLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let tmp = TempTestDir::new("stop_handoff");
+    let data_dir = tmp.path().to_path_buf();
+
+    let first = acquire_or_handoff(
+        &data_dir,
+        InstanceHandoffPayload {
+            wake: true,
+            deep_link: None,
+            replace_running: false,
+            widget_action: None,
+        },
+    )
+    .expect("acquire primary instance");
+    let mut primary_guard = match first {
+        InstanceAcquireOutcome::Primary(g) => g,
+        InstanceAcquireOutcome::ForwardedToRunning => panic!("expected primary guard"),
+    };
+
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let snapshot = Arc::new(RwLock::new(UiSnapshot::default()));
+    let wake_hits = Arc::new(AtomicUsize::new(0));
+    let wake_hits_cb = Arc::clone(&wake_hits);
+    let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        wake_hits_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    primary_guard
+        .spawn_handoff_server(cmd_tx, Arc::clone(&snapshot), wake_cb)
+        .expect("start handoff server");
+
+    // Signal shutdown on the primary guard: incoming handoffs must be rejected rather than swallowed.
+    primary_guard.stop_accepting_handoffs();
+
+    let meta_path = data_dir.join("single-instance.json");
+    let forward_res = tokio::task::spawn_blocking(move || {
+        try_forward_to_primary(
+            &meta_path,
+            &InstanceHandoffPayload {
+                wake: true,
+                deep_link: Some((
+                    "RelaunchSub".to_string(),
+                    "https://example.com/sub.yaml".to_string(),
+                )),
+                replace_running: false,
+                widget_action: None,
+            },
+        )
+    })
+    .await
+    .unwrap();
+    let err =
+        forward_res.expect_err("handoff must be rejected once stop_accepting_handoffs is called");
+    assert!(
+        err.to_string().contains("ERR shutting_down"),
+        "expected 'ERR shutting_down' rejection, got: {err:#}"
+    );
+    assert!(
+        matches!(
+            cmd_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "shutting-down primary must not dispatch rejected handoff commands"
+    );
+    assert!(!snapshot.read().show_window_requested);
+    assert_eq!(wake_hits.load(Ordering::SeqCst), 0);
+
+    // Concurrent relaunch while the old guard is tearing down must retry and acquire Primary cleanly.
+    // Synchronize the drop with a started flag so the blocking worker genuinely hits contention
+    // before `primary_guard` drops without relying on a flaky blind sleep.
+    let dir_relaunch = data_dir.clone();
+    let relaunch_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started_worker = Arc::clone(&relaunch_started);
+    let relaunch_task = tokio::task::spawn_blocking(move || {
+        started_worker.store(true, Ordering::Release);
+        acquire_or_handoff(
+            &dir_relaunch,
+            InstanceHandoffPayload {
+                wake: true,
+                deep_link: None,
+                replace_running: false,
+                widget_action: None,
+            },
+        )
+    });
+    while !relaunch_started.load(Ordering::Acquire) {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    drop(primary_guard);
+
+    let relaunch_outcome = relaunch_task
+        .await
+        .unwrap()
+        .expect("relaunch must acquire primary lock once old guard drops");
+    assert!(matches!(
+        relaunch_outcome,
+        InstanceAcquireOutcome::Primary(_)
+    ));
+}
+
+#[tokio::test]
+async fn add_remote_profile_unwraps_subscription_deep_link_and_fetches_mock_http() {
+    use crate::{start_core_runtime, CoreHandle, CoreInitOptions};
+    use cp_types::CoreCommand;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (req_tx, req_rx) = tokio::sync::oneshot::channel::<String>();
+
+    let server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req_line = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let _ = req_tx.send(req_line);
+
+            let body = "proxies: []\nrules:\n  - MATCH,DIRECT\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let tmp = TempTestDir::new("dl_remote_add");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+    dirs::atomic_write_str(
+        &dirs::mihomo_config_path(tmp.path()),
+        "mixed-port: 0\nmode: rule\n",
+    )
+    .unwrap();
+
+    let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let CoreHandle {
+        cmd_tx,
+        snapshot,
+        mut shutdown_done_rx,
+        ..
+    } = start_core_runtime(
+        CoreInitOptions {
+            display_version: "2.0.5.7".to_string(),
+            upstream_version: "2.0.5".to_string(),
+            force_portable: true,
+            startup_instant: Instant::now(),
+            data_dir_override: Some(tmp.path().to_path_buf()),
+            allow_external_attach: false,
+            ..CoreInitOptions::default()
+        },
+        notify,
+    )
+    .await
+    .expect("start core runtime");
+
+    let expected_url = format!("http://127.0.0.1:{}/sub.yaml?token=a+b", addr.port());
+    let deep_link = format!(
+        "clash://install-config?url=http%3A%2F%2F127.0.0.1%3A{}%2Fsub.yaml%3Ftoken%3Da+b&name=DeepLink%20Airport",
+        addr.port()
+    );
+    cmd_tx
+        .send(CoreCommand::AddRemoteProfile {
+            name: "install-config".to_string(),
+            url: deep_link,
+        })
+        .unwrap();
+
+    let received_req_line = tokio::time::timeout(Duration::from_secs(5), req_rx)
+        .await
+        .expect("mock HTTP server should receive subscription fetch")
+        .expect("request line channel");
+    assert!(
+        received_req_line.starts_with("GET /sub.yaml?token=a+b "),
+        "unexpected mock HTTP request line: {received_req_line}"
+    );
+
+    let mut imported_item = None;
+    for _ in 0..120 {
+        {
+            let snap = snapshot.read();
+            if let Some(item) = snap
+                .profiles
+                .items
+                .iter()
+                .find(|p| p.url.as_deref() == Some(expected_url.as_str()))
+            {
+                imported_item = Some(item.clone());
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let item = imported_item.expect("deep-link remote subscription must be imported into snapshot");
+    assert_eq!(item.name, "DeepLink Airport");
+    assert_eq!(item.url.as_deref(), Some(expected_url.as_str()));
+
+    cmd_tx.send(CoreCommand::Shutdown).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !*shutdown_done_rx.borrow_and_update() {
+            if shutdown_done_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("shutdown_done_rx must complete cleanly");
+
+    server.abort();
+}
+
+#[test]
+fn macos_grant_core_osascript_sets_setuid_with_tcc_fallback_and_heals_root_data_dir() {
+    let sidecar_bin =
+        PathBuf::from("/Applications/Clash Macaron.app/Contents/Resources/sidecar/mihomo");
+    let cores_dir = PathBuf::from("/Users/alice's/Library/Application Support/mihomo-party/cores/");
+    let specific_bin = PathBuf::from(
+        "/Users/alice's/Library/Application Support/mihomo-party/cores/mihomo-specific",
+    );
+    let data_dir = PathBuf::from("/Users/alice's/Library/Application Support/mihomo-party/");
+
+    let script = platform::build_macos_grant_core_osascript(
+        &[sidecar_bin, specific_bin],
+        &cores_dir,
+        &data_dir,
+        Some((501, 20)),
+    );
+    assert!(script.contains("with administrator privileges"));
+    assert!(script.contains("chown root:admin"));
+    assert!(script.contains("chmod 4755"));
+    assert!(
+        script.contains("rm -f")
+            && script.contains("/usr/bin/install -o root -g admin -m 4755")
+            && script.contains("cores/mihomo"),
+        "bundle sidecar must stage via atomic rm -f + install -m 4755 if macOS TCC blocks .app: {script}"
+    );
+    assert!(
+        !script.contains("install -o root -g admin -m 4755 '/Users/alice'\\''s/Library/Application Support/mihomo-party/cores/mihomo-specific'"),
+        "core already in cores_dir must grant in place without redundant install fallback: {script}"
+    );
+    assert!(
+        script.contains("-prune -o -user 0 -exec chown -h 501:20")
+            && !script.contains("mihomo-party//cores"),
+        "must trim trailing slash so find -prune protects cores_dir while healing root-owned data_dir files: {script}"
+    );
+
+    let relaunch_args = platform::build_elevated_relaunch_args(
+        vec![
+            "-psn_0_123456".to_string(),
+            "clash-macaron://widget/toggle-tun".to_string(),
+            "--minimized".to_string(),
+        ],
+        &data_dir,
+        false,
+    );
+    assert!(!relaunch_args.iter().any(|a| a.starts_with("-psn_")));
+    assert!(!relaunch_args
+        .iter()
+        .any(|a| a.to_ascii_lowercase().starts_with("clash-macaron:")));
+    assert!(relaunch_args.iter().any(|a| a == "--minimized"));
+    assert!(relaunch_args.iter().any(|a| a == "--replace-running"));
+}
+
+#[tokio::test]
+async fn initial_connect_recovers_proxy_groups_when_first_poll_returns_empty() {
+    use crate::controller::ControllerState;
+    use crate::ipc::{IpcEndpoint, MihomoClient};
+    use cp_types::OutboundMode;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock mihomo controller");
+    let addr = listener.local_addr().unwrap();
+    let proxies_calls = Arc::new(AtomicUsize::new(0));
+    let reload_calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&proxies_calls);
+    let reload_srv = Arc::clone(&reload_calls);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let calls_conn = Arc::clone(&calls_srv);
+            let reload_conn = Arc::clone(&reload_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default();
+                let (status, body) = if first_line.starts_with("PUT /configs") {
+                    reload_conn.fetch_add(1, Ordering::AcqRel);
+                    ("204 No Content", String::new())
+                } else if first_line.starts_with("GET /proxies ") {
+                    let count = calls_conn.fetch_add(1, Ordering::AcqRel);
+                    if count == 0 && reload_conn.load(Ordering::Acquire) == 0 {
+                        // First poll after hydration delay is still empty -> triggers PUT /configs reload.
+                        ("200 OK", r#"{"proxies":{}}"#.to_string())
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"proxies":{"Proxy":{"name":"Proxy","type":"Selector","now":"HK-01","all":["HK-01"],"alive":true},"HK-01":{"name":"HK-01","type":"Trojan","alive":true,"udp":true,"history":[{"delay":38}]}}}"#
+                                .to_string(),
+                        )
+                    }
+                } else {
+                    ("200 OK", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let tmp = TempTestDir::new("initial_groups_recover");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+    let compiled_path = dirs::work_config_path(tmp.path());
+    dirs::atomic_write_str(
+        &compiled_path,
+        "proxies:\n  - name: HK-01\n    type: ss\n    server: 1.1.1.1\n    port: 443\n    cipher: aes-128-gcm\n    password: test\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - HK-01\nrules:\n  - MATCH,Proxy\n",
+    )
+    .unwrap();
+
+    let client = MihomoClient::new(IpcEndpoint::Http {
+        base_url: format!("http://127.0.0.1:{}", addr.port()),
+        secret: None,
+    });
+    let (_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let (groups, did_reload) = ControllerState::recover_empty_initial_proxy_groups(
+        &client,
+        tmp.path(),
+        &compiled_path,
+        OutboundMode::Rule,
+        false,
+        Duration::from_millis(20),
+        &mut shutdown_rx,
+    )
+    .await;
+
+    assert!(
+        did_reload,
+        "managed core with compiled proxy-groups must issue PUT /configs reload when re-poll is still empty"
+    );
+    assert_eq!(reload_calls.load(Ordering::Acquire), 1);
+    assert!(proxies_calls.load(Ordering::Acquire) >= 2);
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.name == "Proxy" && g.all.iter().any(|n| n.name == "HK-01")),
+        "recovered proxy groups must contain Proxy -> HK-01"
+    );
+
+    // Guard-rail 1: When first delayed GET /proxies already returns groups, PUT /configs must NOT run.
+    let prev_reloads = reload_calls.load(Ordering::Acquire);
+    let (groups_warm, reloaded_warm) = ControllerState::recover_empty_initial_proxy_groups(
+        &client,
+        tmp.path(),
+        &compiled_path,
+        OutboundMode::Rule,
+        false,
+        Duration::from_millis(10),
+        &mut shutdown_rx,
+    )
+    .await;
+    assert!(!reloaded_warm);
+    assert_eq!(reload_calls.load(Ordering::Acquire), prev_reloads);
+    assert!(!groups_warm.is_empty());
+
+    // Guard-rail 2: Attached external core (`was_attached = true`) must NEVER issue PUT /configs even when empty.
+    proxies_calls.store(0, Ordering::Release);
+    reload_calls.store(0, Ordering::Release);
+    let (groups_attached, reloaded_attached) = ControllerState::recover_empty_initial_proxy_groups(
+        &client,
+        tmp.path(),
+        &compiled_path,
+        OutboundMode::Rule,
+        true,
+        Duration::from_millis(10),
+        &mut shutdown_rx,
+    )
+    .await;
+    assert!(!reloaded_attached);
+    assert_eq!(reload_calls.load(Ordering::Acquire), 0);
+    assert!(groups_attached.is_empty());
+
+    server.abort();
 }

@@ -1,11 +1,11 @@
 ; Clash Macaron - Windows Unicode NSIS Installer Script
 ; Usage:
-;   makensis /NOCD /DVERSION=2.0.5.6 /DDIST_DIR=C:\path\to\stage /DOUT_FILE=C:\path\to\setup.exe /DARCH=x64 rust-gui\installer\clash-party-rust.nsi
+;   makensis /NOCD /DVERSION=2.0.5.7 /DDIST_DIR=C:\path\to\stage /DOUT_FILE=C:\path\to\setup.exe /DARCH=x64 rust-gui\installer\clash-party-rust.nsi
 
 Unicode True
 
 !ifndef VERSION
-  !define VERSION "2.0.5.6"
+  !define VERSION "2.0.5.7"
 !endif
 
 !ifndef ARCH
@@ -71,7 +71,7 @@ InstallDirRegKey HKLM "${INSTALL_REG_KEY}" "Install_Dir"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
-; Four-part Windows PE Version Info (e.g. 2.0.5.6)
+; Four-part Windows PE Version Info (e.g. 2.0.5.7)
 VIProductVersion "${VERSION}"
 VIFileVersion "${VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${APP_DISPLAY_NAME}"
@@ -194,7 +194,7 @@ Section "Clash Macaron Core & Native GUI" SecMain
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\${UNINSTALL_EXE}" "" "$INSTDIR\${UNINSTALL_EXE}" 0
   CreateShortCut "$DESKTOP\Clash Macaron.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 
-  ; Register clash:// and mihomo:// deep-link URI schemes
+  ; Register clash://, mihomo:// and clash-macaron:// deep-link URI schemes
   WriteRegStr HKCR "clash" "" "URL:Clash Macaron Protocol"
   WriteRegStr HKCR "clash" "URL Protocol" ""
   WriteRegStr HKCR "clash\DefaultIcon" "" "$INSTDIR\${APP_EXE},0"
@@ -204,6 +204,11 @@ Section "Clash Macaron Core & Native GUI" SecMain
   WriteRegStr HKCR "mihomo" "URL Protocol" ""
   WriteRegStr HKCR "mihomo\DefaultIcon" "" "$INSTDIR\${APP_EXE},0"
   WriteRegStr HKCR "mihomo\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
+
+  WriteRegStr HKCR "clash-macaron" "" "URL:Clash Macaron Protocol"
+  WriteRegStr HKCR "clash-macaron" "URL Protocol" ""
+  WriteRegStr HKCR "clash-macaron\DefaultIcon" "" "$INSTDIR\${APP_EXE},0"
+  WriteRegStr HKCR "clash-macaron\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
 
   ; Compute installed size in KB for Windows Installed Apps
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
@@ -253,6 +258,7 @@ Section "Uninstall"
   DeleteRegKey HKLM "${UNINSTALL_REG_KEY}"
   DeleteRegKey HKCR "clash"
   DeleteRegKey HKCR "mihomo"
+  DeleteRegKey HKCR "clash-macaron"
 
   ; Preserve user configuration data in %APPDATA%\mihomo-party by default
   DetailPrint "User profiles and settings in %APPDATA%\mihomo-party have been preserved."

@@ -13,9 +13,9 @@ use crate::theme::{
 };
 use crate::views::{measure_macaron_pill_width, toggle_switch};
 use cp_types::{
-    format_bytes, AppLanguage, AppUpdateStatus, CoreCommand, CoreVariant, FindProcessMode,
-    MihomoDnsConfig, MihomoSnifferConfig, OpenDirTarget, SmartCoreStrategy, SysProxyConfig,
-    ThemeMode, TunConfig, UiSnapshot, DEFAULT_PAC_SCRIPT,
+    format_bytes, AppLanguage, AppUpdateStatus, CoreCommand, CoreVariant, DesktopWidgetSize,
+    FindProcessMode, MihomoDnsConfig, MihomoSnifferConfig, OpenDirTarget, SmartCoreStrategy,
+    SysProxyConfig, ThemeMode, TunConfig, UiSnapshot, DEFAULT_PAC_SCRIPT,
 };
 use egui::{
     pos2, vec2, Align, ComboBox, CornerRadius, DragValue, Frame, Layout, Margin, RichText,
@@ -767,6 +767,10 @@ impl SettingsViewState {
         let mut show_float = snap.app_config.show_floating_window;
         let mut spin_float = snap.app_config.spin_floating_icon;
         let mut disable_anims = snap.app_config.disable_animations;
+        let mut show_widget = snap.app_config.show_desktop_widget;
+        let mut widget_size = snap.app_config.desktop_widget_size;
+        let mut widget_pin = snap.app_config.desktop_widget_pin_desktop;
+        let mut widget_locked = snap.app_config.desktop_widget_locked;
         let mut instant_changed = false;
 
         settings_group_card(ui, palette, |ui| {
@@ -910,6 +914,115 @@ impl SettingsViewState {
             );
         });
 
+        ui.add_space(18.0);
+
+        settings_section_header(
+            ui,
+            "sec_hdr_desktop_widget",
+            if i18n.is_zh() {
+                "桌面小组件（Shadowrocket × 马卡龙风格）"
+            } else {
+                "Desktop Widget (Shadowrocket × Macaron)"
+            },
+            0.0,
+            palette,
+            |_| {},
+        );
+
+        settings_group_card(ui, palette, |ui| {
+            settings_row(
+                ui,
+                "row_widget_enable",
+                i18n.tr(TextKey::DesktopWidget),
+                Some(if i18n.is_zh() {
+                    "macOS 开箱即用贴靠桌面层，同时提供 SwiftUI WidgetKit 扩展源码供签名打包集成"
+                } else {
+                    "Pins cleanly to the macOS desktop layer out of the box, with SwiftUI WidgetKit extension source for signed builds"
+                }),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    if toggle_switch(ui, &mut show_widget, palette).changed() {
+                        instant_changed = true;
+                    }
+                },
+            );
+
+            let size_opts = [
+                (
+                    DesktopWidgetSize::Small,
+                    i18n.tr(TextKey::DesktopWidgetSizeSmall),
+                ),
+                (
+                    DesktopWidgetSize::Medium,
+                    i18n.tr(TextKey::DesktopWidgetSizeMedium),
+                ),
+                (
+                    DesktopWidgetSize::Large,
+                    i18n.tr(TextKey::DesktopWidgetSizeLarge),
+                ),
+            ];
+            let size_w = measure_segmented_width(ui, widget_size, &size_opts);
+            settings_row(
+                ui,
+                "row_widget_size",
+                i18n.tr(TextKey::DesktopWidgetSizeLabel),
+                Some(if i18n.is_zh() {
+                    "遵循 Apple 标准三档桌面小组件尺寸，支持一键循环切换"
+                } else {
+                    "Standard Apple desktop widget sizes; cycle directly from the widget"
+                }),
+                size_w,
+                false,
+                palette,
+                |ui| {
+                    if let Some(next_sz) = segmented_control(ui, widget_size, &size_opts, palette) {
+                        widget_size = next_sz;
+                        instant_changed = true;
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_widget_pin_desktop",
+                i18n.tr(TextKey::DesktopWidgetPinDesktop),
+                Some(if i18n.is_zh() {
+                    "开启后贴靠桌面壁纸层（macOS 原生桌面层级），关闭则悬浮置顶显示"
+                } else {
+                    "Pin to the macOS desktop wallpaper layer; turn off to float always on top"
+                }),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    if toggle_switch(ui, &mut widget_pin, palette).changed() {
+                        instant_changed = true;
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_widget_locked",
+                i18n.tr(TextKey::DesktopWidgetLockPosition),
+                Some(if i18n.is_zh() {
+                    "锁定小组件坐标防止误触拖拽移动"
+                } else {
+                    "Lock widget position to prevent accidental dragging"
+                }),
+                36.0,
+                true,
+                palette,
+                |ui| {
+                    if toggle_switch(ui, &mut widget_locked, palette).changed() {
+                        instant_changed = true;
+                    }
+                },
+            );
+        });
+
         if instant_changed {
             dispatch_updated_prefs(snap, snapshot_lock, cmd_tx, |cfg| {
                 cfg.app_theme = next_theme;
@@ -917,6 +1030,10 @@ impl SettingsViewState {
                 cfg.show_floating_window = show_float;
                 cfg.spin_floating_icon = spin_float;
                 cfg.disable_animations = disable_anims;
+                cfg.show_desktop_widget = show_widget;
+                cfg.desktop_widget_size = widget_size;
+                cfg.desktop_widget_pin_desktop = widget_pin;
+                cfg.desktop_widget_locked = widget_locked;
             });
         }
     }
@@ -2458,7 +2575,13 @@ impl SettingsViewState {
                 ui,
                 "row_net_tun",
                 i18n.tr(TextKey::TunMode),
-                Some(if i18n.is_zh() {
+                Some(if cfg!(target_os = "macos") {
+                    if i18n.is_zh() {
+                        "通过虚拟网卡接管全局三层流量（首次授权内核后永久生效，无需以管理员重启界面）"
+                    } else {
+                        "Capture global L3 IP traffic via virtual interface (one-time core authorization persists automatically)"
+                    }
+                } else if i18n.is_zh() {
                     "通过虚拟网卡接管全局三层流量（需管理员权限）"
                 } else {
                     "Capture global L3 IP traffic via virtual network interface"
@@ -4210,5 +4333,63 @@ mod tests {
             other => panic!("expected UpdateAppPreferences, got {other:?}"),
         }
         assert!(snap_lock.read().app_config.silent_start);
+    }
+
+    #[test]
+    fn desktop_widget_settings_size_selector_dispatches_update_app_preferences() {
+        let ctx = egui::Context::default();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut snap = UiSnapshot::default();
+        snap.app_config.desktop_widget_size = DesktopWidgetSize::Medium;
+
+        let snap_lock = Arc::new(RwLock::new(snap.clone()));
+        let mut view = SettingsViewState::default();
+
+        let out1 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts = collect_rendered_texts(&out1);
+        assert!(texts
+            .iter()
+            .any(|t| t == "桌面小组件（Shadowrocket × 马卡龙风格）"));
+        assert!(texts.iter().any(|t| t == "贴靠桌面壁纸层"));
+        assert!(texts.iter().any(|t| t == "锁定小组件位置"));
+
+        let large_rect =
+            find_text_rect(&out1, "大 364×364").expect("Large size segment must be rendered");
+        let click_pos = large_rect.center();
+        for pressed in [true, false] {
+            let _ = run_settings_frame(
+                &ctx,
+                &mut view,
+                &snap,
+                &snap_lock,
+                &cmd_tx,
+                vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+
+        match cmd_rx
+            .try_recv()
+            .expect("clicking Large widget size must emit UpdateAppPreferences")
+        {
+            CoreCommand::UpdateAppPreferences {
+                desktop_widget_size,
+                ..
+            } => {
+                assert_eq!(desktop_widget_size, DesktopWidgetSize::Large);
+            }
+            other => panic!("expected UpdateAppPreferences, got {other:?}"),
+        }
+        assert_eq!(
+            snap_lock.read().app_config.desktop_widget_size,
+            DesktopWidgetSize::Large
+        );
     }
 }
