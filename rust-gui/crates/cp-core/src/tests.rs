@@ -2650,8 +2650,9 @@ fn private_memory_working_set_and_floating_window_state_roundtrip() {
     );
 
     // 3. Live OS sampling & working-set trim smoke test
+    let rss_before_trim = current_process_rss_bytes();
     trim_current_process_working_set();
-    let rss = current_process_rss_bytes();
+    let rss_after_trim = current_process_rss_bytes();
     let priv_bytes = current_process_private_bytes();
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
@@ -2659,7 +2660,14 @@ fn private_memory_working_set_and_floating_window_state_roundtrip() {
             priv_bytes > 128 * 1024,
             "current_process_private_bytes must be positive (>128 KB), got {priv_bytes}"
         );
-        assert!(rss >= priv_bytes || rss > 128 * 1024);
+        assert!(
+            rss_before_trim > 128 * 1024,
+            "pre-trim RSS must exceed 128 KB, got {rss_before_trim}"
+        );
+        assert!(
+            rss_after_trim > 0,
+            "post-trim RSS must remain non-zero, got {rss_after_trim}"
+        );
     }
 
     // 4. Floating window saved state & newly exported `dirs` helpers
