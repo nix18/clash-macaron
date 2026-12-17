@@ -5,7 +5,8 @@ use crate::icons::{
     VectorIcon,
 };
 use crate::primitives::{
-    info_tiles_grid, macaron_pill_badge, segmented_control, split_row, text_input_box,
+    dismissible_notice_banner, info_tiles_grid, macaron_pill_badge, segmented_control, split_row,
+    text_input_box, InlineNoticeTracker,
 };
 use crate::theme::{
     tint_fill, MacaronTriad, ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_DISPLAY,
@@ -223,6 +224,8 @@ pub struct NetworkViewState {
     cached_topo_fingerprint: u64,
     cached_topo_roots: Vec<TopoDataNode>,
     cached_topo_stats: TopologySummaryStats,
+    route_err_tracker: InlineNoticeTracker,
+    ip_err_tracker: InlineNoticeTracker,
 }
 
 impl Default for NetworkViewState {
@@ -252,6 +255,8 @@ impl Default for NetworkViewState {
             cached_topo_fingerprint: 0,
             cached_topo_roots: Vec::new(),
             cached_topo_stats: TopologySummaryStats::default(),
+            route_err_tracker: InlineNoticeTracker::default(),
+            ip_err_tracker: InlineNoticeTracker::default(),
         }
     }
 }
@@ -797,16 +802,29 @@ impl NetworkViewState {
 
             if trigger_preview && !self.route_query.host_or_ip.trim().is_empty() {
                 self.dns_answers_expanded = false;
+                self.route_err_tracker.reset();
                 let mut clean_q = self.route_query.clone();
                 clean_q.host_or_ip = clean_q.host_or_ip.trim().to_string();
                 clean_q.process_name = clean_q.process_name.trim().to_string();
                 let _ = cmd_tx.send(CoreCommand::PreviewRoute(clean_q));
             }
 
-            if let Some(ref err) = snap.network_probe.route_preview_error {
+            if self.route_err_tracker.would_show(
+                snap.network_probe.route_preview_error.as_deref(),
+                Some(12.0),
+            ) {
                 ui.add_space(10.0);
-                render_inline_error_banner(ui, err, palette);
             }
+            dismissible_notice_banner(
+                ui,
+                "cp_network_route_err_notice",
+                &mut self.route_err_tracker,
+                VectorIcon::AlertTriangle,
+                snap.network_probe.route_preview_error.as_deref(),
+                palette.sakura,
+                Some(12.0),
+                snap.app_config.disable_animations,
+            );
 
             if let Some(ref outcome) = snap.network_probe.route_preview {
                 ui.add_space(12.0);
@@ -1276,6 +1294,7 @@ impl NetworkViewState {
                         )
                         .clicked()
                         {
+                            self.ip_err_tracker.reset();
                             let _ = cmd_tx.send(CoreCommand::RunExitIpProbe(Some(active_provider)));
                         }
                     });
@@ -1307,13 +1326,26 @@ impl NetworkViewState {
             if let Some(next_provider) =
                 segmented_control(ui, active_provider, &provider_options, palette)
             {
+                self.ip_err_tracker.reset();
                 let _ = cmd_tx.send(CoreCommand::RunExitIpProbe(Some(next_provider)));
             }
 
-            if let Some(ref err) = snap.network_probe.ip_error {
+            if self
+                .ip_err_tracker
+                .would_show(snap.network_probe.ip_error.as_deref(), Some(12.0))
+            {
                 ui.add_space(10.0);
-                render_inline_error_banner(ui, err, palette);
             }
+            dismissible_notice_banner(
+                ui,
+                "cp_network_ip_err_notice",
+                &mut self.ip_err_tracker,
+                VectorIcon::AlertTriangle,
+                snap.network_probe.ip_error.as_deref(),
+                palette.sakura,
+                Some(12.0),
+                snap.app_config.disable_animations,
+            );
 
             ui.add_space(12.0);
 
@@ -3452,25 +3484,6 @@ fn render_ip_geo_panel(
     ];
 
     info_tiles_grid(ui, "cp_exit_ip_geo_tiles_v2", &fields, 175.0, palette);
-}
-
-fn render_inline_error_banner(ui: &mut Ui, err: &str, palette: &ThemePalette) {
-    Frame::new()
-        .fill(palette.sakura.wash)
-        .stroke(Stroke::new(1.0_f32, palette.sakura.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui_icon(ui, VectorIcon::AlertTriangle, 14.0, palette.sakura.ink);
-                ui.label(
-                    RichText::new(err)
-                        .size(FONT_CAPTION)
-                        .color(palette.sakura.ink),
-                );
-            });
-        });
 }
 
 /// Resolves the harmonized [`MacaronTriad`] for a specific topology node, specializing Exit Nodes

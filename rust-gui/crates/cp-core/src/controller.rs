@@ -11,11 +11,11 @@ use crate::profile;
 use crate::updater;
 use anyhow::{Context, Result};
 use cp_types::{
-    AppConfig, AppUpdateStatus, ControledMihomoConfig, CoreCommand, CoreVariant, IpGeoInfo,
-    IpProviderKind, LogEntry, LogLevel, MihomoDnsAnswer, NetworkLatencyTarget, OpenDirTarget,
-    OutboundMode, OverrideConfig, OverrideItem, ProfileConfig, ProfileCustomRules, ProxyGroupView,
-    ResourceMetrics, RoutePreviewOutcome, RoutePreviewQuery, RuleExtraInfo, RuleItem,
-    SysProxyConfig, ToastLevel, ToastMessage, UiSnapshot,
+    AppConfig, AppLanguage, AppUpdateStatus, ControledMihomoConfig, CoreCommand, CoreVariant,
+    IpGeoInfo, IpProviderKind, LogEntry, LogLevel, MihomoDnsAnswer, NetworkLatencyTarget,
+    OpenDirTarget, OutboundMode, OverrideConfig, OverrideItem, ProfileConfig, ProfileCustomRules,
+    ProxyGroupView, ResourceMetrics, RoutePreviewOutcome, RoutePreviewQuery, RuleExtraInfo,
+    RuleItem, SysProxyConfig, ToastLevel, ToastMessage, UiSnapshot,
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -4331,6 +4331,50 @@ impl ControllerState {
                 }
             }
 
+            CoreCommand::ToggleAutoLaunch(enable) => {
+                let silent_start = self.snapshot.read().app_config.silent_start;
+                let apply_res = tokio::task::spawn_blocking(move || {
+                    platform::set_auto_launch(enable, silent_start)
+                })
+                .await;
+                let actual = tokio::task::spawn_blocking(platform::check_auto_launch)
+                    .await
+                    .unwrap_or(false);
+                {
+                    self.snapshot.write().auto_launch_enabled = actual;
+                }
+                (self.repaint_notify)();
+
+                let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                match apply_res {
+                    Ok(Ok(())) => {
+                        let msg = match (enable, is_en) {
+                            (true, true) => "Launch at login enabled",
+                            (true, false) => "已开启开机自启",
+                            (false, true) => "Launch at login disabled",
+                            (false, false) => "已关闭开机自启",
+                        };
+                        self.toast(ToastLevel::Success, msg);
+                    }
+                    Ok(Err(err)) => {
+                        let msg = if is_en {
+                            format!("Failed to update launch at login: {err:#}")
+                        } else {
+                            format!("设置开机自启失败: {err:#}")
+                        };
+                        self.toast(ToastLevel::Error, msg);
+                    }
+                    Err(join_err) => {
+                        let msg = if is_en {
+                            format!("Auto-launch background task failed: {join_err}")
+                        } else {
+                            format!("开机自启后台任务异常: {join_err}")
+                        };
+                        self.toast(ToastLevel::Error, msg);
+                    }
+                }
+            }
+
             CoreCommand::RequestAdminRestart => {
                 #[cfg(target_os = "linux")]
                 {
@@ -7346,6 +7390,9 @@ pub async fn start_core_runtime(
     );
 
     let is_elevated = platform::is_process_elevated();
+    let auto_launch_enabled = tokio::task::spawn_blocking(platform::check_auto_launch)
+        .await
+        .unwrap_or(false);
     let gui_rss_bytes = platform::current_process_rss_bytes();
     let gui_private_bytes = platform::current_process_private_bytes();
     let startup_ms = opts.startup_instant.elapsed().as_millis() as u64;
@@ -7362,6 +7409,7 @@ pub async fn start_core_runtime(
         release_repo: release_repo.clone(),
         core_version: String::new(),
         core_running: false,
+        auto_launch_enabled,
         data_dir: data_dir.clone(),
         app_config: app_cfg.clone(),
         mihomo_config: mihomo_cfg.clone(),

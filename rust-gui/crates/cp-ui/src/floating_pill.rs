@@ -54,48 +54,48 @@ struct MacaronPillColors {
 impl MacaronPillColors {
     const fn for_dark(is_dark: bool) -> Self {
         if is_dark {
-            // Twilight Cocoa (Dark)
+            // Midnight Cocoa Macaron (Dark)
             Self {
-                card_bg: (0x26, 0x21, 0x33),
+                card_bg: (0x2B, 0x27, 0x31),
                 card_alpha: 246,
-                border: (0x53, 0x47, 0x70),
-                medallion_bg: (0x7C, 0x6B, 0xA8),
-                orbital_ring: (0xE0, 0xD2, 0xFC),
-                cat_fill: (0xFF, 0xFD, 0xF9),
-                ear_left_mint: (0x7E, 0xE0, 0xBC),
-                ear_right_sky: (0x9E, 0xD1, 0xFA),
-                cat_eye: (0x26, 0x21, 0x33),
-                cat_nose: (0xFF, 0xB5, 0xBC),
-                up_sky: (0x9E, 0xD1, 0xFA),
-                down_mint: (0x7E, 0xE0, 0xBC),
-                mode_rule_sky: (0x9E, 0xD1, 0xFA),
-                mode_global_lavender: (0xCD, 0xB8, 0xF2),
-                mode_direct_peach: (0xFF, 0xC9, 0x9A),
-                mode_stopped_sakura: (0xFF, 0x9A, 0xA5),
-                tun_ring_mint: (0x7E, 0xE0, 0xBC),
-                tun_halo_fill: (0x1F, 0x3B, 0x34),
+                border: (0x51, 0x49, 0x5B),
+                medallion_bg: (0xB8, 0xAC, 0xE6),
+                orbital_ring: (0x68, 0x5B, 0x8E),
+                cat_fill: (0x22, 0x1D, 0x29),
+                ear_left_mint: (0x98, 0xD4, 0xBA),
+                ear_right_sky: (0xA6, 0xCC, 0xEA),
+                cat_eye: (0xEA, 0xE3, 0xDC),
+                cat_nose: (0xE6, 0xA9, 0xB2),
+                up_sky: (0xA6, 0xCC, 0xEA),
+                down_mint: (0x98, 0xD4, 0xBA),
+                mode_rule_sky: (0xA6, 0xCC, 0xEA),
+                mode_global_lavender: (0xC5, 0xB7, 0xEC),
+                mode_direct_peach: (0xE6, 0xBC, 0x98),
+                mode_stopped_sakura: (0xE6, 0xA9, 0xB2),
+                tun_ring_mint: (0x98, 0xD4, 0xBA),
+                tun_halo_fill: (0x22, 0x32, 0x2C),
             }
         } else {
-            // Studio Cream Macaron (Light)
+            // Vanilla Oat Patisserie (Light)
             Self {
-                card_bg: (0xFF, 0xF9, 0xF2),
+                card_bg: (0xFC, 0xF9, 0xF4),
                 card_alpha: 246,
-                border: (0xE5, 0xD3, 0xC0),
-                medallion_bg: (0x4A, 0x45, 0x60),
-                orbital_ring: (0xCD, 0xB8, 0xF2),
-                cat_fill: (0xFF, 0xF9, 0xF2),
-                ear_left_mint: (0xA6, 0xE3, 0xCA),
-                ear_right_sky: (0xA9, 0xD2, 0xF5),
-                cat_eye: (0x4A, 0x45, 0x60),
-                cat_nose: (0xFF, 0xB5, 0xBC),
-                up_sky: (0x2F, 0x6F, 0xA8),
-                down_mint: (0x23, 0x85, 0x66),
-                mode_rule_sky: (0x2F, 0x6F, 0xA8),
-                mode_global_lavender: (0x75, 0x52, 0xBE),
-                mode_direct_peach: (0xC2, 0x60, 0x1D),
-                mode_stopped_sakura: (0xCF, 0x4E, 0x5C),
-                tun_ring_mint: (0x23, 0x85, 0x66),
-                tun_halo_fill: (0xE6, 0xF7, 0xF0),
+                border: (0xDD, 0xD2, 0xC4),
+                medallion_bg: (0x76, 0x68, 0xA6),
+                orbital_ring: (0xD1, 0xC7, 0xE8),
+                cat_fill: (0xFC, 0xF9, 0xF4),
+                ear_left_mint: (0xBD, 0xD9, 0xCB),
+                ear_right_sky: (0xC3, 0xD7, 0xE8),
+                cat_eye: (0x45, 0x3D, 0x3B),
+                cat_nose: (0xE7, 0xC4, 0xC9),
+                up_sky: (0x3B, 0x65, 0x8E),
+                down_mint: (0x2E, 0x6E, 0x56),
+                mode_rule_sky: (0x3B, 0x65, 0x8E),
+                mode_global_lavender: (0x65, 0x55, 0x99),
+                mode_direct_peach: (0x94, 0x53, 0x28),
+                mode_stopped_sakura: (0xA6, 0x48, 0x56),
+                tun_ring_mint: (0x2E, 0x6E, 0x56),
+                tun_halo_fill: (0xEC, 0xF5, 0xF0),
             }
         }
     }
@@ -2395,13 +2395,14 @@ mod tests {
     #[test]
     fn macaron_pill_palette_matches_light_and_dark_design_tokens() {
         let light = MacaronPillColors::for_dark(false);
-        assert_eq!(light.card_bg, (0xFF, 0xF9, 0xF2));
+        assert_eq!(light.card_bg, (0xFC, 0xF9, 0xF4));
         assert_eq!(light.card_alpha, 246);
-        assert_eq!(light.border, (0xE5, 0xD3, 0xC0));
-        assert_eq!(light.medallion_bg, (0x4A, 0x45, 0x60));
-        assert_eq!(light.orbital_ring, (0xCD, 0xB8, 0xF2));
-        assert_eq!(light.up_sky, (0x2F, 0x6F, 0xA8));
-        assert_eq!(light.down_mint, (0x23, 0x85, 0x66));
+        assert_eq!(light.border, (0xDD, 0xD2, 0xC4));
+        assert_eq!(light.medallion_bg, (0x76, 0x68, 0xA6));
+        assert_eq!(light.orbital_ring, (0xD1, 0xC7, 0xE8));
+        assert_eq!(light.cat_fill, (0xFC, 0xF9, 0xF4));
+        assert_eq!(light.up_sky, (0x3B, 0x65, 0x8E));
+        assert_eq!(light.down_mint, (0x2E, 0x6E, 0x56));
         assert_eq!(
             light.mode_dot_rgb(true, OutboundMode::Rule),
             light.mode_rule_sky
@@ -2416,12 +2417,14 @@ mod tests {
         );
 
         let dark = MacaronPillColors::for_dark(true);
-        assert_eq!(dark.card_bg, (0x26, 0x21, 0x33));
+        assert_eq!(dark.card_bg, (0x2B, 0x27, 0x31));
         assert_eq!(dark.card_alpha, 246);
-        assert_eq!(dark.border, (0x53, 0x47, 0x70));
-        assert_eq!(dark.medallion_bg, (0x7C, 0x6B, 0xA8));
-        assert_eq!(dark.orbital_ring, (0xE0, 0xD2, 0xFC));
-        assert_eq!(dark.up_sky, (0x9E, 0xD1, 0xFA));
-        assert_eq!(dark.down_mint, (0x7E, 0xE0, 0xBC));
+        assert_eq!(dark.border, (0x51, 0x49, 0x5B));
+        assert_eq!(dark.medallion_bg, (0xB8, 0xAC, 0xE6));
+        assert_eq!(dark.orbital_ring, (0x68, 0x5B, 0x8E));
+        assert_eq!(dark.cat_fill, (0x22, 0x1D, 0x29));
+        assert_eq!(dark.cat_eye, (0xEA, 0xE3, 0xDC));
+        assert_eq!(dark.up_sky, (0xA6, 0xCC, 0xEA));
+        assert_eq!(dark.down_mint, (0x98, 0xD4, 0xBA));
     }
 }

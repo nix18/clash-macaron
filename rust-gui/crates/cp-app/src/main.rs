@@ -477,6 +477,297 @@ fn apply_win11_rounded_corners(hwnd_raw: isize) {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos_native {
+    use super::WindowController;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    #[cfg(target_arch = "aarch64")]
+    type ObjcBool = bool;
+    #[cfg(not(target_arch = "aarch64"))]
+    type ObjcBool = i8;
+
+    #[cfg(target_arch = "aarch64")]
+    const OBJC_YES: ObjcBool = true;
+    #[cfg(not(target_arch = "aarch64"))]
+    const OBJC_YES: ObjcBool = 1;
+
+    #[cfg(target_arch = "aarch64")]
+    const OBJC_NO: ObjcBool = false;
+    #[cfg(not(target_arch = "aarch64"))]
+    const OBJC_NO: ObjcBool = 0;
+
+    #[inline]
+    fn objc_bool_is_false(v: ObjcBool) -> bool {
+        v == OBJC_NO
+    }
+
+    type MsgSend0 = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
+    type MsgSend1Ptr = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void);
+    type MsgSend1Isize = unsafe extern "C" fn(*mut c_void, *const c_void, isize) -> ObjcBool;
+    type MsgSend1Bool = unsafe extern "C" fn(*mut c_void, *const c_void, ObjcBool);
+    type MsgSendVoid = unsafe extern "C" fn(*mut c_void, *const c_void);
+    type ReopenImp =
+        unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, ObjcBool) -> ObjcBool;
+
+    #[cfg(target_arch = "aarch64")]
+    const REOPEN_METHOD_TYPES: &CStr = c"B@:@B";
+    #[cfg(not(target_arch = "aarch64"))]
+    const REOPEN_METHOD_TYPES: &CStr = c"c@:@c";
+
+    static DOCK_REOPEN_WAKER: OnceLock<Arc<dyn WindowController>> = OnceLock::new();
+    static MAIN_NS_WINDOW: AtomicIsize = AtomicIsize::new(0);
+    static ORIG_REOPEN_IMP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+    static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    #[repr(C)]
+    struct DispatchObject {
+        _private: [u8; 0],
+    }
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn object_getClass(obj: *mut c_void) -> *mut c_void;
+        fn class_getInstanceMethod(cls: *mut c_void, sel: *const c_void) -> *mut c_void;
+        fn method_getImplementation(method: *mut c_void) -> *mut c_void;
+        fn method_setImplementation(method: *mut c_void, imp: *mut c_void) -> *mut c_void;
+        fn class_addMethod(
+            cls: *mut c_void,
+            sel: *const c_void,
+            imp: *mut c_void,
+            types: *const c_char,
+        ) -> ObjcBool;
+        fn objc_msgSend();
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "System", kind = "dylib")]
+    extern "C" {
+        static _dispatch_main_q: DispatchObject;
+        fn pthread_main_np() -> c_int;
+        fn dispatch_async_f(
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+
+    pub(super) fn is_hook_installed() -> bool {
+        HOOK_INSTALLED.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_main_ns_window(ns_window: isize) {
+        MAIN_NS_WINDOW.store(ns_window, Ordering::Release);
+    }
+
+    pub(super) fn clear_main_ns_window() {
+        MAIN_NS_WINDOW.store(0, Ordering::Release);
+    }
+
+    pub(super) fn has_main_ns_window() -> bool {
+        MAIN_NS_WINDOW.load(Ordering::Acquire) != 0
+    }
+
+    /// Extracts the main `NSWindow*` address (`isize`, or `0` if unavailable) from
+    /// `eframe::CreationContext` via `raw-window-handle` (`[ns_view window]`).
+    pub(super) fn extract_macos_ns_window(cc: &eframe::CreationContext<'_>) -> isize {
+        let Ok(wh) = cc.window_handle() else {
+            return 0;
+        };
+        let RawWindowHandle::AppKit(handle) = wh.as_raw() else {
+            return 0;
+        };
+        let ns_view: *mut c_void = handle.ns_view.as_ptr();
+        // SAFETY: Invoked on the macOS main thread inside `eframe::run_native`'s creator closure
+        // with a live `NSView*`. `objc_msgSend` is transmuted to an exact fixed-argument function
+        // pointer (`(id, SEL) -> id`) as required by Apple arm64 and x86_64 calling conventions.
+        unsafe {
+            let sel_window = sel_registerName(c"window".as_ptr());
+            let msg_send_0 = std::mem::transmute::<*const (), MsgSend0>(objc_msgSend as *const ());
+            msg_send_0(ns_view, sel_window) as isize
+        }
+    }
+
+    extern "C" fn handle_reopen_trampoline(
+        this: *mut c_void,
+        cmd: *const c_void,
+        sender: *mut c_void,
+        has_visible_windows: ObjcBool,
+    ) -> ObjcBool {
+        if let Some(waker) = DOCK_REOPEN_WAKER.get() {
+            if objc_bool_is_false(has_visible_windows) || !waker.is_visible() {
+                waker.show_and_focus();
+            }
+        }
+        let orig = ORIG_REOPEN_IMP.load(Ordering::Acquire);
+        if !orig.is_null() {
+            // SAFETY: `orig` was captured from `method_getImplementation` for
+            // `applicationShouldHandleReopen:hasVisibleWindows:` with identical C/ObjC ABI.
+            unsafe {
+                let orig_fn = std::mem::transmute::<*mut c_void, ReopenImp>(orig);
+                orig_fn(this, cmd, sender, has_visible_windows)
+            }
+        } else {
+            OBJC_YES
+        }
+    }
+
+    /// Hooks `applicationShouldHandleReopen:hasVisibleWindows:` on `winit`'s live
+    /// `NSApplication` delegate so clicking the Dock icon or launching the app bundle from
+    /// Finder/Spotlight restores the hidden main window.
+    pub(super) fn install_dock_reopen_hook(waker: Arc<dyn WindowController>) {
+        if HOOK_INSTALLED.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = DOCK_REOPEN_WAKER.set(waker);
+
+        // SAFETY: Called once on the macOS main thread after `winit` has created `NSApplication`
+        // and installed its delegate. All `objc_msgSend` calls use exact fixed-argument signatures
+        // and null-check every returned Objective-C object/class handle.
+        unsafe {
+            let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+            if ns_app_cls.is_null() {
+                tracing::warn!("macOS NSApplication class unavailable; Dock reopen hook skipped");
+                return;
+            }
+            let msg_send_0 = std::mem::transmute::<*const (), MsgSend0>(objc_msgSend as *const ());
+            let sel_shared = sel_registerName(c"sharedApplication".as_ptr());
+            let ns_app = msg_send_0(ns_app_cls, sel_shared);
+            if ns_app.is_null() {
+                tracing::warn!(
+                    "macOS shared NSApplication instance unavailable; Dock reopen hook skipped"
+                );
+                return;
+            }
+            let sel_delegate = sel_registerName(c"delegate".as_ptr());
+            let delegate = msg_send_0(ns_app, sel_delegate);
+            if delegate.is_null() {
+                tracing::warn!("macOS NSApplication delegate is null; Dock reopen hook skipped");
+                return;
+            }
+            let cls = object_getClass(delegate);
+            if cls.is_null() {
+                tracing::warn!(
+                    "macOS NSApplication delegate class unavailable; Dock reopen hook skipped"
+                );
+                return;
+            }
+            if HOOK_INSTALLED.swap(true, Ordering::AcqRel) {
+                return;
+            }
+
+            let sel_reopen =
+                sel_registerName(c"applicationShouldHandleReopen:hasVisibleWindows:".as_ptr());
+            let imp_ptr = handle_reopen_trampoline as *const () as *mut c_void;
+            let existing = class_getInstanceMethod(cls, sel_reopen);
+            if !existing.is_null() {
+                let orig = method_getImplementation(existing);
+                ORIG_REOPEN_IMP.store(orig, Ordering::Release);
+            }
+            // Try `class_addMethod` first so inherited superclass methods are never mutated in place.
+            let added = class_addMethod(cls, sel_reopen, imp_ptr, REOPEN_METHOD_TYPES.as_ptr());
+            if !objc_bool_is_false(added) {
+                tracing::debug!("installed macOS Dock reopen hook via class_addMethod");
+            } else if !existing.is_null() {
+                let _ = method_setImplementation(existing, imp_ptr);
+                tracing::debug!("installed macOS Dock reopen hook via method swizzle");
+            } else {
+                HOOK_INSTALLED.store(false, Ordering::Release);
+                tracing::warn!(
+                    "class_addMethod failed for applicationShouldHandleReopen:hasVisibleWindows:"
+                );
+                return;
+            }
+
+            // Refresh AppKit's cached delegate selector conformance flags so `NSApplication`
+            // immediately dispatches Dock reopen clicks to the newly registered method.
+            let msg_send_1_ptr =
+                std::mem::transmute::<*const (), MsgSend1Ptr>(objc_msgSend as *const ());
+            let sel_set_delegate = sel_registerName(c"setDelegate:".as_ptr());
+            msg_send_1_ptr(ns_app, sel_set_delegate, ptr::null_mut());
+            msg_send_1_ptr(ns_app, sel_set_delegate, delegate);
+        }
+    }
+
+    unsafe fn activate_on_main_thread() {
+        let ns_window_raw = MAIN_NS_WINDOW.load(Ordering::Acquire);
+        let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+        if ns_app_cls.is_null() {
+            return;
+        }
+        let msg_send_0 = std::mem::transmute::<*const (), MsgSend0>(objc_msgSend as *const ());
+        let msg_send_1_ptr =
+            std::mem::transmute::<*const (), MsgSend1Ptr>(objc_msgSend as *const ());
+        let msg_send_1_isize =
+            std::mem::transmute::<*const (), MsgSend1Isize>(objc_msgSend as *const ());
+        let msg_send_1_bool =
+            std::mem::transmute::<*const (), MsgSend1Bool>(objc_msgSend as *const ());
+        let msg_send_void =
+            std::mem::transmute::<*const (), MsgSendVoid>(objc_msgSend as *const ());
+
+        let sel_shared = sel_registerName(c"sharedApplication".as_ptr());
+        let ns_app = msg_send_0(ns_app_cls, sel_shared);
+        if !ns_app.is_null() {
+            // `NSApplicationActivationPolicyRegular = 0` keeps Dock icon active and allows foreground activation.
+            let sel_set_policy = sel_registerName(c"setActivationPolicy:".as_ptr());
+            let _ = msg_send_1_isize(ns_app, sel_set_policy, 0);
+
+            let sel_unhide = sel_registerName(c"unhide:".as_ptr());
+            msg_send_1_ptr(ns_app, sel_unhide, ptr::null_mut());
+
+            let sel_activate = sel_registerName(c"activateIgnoringOtherApps:".as_ptr());
+            msg_send_1_bool(ns_app, sel_activate, OBJC_YES);
+        }
+
+        if ns_window_raw != 0 {
+            let win = ns_window_raw as *mut c_void;
+            let sel_deminiaturize = sel_registerName(c"deminiaturize:".as_ptr());
+            msg_send_1_ptr(win, sel_deminiaturize, ptr::null_mut());
+
+            let sel_make_key = sel_registerName(c"makeKeyAndOrderFront:".as_ptr());
+            msg_send_1_ptr(win, sel_make_key, ptr::null_mut());
+
+            let sel_order_front = sel_registerName(c"orderFrontRegardless".as_ptr());
+            msg_send_void(win, sel_order_front);
+        }
+    }
+
+    extern "C" fn activate_dispatch_trampoline(_ctx: *mut c_void) {
+        // SAFETY: Invoked on `_dispatch_main_q` (macOS main thread) by `dispatch_async_f`.
+        // Re-reads `MAIN_NS_WINDOW` on the main thread so shutdown clearing prevents any UAF.
+        unsafe {
+            activate_on_main_thread();
+        }
+    }
+
+    /// Activates the macOS app and orders the main `NSWindow` to the foreground, marshaling onto
+    /// the main dispatch queue automatically when invoked from a background thread.
+    pub(super) fn activate_and_raise_window() {
+        // SAFETY: `pthread_main_np()` is thread-safe on Darwin. When called off the main thread
+        // (e.g. from tray click or single-instance IPC listener threads), `dispatch_async_f`
+        // safely hops to `_dispatch_main_q`, which re-checks `MAIN_NS_WINDOW` on the main thread.
+        unsafe {
+            if pthread_main_np() != 0 {
+                activate_on_main_thread();
+            } else {
+                dispatch_async_f(
+                    ptr::addr_of!(_dispatch_main_q).cast_mut().cast::<c_void>(),
+                    ptr::null_mut(),
+                    activate_dispatch_trampoline,
+                );
+            }
+        }
+    }
+}
+
 /// Thread-safe native OS window & clipboard bridge solving Win32 hidden-window `WM_PAINT`
 /// wake deadlocks, close-from-tray hangs, working-set hibernation, and cross-thread clipboard copy.
 struct NativeWindowWaker {
@@ -530,6 +821,16 @@ impl NativeWindowWaker {
         self.hwnd_raw.store(hwnd, Ordering::Release);
         #[cfg(windows)]
         apply_win11_rounded_corners(hwnd);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_macos_ns_window(&self, ns_window: isize) {
+        macos_native::set_main_ns_window(ns_window);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clear_macos_ns_window(&self) {
+        macos_native::clear_main_ns_window();
     }
 
     fn set_egui_ctx(&self, ctx: egui::Context) {
@@ -660,6 +961,13 @@ impl WindowController for NativeWindowWaker {
                         let _ = ShowWindowAsync(hwnd, cmd);
                     }
                 }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if macos_native::has_main_ns_window() || macos_native::is_hook_installed() {
+                macos_native::activate_and_raise_window();
             }
         }
 
@@ -1013,6 +1321,9 @@ impl ClashPartyAppShell {
             return;
         }
         self.shutdown_completed = true;
+
+        #[cfg(target_os = "macos")]
+        self.win_waker.clear_macos_ns_window();
 
         // Hide floating capsule and remove OS tray icon promptly
         self.floating_capsule.sync(false, true);
@@ -1396,6 +1707,12 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         Box::new(move |cc| {
             let hwnd = cp_ui::floating_pill::extract_win32_hwnd(cc);
             waker_for_creator.set_hwnd(hwnd);
+            #[cfg(target_os = "macos")]
+            {
+                let ns_window = macos_native::extract_macos_ns_window(cc);
+                waker_for_creator.set_macos_ns_window(ns_window);
+                macos_native::install_dock_reopen_hook(Arc::clone(&win_ctrl_for_creator));
+            }
             waker_for_creator.set_egui_ctx(cc.egui_ctx.clone());
 
             let mut initial_hidden = !initial_visible;
@@ -1494,6 +1811,8 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     )
     .map_err(|err| anyhow!("eframe native window loop terminated with error: {err}"));
 
+    #[cfg(target_os = "macos")]
+    win_waker.clear_macos_ns_window();
     win_waker.clear_egui_ctx();
     let _ = shutdown_tx.send(CoreCommand::Shutdown);
     let completed_cleanly = rt.block_on(async {

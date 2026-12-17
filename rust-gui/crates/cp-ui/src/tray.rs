@@ -13,7 +13,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+#[cfg(not(target_os = "macos"))]
+use tray_icon::MouseButtonState;
+use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// Type alias for shared UI snapshot handle (`Arc<parking_lot::RwLock<UiSnapshot>>`).
 pub type SharedUiSnapshot = Arc<RwLock<UiSnapshot>>;
@@ -27,6 +29,7 @@ pub const MAX_NATIVE_MENU_COMMANDS: usize = 65_000;
 const FOOTER_COMMAND_RESERVE: usize = 128;
 
 const ICON_DEFAULT_PNG: &[u8] = include_bytes!("../../../../resources/icon.png");
+const ICON_TEMPLATE_PNG: &[u8] = include_bytes!("../../../../resources/iconTemplate.png");
 const ICON_BLUE_PNG: &[u8] = include_bytes!("../../../../resources/icon_blue.png");
 const ICON_GREEN_PNG: &[u8] = include_bytes!("../../../../resources/icon_green.png");
 const ICON_RED_PNG: &[u8] = include_bytes!("../../../../resources/icon_red.png");
@@ -72,18 +75,53 @@ pub fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
 
 /// Decodes the embedded PNG bytes for a specific [`TrayVisualState`] into `(rgba, width, height)`.
 pub fn decode_tray_state_rgba(state: TrayVisualState) -> Option<(Vec<u8>, u32, u32)> {
+    decode_tray_state_rgba_with_template(state, None, false)
+}
+
+/// Decodes the embedded PNG bytes for a specific [`TrayVisualState`] into `(rgba, width, height)`,
+/// optionally resizing to `target_px x target_px` with `Lanczos3` filtering (used on macOS so
+/// `NSStatusBarButton::setImage:` never initially sizes the status item to 256-512pt wide).
+/// When `use_macos_template` is true, [`TrayVisualState::IdleDefault`] loads
+/// `resources/iconTemplate.png` whose alpha mask preserves transparent eyes/paws under macOS
+/// `NSImage.isTemplate = YES`.
+pub(crate) fn decode_tray_state_rgba_with_template(
+    state: TrayVisualState,
+    target_px: Option<u32>,
+    use_macos_template: bool,
+) -> Option<(Vec<u8>, u32, u32)> {
     let raw = match state {
+        TrayVisualState::IdleDefault if use_macos_template => ICON_TEMPLATE_PNG,
         TrayVisualState::IdleDefault => ICON_DEFAULT_PNG,
         TrayVisualState::SysProxyBlue => ICON_BLUE_PNG,
         TrayVisualState::TunGreen => ICON_GREEN_PNG,
         TrayVisualState::DualTurboRed => ICON_RED_PNG,
     };
-    decode_png_rgba(raw)
+    let img = image::load_from_memory(raw).ok()?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let resized = match target_px {
+        Some(0) => return None,
+        Some(sz) if w != sz || h != sz => {
+            img.resize_exact(sz, sz, image::imageops::FilterType::Lanczos3)
+        }
+        _ => img,
+    };
+    let rgba = resized.into_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    if rw == 0 || rh == 0 {
+        return None;
+    }
+    Some((rgba.into_raw(), rw, rh))
 }
 
 fn load_tray_icon(state: TrayVisualState) -> anyhow::Result<Icon> {
-    let (rgba, w, h) = decode_tray_state_rgba(state)
-        .with_context(|| format!("failed to decode embedded tray PNG for {state:?}"))?;
+    let target_px = cfg!(target_os = "macos").then_some(36);
+
+    let (rgba, w, h) =
+        decode_tray_state_rgba_with_template(state, target_px, cfg!(target_os = "macos"))
+            .with_context(|| format!("failed to decode embedded tray PNG for {state:?}"))?;
     Icon::from_rgba(rgba, w, h).with_context(|| format!("invalid RGBA buffer for {state:?}"))
 }
 
@@ -968,6 +1006,9 @@ fn process_tray_icon_event(
         return TrayIconEventOutcome::Ignored;
     }
     match event {
+        // On macOS, left-click opens the native status-bar menu (`with_menu_on_left_click(true)`),
+        // so suppress the window toggle handler here to avoid flashing the window behind the menu.
+        #[cfg(not(target_os = "macos"))]
         TrayIconEvent::Click {
             button: MouseButton::Left,
             button_state: MouseButtonState::Up,
@@ -1130,11 +1171,20 @@ impl TrayCoreState {
             .context("failed to assemble dynamic system tray menu")?;
         *actions.write() = initial_actions;
 
-        let tray_icon = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
-            .with_menu_on_left_click(false)
             .with_tooltip(&initial_tooltip)
-            .with_icon(icons.get(visual_state))
+            .with_icon(icons.get(visual_state));
+
+        #[cfg(target_os = "macos")]
+        let builder = builder
+            .with_menu_on_left_click(true)
+            .with_icon_as_template(visual_state == TrayVisualState::IdleDefault);
+
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.with_menu_on_left_click(false);
+
+        let tray_icon = builder
             .build()
             .context("failed to create native OS tray icon")?;
 
@@ -1175,6 +1225,12 @@ impl TrayCoreState {
             snap.mihomo_config.tun.enable,
         );
         if next_visual != self.last_visual_state {
+            #[cfg(target_os = "macos")]
+            let _ = self.tray_icon.set_icon_with_as_template(
+                Some(self.icons.get(next_visual)),
+                next_visual == TrayVisualState::IdleDefault,
+            );
+            #[cfg(not(target_os = "macos"))]
             let _ = self.tray_icon.set_icon(Some(self.icons.get(next_visual)));
             self.last_visual_state = next_visual;
         }
@@ -2465,5 +2521,60 @@ mod tests {
         }
 
         assert!(max_seen_id > 10 && (max_seen_id as usize) <= MAX_NATIVE_MENU_COMMANDS);
+    }
+
+    #[test]
+    fn macos_tray_icon_resize_produces_crisp_36x36_rgba_for_all_four_states() {
+        let states = [
+            TrayVisualState::IdleDefault,
+            TrayVisualState::SysProxyBlue,
+            TrayVisualState::TunGreen,
+            TrayVisualState::DualTurboRed,
+        ];
+
+        for state in states {
+            let (rgba, w, h) = decode_tray_state_rgba_with_template(state, Some(36), true)
+                .unwrap_or_else(|| panic!("expected 36x36 RGBA buffer for {state:?}"));
+            assert_eq!(w, 36, "{state:?} width must be 36px (18pt @2x Retina)");
+            assert_eq!(h, 36, "{state:?} height must be 36px (18pt @2x Retina)");
+            assert_eq!(
+                rgba.len(),
+                36 * 36 * 4,
+                "{state:?} RGBA byte length must equal 36 * 36 * 4"
+            );
+
+            let visible_pixels = rgba.iter().skip(3).step_by(4).filter(|&&a| a > 0).count();
+            assert!(
+                visible_pixels > 0,
+                "{state:?} resized 36x36 tray icon must have non-empty alpha channel"
+            );
+            if state == TrayVisualState::IdleDefault {
+                assert!(
+                    visible_pixels < 36 * 36,
+                    "macOS template icon must preserve transparent cutouts for NSImage.isTemplate"
+                );
+            }
+        }
+
+        let (tpl_rgba, _, _) =
+            decode_tray_state_rgba_with_template(TrayVisualState::IdleDefault, Some(36), true)
+                .expect("decode macOS template icon");
+        let (std_rgba, _, _) =
+            decode_tray_state_rgba_with_template(TrayVisualState::IdleDefault, Some(36), false)
+                .expect("decode standard default tray icon");
+        assert_ne!(
+            tpl_rgba, std_rgba,
+            "macOS template mode must load iconTemplate.png instead of opaque-white icon.png"
+        );
+        assert!(
+            decode_tray_state_rgba_with_template(TrayVisualState::IdleDefault, Some(0), true)
+                .is_none(),
+            "zero resize target must be rejected"
+        );
+
+        let (orig_rgba, orig_w, orig_h) = decode_tray_state_rgba(TrayVisualState::IdleDefault)
+            .expect("decode original default tray icon");
+        assert!(orig_w > 36 && orig_h > 36);
+        assert_eq!(orig_rgba.len(), (orig_w * orig_h * 4) as usize);
     }
 }

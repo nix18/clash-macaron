@@ -56,11 +56,13 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool, palette: &ThemePalette) -> Resp
         let left_x = rect.left() + rect.height() * 0.5;
         let right_x = rect.right() - rect.height() * 0.5;
         let center_x = egui::lerp(left_x..=right_x, how_on);
-        ui.painter().circle_filled(
-            pos2(center_x, rect.center().y),
-            circle_r,
-            palette.accent_primary_fg,
-        );
+        let knob_col = if palette.is_dark {
+            lerp_color(palette.text_primary, palette.accent_primary_fg, how_on)
+        } else {
+            palette.accent_primary_fg
+        };
+        ui.painter()
+            .circle_filled(pos2(center_x, rect.center().y), circle_r, knob_col);
     }
     response
 }

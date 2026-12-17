@@ -51,8 +51,10 @@ pub struct MacaronTriad {
     pub wash: Color32,
 }
 
-/// Studio Cream Macaron (Light) & Twilight Cocoa (Dark) semantic design token palette.
+/// Vanilla Oat Patisserie (Light) & Midnight Cocoa Macaron (Dark) semantic design token palette.
 ///
+/// Built around the 60-30-10 eye-comfort principle (zero pure `#FFFFFF` glare, anti-halation
+/// frosting cream in Dark mode, unified soft Taro primary accent, and WCAG-verified triads).
 /// Preserves all legacy neutral surface/accent field names alongside canonical Macaron tokens
 /// for zero-breakage compatibility across all views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,62 +114,62 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// Twilight Cocoa Macaron dark theme.
+    /// Midnight Cocoa Macaron eye-friendly dark theme (60-30-10 desaturated cocoa-slate + glowing Taro).
     pub const fn twilight_cocoa_dark() -> Self {
-        let bg_canvas = Color32::from_rgb(0x1A, 0x17, 0x22);
-        let bg_card_selected = Color32::from_rgb(0x1E, 0x35, 0x30);
-        let accent_primary = Color32::from_rgb(0x7C, 0x6B, 0xA8);
-        let accent_primary_hover = Color32::from_rgb(0x90, 0x7D, 0xC0);
-        let accent_primary_soft = Color32::from_rgb(0x31, 0x28, 0x47);
-        let accent_primary_fg = Color32::from_rgb(0xFF, 0xFD, 0xF9);
+        let bg_canvas = Color32::from_rgb(0x1F, 0x1C, 0x22);
+        let bg_card_selected = Color32::from_rgb(0x23, 0x33, 0x2E);
+        let accent_primary = Color32::from_rgb(0xB8, 0xAC, 0xE6);
+        let accent_primary_hover = Color32::from_rgb(0xC7, 0xBC, 0xF0);
+        let accent_primary_soft = Color32::from_rgb(0x34, 0x2E, 0x45);
+        let accent_primary_fg = Color32::from_rgb(0x22, 0x1D, 0x29);
 
         let sky = MacaronTriad {
-            ink: Color32::from_rgb(0x9E, 0xD1, 0xFA),
-            border: Color32::from_rgb(0x4A, 0x79, 0xA8),
-            wash: Color32::from_rgb(0x21, 0x32, 0x47),
+            ink: Color32::from_rgb(0xA6, 0xCC, 0xEA),
+            border: Color32::from_rgb(0x49, 0x67, 0x82),
+            wash: Color32::from_rgb(0x24, 0x30, 0x3B),
         };
         let mint = MacaronTriad {
-            ink: Color32::from_rgb(0x7E, 0xE0, 0xBC),
-            border: Color32::from_rgb(0x42, 0x8C, 0x74),
-            wash: Color32::from_rgb(0x1D, 0x36, 0x2F),
+            ink: Color32::from_rgb(0x98, 0xD4, 0xBA),
+            border: Color32::from_rgb(0x43, 0x70, 0x5D),
+            wash: Color32::from_rgb(0x22, 0x32, 0x2C),
         };
         let sakura = MacaronTriad {
-            ink: Color32::from_rgb(0xF7, 0x9B, 0xA5),
-            border: Color32::from_rgb(0x9E, 0x52, 0x60),
-            wash: Color32::from_rgb(0x3C, 0x22, 0x2B),
+            ink: Color32::from_rgb(0xE6, 0xA9, 0xB2),
+            border: Color32::from_rgb(0x82, 0x4C, 0x56),
+            wash: Color32::from_rgb(0x38, 0x25, 0x2A),
         };
         let peach = MacaronTriad {
-            ink: Color32::from_rgb(0xF7, 0xBC, 0x88),
-            border: Color32::from_rgb(0x99, 0x6B, 0x44),
-            wash: Color32::from_rgb(0x3A, 0x2A, 0x1F),
+            ink: Color32::from_rgb(0xE6, 0xBC, 0x98),
+            border: Color32::from_rgb(0x82, 0x5F, 0x43),
+            wash: Color32::from_rgb(0x36, 0x2A, 0x22),
         };
         let lavender = MacaronTriad {
-            ink: Color32::from_rgb(0xD5, 0xC2, 0xFA),
-            border: Color32::from_rgb(0x78, 0x63, 0xA8),
-            wash: Color32::from_rgb(0x2E, 0x25, 0x45),
+            ink: Color32::from_rgb(0xC5, 0xB7, 0xEC),
+            border: Color32::from_rgb(0x68, 0x5B, 0x8E),
+            wash: Color32::from_rgb(0x2E, 0x28, 0x3D),
         };
 
         Self {
             is_dark: true,
             bg_canvas,
             bg_base: bg_canvas,
-            bg_sidebar: Color32::from_rgb(0x21, 0x1D, 0x2B),
-            bg_topbar: bg_canvas,
-            bg_panel: Color32::from_rgb(0x22, 0x1E, 0x2D),
-            bg_card: Color32::from_rgb(0x26, 0x21, 0x33),
-            bg_control: Color32::from_rgb(0x2B, 0x25, 0x3A),
-            bg_card_hover: Color32::from_rgb(0x2F, 0x29, 0x40),
+            bg_sidebar: Color32::from_rgb(0x25, 0x21, 0x29),
+            bg_topbar: Color32::from_rgb(0x23, 0x1F, 0x27),
+            bg_panel: Color32::from_rgb(0x24, 0x20, 0x29),
+            bg_card: Color32::from_rgb(0x2B, 0x27, 0x31),
+            bg_control: Color32::from_rgb(0x24, 0x20, 0x29),
+            bg_card_hover: Color32::from_rgb(0x33, 0x2E, 0x3A),
             bg_card_selected,
             bg_active: bg_card_selected,
-            bg_input: Color32::from_rgb(0x1D, 0x19, 0x27),
-            bg_table_stripe: Color32::from_rgb(0x20, 0x1C, 0x2B),
-            border_subtle: Color32::from_rgb(0x3A, 0x33, 0x48),
-            border: Color32::from_rgb(0x43, 0x3B, 0x54),
-            border_strong: Color32::from_rgb(0x51, 0x47, 0x66),
+            bg_input: Color32::from_rgb(0x22, 0x1E, 0x27),
+            bg_table_stripe: Color32::from_rgb(0x26, 0x22, 0x2C),
+            border_subtle: Color32::from_rgb(0x3D, 0x37, 0x45),
+            border: Color32::from_rgb(0x51, 0x49, 0x5B),
+            border_strong: Color32::from_rgb(0x51, 0x49, 0x5B),
             accent_border: mint.border,
-            text_primary: Color32::from_rgb(0xF4, 0xEF, 0xEA),
-            text_secondary: Color32::from_rgb(0xC9, 0xC0, 0xD6),
-            text_muted: Color32::from_rgb(0xAE, 0xA5, 0xBC),
+            text_primary: Color32::from_rgb(0xEA, 0xE3, 0xDC),
+            text_secondary: Color32::from_rgb(0xBD, 0xB4, 0xAD),
+            text_muted: Color32::from_rgb(0x96, 0x8D, 0x88),
             accent_primary,
             accent_primary_hover,
             accent_primary_soft,
@@ -175,9 +177,9 @@ impl ThemePalette {
             accent: accent_primary,
             accent_hover: accent_primary_hover,
             accent_soft_bg: accent_primary_soft,
-            btn_disabled_bg: Color32::from_rgb(0x2D, 0x27, 0x3B),
-            btn_disabled_border: Color32::from_rgb(0x42, 0x3A, 0x56),
-            btn_disabled_fg: Color32::from_rgb(0x8F, 0x85, 0xA3),
+            btn_disabled_bg: Color32::from_rgb(0x31, 0x2C, 0x38),
+            btn_disabled_border: Color32::from_rgb(0x44, 0x3D, 0x4D),
+            btn_disabled_fg: Color32::from_rgb(0x92, 0x89, 0x9A),
             accent_success: mint.ink,
             accent_warning: peach.ink,
             accent_danger: sakura.ink,
@@ -196,63 +198,63 @@ impl ThemePalette {
         }
     }
 
-    /// Studio Cream Macaron warm handcrafted daylight theme.
+    /// Vanilla Oat Patisserie eye-friendly daylight theme (60-30-10 zero pure-white glare + soft Taro).
     pub const fn studio_cream_light() -> Self {
-        let bg_canvas = Color32::from_rgb(0xFF, 0xF9, 0xF2);
-        let bg_card_selected = Color32::from_rgb(0xE6, 0xF7, 0xF0);
-        let accent_primary = Color32::from_rgb(0x4A, 0x45, 0x60);
-        let accent_primary_hover = Color32::from_rgb(0x5D, 0x56, 0x78);
-        let accent_primary_soft = Color32::from_rgb(0xEF, 0xEA, 0xF7);
-        let accent_primary_fg = Color32::from_rgb(0xFF, 0xFD, 0xF9);
+        let bg_canvas = Color32::from_rgb(0xF7, 0xF3, 0xEC);
+        let bg_card_selected = Color32::from_rgb(0xEB, 0xF4, 0xEE);
+        let accent_primary = Color32::from_rgb(0x76, 0x68, 0xA6);
+        let accent_primary_hover = Color32::from_rgb(0x67, 0x58, 0x96);
+        let accent_primary_soft = Color32::from_rgb(0xEF, 0xEB, 0xF8);
+        let accent_primary_fg = Color32::from_rgb(0xFC, 0xF9, 0xF4);
 
-        // Inks calibrated to preserve Studio Cream pastel hues while guaranteeing WCAG AA >= 4.5:1 on each wash.
+        // Desaturated warm-tinted Macaron semantic triads calibrated for WCAG AA >= 4.6:1 ink on wash.
         let sky = MacaronTriad {
-            ink: Color32::from_rgb(0x2F, 0x6F, 0xA8),
-            border: Color32::from_rgb(0xA9, 0xD2, 0xF5),
-            wash: Color32::from_rgb(0xE8, 0xF3, 0xFD),
+            ink: Color32::from_rgb(0x3B, 0x65, 0x8E),
+            border: Color32::from_rgb(0xC3, 0xD7, 0xE8),
+            wash: Color32::from_rgb(0xEE, 0xF4, 0xFA),
         };
         let mint = MacaronTriad {
-            ink: Color32::from_rgb(0x1E, 0x7A, 0x5C),
-            border: Color32::from_rgb(0xA6, 0xE3, 0xCA),
-            wash: Color32::from_rgb(0xE6, 0xF7, 0xF0),
+            ink: Color32::from_rgb(0x2E, 0x6E, 0x56),
+            border: Color32::from_rgb(0xBD, 0xD9, 0xCB),
+            wash: Color32::from_rgb(0xEC, 0xF5, 0xF0),
         };
         let sakura = MacaronTriad {
-            ink: Color32::from_rgb(0xBC, 0x3B, 0x4A),
-            border: Color32::from_rgb(0xFF, 0xB5, 0xBC),
-            wash: Color32::from_rgb(0xFF, 0xEC, 0xEE),
+            ink: Color32::from_rgb(0xA6, 0x48, 0x56),
+            border: Color32::from_rgb(0xE7, 0xC4, 0xC9),
+            wash: Color32::from_rgb(0xF9, 0xEE, 0xF0),
         };
         let peach = MacaronTriad {
-            ink: Color32::from_rgb(0xAE, 0x51, 0x12),
-            border: Color32::from_rgb(0xFF, 0xC9, 0x9A),
-            wash: Color32::from_rgb(0xFF, 0xF1, 0xE4),
+            ink: Color32::from_rgb(0x94, 0x53, 0x28),
+            border: Color32::from_rgb(0xE5, 0xCA, 0xB2),
+            wash: Color32::from_rgb(0xF9, 0xF1, 0xE8),
         };
         let lavender = MacaronTriad {
-            ink: Color32::from_rgb(0x75, 0x52, 0xBE),
-            border: Color32::from_rgb(0xCD, 0xB8, 0xF2),
-            wash: Color32::from_rgb(0xF3, 0xED, 0xFD),
+            ink: Color32::from_rgb(0x65, 0x55, 0x99),
+            border: Color32::from_rgb(0xD1, 0xC7, 0xE8),
+            wash: Color32::from_rgb(0xF2, 0xEF, 0xF9),
         };
 
         Self {
             is_dark: false,
             bg_canvas,
             bg_base: bg_canvas,
-            bg_sidebar: Color32::from_rgb(0xFB, 0xF0, 0xE6),
-            bg_topbar: bg_canvas,
-            bg_panel: Color32::from_rgb(0xF7, 0xEC, 0xE0),
-            bg_card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            bg_control: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            bg_card_hover: Color32::from_rgb(0xFD, 0xF5, 0xEC),
+            bg_sidebar: Color32::from_rgb(0xEF, 0xE9, 0xE0),
+            bg_topbar: Color32::from_rgb(0xF4, 0xEF, 0xE7),
+            bg_panel: Color32::from_rgb(0xF2, 0xEC, 0xE3),
+            bg_card: Color32::from_rgb(0xFC, 0xF9, 0xF4),
+            bg_control: Color32::from_rgb(0xF2, 0xEC, 0xE3),
+            bg_card_hover: Color32::from_rgb(0xF4, 0xEE, 0xE5),
             bg_card_selected,
             bg_active: bg_card_selected,
-            bg_input: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            bg_table_stripe: Color32::from_rgb(0xFC, 0xF5, 0xED),
-            border_subtle: Color32::from_rgb(0xEF, 0xE3, 0xD6),
-            border: Color32::from_rgb(0xE8, 0xD8, 0xC8),
-            border_strong: Color32::from_rgb(0xDF, 0xCE, 0xBC),
+            bg_input: Color32::from_rgb(0xFB, 0xF8, 0xF3),
+            bg_table_stripe: Color32::from_rgb(0xF5, 0xF0, 0xE8),
+            border_subtle: Color32::from_rgb(0xE5, 0xDD, 0xD1),
+            border: Color32::from_rgb(0xD4, 0xC8, 0xB8),
+            border_strong: Color32::from_rgb(0xD4, 0xC8, 0xB8),
             accent_border: mint.border,
-            text_primary: Color32::from_rgb(0x3A, 0x33, 0x46),
-            text_secondary: Color32::from_rgb(0x66, 0x5E, 0x73),
-            text_muted: Color32::from_rgb(0x76, 0x6E, 0x82),
+            text_primary: Color32::from_rgb(0x45, 0x3D, 0x3B),
+            text_secondary: Color32::from_rgb(0x6B, 0x61, 0x5D),
+            text_muted: Color32::from_rgb(0x82, 0x77, 0x72),
             accent_primary,
             accent_primary_hover,
             accent_primary_soft,
@@ -260,9 +262,9 @@ impl ThemePalette {
             accent: accent_primary,
             accent_hover: accent_primary_hover,
             accent_soft_bg: accent_primary_soft,
-            btn_disabled_bg: Color32::from_rgb(0xEF, 0xE6, 0xDC),
-            btn_disabled_border: Color32::from_rgb(0xDD, 0xD0, 0xC2),
-            btn_disabled_fg: Color32::from_rgb(0x7C, 0x72, 0x8A),
+            btn_disabled_bg: Color32::from_rgb(0xEB, 0xE4, 0xDA),
+            btn_disabled_border: Color32::from_rgb(0xDC, 0xD2, 0xC5),
+            btn_disabled_fg: Color32::from_rgb(0x78, 0x6E, 0x68),
             accent_success: mint.ink,
             accent_warning: peach.ink,
             accent_danger: sakura.ink,
@@ -372,9 +374,9 @@ impl ThemePalette {
                 blur: 28,
                 spread: 0,
                 color: if self.is_dark {
-                    Color32::from_rgba_unmultiplied(0x08, 0x06, 0x0D, 150)
+                    Color32::from_rgba_unmultiplied(0x0D, 0x0B, 0x10, 145)
                 } else {
-                    Color32::from_rgba_unmultiplied(0x3A, 0x33, 0x46, 30)
+                    Color32::from_rgba_unmultiplied(0x45, 0x3D, 0x3B, 26)
                 },
             })
     }
@@ -691,6 +693,22 @@ mod tests {
     use super::*;
 
     fn assert_wcag_palette(label: &str, p: &ThemePalette) {
+        assert_ne!(
+            p.bg_card,
+            Color32::WHITE,
+            "{label}: bg_card must never use pure #FFFFFF glare"
+        );
+        assert_ne!(
+            p.bg_input,
+            Color32::WHITE,
+            "{label}: bg_input must never use pure #FFFFFF glare"
+        );
+        assert_ne!(
+            p.text_primary,
+            Color32::WHITE,
+            "{label}: text_primary must avoid pure #FFFFFF halation"
+        );
+
         let cr_canvas = contrast_ratio(p.text_primary, p.bg_canvas);
         assert!(
             cr_canvas >= 7.0,
@@ -707,6 +725,12 @@ mod tests {
         assert!(
             cr_primary_cta >= 4.5,
             "{label}: accent_primary_fg on accent_primary contrast {cr_primary_cta:.2} < 4.5"
+        );
+
+        let cr_primary_hover = contrast_ratio(p.accent_primary_fg, p.accent_primary_hover);
+        assert!(
+            cr_primary_hover >= 4.5,
+            "{label}: accent_primary_fg on accent_primary_hover contrast {cr_primary_hover:.2} < 4.5"
         );
 
         assert_eq!(
@@ -727,8 +751,8 @@ mod tests {
 
         let cr_disabled = contrast_ratio(p.btn_disabled_fg, p.btn_disabled_bg);
         assert!(
-            cr_disabled >= 3.0,
-            "{label}: btn_disabled_fg on btn_disabled_bg contrast {cr_disabled:.2} < 3.0"
+            cr_disabled >= 3.2,
+            "{label}: btn_disabled_fg on btn_disabled_bg contrast {cr_disabled:.2} < 3.2"
         );
 
         for (triad_name, triad) in [
@@ -748,8 +772,11 @@ mod tests {
 
     #[test]
     fn wcag_contrast_ratios_pass_for_studio_cream_and_twilight_cocoa() {
-        assert_wcag_palette("Studio Cream Light", &ThemePalette::studio_cream_light());
-        assert_wcag_palette("Twilight Cocoa Dark", &ThemePalette::twilight_cocoa_dark());
+        assert_wcag_palette(
+            "Vanilla Oat Patisserie Light",
+            &ThemePalette::studio_cream_light(),
+        );
+        assert_wcag_palette("Midnight Cocoa Dark", &ThemePalette::twilight_cocoa_dark());
         assert_eq!(
             ThemePalette::porcelain_light(),
             ThemePalette::studio_cream_light()

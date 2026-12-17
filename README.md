@@ -25,7 +25,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./images/macaron-hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="./images/macaron-hero-light.svg">
-    <img width="94%" src="./images/macaron-hero-light.svg" alt="Clash Party Rust Native — Studio Cream Macaron & Twilight Cocoa Preview">
+    <img width="94%" src="./images/macaron-hero-light.svg" alt="Clash Party Rust Native — Vanilla Oat Patisserie & Midnight Cocoa Preview">
   </picture>
 </p>
 
@@ -33,7 +33,7 @@
 
 本项目是基于 [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) 的纯 Rust 原生桌面重构分支（现为本仓库默认主分支 `rust-native`），使用 `eframe` / `egui` (`glow`) + `tokio` 构建，彻底移除 Chromium 与 Node.js 运行时，并与原版共享配置目录实现无损互切。
 
-- **版本号规范**：遵循四段式版本号 `上游版本.N`（如 `v2.0.5.4`），便于持续跟进上游 `smart_core` 特性迭代。
+- **版本号规范**：遵循四段式版本号 `上游版本.N`（如 `v2.0.5.5`），便于持续跟进上游 `smart_core` 特性迭代。
 - **配置完全兼容**：默认读写 `%APPDATA%\mihomo-party`（Windows）/ `~/Library/Application Support/mihomo-party`（macOS）/ `~/.config/mihomo-party`（Linux），通过 `#[serde(flatten)]` 无损保留上游扩展字段，随时可与原版双向切换。
 
 <p align="center">
@@ -44,7 +44,7 @@
 
 ### 视觉与交互体验
 
-- **Studio Cream Macaron 与 Twilight Cocoa 双主题**：暖纸马卡龙浅色（`#FFF9F2`）与暮色可可深色（`#1A1722`）双套高对比度（WCAG AA）色系，配以四角低饱和柔光、波浪分隔、胶囊主按钮与精致纯矢量图标。
+- **护眼柔和马卡龙双主题（Vanilla Oat Patisserie & Midnight Cocoa）**：遵循 60-30-10 护眼色彩比例，浅色采用燕麦奶霜画布（`#F7F3EC`）与奶泡卡片（`#FCF9F4`，零纯白眩光），深色采用午夜可可（`#1F1C22`）防光晕底色与柔和发光柔彩（全色系 WCAG AA），搭配可手动 `×` 关闭且悬停暂停延迟收起的内联提示卡、波浪分隔与精致纯矢量图标。
 - **无边框原生窗体**：默认隐藏系统原生标题栏，支持 8 方向边缘缩放、顶栏/侧栏拖拽、双击最大化、Windows 11 圆角及自定义最小化/最大化/关闭至托盘控件（可在设置页随时切回原生标题栏）。
 - **紧凑马卡龙悬浮胶囊（`148 × 44 px`）**：单进程内绘制，无需外部监控进程；左侧徽标随实时吞吐柔和旋转（静止 0Hz 零重绘），单击切换主窗，支持自由拖拽与右键快捷菜单。
 - **全局命令面板（`Ctrl+K` / `Cmd+K`）**：键盘直达节点切换、出站模式、系统代理/TUN、内核检查、应用更新与目录打开。
@@ -60,7 +60,7 @@
 
 - **Mihomo 内核版本管理**：支持在线检查 Stable / Alpha / Smart 最新版本、一键升级当前运行内核，以及拉取 `MetaCubeX/mihomo` 历史标签手动下载、`-v` 冒烟验证并原子切换 `mihomo-specific`（失败自动回滚）。
 - **本仓库自动 / 手动更新**：支持启动静默检查或手动拉取 `nix18/clash-party` 最新 `latest-rust.yml`，支持本地代理与 GitHub 镜像回退，强制执行**本地计算 == 清单 == `.sha256` 三方校验**；Windows 安装版支持 NSIS 静默升级并自动重启。
-- **Windows 原生按需托盘与极省休眠内存**：Windows 端采用按需创建、即刻销毁的原生 Win32 `HMENU` 菜单（彻底规避 16-bit 菜单 ID 溢出与常驻内存占用）；关闭主窗口后自动暂停重型 WS/RSS 采样并执行延迟工作集裁剪，常驻内存回落至约 `4–6 MB`。
+- **全平台原生托盘、macOS Dock 唤醒、开机自启与极省休眠内存**：Windows 端采用按需创建、即刻销毁的原生 Win32 `HMENU` 菜单（彻底规避 16-bit 菜单 ID 溢出与常驻内存占用）；macOS 端采用 `36×36` Retina `iconTemplate.png` 透明模板托盘图标（自动适配深浅菜单栏与刘海屏空间）并原生挂钩 `applicationShouldHandleReopen:hasVisibleWindows:`（关窗后点击 Dock 大图标即刻唤醒前台）；支持 Windows（任务计划程序 + 注册表回退）/ macOS（`LaunchAgents`）/ Linux（XDG `autostart`）跨平台开机自启；关闭主窗口后自动暂停重型 WS/RSS 采样并执行延迟工作集裁剪，常驻内存回落至约 `4–6 MB`。
 
 ## 下载与多平台产物矩阵
 

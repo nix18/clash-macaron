@@ -1,67 +1,67 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220" role="img" aria-label="Clash Party Rust Native — Macaron Floating Capsule &amp; Resource Footprint">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220" role="img" aria-label="Clash Party Rust Native — Patisserie Macaron Floating Capsule &amp; Resource Footprint">
   <defs>
     <filter id="cardDrop" x="-10%" y="-15%" width="120%" height="145%">
-      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#3A3346" flood-opacity="0.12"/>
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#453D3B" flood-opacity="0.11"/>
     </filter>
   </defs>
 
-  <rect width="960" height="220" rx="22" fill="#FFF9F2" stroke="#EFE3D6" stroke-width="1.4"/>
+  <rect width="960" height="220" rx="22" fill="#F7F3EC" stroke="#E5DDD1" stroke-width="1.4"/>
 
   <!-- Left Panel: Light & Dark Compact Macaron Pills -->
-  <text x="34" y="42" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#3A3346">Macaron Desktop Capsule (148 × 44 px)</text>
-  <text x="34" y="62" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="11.5" fill="#766E82">Traffic-driven rotating mascot · Single-click main window · Right-click mode menu</text>
+  <text x="34" y="42" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#453D3B">Macaron Desktop Capsule (148 × 44 px · v2.0.5.5)</text>
+  <text x="34" y="62" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="11.5" fill="#827772">Traffic-driven rotating mascot · Single-click main window · Right-click mode menu</text>
 
-  <!-- Light Pill -->
+  <!-- Light Pill (Vanilla Oat Patisserie) -->
   <g transform="translate(36, 86)" filter="url(#cardDrop)">
-    <rect width="176" height="50" rx="25" fill="#FFFFFF" stroke="#E5D3C0" stroke-width="1.6"/>
-    <circle cx="25" cy="25" r="18" fill="#4A4560"/>
-    <circle cx="25" cy="25" r="15" fill="none" stroke="#CDB8F2" stroke-width="1.2" stroke-dasharray="3 2.5"/>
-    <path d="M18.5,23.5 L19.8,17.5 L23.3,20.2 Q25,19.7 26.7,20.2 L30.2,17.5 L31.5,23.5 Q32,29.5 25,31 Q18,29.5 18.5,23.5 Z" fill="#FFF9F2"/>
-    <circle cx="22.8" cy="24.5" r="1.2" fill="#4A4560"/>
-    <circle cx="27.2" cy="24.5" r="1.2" fill="#4A4560"/>
-    <text x="53" y="21" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#2F6FA8">↑ 1.2 MB/s</text>
-    <text x="53" y="38" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#238566">↓ 8.6 MB/s</text>
-    <circle cx="158" cy="25" r="5" fill="#E6F7F0" stroke="#238566" stroke-width="1.5"/>
+    <rect width="176" height="50" rx="25" fill="#FCF9F4" stroke="#DDD2C4" stroke-width="1.6"/>
+    <circle cx="25" cy="25" r="18" fill="#7668A6"/>
+    <circle cx="25" cy="25" r="15" fill="none" stroke="#D1C7E8" stroke-width="1.2" stroke-dasharray="3 2.5"/>
+    <path d="M18.5,23.5 L19.8,17.5 L23.3,20.2 Q25,19.7 26.7,20.2 L30.2,17.5 L31.5,23.5 Q32,29.5 25,31 Q18,29.5 18.5,23.5 Z" fill="#FCF9F4"/>
+    <circle cx="22.8" cy="24.5" r="1.2" fill="#453D3B"/>
+    <circle cx="27.2" cy="24.5" r="1.2" fill="#453D3B"/>
+    <text x="53" y="21" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#3B658E">↑ 1.2 MB/s</text>
+    <text x="53" y="38" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#2E6E56">↓ 8.6 MB/s</text>
+    <circle cx="158" cy="25" r="5" fill="#ECF5F0" stroke="#2E6E56" stroke-width="1.5"/>
   </g>
 
-  <!-- Dark Pill -->
+  <!-- Dark Pill (Midnight Cocoa) -->
   <g transform="translate(234, 86)" filter="url(#cardDrop)">
-    <rect width="176" height="50" rx="25" fill="#262133" stroke="#534770" stroke-width="1.6"/>
-    <circle cx="25" cy="25" r="18" fill="#7C6BA8"/>
-    <circle cx="25" cy="25" r="15" fill="none" stroke="#E0D2FC" stroke-width="1.2" stroke-dasharray="3 2.5"/>
-    <path d="M18.5,23.5 L19.8,17.5 L23.3,20.2 Q25,19.7 26.7,20.2 L30.2,17.5 L31.5,23.5 Q32,29.5 25,31 Q18,29.5 18.5,23.5 Z" fill="#FFFDF9"/>
-    <circle cx="22.8" cy="24.5" r="1.2" fill="#262133"/>
-    <circle cx="27.2" cy="24.5" r="1.2" fill="#262133"/>
-    <text x="53" y="21" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#9ED1FA">↑ 1.2 MB/s</text>
-    <text x="53" y="38" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#7EE0BC">↓ 8.6 MB/s</text>
-    <circle cx="158" cy="25" r="5" fill="#1F3B34" stroke="#7EE0BC" stroke-width="1.5"/>
+    <rect width="176" height="50" rx="25" fill="#2B2731" stroke="#51495B" stroke-width="1.6"/>
+    <circle cx="25" cy="25" r="18" fill="#B8ACE6"/>
+    <circle cx="25" cy="25" r="15" fill="none" stroke="#685B8E" stroke-width="1.2" stroke-dasharray="3 2.5"/>
+    <path d="M18.5,23.5 L19.8,17.5 L23.3,20.2 Q25,19.7 26.7,20.2 L30.2,17.5 L31.5,23.5 Q32,29.5 25,31 Q18,29.5 18.5,23.5 Z" fill="#221D29"/>
+    <circle cx="22.8" cy="24.5" r="1.2" fill="#EAE3DC"/>
+    <circle cx="27.2" cy="24.5" r="1.2" fill="#EAE3DC"/>
+    <text x="53" y="21" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#A6CCEA">↑ 1.2 MB/s</text>
+    <text x="53" y="38" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#98D4BA">↓ 8.6 MB/s</text>
+    <circle cx="158" cy="25" r="5" fill="#22322C" stroke="#98D4BA" stroke-width="1.5"/>
   </g>
 
-  <text x="124" y="162" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="600" fill="#766E82">Cream Macaron (Light)</text>
-  <text x="322" y="162" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="600" fill="#766E82">Twilight Cocoa (Dark)</text>
+  <text x="124" y="162" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="600" fill="#6B615D">Vanilla Oat Patisserie (Light)</text>
+  <text x="322" y="162" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="600" fill="#6B615D">Midnight Cocoa (Dark)</text>
 
   <!-- Vertical Divider -->
-  <line x1="450" y1="28" x2="450" y2="192" stroke="#EFE3D6" stroke-width="1.4"/>
+  <line x1="450" y1="28" x2="450" y2="192" stroke="#E5DDD1" stroke-width="1.4"/>
 
   <!-- Right Panel: Resource Efficiency Bars -->
-  <text x="484" y="42" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#3A3346">Idle Tray Memory &amp; Cold Start</text>
-  <text x="484" y="62" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="11.5" fill="#766E82">Post-hibernation working-set trim + zero-bloat Win32 on-demand tray HMENU</text>
+  <text x="484" y="42" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#453D3B">Idle Tray Memory &amp; Cold Start</text>
+  <text x="484" y="62" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="11.5" fill="#827772">Post-hibernation working-set trim + zero-bloat Win32 on-demand tray HMENU</text>
 
   <!-- Bar 1: Rust Native Tray Idle -->
-  <text x="484" y="102" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#238566">Rust Native (Tray Idle)</text>
-  <rect x="660" y="88" width="266" height="18" rx="9" fill="#FBF0E6"/>
-  <rect x="660" y="88" width="16" height="18" rx="9" fill="#238566"/>
-  <text x="686" y="101" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#238566">~4 - 6 MB</text>
+  <text x="484" y="102" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#2E6E56">Rust Native (Tray Idle)</text>
+  <rect x="660" y="88" width="266" height="18" rx="9" fill="#EFE9E0"/>
+  <rect x="660" y="88" width="16" height="18" rx="9" fill="#2E6E56"/>
+  <text x="686" y="101" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#2E6E56">~4 - 6 MB</text>
 
   <!-- Bar 2: Electron Typical Idle -->
-  <text x="484" y="138" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#766E82">Electron GUI (Typical)</text>
-  <rect x="660" y="124" width="266" height="18" rx="9" fill="#FBF0E6"/>
-  <rect x="660" y="124" width="246" height="18" rx="9" fill="#FFB5BC"/>
-  <text x="783" y="137" text-anchor="middle" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#7A2630">~180 - 280 MB</text>
+  <text x="484" y="138" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#6B615D">Electron GUI (Typical)</text>
+  <rect x="660" y="124" width="266" height="18" rx="9" fill="#EFE9E0"/>
+  <rect x="660" y="124" width="246" height="18" rx="9" fill="#E7C4C9"/>
+  <text x="783" y="137" text-anchor="middle" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#7B303C">~180 - 280 MB</text>
 
   <!-- Bar 3: Cold Startup -->
-  <text x="484" y="174" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#2F6FA8">Cold Startup Time</text>
-  <rect x="660" y="160" width="266" height="18" rx="9" fill="#FBF0E6"/>
-  <rect x="660" y="160" width="44" height="18" rx="9" fill="#A9D2F5"/>
-  <text x="714" y="173" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#2F6FA8">~30 - 60 ms (Native Binary)</text>
+  <text x="484" y="174" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#3B658E">Cold Startup Time</text>
+  <rect x="660" y="160" width="266" height="18" rx="9" fill="#EFE9E0"/>
+  <rect x="660" y="160" width="44" height="18" rx="9" fill="#C3D7E8"/>
+  <text x="714" y="173" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#3B658E">~30 - 60 ms (Native Binary)</text>
 </svg>

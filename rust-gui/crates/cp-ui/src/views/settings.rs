@@ -5,11 +5,11 @@ use crate::icons::{
 };
 use crate::macaron_art::paint_cloud_network_spot;
 use crate::primitives::{
-    info_tiles_grid, macaron_pill_badge, segmented_control, split_row, text_input_box, wavy_divider,
+    dismissible_notice_banner, info_tiles_grid, macaron_pill_badge, segmented_control, split_row,
+    text_input_box, wavy_divider, InlineNoticeTracker,
 };
 use crate::theme::{
-    tint_fill, MacaronTriad, ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_MICRO,
-    FONT_TITLE,
+    tint_fill, ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_MICRO, FONT_TITLE,
 };
 use crate::views::{measure_macaron_pill_width, toggle_switch};
 use cp_types::{
@@ -122,6 +122,9 @@ pub struct SettingsViewState {
     pub control_sniff: bool,
     pub sniff_parse_pure_ip: bool,
     pub sniff_override_destination: bool,
+    // Inline notice trackers (hover-paused auto-dismiss + manual close)
+    core_notice_tracker: InlineNoticeTracker,
+    app_notice_tracker: InlineNoticeTracker,
 }
 
 impl Default for SettingsViewState {
@@ -168,6 +171,8 @@ impl Default for SettingsViewState {
             control_sniff: true,
             sniff_parse_pure_ip: def_sniff.parse_pure_ip,
             sniff_override_destination: def_sniff.override_destination,
+            core_notice_tracker: InlineNoticeTracker::default(),
+            app_notice_tracker: InlineNoticeTracker::default(),
         }
     }
 }
@@ -786,6 +791,30 @@ impl SettingsViewState {
 
             settings_row(
                 ui,
+                "row_general_auto_launch",
+                if i18n.is_zh() {
+                    "开机自动启动"
+                } else {
+                    "Launch at Login"
+                },
+                Some(if i18n.is_zh() {
+                    "登录系统时自动启动 Clash Party（Windows 任务计划/注册表 · macOS LaunchAgent · Linux Autostart）"
+                } else {
+                    "Automatically launch Clash Party on system login"
+                }),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    let mut auto_launch = snap.auto_launch_enabled;
+                    if toggle_switch(ui, &mut auto_launch, palette).changed() {
+                        let _ = cmd_tx.send(CoreCommand::ToggleAutoLaunch(auto_launch));
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
                 "row_general_tray_close",
                 if i18n.is_zh() {
                     "关闭窗口至托盘释放内存"
@@ -1056,6 +1085,7 @@ impl SettingsViewState {
                         if let Some(next_var) =
                             segmented_control(ui, snap.app_config.core, &variant_opts, palette)
                         {
+                            self.core_notice_tracker.reset();
                             let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(next_var));
                         }
                     });
@@ -1104,6 +1134,7 @@ impl SettingsViewState {
                             )
                             .clicked()
                             {
+                                self.core_notice_tracker.reset();
                                 let _ = cmd_tx.send(CoreCommand::CheckCoreVersions);
                             }
                         });
@@ -1121,6 +1152,7 @@ impl SettingsViewState {
                             })
                             .clicked()
                             {
+                                self.core_notice_tracker.reset();
                                 let _ = cmd_tx.send(CoreCommand::UpgradeActiveCore);
                             }
                         });
@@ -1238,6 +1270,7 @@ impl SettingsViewState {
                             )
                             .clicked()
                             {
+                                self.core_notice_tracker.reset();
                                 let _ = cmd_tx.send(CoreCommand::FetchMihomoTags);
                             }
                         });
@@ -1310,6 +1343,7 @@ impl SettingsViewState {
                             )
                             .clicked()
                             {
+                                self.core_notice_tracker.reset();
                                 let _ = cmd_tx.send(CoreCommand::InstallSpecificCore {
                                     tag: selected_clean,
                                 });
@@ -1317,11 +1351,32 @@ impl SettingsViewState {
                         });
                     });
 
-                    if let Some(ref err) = snap.core_update.last_error {
-                        macaron_notice_banner(ui, VectorIcon::AlertTriangle, err, palette.sakura);
-                    } else if let Some(ref msg) = snap.core_update.status_message {
-                        macaron_notice_banner(ui, VectorIcon::CheckCircle, msg, palette.mint);
-                    }
+                    let (core_icon, core_msg, core_triad, core_timeout) =
+                        if let Some(ref err) = snap.core_update.last_error {
+                            (
+                                VectorIcon::AlertTriangle,
+                                Some(err.as_str()),
+                                palette.sakura,
+                                Some(12.0),
+                            )
+                        } else {
+                            (
+                                VectorIcon::CheckCircle,
+                                snap.core_update.status_message.as_deref(),
+                                palette.mint,
+                                Some(6.0),
+                            )
+                        };
+                    dismissible_notice_banner(
+                        ui,
+                        "cp_settings_core_notice",
+                        &mut self.core_notice_tracker,
+                        core_icon,
+                        core_msg,
+                        core_triad,
+                        core_timeout,
+                        snap.app_config.disable_animations,
+                    );
                 });
             paint_row_hairline(ui, picker_resp.response.rect, palette);
 
@@ -1595,6 +1650,7 @@ impl SettingsViewState {
                             )
                             .clicked()
                             {
+                                self.app_notice_tracker.reset();
                                 let _ = cmd_tx.send(CoreCommand::CheckAppUpdate { manual: true });
                             }
                         });
@@ -1648,7 +1704,20 @@ impl SettingsViewState {
                     });
 
                     match upd.status {
-                        AppUpdateStatus::Idle | AppUpdateStatus::Checking => {
+                        AppUpdateStatus::Idle => {
+                            dismissible_notice_banner(
+                                ui,
+                                "cp_settings_app_notice",
+                                &mut self.app_notice_tracker,
+                                VectorIcon::Info,
+                                upd.status_message.as_deref(),
+                                palette.sky,
+                                Some(6.0),
+                                snap.app_config.disable_animations,
+                            );
+                        }
+                        AppUpdateStatus::Checking => {
+                            self.app_notice_tracker.reset();
                             if let Some(ref msg) = upd.status_message {
                                 ui.label(
                                     RichText::new(msg)
@@ -1658,16 +1727,19 @@ impl SettingsViewState {
                             }
                         }
                         AppUpdateStatus::UpToDate => {
-                            if let Some(ref msg) = upd.status_message {
-                                macaron_notice_banner(
-                                    ui,
-                                    VectorIcon::CheckCircle,
-                                    msg,
-                                    palette.mint,
-                                );
-                            }
+                            dismissible_notice_banner(
+                                ui,
+                                "cp_settings_app_notice",
+                                &mut self.app_notice_tracker,
+                                VectorIcon::CheckCircle,
+                                upd.status_message.as_deref(),
+                                palette.mint,
+                                Some(6.0),
+                                snap.app_config.disable_animations,
+                            );
                         }
                         AppUpdateStatus::Available => {
+                            self.app_notice_tracker.reset();
                             let next_ver = upd
                                 .latest_version
                                 .as_deref()
@@ -1749,6 +1821,7 @@ impl SettingsViewState {
                                             )
                                             .clicked()
                                             {
+                                                self.app_notice_tracker.reset();
                                                 let _ = cmd_tx
                                                     .send(CoreCommand::DownloadAndInstallAppUpdate);
                                             }
@@ -1759,6 +1832,7 @@ impl SettingsViewState {
                         AppUpdateStatus::Downloading
                         | AppUpdateStatus::Verifying
                         | AppUpdateStatus::Installing => {
+                            self.app_notice_tracker.reset();
                             let ratio = if upd.asset_size > 0 {
                                 (upd.downloaded_bytes as f32 / upd.asset_size as f32)
                                     .clamp(0.0, 1.0)
@@ -1873,6 +1947,7 @@ impl SettingsViewState {
                                 });
                         }
                         AppUpdateStatus::ReadyManual => {
+                            self.app_notice_tracker.reset();
                             let open_lbl = if i18n.is_zh() {
                                 "打开安装包"
                             } else {
@@ -1956,11 +2031,15 @@ impl SettingsViewState {
                             } else {
                                 "Update failed. Check connectivity or try another GitHub mirror"
                             });
-                            macaron_notice_banner(
+                            dismissible_notice_banner(
                                 ui,
+                                "cp_settings_app_notice",
+                                &mut self.app_notice_tracker,
                                 VectorIcon::AlertTriangle,
-                                err_txt,
+                                Some(err_txt),
                                 palette.sakura,
+                                Some(12.0),
+                                snap.app_config.disable_animations,
                             );
                         }
                     }
@@ -2900,22 +2979,6 @@ fn effective_release_repo(snap: &UiSnapshot) -> &str {
 
 fn normalize_proxy_compare(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_ascii_lowercase()
-}
-
-fn macaron_notice_banner(ui: &mut Ui, icon: VectorIcon, text: &str, triad: MacaronTriad) {
-    Frame::new()
-        .fill(triad.wash)
-        .stroke(Stroke::new(1.0_f32, triad.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui_icon(ui, icon, 14.0, triad.ink);
-                ui.label(RichText::new(text).size(FONT_CAPTION).color(triad.ink));
-            });
-        });
 }
 
 fn macaron_preset_chip(

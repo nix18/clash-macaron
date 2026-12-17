@@ -4,12 +4,13 @@ use crate::theme::{
     FONT_MICRO,
 };
 use egui::{
-    pos2, vec2, Align, Color32, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Rect,
-    Response, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, TextStyle, TextWrapMode, Ui,
-    UiBuilder, WidgetText,
+    pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Label, Layout, Margin,
+    Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, TextStyle, TextWrapMode,
+    Ui, UiBuilder, WidgetText,
 };
 use std::f32::consts::TAU;
 use std::hash::Hash;
+use std::time::Duration;
 
 /// Visual surface styling returned by each cell in [`equal_height_card_grid`].
 #[derive(Debug, Clone, Copy)]
@@ -149,6 +150,275 @@ pub fn macaron_pill_badge(ui: &mut Ui, text: &str, triad: MacaronTriad) {
     if truncated {
         resp.on_hover_text(text);
     }
+}
+
+/// Per-banner visibility, hover-paused auto-dismiss countdown, and manual dismissal tracker.
+#[derive(Debug, Clone, Default)]
+pub struct InlineNoticeTracker {
+    last_message: Option<String>,
+    dismissed: bool,
+    shown_at: Option<f64>,
+    elapsed_unhovered: f64,
+    last_frame_time: Option<f64>,
+    was_hovered: bool,
+}
+
+impl InlineNoticeTracker {
+    /// Synchronizes tracker state against `msg` and returns `true` when the banner should render.
+    pub fn sync_and_should_show(
+        &mut self,
+        msg: Option<&str>,
+        now: f64,
+        auto_dismiss_secs: Option<f64>,
+    ) -> bool {
+        let Some(text) = msg.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.reset();
+            return false;
+        };
+
+        if self.last_message.as_deref() != Some(text) {
+            self.last_message = Some(text.to_string());
+            self.dismissed = false;
+            self.shown_at = Some(now);
+            self.elapsed_unhovered = 0.0;
+            self.last_frame_time = Some(now);
+            self.was_hovered = false;
+        }
+
+        if self.dismissed {
+            return false;
+        }
+
+        if let Some(limit) = auto_dismiss_secs {
+            if self.elapsed_unhovered >= limit {
+                self.dismissed = true;
+                self.last_frame_time = None;
+                return false;
+            }
+        }
+
+        true
+    }
+
+    /// Side-effect-free visibility preview (useful for guarding leading vertical spacing).
+    pub fn would_show(&self, msg: Option<&str>, auto_dismiss_secs: Option<f64>) -> bool {
+        let Some(text) = msg.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if self.last_message.as_deref() != Some(text) {
+            return true;
+        }
+        if self.dismissed {
+            return false;
+        }
+        if let Some(limit) = auto_dismiss_secs {
+            if self.elapsed_unhovered >= limit {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Manually dismisses the current notice until a new message arrives or [`Self::reset`] is called.
+    pub fn dismiss(&mut self) {
+        self.dismissed = true;
+        self.last_frame_time = None;
+        self.was_hovered = false;
+    }
+
+    /// Clears all state so even an identical subsequent message will appear freshly.
+    pub fn reset(&mut self) {
+        self.last_message = None;
+        self.dismissed = false;
+        self.shown_at = None;
+        self.elapsed_unhovered = 0.0;
+        self.last_frame_time = None;
+        self.was_hovered = false;
+    }
+
+    pub fn is_dismissed(&self) -> bool {
+        self.dismissed
+    }
+
+    pub fn shown_at(&self) -> Option<f64> {
+        self.shown_at
+    }
+
+    pub fn elapsed_unhovered(&self) -> f64 {
+        self.elapsed_unhovered
+    }
+}
+
+/// Reusable dismissible Macaron inline notice card with hover-paused auto-dismiss countdown.
+///
+/// Guarantees:
+/// - Strict right-side `22x22` close button reservation so wrapped long messages never overlap `VectorIcon::Close`.
+/// - Pure left-to-right geometry (never uses reverse horizontal layout).
+/// - 0 Hz idle repaint cost when dismissed, hidden, or paused under pointer hover; 4 Hz (`250ms`) coarse
+///   tick only while visible, unhovered, and counting down.
+#[allow(clippy::too_many_arguments)]
+pub fn dismissible_notice_banner(
+    ui: &mut Ui,
+    id_salt: impl Hash,
+    tracker: &mut InlineNoticeTracker,
+    icon: VectorIcon,
+    message: Option<&str>,
+    triad: MacaronTriad,
+    auto_dismiss_secs: Option<f64>,
+    disable_animations: bool,
+) -> bool {
+    let now = ui.input(|i| i.time);
+    if !tracker.sync_and_should_show(message, now, auto_dismiss_secs) {
+        return false;
+    }
+    let text = message.unwrap_or_default().trim();
+
+    let base_id = ui.make_persistent_id(&id_salt);
+    let mut close_clicked = false;
+    let mut close_hovered = false;
+
+    let frame_resp = Frame::new()
+        .fill(triad.wash)
+        .stroke(Stroke::new(1.0_f32, triad.border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let inner_w = ui.available_width().max(80.0);
+
+            const ICON_SIZE: f32 = 14.0;
+            const ICON_GAP: f32 = 8.0;
+            const CLOSE_SIZE: f32 = 22.0;
+            const RIGHT_GAP: f32 = 8.0;
+            const MIN_ROW_H: f32 = 22.0;
+
+            let text_w = (inner_w - ICON_SIZE - ICON_GAP - RIGHT_GAP - CLOSE_SIZE).max(40.0);
+            let galley = WidgetText::from(RichText::new(text).size(FONT_CAPTION).color(triad.ink))
+                .into_galley(ui, Some(TextWrapMode::Wrap), text_w, TextStyle::Body);
+
+            let text_h = galley.size().y;
+            let row_h = text_h.ceil().max(MIN_ROW_H);
+            let (row_rect, _) = ui.allocate_exact_size(vec2(inner_w, row_h), Sense::hover());
+
+            let close_rect = Rect::from_min_size(
+                pos2(
+                    row_rect.right() - CLOSE_SIZE,
+                    row_rect.center().y - CLOSE_SIZE * 0.5,
+                ),
+                vec2(CLOSE_SIZE, CLOSE_SIZE),
+            );
+            let close_resp = ui
+                .interact(close_rect, Id::new((base_id, "close")), Sense::click())
+                .on_hover_text("关闭 / Dismiss");
+            close_hovered = close_resp.hovered();
+            if close_hovered {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if close_resp.clicked() {
+                close_clicked = true;
+            }
+
+            if ui.is_rect_visible(row_rect) {
+                let first_line_h = galley
+                    .rows
+                    .first()
+                    .map(|row| row.rect.height())
+                    .unwrap_or(ICON_SIZE);
+                let icon_cy = if galley.rows.len() <= 1 {
+                    row_rect.center().y
+                } else {
+                    row_rect.top() + (first_line_h * 0.5).max(ICON_SIZE * 0.5)
+                };
+                let icon_rect = Rect::from_center_size(
+                    pos2(row_rect.left() + ICON_SIZE * 0.5, icon_cy),
+                    vec2(ICON_SIZE, ICON_SIZE),
+                );
+                paint_icon(ui.painter(), icon_rect, icon, triad.ink);
+
+                let text_y = if text_h < row_h {
+                    row_rect.center().y - text_h * 0.5
+                } else {
+                    row_rect.top()
+                };
+                ui.painter().galley(
+                    pos2(row_rect.left() + ICON_SIZE + ICON_GAP, text_y),
+                    galley,
+                    triad.ink,
+                );
+
+                if close_hovered {
+                    ui.painter().rect_filled(
+                        close_rect,
+                        CornerRadius::same(11),
+                        tint_fill(triad.border, 0.35),
+                    );
+                }
+                let close_icon_rect = Rect::from_center_size(close_rect.center(), vec2(11.0, 11.0));
+                paint_icon(
+                    ui.painter(),
+                    close_icon_rect,
+                    VectorIcon::Close,
+                    if close_hovered {
+                        triad.ink
+                    } else {
+                        tint_fill(triad.ink, 0.78)
+                    },
+                );
+            }
+        });
+
+    if close_clicked {
+        tracker.dismiss();
+        ui.ctx().request_repaint();
+        return true;
+    }
+
+    let card_rect = frame_resp.response.rect;
+    let is_hovered =
+        frame_resp.response.hovered() || close_hovered || ui.rect_contains_pointer(card_rect);
+
+    let prev_time = tracker.last_frame_time.unwrap_or(now);
+    let dt = (now - prev_time).clamp(0.0, 0.5);
+    tracker.last_frame_time = Some(now);
+
+    if is_hovered {
+        tracker.was_hovered = true;
+    } else {
+        if !tracker.was_hovered {
+            tracker.elapsed_unhovered += dt;
+        }
+        tracker.was_hovered = false;
+    }
+
+    if let Some(limit) = auto_dismiss_secs {
+        if tracker.elapsed_unhovered >= limit {
+            tracker.dismiss();
+            ui.ctx().request_repaint();
+        } else {
+            if !disable_animations && limit > 0.0 && ui.is_rect_visible(card_rect) {
+                let frac = (1.0 - tracker.elapsed_unhovered / limit).clamp(0.0, 1.0) as f32;
+                let inset_x = 12.0_f32;
+                let max_bar_w = (card_rect.width() - inset_x * 2.0).max(0.0);
+                let bar_w = max_bar_w * frac;
+                if bar_w > 0.5 {
+                    let bar_rect = Rect::from_min_size(
+                        pos2(card_rect.left() + inset_x, card_rect.bottom() - 3.0),
+                        vec2(bar_w, 2.0),
+                    );
+                    ui.painter().rect_filled(
+                        bar_rect,
+                        CornerRadius::same(1),
+                        tint_fill(triad.ink, 0.32),
+                    );
+                }
+            }
+            if !is_hovered {
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
+        }
+    }
+
+    true
 }
 
 /// Single-frame `Shape::Noop`-deferred Equal-Height & Strictly Top-Aligned Multi-Column Card Grid.
@@ -923,5 +1193,369 @@ mod tests {
                 "macaron primitives should emit shapes in {mode:?}"
             );
         }
+    }
+
+    fn collect_flat_shapes<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
+        match shape {
+            Shape::Vec(children) => {
+                for ch in children {
+                    collect_flat_shapes(ch, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+
+    #[test]
+    fn dismissible_notice_banner_renders_and_dismisses_cleanly_at_zero_hz() {
+        let ctx = egui::Context::default();
+        let (fonts, _) = build_system_font_definitions();
+        ctx.set_fonts(fonts);
+        let palette = apply_theme(&ctx, ThemeMode::Light);
+
+        let mut tracker = InlineNoticeTracker::default();
+        let msg = "Stable: v1.19.35 / Alpha: alpha-148bb6b / Smart: alpha-smart-1348c4d";
+        let mut rendered = false;
+        let mut banner_rect = Rect::NOTHING;
+
+        let make_input = |time: f64, events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 320.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+
+        // Frame 1: renders text + close button, requests 4 Hz coarse countdown check
+        let out1 = ctx.run(make_input(1.0, Vec::new()), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let start_y = ui.cursor().min.y;
+                let left_x = ui.cursor().min.x;
+                rendered = dismissible_notice_banner(
+                    ui,
+                    "test_dismiss_click",
+                    &mut tracker,
+                    VectorIcon::CheckCircle,
+                    Some(msg),
+                    palette.mint,
+                    Some(6.0),
+                    false,
+                );
+                let end_y = ui.cursor().min.y - ui.spacing().item_spacing.y;
+                banner_rect =
+                    Rect::from_min_max(pos2(left_x, start_y), pos2(ui.max_rect().right(), end_y));
+            });
+        });
+        assert!(rendered, "fresh notice should render");
+        assert!(!tracker.is_dismissed());
+        assert_eq!(tracker.shown_at(), Some(1.0));
+        let delay1 = out1.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(
+            delay1 <= Duration::from_millis(250),
+            "visible unhovered notice should schedule 4 Hz countdown repaint, got {delay1:?}"
+        );
+
+        let mut flat = Vec::new();
+        for clipped in &out1.shapes {
+            collect_flat_shapes(&clipped.shape, &mut flat);
+        }
+        let found_text = flat.iter().any(|s| match s {
+            Shape::Text(ts) => ts.galley.text().contains("v1.19.35"),
+            _ => false,
+        });
+        assert!(found_text, "notice banner must paint message text");
+
+        // Frame 2: click close button on the right edge (12px inner margin + 11px half of 22px button = 23px from right)
+        let close_click_pos = pos2(banner_rect.right() - 23.0, banner_rect.center().y);
+        let _ = ctx.run(
+            make_input(
+                1.2,
+                vec![
+                    egui::Event::PointerMoved(close_click_pos),
+                    egui::Event::PointerButton {
+                        pos: close_click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: close_click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rendered = dismissible_notice_banner(
+                        ui,
+                        "test_dismiss_click",
+                        &mut tracker,
+                        VectorIcon::CheckCircle,
+                        Some(msg),
+                        palette.mint,
+                        Some(6.0),
+                        false,
+                    );
+                });
+            },
+        );
+        assert!(
+            tracker.is_dismissed(),
+            "clicking close button must dismiss notice"
+        );
+
+        // Frame 3: subsequent frame returns false immediately; Frame 4 confirms 0 Hz steady state
+        for t in [1.3, 1.4] {
+            let out_idle = ctx.run(make_input(t, Vec::new()), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rendered = dismissible_notice_banner(
+                        ui,
+                        "test_dismiss_click",
+                        &mut tracker,
+                        VectorIcon::CheckCircle,
+                        Some(msg),
+                        palette.mint,
+                        Some(6.0),
+                        false,
+                    );
+                });
+            });
+            assert!(!rendered, "dismissed notice must return false thereafter");
+            if t > 1.35 {
+                let delay = out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                assert_eq!(
+                    delay,
+                    Duration::MAX,
+                    "dismissed notice must settle cleanly to 0 Hz idle, got {delay:?}"
+                );
+            }
+        }
+
+        // Reset + direct tracker.dismiss() check
+        tracker.reset();
+        let _ = ctx.run(make_input(2.0, Vec::new()), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                rendered = dismissible_notice_banner(
+                    ui,
+                    "test_dismiss_click",
+                    &mut tracker,
+                    VectorIcon::CheckCircle,
+                    Some(msg),
+                    palette.mint,
+                    None,
+                    false,
+                );
+            });
+        });
+        assert!(rendered, "reset must allow same message to reappear");
+
+        tracker.dismiss();
+        for t in [2.1, 2.2] {
+            let out_direct = ctx.run(make_input(t, Vec::new()), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rendered = dismissible_notice_banner(
+                        ui,
+                        "test_dismiss_click",
+                        &mut tracker,
+                        VectorIcon::CheckCircle,
+                        Some(msg),
+                        palette.mint,
+                        None,
+                        false,
+                    );
+                });
+            });
+            assert!(!rendered, "tracker.dismiss() must hide immediately");
+            if t > 2.15 {
+                assert_eq!(
+                    out_direct.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                    Duration::MAX
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dismissible_notice_banner_auto_dismisses_pauses_on_hover_and_resets_on_new_message() {
+        let ctx = egui::Context::default();
+        let (fonts, _) = build_system_font_definitions();
+        ctx.set_fonts(fonts);
+        let palette = apply_theme(&ctx, ThemeMode::Dark);
+
+        let mut tracker = InlineNoticeTracker::default();
+        let long_msg = "Long error message that wraps cleanly across multiple lines without overlapping the close icon button on the right edge";
+        let mut rendered = false;
+        let mut banner_rect = Rect::NOTHING;
+
+        let make_input = |time: f64, pointer: Option<egui::Pos2>| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 320.0))),
+            time: Some(time),
+            events: pointer
+                .map(|p| vec![egui::Event::PointerMoved(p)])
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+
+        // Initial render at t=10.0
+        let out0 = ctx.run(make_input(10.0, None), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let start_y = ui.cursor().min.y;
+                let left_x = ui.cursor().min.x;
+                rendered = dismissible_notice_banner(
+                    ui,
+                    "test_auto_dismiss",
+                    &mut tracker,
+                    VectorIcon::AlertTriangle,
+                    Some(long_msg),
+                    palette.sakura,
+                    Some(2.0),
+                    false,
+                );
+                let end_y = ui.cursor().min.y - ui.spacing().item_spacing.y;
+                banner_rect =
+                    Rect::from_min_max(pos2(left_x, start_y), pos2(ui.max_rect().right(), end_y));
+            });
+        });
+        assert!(rendered);
+        assert_eq!(tracker.elapsed_unhovered(), 0.0);
+
+        // Verify wrapped text never collides with right 22px close zone
+        let mut flat0 = Vec::new();
+        for clipped in &out0.shapes {
+            collect_flat_shapes(&clipped.shape, &mut flat0);
+        }
+        let close_left = banner_rect.right() - 12.0 - 22.0;
+        for s in flat0 {
+            if let Shape::Text(ts) = s {
+                let text_right = ts.pos.x + ts.galley.size().x;
+                assert!(
+                    text_right <= close_left - 4.0,
+                    "wrapped text right ({text_right:.1}) collided with close button left ({close_left:.1})"
+                );
+            }
+        }
+
+        // Advance unhovered by 1.0s in two 0.5s steps
+        for t in [10.5, 11.0] {
+            let _ = ctx.run(make_input(t, None), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rendered = dismissible_notice_banner(
+                        ui,
+                        "test_auto_dismiss",
+                        &mut tracker,
+                        VectorIcon::AlertTriangle,
+                        Some(long_msg),
+                        palette.sakura,
+                        Some(2.0),
+                        false,
+                    );
+                });
+            });
+            assert!(rendered);
+        }
+        assert!((tracker.elapsed_unhovered() - 1.0).abs() < 1e-6);
+
+        // Move pointer inside card once, then keep stationary -> countdown MUST pause & settle to 0 Hz
+        let inside_pt = banner_rect.center();
+        for (idx, t) in [11.5, 12.0, 12.5, 15.0].into_iter().enumerate() {
+            let ptr = (idx == 0).then_some(inside_pt);
+            let out_hover = ctx.run(make_input(t, ptr), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rendered = dismissible_notice_banner(
+                        ui,
+                        "test_auto_dismiss",
+                        &mut tracker,
+                        VectorIcon::AlertTriangle,
+                        Some(long_msg),
+                        palette.sakura,
+                        Some(2.0),
+                        false,
+                    );
+                });
+            });
+            assert!(rendered, "hovered notice must remain visible at t={t}");
+            assert!(
+                (tracker.elapsed_unhovered() - 1.0).abs() < 1e-6,
+                "elapsed_unhovered must stay paused while hovered, got {}",
+                tracker.elapsed_unhovered()
+            );
+            if idx >= 2 {
+                assert_eq!(
+                    out_hover.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                    Duration::MAX,
+                    "stationary hovered notice must settle to 0 Hz repaint"
+                );
+            }
+        }
+
+        // Leave card at t=20.0 (no jump penalty), then advance 1.0s more -> auto-dismisses at >= 2.0s
+        let outside_pt = pos2(banner_rect.left(), banner_rect.bottom() + 40.0);
+        for (idx, t) in [20.0, 20.5, 21.0].into_iter().enumerate() {
+            let ptr = (idx == 0).then_some(outside_pt);
+            let _ = ctx.run(make_input(t, ptr), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rendered = dismissible_notice_banner(
+                        ui,
+                        "test_auto_dismiss",
+                        &mut tracker,
+                        VectorIcon::AlertTriangle,
+                        Some(long_msg),
+                        palette.sakura,
+                        Some(2.0),
+                        false,
+                    );
+                });
+            });
+        }
+        assert!(
+            tracker.is_dismissed(),
+            "notice must auto-dismiss once elapsed_unhovered >= limit"
+        );
+
+        // Next frames return false and settle cleanly to 0 Hz
+        for t in [21.25, 21.35] {
+            let out_after = ctx.run(make_input(t, None), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rendered = dismissible_notice_banner(
+                        ui,
+                        "test_auto_dismiss",
+                        &mut tracker,
+                        VectorIcon::AlertTriangle,
+                        Some(long_msg),
+                        palette.sakura,
+                        Some(2.0),
+                        false,
+                    );
+                });
+            });
+            assert!(!rendered);
+            if t > 21.30 {
+                assert_eq!(
+                    out_after.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                    Duration::MAX
+                );
+            }
+        }
+
+        // Fresh message resets tracker cleanly and renders again
+        let _ = ctx.run(make_input(22.0, Some(outside_pt)), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                rendered = dismissible_notice_banner(
+                    ui,
+                    "test_auto_dismiss",
+                    &mut tracker,
+                    VectorIcon::CheckCircle,
+                    Some("Fresh notice arrived"),
+                    palette.mint,
+                    Some(6.0),
+                    false,
+                );
+            });
+        });
+        assert!(rendered, "fresh message must reset tracker and show again");
+        assert!(!tracker.is_dismissed());
+        assert_eq!(tracker.shown_at(), Some(22.0));
+        assert_eq!(tracker.elapsed_unhovered(), 0.0);
     }
 }

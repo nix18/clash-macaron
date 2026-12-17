@@ -80,10 +80,11 @@ fn paint_radial_glow(
     painter.add(Shape::mesh(mesh));
 }
 
-/// Paints 4 subtle radial Macaron pastel ambient corner glows (`sky` top-left, `mint` top-right,
-/// `sakura` bottom-left, `lavender` bottom-right) clipped strictly to `rect`.
+/// Paints 4 ultra-subtle radial Macaron pastel ambient corner glows (`sky` top-left, `mint`
+/// top-right, `sakura` bottom-left, `lavender` bottom-right) clipped strictly to `rect`.
 ///
-/// Pure GPU mesh geometry: zero textures, zero allocations retained, 0 Hz idle CPU.
+/// Calibrated to a gentle 3%-5% atmospheric warmth so the canvas feels cozy without visual
+/// clutter or eye glare. Pure GPU mesh geometry: zero textures, 0 Hz idle CPU.
 pub fn paint_ambient_glows(painter: &Painter, rect: Rect, palette: &ThemePalette) {
     if rect.width() <= 1.0 || rect.height() <= 1.0 {
         return;
@@ -93,9 +94,25 @@ pub fn paint_ambient_glows(painter: &Painter, rect: Rect, palette: &ThemePalette
     let base_r = (rect.width().min(rect.height()) * 0.54).clamp(110.0, 440.0);
 
     let (a_sky, a_mint, a_sakura, a_lav) = if palette.is_dark {
-        (0.18_f32, 0.16_f32, 0.14_f32, 0.18_f32)
+        (0.038_f32, 0.036_f32, 0.032_f32, 0.044_f32)
     } else {
-        (0.24_f32, 0.22_f32, 0.18_f32, 0.21_f32)
+        (0.046_f32, 0.042_f32, 0.036_f32, 0.048_f32)
+    };
+
+    let (c_sky, c_mint, c_sakura, c_lav) = if palette.is_dark {
+        (
+            palette.sky.ink,
+            palette.mint.ink,
+            palette.sakura.ink,
+            palette.lavender.ink,
+        )
+    } else {
+        (
+            palette.sky.border,
+            palette.mint.border,
+            palette.sakura.border,
+            palette.lavender.border,
+        )
     };
 
     paint_radial_glow(
@@ -105,7 +122,7 @@ pub fn paint_ambient_glows(painter: &Painter, rect: Rect, palette: &ThemePalette
             rect.top() + rect.height() * 0.12,
         ),
         base_r,
-        palette.sky.border,
+        c_sky,
         a_sky,
     );
     paint_radial_glow(
@@ -115,7 +132,7 @@ pub fn paint_ambient_glows(painter: &Painter, rect: Rect, palette: &ThemePalette
             rect.top() + rect.height() * 0.14,
         ),
         base_r * 0.95,
-        palette.mint.border,
+        c_mint,
         a_mint,
     );
     paint_radial_glow(
@@ -125,7 +142,7 @@ pub fn paint_ambient_glows(painter: &Painter, rect: Rect, palette: &ThemePalette
             rect.bottom() - rect.height() * 0.10,
         ),
         base_r * 0.90,
-        palette.sakura.border,
+        c_sakura,
         a_sakura,
     );
     paint_radial_glow(
@@ -135,7 +152,7 @@ pub fn paint_ambient_glows(painter: &Painter, rect: Rect, palette: &ThemePalette
             rect.bottom() - rect.height() * 0.12,
         ),
         base_r,
-        palette.lavender.border,
+        c_lav,
         a_lav,
     );
 }
@@ -160,28 +177,13 @@ fn quad_bezier(p0: Pos2, p1: Pos2, p2: Pos2, t: f32) -> Pos2 {
 fn paint_cat_face(painter: &Painter, center: Pos2, scale_r: f32, palette: &ThemePalette) {
     let pt = |nx: f32, ny: f32| pos2(center.x + nx * scale_r, center.y + ny * scale_r);
 
-    let head_col = if palette.is_dark {
-        palette.text_primary
-    } else {
-        palette.accent_primary
-    };
-    let eye_col = if palette.is_dark {
-        palette.bg_sidebar
-    } else {
-        palette.bg_canvas
-    };
-    let left_ear_inner = if palette.is_dark {
-        palette.mint.ink
-    } else {
-        palette.mint.border
-    };
-    let right_ear_inner = if palette.is_dark {
-        palette.sky.ink
-    } else {
-        palette.sky.border
-    };
+    // Unified soft Taro cat silhouette with Milk-Foam / Deep-Espresso eyes and Matcha/Sky inner ears
+    let head_col = palette.accent_primary;
+    let eye_col = palette.accent_primary_fg;
+    let left_ear_inner = palette.mint.border;
+    let right_ear_inner = palette.sky.border;
     let cheek_col = if palette.is_dark {
-        tint_fill(palette.sakura.ink, 0.90)
+        tint_fill(palette.sakura.ink, 0.85)
     } else {
         tint_fill(palette.sakura.border, 0.92)
     };
@@ -238,9 +240,9 @@ fn paint_cat_face(painter: &Painter, center: Pos2, scale_r: f32, palette: &Theme
     ));
 }
 
-/// Paints the signature Studio Cream Macaron plum cat medallion:
-/// circular warm badge, dashed lavender orbital ring rotated by `angle_rad`, stylized cat head
-/// silhouette with mint/sky inner ears, crisp cream/cocoa eyes, sakura cheek dots, and smile.
+/// Paints the signature Patisserie Macaron Taro cat medallion:
+/// circular Milk-Foam / Cocoa-Slate badge, dashed Taro orbital ring rotated by `angle_rad`,
+/// stylized Taro cat silhouette with Matcha/Blueberry inner ears, crisp eyes, strawberry blush, and smile.
 pub fn paint_mascot_badge(
     painter: &Painter,
     center: Pos2,
@@ -254,9 +256,9 @@ pub fn paint_mascot_badge(
 
     let (badge_bg, badge_border, orbit_col) = if palette.is_dark {
         (
-            palette.bg_control,
-            palette.border_strong,
-            tint_fill(palette.lavender.ink, 0.85),
+            palette.bg_card,
+            palette.border,
+            tint_fill(palette.accent_primary, 0.78),
         )
     } else {
         (palette.bg_card, palette.border, palette.lavender.border)
@@ -388,27 +390,39 @@ pub fn paint_cloud_network_spot(painter: &Painter, rect: Rect, palette: &ThemePa
     let c = rect.center();
     let pt = |vx: f32, vy: f32| pos2(c.x + (vx - 110.0) * s, c.y + (vy - 55.0) * s);
 
-    // 1. Soft pastel backdrop aura
+    // 1. Soft pastel backdrop aura (gentle low-glare warmth)
     paint_radial_glow(
         &clipped,
         pt(110.0, 62.0),
         74.0 * s,
-        palette.lavender.border,
-        if palette.is_dark { 0.20 } else { 0.26 },
+        if palette.is_dark {
+            palette.lavender.ink
+        } else {
+            palette.lavender.border
+        },
+        if palette.is_dark { 0.09 } else { 0.15 },
     );
     paint_radial_glow(
         &clipped,
         pt(64.0, 44.0),
         46.0 * s,
-        palette.mint.border,
-        if palette.is_dark { 0.14 } else { 0.20 },
+        if palette.is_dark {
+            palette.mint.ink
+        } else {
+            palette.mint.border
+        },
+        if palette.is_dark { 0.07 } else { 0.12 },
     );
     paint_radial_glow(
         &clipped,
         pt(158.0, 40.0),
         46.0 * s,
-        palette.sky.border,
-        if palette.is_dark { 0.16 } else { 0.22 },
+        if palette.is_dark {
+            palette.sky.ink
+        } else {
+            palette.sky.border
+        },
+        if palette.is_dark { 0.07 } else { 0.12 },
     );
 
     // 2. Dotted mint (left) & sky (right) flight bezier arcs
@@ -469,12 +483,12 @@ pub fn paint_cloud_network_spot(painter: &Painter, rect: Rect, palette: &ThemePa
     }
     clipped.rect_filled(base_pill, base_cr, cloud_fill);
 
-    // Soft pastel bottom cushion highlight inside the cloud
+    // Soft Matcha-Sage bottom cushion highlight inside the Milk-Foam cloud
     let inner_wash = Rect::from_min_max(pt(72.0, 81.5), pt(148.0, 88.0));
     clipped.rect(
         inner_wash,
         CornerRadius::same((3.5 * s).round().clamp(2.0, 12.0) as u8),
-        tint_fill(palette.sky.wash, if palette.is_dark { 0.55 } else { 0.85 }),
+        tint_fill(palette.mint.wash, if palette.is_dark { 0.65 } else { 0.88 }),
         Stroke::NONE,
         StrokeKind::Inside,
     );

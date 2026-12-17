@@ -18,6 +18,7 @@ pub enum PaletteAction {
     SetOutboundMode(OutboundMode),
     ToggleSystemProxy(bool),
     ToggleTun(bool),
+    ToggleAutoLaunch(bool),
     ToggleFloatingPill(bool),
     ToggleLightweightTrayMode(bool),
     ToggleWindowFrame(bool),
@@ -106,6 +107,7 @@ fn icon_for_palette_action(action: &PaletteAction) -> VectorIcon {
         PaletteAction::SetOutboundMode(OutboundMode::Direct) => VectorIcon::ArrowRight,
         PaletteAction::ToggleSystemProxy(_) => VectorIcon::Desktop,
         PaletteAction::ToggleTun(_) => VectorIcon::Shield,
+        PaletteAction::ToggleAutoLaunch(_) => VectorIcon::Play,
         PaletteAction::ToggleFloatingPill(on) => {
             if *on {
                 VectorIcon::Eye
@@ -155,6 +157,7 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
     let mode = snap.mihomo_config.mode;
     let sys_on = snap.app_config.sys_proxy.enable;
     let tun_on = snap.mihomo_config.tun.enable;
+    let auto_launch_on = snap.auto_launch_enabled;
     let pill_on = snap.app_config.show_floating_window;
     let light_close_on = snap.app_config.release_window_on_close;
     let use_frame = snap.app_config.use_window_frame;
@@ -227,6 +230,28 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
             tun_on,
             "tun virtual nic 虚拟网卡 增强模式",
             PaletteAction::ToggleTun(!tun_on),
+        ),
+        RawCommandSpec::new(
+            if i18n.is_zh() {
+                if auto_launch_on {
+                    "关闭开机自启".to_string()
+                } else {
+                    "开启开机自启".to_string()
+                }
+            } else if auto_launch_on {
+                "Disable Launch at Login".to_string()
+            } else {
+                "Enable Launch at Login".to_string()
+            },
+            if i18n.is_zh() {
+                "登录系统时自动启动 Clash Party".to_string()
+            } else {
+                "Automatically launch Clash Party on system login".to_string()
+            },
+            Some(if auto_launch_on { "ON" } else { "OFF" }),
+            auto_launch_on,
+            "autolaunch auto launch startup boot login 开机 自启 自启动 登录 启动",
+            PaletteAction::ToggleAutoLaunch(!auto_launch_on),
         ),
         RawCommandSpec::new(
             if i18n.is_zh() {
@@ -1143,6 +1168,9 @@ fn execute_palette_action(
         PaletteAction::ToggleTun(on) => {
             PaletteOutcome::DispatchCommand(Box::new(CoreCommand::ToggleTun(*on)))
         }
+        PaletteAction::ToggleAutoLaunch(on) => {
+            PaletteOutcome::DispatchCommand(Box::new(CoreCommand::ToggleAutoLaunch(*on)))
+        }
         PaletteAction::ToggleFloatingPill(on) => {
             let mut cfg = snap.app_config.clone();
             cfg.show_floating_window = *on;
@@ -1247,8 +1275,26 @@ mod tests {
         assert!(entries
             .iter()
             .any(|e| e.action == PaletteAction::ToggleWindowFrame(true)));
+        assert!(entries.iter().any(
+            |e| e.action == PaletteAction::ToggleAutoLaunch(true) && e.title == "开启开机自启"
+        ));
+
+        let mut snap_enabled = snap.clone();
+        snap_enabled.auto_launch_enabled = true;
+        let en_entries = build_palette_entries(&snap_enabled, ">", I18n::new(AppLanguage::EnUs));
+        assert!(en_entries.iter().any(|e| {
+            e.action == PaletteAction::ToggleAutoLaunch(false)
+                && e.title == "Disable Launch at Login"
+        }));
 
         let ctx = Context::default();
+
+        match execute_palette_action(&ctx, &PaletteAction::ToggleAutoLaunch(true), &snap) {
+            PaletteOutcome::DispatchCommand(cmd) => {
+                assert!(matches!(*cmd, CoreCommand::ToggleAutoLaunch(true)));
+            }
+            _ => panic!("ToggleAutoLaunch must dispatch CoreCommand::ToggleAutoLaunch"),
+        }
 
         match execute_palette_action(&ctx, &PaletteAction::CheckAppUpdate, &snap) {
             PaletteOutcome::DispatchAndNavigate { command, page } => {

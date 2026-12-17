@@ -1315,3 +1315,471 @@ pub fn spawn_relaunch_process(data_dir: &Path, force_portable: bool) -> Result<(
         .with_context(|| format!("启动重启进程失败: {}", exe_path.display()))?;
     Ok(())
 }
+
+/// Escapes special XML characters (`&`, `<`, `>`, `"`, `'`) for safe embedding in Task Scheduler XML and macOS plist files.
+pub fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Builds a Windows Task Scheduler 1.2 XML definition matching upstream `src/main/sys/autoRun.ts`,
+/// optionally passing `--minimized` when `silent_start` is enabled and selecting `HighestAvailable`
+/// when `as_admin` is true.
+pub fn build_windows_autostart_task_xml(
+    exe_path: &Path,
+    silent_start: bool,
+    as_admin: bool,
+) -> String {
+    let run_level = if as_admin {
+        "HighestAvailable"
+    } else {
+        "LeastPrivilege"
+    };
+    let escaped_exe = xml_escape(&exe_path.to_string_lossy());
+    let arguments_line = if silent_start {
+        "\n      <Arguments>--minimized</Arguments>"
+    } else {
+        ""
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT3S</Delay>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>{run_level}</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>false</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>3</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>"{escaped_exe}"</Command>{arguments_line}
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+/// Builds a macOS `LaunchAgents` property list (`org.mihomo.party.rust`) for login auto-start.
+pub fn build_macos_launch_agent_plist(exe_path: &Path, silent_start: bool) -> String {
+    let escaped_exe = xml_escape(&exe_path.to_string_lossy());
+    let silent_arg = if silent_start {
+        "\n    <string>--minimized</string>"
+    } else {
+        ""
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.mihomo.party.rust</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{escaped_exe}</string>{silent_arg}
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+fn escape_desktop_exec_arg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            // Freedesktop Desktop Entry Spec applies general string unescaping before Exec
+            // quote parsing, so inside a double-quoted Exec token `\` needs `\\\\` and
+            // `"`, `$`, `` ` `` each need `\\` before them. Control newlines are stripped so
+            // paths can never break out into additional `.desktop` keys.
+            '\\' => out.push_str(r"\\\\"),
+            '"' | '$' | '`' => {
+                out.push_str(r"\\");
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            '\n' | '\r' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Normalizes Windows extended-length paths (`\\?\C:\...` and `\\?\UNC\server\share\...`)
+/// into standard paths accepted by Task Scheduler, Registry, and shell launchers.
+pub fn strip_windows_extended_prefix(path: &Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc_tail) = raw.strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{unc_tail}"))
+    } else if let Some(local_tail) = raw.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(local_tail)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Builds a standard XDG autostart `.desktop` entry for Linux desktop environments.
+pub fn build_linux_autostart_desktop(exe_path: &Path, silent_start: bool) -> String {
+    let escaped_exe = escape_desktop_exec_arg(&exe_path.to_string_lossy());
+    let exec_line = if silent_start {
+        format!("Exec=\"{escaped_exe}\" --minimized")
+    } else {
+        format!("Exec=\"{escaped_exe}\"")
+    };
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Clash Party\nComment=Clash Party (Rust Native)\n{exec_line}\nTerminal=false\nIcon=clash-party-rust\nX-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+#[cfg(windows)]
+const WIN_AUTOSTART_NAME: &str = "ClashPartyRust";
+#[cfg(windows)]
+const WIN_RUN_REG_PATH: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const WIN_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+fn win_sys32_exe(exe_name: &str) -> std::path::PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()) {
+        let candidate = std::path::PathBuf::from(root)
+            .join("System32")
+            .join(exe_name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    std::path::PathBuf::from(exe_name)
+}
+
+#[cfg(windows)]
+fn format_win_cmd_failure(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else {
+        stdout.trim()
+    };
+    if detail.is_empty() {
+        format!("exit={}", output.status)
+    } else {
+        format!("exit={}, {detail}", output.status)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_launch_agent_plist_path() -> Option<std::path::PathBuf> {
+    ::dirs::home_dir().map(|home| {
+        home.join("Library")
+            .join("LaunchAgents")
+            .join("org.mihomo.party.rust.plist")
+    })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_autostart_desktop_path() -> Option<std::path::PathBuf> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let home = ::dirs::home_dir();
+    dirs::resolve_xdg_config_base(xdg.as_deref(), home.as_deref())
+        .map(|cfg| cfg.join("autostart").join("clash-party-rust.desktop"))
+}
+
+/// Checks whether launch-at-login is currently configured for the Rust Clash Party executable.
+pub fn check_auto_launch() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let task_exists = std::process::Command::new(win_sys32_exe("schtasks.exe"))
+            .creation_flags(WIN_CREATE_NO_WINDOW)
+            .args(["/query", "/tn", WIN_AUTOSTART_NAME])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if task_exists {
+            return true;
+        }
+
+        std::process::Command::new(win_sys32_exe("reg.exe"))
+            .creation_flags(WIN_CREATE_NO_WINDOW)
+            .args(["query", WIN_RUN_REG_PATH, "/v", WIN_AUTOSTART_NAME])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos_launch_agent_plist_path().is_some_and(|path| path.is_file())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        linux_autostart_desktop_path().is_some_and(|path| path.is_file())
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
+}
+
+/// Enables or disables launch-at-login across Windows (Task Scheduler with HKCU Run fallback),
+/// macOS (`~/Library/LaunchAgents`), and Linux (`$XDG_CONFIG_HOME/autostart`).
+pub fn set_auto_launch(enable: bool, silent_start: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let schtasks = win_sys32_exe("schtasks.exe");
+        let reg_exe = win_sys32_exe("reg.exe");
+
+        if enable {
+            let exe_raw = std::env::current_exe().context("无法定位当前可执行文件路径")?;
+            let exe = strip_windows_extended_prefix(&exe_raw);
+
+            // Remove any stale HKCU Run entry first so Task Scheduler and Registry never double-launch.
+            let _ = std::process::Command::new(&reg_exe)
+                .creation_flags(WIN_CREATE_NO_WINDOW)
+                .args(["delete", WIN_RUN_REG_PATH, "/v", WIN_AUTOSTART_NAME, "/f"])
+                .output();
+
+            let xml_content =
+                build_windows_autostart_task_xml(&exe, silent_start, is_process_elevated());
+            let mut utf16le_bytes = Vec::with_capacity((xml_content.len() + 1) * 2);
+            utf16le_bytes.extend_from_slice(&0xFEFFu16.to_le_bytes());
+            for unit in xml_content.encode_utf16() {
+                utf16le_bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+
+            // Create a unique non-existent temp file (`create_new(true)`) so `%TEMP%` symlinks or
+            // concurrent callers can never race or clobber the XML passed to elevated `schtasks`.
+            let temp_dir = std::env::temp_dir();
+            let pid = std::process::id();
+            let mut xml_created: Option<(std::path::PathBuf, std::fs::File)> = None;
+            let mut xml_create_err: Option<std::io::Error> = None;
+            for attempt in 0..8u32 {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let candidate = temp_dir.join(format!(
+                    "clash-party-rust-autostart-{pid}-{nanos}-{attempt}.xml"
+                ));
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(file) => {
+                        xml_created = Some((candidate, file));
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        xml_create_err = Some(err);
+                    }
+                    Err(err) => {
+                        xml_create_err = Some(err);
+                        break;
+                    }
+                }
+            }
+
+            let schtasks_err = match xml_created {
+                Some((xml_path, mut file)) => {
+                    use std::io::Write as _;
+                    let write_res = file.write_all(&utf16le_bytes).and_then(|()| file.flush());
+                    drop(file);
+                    let res = match write_res {
+                        Ok(()) => {
+                            let out = std::process::Command::new(&schtasks)
+                                .creation_flags(WIN_CREATE_NO_WINDOW)
+                                .args(["/create", "/tn", WIN_AUTOSTART_NAME, "/xml"])
+                                .arg(&xml_path)
+                                .arg("/f")
+                                .output();
+                            match out {
+                                Ok(output) if output.status.success() => {
+                                    let _ = std::fs::remove_file(&xml_path);
+                                    return Ok(());
+                                }
+                                Ok(output) => format_win_cmd_failure(&output),
+                                Err(err) => err.to_string(),
+                            }
+                        }
+                        Err(err) => format!("写入临时任务 XML 失败: {err}"),
+                    };
+                    let _ = std::fs::remove_file(&xml_path);
+                    res
+                }
+                None => format!(
+                    "创建临时任务 XML 失败: {}",
+                    xml_create_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "unknown error".to_string())
+                ),
+            };
+
+            tracing::warn!(
+                error = %schtasks_err,
+                "Windows Task Scheduler autostart creation failed; falling back to HKCU Run registry"
+            );
+
+            let reg_value = if silent_start {
+                format!("\"{}\" --minimized", exe.display())
+            } else {
+                format!("\"{}\"", exe.display())
+            };
+            let reg_out = std::process::Command::new(&reg_exe)
+                .creation_flags(WIN_CREATE_NO_WINDOW)
+                .args([
+                    "add",
+                    WIN_RUN_REG_PATH,
+                    "/v",
+                    WIN_AUTOSTART_NAME,
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &reg_value,
+                    "/f",
+                ])
+                .output();
+
+            match reg_out {
+                Ok(output) if output.status.success() => Ok(()),
+                Ok(output) => anyhow::bail!(
+                    "创建开机自启失败 (任务计划: {}; 注册表: {})",
+                    schtasks_err,
+                    format_win_cmd_failure(&output)
+                ),
+                Err(err) => anyhow::bail!(
+                    "创建开机自启失败 (任务计划: {}; 注册表: {})",
+                    schtasks_err,
+                    err
+                ),
+            }
+        } else {
+            let task_del = std::process::Command::new(&schtasks)
+                .creation_flags(WIN_CREATE_NO_WINDOW)
+                .args(["/delete", "/tn", WIN_AUTOSTART_NAME, "/f"])
+                .output();
+            let reg_del = std::process::Command::new(&reg_exe)
+                .creation_flags(WIN_CREATE_NO_WINDOW)
+                .args(["delete", WIN_RUN_REG_PATH, "/v", WIN_AUTOSTART_NAME, "/f"])
+                .output();
+
+            if !check_auto_launch() {
+                return Ok(());
+            }
+
+            let task_detail = match task_del {
+                Ok(out) => format_win_cmd_failure(&out),
+                Err(err) => err.to_string(),
+            };
+            let reg_detail = match reg_del {
+                Ok(out) => format_win_cmd_failure(&out),
+                Err(err) => err.to_string(),
+            };
+            anyhow::bail!(
+                "未能移除开机自启项（若自启任务由管理员创建，请以管理员身份运行后再关闭；任务计划: {}; 注册表: {}）",
+                task_detail,
+                reg_detail
+            )
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let plist_path =
+            macos_launch_agent_plist_path().context("无法定位 macOS LaunchAgents 目录")?;
+        if enable {
+            let exe = std::env::current_exe().context("无法定位当前可执行文件路径")?;
+            let content = build_macos_launch_agent_plist(&exe, silent_start);
+            dirs::atomic_write_str(&plist_path, &content).with_context(|| {
+                format!("写入 macOS LaunchAgent 配置失败: {}", plist_path.display())
+            })?;
+            Ok(())
+        } else {
+            match std::fs::remove_file(&plist_path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err).with_context(|| {
+                    format!("删除 macOS LaunchAgent 配置失败: {}", plist_path.display())
+                }),
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if enable {
+            let desktop_path =
+                linux_autostart_desktop_path().context("无法定位 Linux XDG autostart 目录")?;
+            let exe = std::env::current_exe().context("无法定位当前可执行文件路径")?;
+            let content = build_linux_autostart_desktop(&exe, silent_start);
+            dirs::atomic_write_str(&desktop_path, &content).with_context(|| {
+                format!("写入 XDG autostart 配置失败: {}", desktop_path.display())
+            })?;
+            Ok(())
+        } else {
+            if let Some(desktop_path) = linux_autostart_desktop_path() {
+                match std::fs::remove_file(&desktop_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("删除 XDG autostart 配置失败: {}", desktop_path.display())
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (enable, silent_start);
+        anyhow::bail!("当前操作系统不支持开机自启配置")
+    }
+}

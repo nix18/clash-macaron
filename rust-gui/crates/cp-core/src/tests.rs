@@ -4441,3 +4441,85 @@ fn local_real_geoip_databases_parse_if_present() {
         assert!(!entries.is_empty());
     }
 }
+
+#[test]
+fn auto_launch_xml_escape_handles_all_special_chars() {
+    assert_eq!(
+        platform::xml_escape("plain/path/clash-party"),
+        "plain/path/clash-party"
+    );
+    assert_eq!(
+        platform::xml_escape(r#"A&B <C> "D" 'E'"#),
+        "A&amp;B &lt;C&gt; &quot;D&quot; &apos;E&apos;"
+    );
+}
+
+#[test]
+fn auto_launch_windows_task_xml_supports_admin_silent_and_xml_escaping() {
+    let normal_exe = Path::new(r"C:\Program Files\Clash & Party\clash-party.exe");
+    let xml_normal = platform::build_windows_autostart_task_xml(normal_exe, false, false);
+    assert!(xml_normal.starts_with(r#"<?xml version="1.0" encoding="UTF-16"?>"#));
+    assert!(xml_normal.contains(r#"<Task version="1.2""#));
+    assert!(xml_normal.contains("<LogonTrigger>"));
+    assert!(xml_normal.contains("<Delay>PT3S</Delay>"));
+    assert!(xml_normal.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+    assert!(xml_normal.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+    assert!(xml_normal.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+    assert!(xml_normal.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+    assert!(xml_normal
+        .contains(r#"<Command>"C:\Program Files\Clash &amp; Party\clash-party.exe"</Command>"#));
+    assert!(!xml_normal.contains("<Arguments>"));
+
+    let xml_admin_silent = platform::build_windows_autostart_task_xml(normal_exe, true, true);
+    assert!(xml_admin_silent.contains("<RunLevel>HighestAvailable</RunLevel>"));
+    assert!(xml_admin_silent.contains("<Arguments>--minimized</Arguments>"));
+    assert!(xml_admin_silent
+        .contains(r#"<Command>"C:\Program Files\Clash &amp; Party\clash-party.exe"</Command>"#));
+}
+
+#[test]
+fn auto_launch_macos_plist_and_linux_desktop_builders_format_cleanly() {
+    let mac_exe = Path::new("/Applications/Clash & Party.app/Contents/MacOS/clash-party");
+    let plist_normal = platform::build_macos_launch_agent_plist(mac_exe, false);
+    assert!(plist_normal.contains("<key>Label</key>\n  <string>org.mihomo.party.rust</string>"));
+    assert!(plist_normal.contains(
+        "<string>/Applications/Clash &amp; Party.app/Contents/MacOS/clash-party</string>"
+    ));
+    assert!(!plist_normal.contains("<string>--minimized</string>"));
+    assert!(plist_normal.contains("<key>RunAtLoad</key>\n  <true/>"));
+    assert!(plist_normal.contains("<key>KeepAlive</key>\n  <false/>"));
+    assert!(plist_normal.contains("<key>ProcessType</key>\n  <string>Interactive</string>"));
+
+    let plist_silent = platform::build_macos_launch_agent_plist(mac_exe, true);
+    assert!(plist_silent.contains("<string>--minimized</string>"));
+
+    let linux_exe = Path::new("/opt/Clash Party/bin/clash-party");
+    let desktop_normal = platform::build_linux_autostart_desktop(linux_exe, false);
+    assert!(desktop_normal.starts_with("[Desktop Entry]\n"));
+    assert!(desktop_normal.contains("Type=Application\n"));
+    assert!(desktop_normal.contains("Name=Clash Party\n"));
+    assert!(desktop_normal.contains("Comment=Clash Party (Rust Native)\n"));
+    assert!(desktop_normal.contains("Exec=\"/opt/Clash Party/bin/clash-party\"\n"));
+    assert!(desktop_normal.contains("Terminal=false\n"));
+    assert!(desktop_normal.contains("Icon=clash-party-rust\n"));
+    assert!(desktop_normal.contains("X-GNOME-Autostart-enabled=true\n"));
+
+    let linux_special_exe = Path::new("/opt/a\"b$c`d%e\\f\ng\rh/clash-party");
+    let desktop_silent = platform::build_linux_autostart_desktop(linux_special_exe, true);
+    assert!(
+        desktop_silent
+            .contains("Exec=\"/opt/a\\\\\"b\\\\$c\\\\`d%%e\\\\\\\\fgh/clash-party\" --minimized\n"),
+        "unexpected desktop entry: {desktop_silent}"
+    );
+
+    assert_eq!(
+        platform::strip_windows_extended_prefix(Path::new(r"\\?\C:\Program Files\clash-party.exe")),
+        Path::new(r"C:\Program Files\clash-party.exe")
+    );
+    assert_eq!(
+        platform::strip_windows_extended_prefix(Path::new(
+            r"\\?\UNC\fileserver\apps\clash-party.exe"
+        )),
+        Path::new(r"\\fileserver\apps\clash-party.exe")
+    );
+}

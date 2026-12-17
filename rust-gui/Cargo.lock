@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "cp-app"
-version = "2.0.5+4"
+version = "2.0.5+5"
 dependencies = [
  "anyhow",
  "cp-core",
@@ -731,6 +731,7 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "raw-window-handle",
  "serde_json",
  "tokio",
  "tracing",
@@ -742,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "cp-core"
-version = "2.0.5+4"
+version = "2.0.5+5"
 dependencies = [
  "anyhow",
  "bytes",
@@ -780,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "cp-types"
-version = "2.0.5+4"
+version = "2.0.5+5"
 dependencies = [
  "serde",
  "serde_yaml_ng",
@@ -789,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "cp-ui"
-version = "2.0.5+4"
+version = "2.0.5+5"
 dependencies = [
  "anyhow",
  "chrono",

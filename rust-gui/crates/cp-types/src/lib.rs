@@ -2124,6 +2124,7 @@ pub enum CoreCommand {
     },
     ToggleSystemProxy(bool),
     ToggleTun(bool),
+    ToggleAutoLaunch(bool),
     RequestAdminRestart,
     SwitchCoreVariant(CoreVariant),
     CheckCoreVersions,
@@ -2299,6 +2300,7 @@ pub struct UiSnapshot {
     pub release_repo: String,
     pub core_version: String,
     pub core_running: bool,
+    pub auto_launch_enabled: bool,
     pub data_dir: PathBuf,
     pub app_config: AppConfig,
     pub mihomo_config: ControledMihomoConfig,
@@ -2346,11 +2348,12 @@ pub struct UiSnapshot {
 impl Default for UiSnapshot {
     fn default() -> Self {
         Self {
-            display_version: "2.0.5.4".to_string(),
+            display_version: "2.0.5.5".to_string(),
             upstream_version: "2.0.5".to_string(),
             release_repo: "nix18/clash-party".to_string(),
             core_version: String::new(),
             core_running: false,
+            auto_launch_enabled: false,
             data_dir: PathBuf::new(),
             app_config: AppConfig::default(),
             mihomo_config: ControledMihomoConfig::default(),
