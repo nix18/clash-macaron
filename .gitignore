@@ -13,3 +13,4 @@ CLAUDE.md
 agent.md
 tsconfig.node.tsbuildinfo
 rust-gui/target
+services/helper/target
