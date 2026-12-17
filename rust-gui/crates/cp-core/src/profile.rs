@@ -580,6 +580,108 @@ pub fn add_quick_rule(
     Ok(formatted_rule)
 }
 
+async fn download_override_once(
+    client: &reqwest::Client,
+    url: &str,
+    resolved_ext: &str,
+) -> Result<String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("请求远程覆写地址失败: {url}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        anyhow::bail!("远程覆写服务器返回异常状态码: HTTP {status}");
+    }
+    let text = resp.text().await.context("读取远程覆写正文失败")?;
+    let clean_text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
+    if clean_text.trim().is_empty() {
+        anyhow::bail!("远程覆写文件内容为空");
+    }
+    if resolved_ext == "js" {
+        let head = clean_text
+            .trim()
+            .chars()
+            .take(128)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if head.starts_with("<!doctype html") || head.starts_with("<html") {
+            anyhow::bail!("远程覆写响应为 HTML 网页而非有效的覆写脚本");
+        }
+    } else {
+        crate::factory::validate_override_yaml(&clean_text)?;
+    }
+    Ok(clean_text)
+}
+
+/// Downloads a remote YAML or JS override file with automatic fallback through `127.0.0.1:{mixed_port}`.
+/// Returns `(content, resolved_ext, used_local_proxy)`.
+pub async fn fetch_remote_override(
+    url: &str,
+    ext_hint: Option<&str>,
+    params: &SubscriptionFetchParams<'_>,
+) -> Result<(String, String, bool)> {
+    let trimmed_url = url.trim();
+    let parsed_url = url::Url::parse(trimmed_url).context("远程覆写 URL 格式无效")?;
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        anyhow::bail!("仅支持 http:// 或 https:// 远程覆写链接");
+    }
+
+    let resolved_ext = match ext_hint.map(dirs::sanitize_override_ext) {
+        Some(ext) => ext.to_string(),
+        None => {
+            if parsed_url.path().to_ascii_lowercase().ends_with(".js") {
+                "js".to_string()
+            } else {
+                "yaml".to_string()
+            }
+        }
+    };
+
+    let ua = params
+        .user_agent_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            build_subscription_user_agent(params.upstream_version, params.display_version)
+        });
+    let timeout = Duration::from_millis(params.timeout_ms.clamp(3_000, 120_000));
+    let mixed_port = params.mixed_port;
+
+    let direct_client = reqwest::Client::builder()
+        .no_proxy()
+        .user_agent(&ua)
+        .timeout(timeout)
+        .build()
+        .context("初始化直连覆写下载客户端失败")?;
+
+    match download_override_once(&direct_client, trimmed_url, &resolved_ext).await {
+        Ok(content) => Ok((content, resolved_ext, false)),
+        Err(direct_err) => {
+            if mixed_port == 0 {
+                return Err(direct_err);
+            }
+            let proxy_url = format!("http://127.0.0.1:{mixed_port}");
+            let proxy = reqwest::Proxy::all(&proxy_url)
+                .with_context(|| format!("构造本地回退代理 {proxy_url} 失败"))?;
+            let proxy_client = reqwest::Client::builder()
+                .proxy(proxy)
+                .user_agent(&ua)
+                .timeout(timeout)
+                .build()
+                .context("初始化代理回退覆写下载客户端失败")?;
+            match download_override_once(&proxy_client, trimmed_url, &resolved_ext).await {
+                Ok(content) => Ok((content, resolved_ext, true)),
+                Err(proxy_err) => Err(anyhow::anyhow!(
+                    "直连与本地代理 (127.0.0.1:{mixed_port}) 拉取远程覆写均失败: 直连错误=[{direct_err:#}]; 代理错误=[{proxy_err:#}]"
+                )),
+            }
+        }
+    }
+}
+
 const MIN_AUTO_UPDATE_INTERVAL_MS: u64 = 60_000;
 const MAX_AUTO_UPDATE_TIMER_MS: u64 = 2_147_483_647;
 

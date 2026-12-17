@@ -1,5 +1,8 @@
 use anyhow::{Context, Result};
-use cp_types::{AppConfig, ControledMihomoConfig, OverrideConfig, ProfileConfig, WindowSavedState};
+use cp_types::{
+    AppConfig, ControledMihomoConfig, FloatingWindowSavedState, OverrideConfig, ProfileConfig,
+    WindowSavedState,
+};
 use serde::{de::DeserializeOwned, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
@@ -196,6 +199,10 @@ pub fn window_state_path(data_dir: &Path) -> PathBuf {
     data_dir.join("window-state.json")
 }
 
+pub fn floating_window_state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("floating-window-state.json")
+}
+
 pub fn profiles_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("profiles")
 }
@@ -248,6 +255,30 @@ pub fn override_file_path(data_dir: &Path, id: &str, ext: &str) -> PathBuf {
     override_dir(data_dir).join(format!("{id}.{safe_ext}"))
 }
 
+/// Resolves the on-disk file path for an override item:
+/// checks `override_file_path(data_dir, safe_id, ext)` first; if absent and `ext` is `"yaml"`,
+/// checks `"yml"` (and vice versa if `ext` is `"yml"`). Returns the existing path if found,
+/// otherwise returns the primary path for `ext`.
+pub fn resolve_existing_override_path(data_dir: &Path, safe_id: &str, ext: &str) -> PathBuf {
+    let norm_ext = sanitize_override_ext(ext);
+    let primary = override_file_path(data_dir, safe_id, norm_ext);
+    if primary.exists() {
+        return primary;
+    }
+    let alt_ext = match norm_ext {
+        "yaml" => Some("yml"),
+        "yml" => Some("yaml"),
+        _ => None,
+    };
+    if let Some(alt) = alt_ext {
+        let alt_path = override_file_path(data_dir, safe_id, alt);
+        if alt_path.exists() {
+            return alt_path;
+        }
+    }
+    primary
+}
+
 pub fn rules_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("rules")
 }
@@ -256,12 +287,26 @@ pub fn rule_file_path(data_dir: &Path, id: &str) -> PathBuf {
     rules_dir(data_dir).join(format!("{id}.yaml"))
 }
 
+pub fn custom_rules_file_path(data_dir: &Path, profile_id: &str) -> PathBuf {
+    let trimmed = profile_id.trim();
+    let effective = if trimmed.is_empty() {
+        "default"
+    } else {
+        trimmed
+    };
+    rule_file_path(data_dir, effective)
+}
+
 pub fn work_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("work")
 }
 
 pub fn work_config_path(data_dir: &Path) -> PathBuf {
     work_dir(data_dir).join("config.yaml")
+}
+
+pub fn detached_core_marker_path(data_dir: &Path) -> PathBuf {
+    work_dir(data_dir).join("detached-core.json")
 }
 
 pub fn logs_dir(data_dir: &Path) -> PathBuf {
@@ -567,5 +612,41 @@ pub fn save_window_state(data_dir: &Path, state: &WindowSavedState) -> Result<()
     let path = window_state_path(data_dir);
     let json =
         serde_json::to_vec_pretty(state).context("failed to serialize WindowSavedState to JSON")?;
+    atomic_write(&path, &json)
+}
+
+/// Loads saved floating window geometry from `<data_dir>/floating-window-state.json`,
+/// safely falling back to defaults when missing or malformed.
+pub fn load_floating_window_state(data_dir: &Path) -> FloatingWindowSavedState {
+    let path = floating_window_state_path(data_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return FloatingWindowSavedState::default();
+    };
+    match serde_json::from_str::<FloatingWindowSavedState>(&raw) {
+        Ok(mut state) => {
+            if state.width < 80 {
+                state.width = 80;
+            }
+            if state.height < 28 {
+                state.height = 28;
+            }
+            state
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to parse floating-window-state.json, falling back to default"
+            );
+            FloatingWindowSavedState::default()
+        }
+    }
+}
+
+/// Atomically persists floating window geometry to `<data_dir>/floating-window-state.json`.
+pub fn save_floating_window_state(data_dir: &Path, state: &FloatingWindowSavedState) -> Result<()> {
+    let path = floating_window_state_path(data_dir);
+    let json = serde_json::to_vec_pretty(state)
+        .context("failed to serialize FloatingWindowSavedState to JSON")?;
     atomic_write(&path, &json)
 }

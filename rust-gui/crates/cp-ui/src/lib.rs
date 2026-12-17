@@ -31,15 +31,16 @@ mod tests {
     };
     use cp_types::{
         AppLanguage, CoreCommand, CoreVariant, NavPage, OutboundMode, ProxyGroupView,
-        ProxyNodeView, ThemeMode, TrafficSample, UiSnapshot,
+        ProxyNodeView, ShellEnvKind, ThemeMode, TrafficSample, UiSnapshot, WindowController,
     };
     use egui::{CornerRadius, FontFamily, Theme};
+    use std::sync::Arc;
 
     #[test]
     fn public_api_signatures_match_cp_app_contract() {
-        type SharedSnap = std::sync::Arc<parking_lot::RwLock<UiSnapshot>>;
+        type SharedSnap = Arc<parking_lot::RwLock<UiSnapshot>>;
         type CmdSender = tokio::sync::mpsc::UnboundedSender<CoreCommand>;
-        type RepaintCb = std::sync::Arc<dyn Fn() + Send + Sync>;
+        type WinCtrl = Arc<dyn WindowController>;
         type AppCtor = for<'a> fn(
             &'a eframe::CreationContext<'a>,
             SharedSnap,
@@ -47,10 +48,11 @@ mod tests {
             std::path::PathBuf,
             bool,
             bool,
-            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            Arc<std::sync::atomic::AtomicBool>,
+            WinCtrl,
         ) -> ClashPartyNativeApp;
         type TrayInitFn =
-            fn(SharedSnap, CmdSender, RepaintCb) -> anyhow::Result<tray::SystemTrayController>;
+            fn(SharedSnap, CmdSender, WinCtrl) -> anyhow::Result<tray::SystemTrayController>;
         type IconRgba = (Vec<u8>, u32, u32);
         type LoadIconFn = fn() -> Option<IconRgba>;
 
@@ -106,9 +108,9 @@ mod tests {
     }
 
     #[test]
-    fn command_palette_prefix_filters_commands_only() {
+    fn command_palette_prefix_filters_commands_only_and_exposes_new_pages_and_shells() {
         let mut snap = UiSnapshot::default();
-        snap.groups.push(ProxyGroupView {
+        Arc::make_mut(&mut snap.groups).push(ProxyGroupView {
             name: "Proxy".to_string(),
             group_type: "Selector".to_string(),
             now: "香港 01".to_string(),
@@ -119,6 +121,7 @@ mod tests {
                 delay_ms: Some(42),
                 udp: true,
                 smart_weight: None,
+                provider_name: None,
             }],
             hidden: false,
             testing: false,
@@ -130,12 +133,37 @@ mod tests {
         assert!(entries
             .iter()
             .any(|e| matches!(e.action, PaletteAction::ToggleTun(true))));
+
+        // Verify navigation to Network & Overrides, GeoData updater, Lightweight mode, and all 5 shells
+        let all_cmds = build_palette_entries(&snap, ">", I18n::new(AppLanguage::ZhCn));
+        assert!(all_cmds
+            .iter()
+            .any(|e| e.action == PaletteAction::Navigate(NavPage::Network)));
+        assert!(all_cmds
+            .iter()
+            .any(|e| e.action == PaletteAction::Navigate(NavPage::Overrides)));
+        assert!(all_cmds
+            .iter()
+            .any(|e| e.action == PaletteAction::UpdateGeoData));
+        assert!(all_cmds
+            .iter()
+            .any(|e| e.action == PaletteAction::QuitWithoutCore));
+
+        for shell in ShellEnvKind::ALL {
+            assert!(
+                all_cmds.iter().any(|e| matches!(
+                    e.action,
+                    PaletteAction::CopyShellProxyEnv { shell: s, .. } if s == shell
+                )),
+                "missing command palette env exporter for {shell:?}"
+            );
+        }
     }
 
     #[test]
     fn command_palette_finds_nodes_by_region_alias_and_respects_hide_offline() {
         let mut snap = UiSnapshot::default();
-        snap.groups.push(ProxyGroupView {
+        Arc::make_mut(&mut snap.groups).push(ProxyGroupView {
             name: "主力节点".to_string(),
             group_type: "Selector".to_string(),
             now: "日本 01".to_string(),
@@ -147,6 +175,7 @@ mod tests {
                     delay_ms: Some(68),
                     udp: true,
                     smart_weight: Some(0.92),
+                    provider_name: Some("MainProvider".to_string()),
                 },
                 ProxyNodeView {
                     name: "日本 离线节点".to_string(),
@@ -155,6 +184,7 @@ mod tests {
                     delay_ms: None,
                     udp: false,
                     smart_weight: None,
+                    provider_name: None,
                 },
             ],
             hidden: false,
@@ -194,7 +224,7 @@ mod tests {
         let zh = I18n::new(AppLanguage::ZhCn);
         let en = I18n::new(AppLanguage::EnUs);
 
-        assert!(TextKey::ALL.len() >= 80);
+        assert!(TextKey::ALL.len() >= 84);
         for &key in TextKey::ALL {
             let zh_txt = zh.tr(key);
             let en_txt = en.tr(key);
@@ -205,8 +235,10 @@ mod tests {
         for page in [
             NavPage::Proxies,
             NavPage::Profiles,
+            NavPage::Overrides,
             NavPage::Connections,
             NavPage::Rules,
+            NavPage::Network,
             NavPage::TrafficLogs,
             NavPage::Settings,
         ] {
@@ -279,7 +311,7 @@ mod tests {
             down: 1_048_576,
         };
         let tip = format_tray_tooltip(&snap);
-        assert!(tip.contains("2.0.5.1"));
+        assert!(tip.contains(&snap.display_version));
         assert!(tip.contains("SYS:ON"));
         assert!(tip.contains("TUN:OFF"));
         assert!(tip.contains("1.0 MB/s"));
@@ -372,6 +404,7 @@ mod tests {
                 delay_ms: Some(32),
                 udp: true,
                 smart_weight: None,
+                provider_name: None,
             }],
             hidden: false,
             testing: false,
@@ -387,6 +420,7 @@ mod tests {
                 delay_ms: Some(45),
                 udp: true,
                 smart_weight: None,
+                provider_name: None,
             }],
             hidden: false,
             testing: false,
@@ -403,8 +437,9 @@ mod tests {
 
         let mut snap = UiSnapshot::default();
         snap.mihomo_config.mode = OutboundMode::Rule;
-        snap.groups.push(global_group);
-        snap.groups.push(urltest_group);
+        let groups_mut = Arc::make_mut(&mut snap.groups);
+        groups_mut.push(global_group);
+        groups_mut.push(urltest_group);
 
         // Neither GLOBAL (in Rule mode) nor URLTest nodes should appear as manual selections
         let rule_entries = build_palette_entries(&snap, "", I18n::new(AppLanguage::ZhCn));

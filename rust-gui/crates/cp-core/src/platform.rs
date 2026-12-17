@@ -607,6 +607,50 @@ pub fn parse_linux_statm_rss_bytes(statm_raw: &str, page_size: u64) -> Option<u6
     Some(resident_pages.saturating_mul(effective_page_size))
 }
 
+/// Parses Linux `/proc/self/status` text, preferring `RssAnon:` (dedicated anonymous private RSS)
+/// and falling back to `VmRSS:` when `RssAnon:` is absent.
+pub fn parse_linux_status_private_bytes(status_raw: &str) -> Option<u64> {
+    let mut rss_anon_kb: Option<u64> = None;
+    let mut vm_rss_kb: Option<u64> = None;
+
+    for line in status_raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("RssAnon:") {
+            if let Some(num_str) = rest.split_whitespace().next() {
+                if let Ok(kb) = num_str.parse::<u64>() {
+                    rss_anon_kb = Some(kb);
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("VmRSS:") {
+            if let Some(num_str) = rest.split_whitespace().next() {
+                if let Ok(kb) = num_str.parse::<u64>() {
+                    vm_rss_kb = Some(kb);
+                }
+            }
+        }
+    }
+
+    rss_anon_kb.or(vm_rss_kb).map(|kb| kb.saturating_mul(1024))
+}
+
+/// Computes Windows dedicated Private Working Set bytes from a raw `PSAPI_WORKING_SET_INFORMATION`
+/// `usize` buffer (`ws_raw[0]` = `NumberOfEntries`, `ws_raw[1..=count]` = `PSAPI_WORKING_SET_BLOCK::Flags`),
+/// counting pages where `!Shared` (`(Flags & 0x100) == 0`) to match Task Manager's primary Memory column.
+pub fn count_windows_private_working_set_bytes(ws_raw: &[usize], page_size: u64) -> Option<u64> {
+    let &entry_count = ws_raw.first()?;
+    let capacity_entries = ws_raw.len().saturating_sub(1);
+    if entry_count == 0 || entry_count > capacity_entries {
+        return None;
+    }
+    const SHARED_FLAG_BIT: usize = 0x100;
+    let private_pages = ws_raw[1..=entry_count]
+        .iter()
+        .filter(|&&flags| (flags & SHARED_FLAG_BIT) == 0)
+        .count() as u64;
+    let effective_page = if page_size == 0 { 4096 } else { page_size };
+    Some(private_pages.saturating_mul(effective_page))
+}
+
 #[cfg(target_os = "linux")]
 fn linux_page_size_bytes() -> u64 {
     // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query with no pointer arguments.
@@ -672,6 +716,307 @@ pub fn current_process_rss_bytes() -> u64 {
             }
         }
         0
+    }
+}
+
+/// Samples current GUI process dedicated Private Working Set / anonymous resident memory in bytes:
+/// - Windows: `K32QueryWorkingSet` (`!Shared`, `Flags & 0x100 == 0`) * `GetSystemInfo().dwPageSize`,
+///   matching Windows Task Manager's primary "Memory (Private Working Set)" column, with fallback
+///   to `K32GetProcessMemoryInfo` (`PROCESS_MEMORY_COUNTERS_EX::PrivateUsage`).
+/// - Linux: `/proc/self/status` `RssAnon:` (fallback `VmRSS:`).
+/// - macOS: `proc_pid_rusage` `ri_phys_footprint` (fallback `current_process_rss_bytes()`).
+pub fn current_process_private_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        #[repr(C)]
+        struct SystemInfo {
+            oem_id: u32,
+            dw_page_size: u32,
+            lp_minimum_application_address: *mut c_void,
+            lp_maximum_application_address: *mut c_void,
+            dw_active_processor_mask: usize,
+            dw_number_of_processors: u32,
+            dw_processor_type: u32,
+            dw_allocation_granularity: u32,
+            w_processor_level: u16,
+            w_processor_revision: u16,
+        }
+
+        #[repr(C)]
+        struct ProcessMemoryCountersEx {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+            private_usage: usize,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetSystemInfo(lp_system_info: *mut SystemInfo);
+            fn K32QueryWorkingSet(h_process: HANDLE, pv: *mut c_void, cb: u32) -> i32;
+            fn K32GetProcessMemoryInfo(
+                process: HANDLE,
+                ppsmemcounters: *mut ProcessMemoryCountersEx,
+                cb: u32,
+            ) -> i32;
+        }
+
+        // SAFETY: `GetSystemInfo`, `K32QueryWorkingSet`, and `K32GetProcessMemoryInfo` write only
+        // within the bounds of the passed stack structs or `ws_buf` slice (`cb` bytes).
+        unsafe {
+            let mut sys_info: SystemInfo = std::mem::zeroed();
+            GetSystemInfo(&mut sys_info as *mut SystemInfo);
+            let page_size = if sys_info.dw_page_size == 0 {
+                4096u64
+            } else {
+                u64::from(sys_info.dw_page_size)
+            };
+
+            let proc_handle = GetCurrentProcess();
+            let mut capacity: usize = 8192;
+            for _ in 0..5 {
+                let mut ws_buf = vec![0usize; capacity];
+                let byte_len = ws_buf.len().saturating_mul(std::mem::size_of::<usize>());
+                let Ok(cb) = u32::try_from(byte_len) else {
+                    break;
+                };
+                let ok = K32QueryWorkingSet(proc_handle, ws_buf.as_mut_ptr().cast::<c_void>(), cb);
+                if ok != 0 {
+                    if let Some(private_ws) =
+                        count_windows_private_working_set_bytes(&ws_buf, page_size)
+                    {
+                        if private_ws > 0 {
+                            return private_ws;
+                        }
+                    }
+                    break;
+                }
+                let needed_entries = ws_buf[0];
+                if needed_entries == 0 || needed_entries > 16_777_216 {
+                    break;
+                }
+                let grown = needed_entries
+                    .saturating_add(needed_entries / 4)
+                    .saturating_add(1024);
+                if grown <= capacity {
+                    capacity = capacity.saturating_mul(2);
+                } else {
+                    capacity = grown;
+                }
+            }
+
+            let mut ex: ProcessMemoryCountersEx = std::mem::zeroed();
+            ex.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
+            let ok = K32GetProcessMemoryInfo(
+                proc_handle,
+                &mut ex as *mut ProcessMemoryCountersEx,
+                ex.cb,
+            );
+            if ok != 0 && ex.private_usage > 0 {
+                ex.private_usage as u64
+            } else {
+                current_process_rss_bytes()
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            if let Some(private_bytes) = parse_linux_status_private_bytes(&status) {
+                return private_bytes;
+            }
+        }
+        current_process_rss_bytes()
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `rusage_info_v2` matches `RUSAGE_INFO_V2` layout in macOS `libproc`.
+        unsafe {
+            let mut info: libc::rusage_info_v2 = std::mem::zeroed();
+            let rc = libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V2,
+                (&mut info as *mut libc::rusage_info_v2).cast::<libc::rusage_info_t>(),
+            );
+            if rc == 0 && info.ri_phys_footprint > 0 {
+                return info.ri_phys_footprint;
+            }
+        }
+        current_process_rss_bytes()
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        current_process_rss_bytes()
+    }
+}
+
+/// Softly trims idle pages from the current GUI process working set (e.g. when hidden to tray).
+pub fn trim_current_process_working_set() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn K32EmptyWorkingSet(h_process: HANDLE) -> i32;
+        }
+
+        // SAFETY: `K32EmptyWorkingSet` moves idle pages of the current process to the OS standby list.
+        unsafe {
+            let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` asks glibc to return free heap top blocks to the kernel.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
+/// Resets Windows Defender Firewall inbound allow rules for bundled and `cores/` Mihomo binaries
+/// (`mihomo.exe`, `mihomo-smart.exe`, `mihomo-alpha.exe`, `mihomo-specific.exe`).
+pub fn reset_windows_firewall_for_cores(data_dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CORE_EXE_NAMES: &[&str] = &[
+            "mihomo.exe",
+            "mihomo-smart.exe",
+            "mihomo-alpha.exe",
+            "mihomo-specific.exe",
+        ];
+
+        if !is_process_elevated() {
+            anyhow::bail!("重置 Windows 防火墙规则需要管理员权限，请先以管理员身份重启应用");
+        }
+
+        let exe_path = std::env::current_exe().ok();
+        let exe_dir = exe_path.as_deref().and_then(Path::parent);
+        let cwd = std::env::current_dir().ok();
+        let search_dirs =
+            crate::manager::collect_sidecar_candidate_dirs(exe_dir, cwd.as_deref(), data_dir);
+
+        let mut target_binaries: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for dir in search_dirs {
+            for &exe_name in CORE_EXE_NAMES {
+                let candidate = dir.join(exe_name);
+                if !candidate.is_file() {
+                    continue;
+                }
+                let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                let resolved_lossy = resolved.to_string_lossy();
+                let clean_str = resolved_lossy
+                    .strip_prefix(r"\\?\")
+                    .unwrap_or(&resolved_lossy)
+                    .to_string();
+                let clean_path = std::path::PathBuf::from(&clean_str);
+                if !target_binaries.iter().any(|(_, p)| p == &clean_path) {
+                    let stem = exe_name.trim_end_matches(".exe");
+                    target_binaries.push((stem.to_string(), clean_path));
+                }
+            }
+        }
+
+        if target_binaries.is_empty() {
+            anyhow::bail!("未在内置 sidecar 或 cores 目录下找到 Mihomo 内核可执行文件");
+        }
+
+        for legacy_name in [
+            "mihomo",
+            "mihomo-smart",
+            "mihomo-alpha",
+            "mihomo-specific",
+            "Clash Party Core",
+        ] {
+            let _ = std::process::Command::new("netsh")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "delete",
+                    "rule",
+                    &format!("name={legacy_name}"),
+                ])
+                .output();
+        }
+
+        for (stem, bin_path) in &target_binaries {
+            let prog_arg = format!("program={}", bin_path.display());
+            let rule_name = format!("name={stem}");
+
+            let _ = std::process::Command::new("netsh")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "delete",
+                    "rule",
+                    "name=all",
+                    &prog_arg,
+                ])
+                .output();
+
+            let out = std::process::Command::new("netsh")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    &rule_name,
+                    "dir=in",
+                    "action=allow",
+                    &prog_arg,
+                    "enable=yes",
+                ])
+                .output()
+                .context("调用 netsh advfirewall 添加防火墙放行规则失败")?;
+
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let detail = if stderr.trim().is_empty() {
+                    stdout.trim()
+                } else {
+                    stderr.trim()
+                };
+                anyhow::bail!(
+                    "为 {} 添加防火墙入站放行规则失败: {}",
+                    bin_path.display(),
+                    detail
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = data_dir;
+        anyhow::bail!("重置 Windows 防火墙仅在 Windows 平台可用")
     }
 }
 
@@ -953,4 +1298,20 @@ pub fn restart_as_admin(data_dir: &Path, force_portable: bool) -> Result<()> {
         let _ = (data_dir, force_portable);
         anyhow::bail!("当前平台不支持自动提权重启")
     }
+}
+
+/// Spawns a fresh replacement instance of the current executable with `--replace-running` and
+/// `--data-dir` so `CoreCommand::RestartApp` cleanly hands over the single-instance lock.
+pub fn spawn_relaunch_process(data_dir: &Path, force_portable: bool) -> Result<()> {
+    let exe_path = std::env::current_exe().context("无法定位当前可执行文件路径")?;
+    let relaunch_args =
+        build_elevated_relaunch_args(std::env::args().skip(1), data_dir, force_portable);
+    let mut cmd = std::process::Command::new(&exe_path);
+    if let Ok(cwd) = std::env::current_dir() {
+        cmd.current_dir(cwd);
+    }
+    cmd.args(&relaunch_args);
+    cmd.spawn()
+        .with_context(|| format!("启动重启进程失败: {}", exe_path.display()))?;
+    Ok(())
 }

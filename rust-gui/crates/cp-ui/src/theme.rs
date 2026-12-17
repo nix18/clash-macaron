@@ -3,8 +3,10 @@ use egui::{
     Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin,
     Shadow, Stroke, Style, TextStyle, Theme, Visuals,
 };
-use std::path::Path;
-use std::sync::Arc;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// Latency classification tiers for proxy delay badges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,15 +323,113 @@ pub fn system_cjk_font_candidates() -> &'static [&'static str] {
     ]
 }
 
-fn system_emoji_font_candidates() -> &'static [&'static str] {
+fn system_symbol_font_candidates() -> &'static [&'static str] {
     &[
-        "C:/Windows/Fonts/seguiemj.ttf",
         "C:/Windows/Fonts/seguisym.ttf",
         "/System/Library/Fonts/Apple Symbols.ttf",
     ]
 }
 
-/// Probes system CJK & symbol fonts and constructs `egui::FontDefinitions` with zero binary bloat.
+static FONT_MMAP_CACHE: OnceLock<Mutex<HashMap<PathBuf, &'static [u8]>>> = OnceLock::new();
+
+#[cfg(windows)]
+fn mmap_font_file_os(path: &Path) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+    };
+
+    let file = std::fs::File::open(path).ok()?;
+    let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if file_len == 0 {
+        return None;
+    }
+
+    let raw_handle = file.as_raw_handle() as HANDLE;
+    // SAFETY: Maps an immutable OS font file read-only (`PAGE_READONLY` / `FILE_MAP_READ`)
+    // into shared OS file-backed virtual pages. Once `MapViewOfFile` succeeds, the mapped view
+    // itself holds a kernel reference to the Section object for the `'static` lifetime of the
+    // process, so `mapping` handle can be closed immediately without unmapping the pages.
+    unsafe {
+        let mapping = CreateFileMappingW(raw_handle, null(), PAGE_READONLY, 0, 0, null());
+        if mapping.is_null() {
+            return None;
+        }
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        let _ = CloseHandle(mapping);
+        if view.Value.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(
+            view.Value as *const u8,
+            file_len,
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn mmap_font_file_os(path: &Path) -> Option<&'static [u8]> {
+    use std::os::unix::io::AsRawFd;
+
+    let file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len == 0 {
+        return None;
+    }
+
+    // SAFETY: Maps an immutable OS font file read-only (`PROT_READ` / `MAP_PRIVATE`) for the
+    // `'static` lifetime of the process, checking against `MAP_FAILED` and null before slicing.
+    unsafe {
+        let ptr = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        );
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(ptr as *const u8, len))
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn mmap_font_file_os(_path: &Path) -> Option<&'static [u8]> {
+    None
+}
+
+/// Maps a system font file read-only into process address space once (`OnceLock`-cached),
+/// returning a `'static` slice backed by shared OS file cache pages (zero private heap).
+fn mmap_font_file_static(path: &Path) -> Option<&'static [u8]> {
+    let cache = FONT_MMAP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut guard = cache.lock();
+    if let Some(&cached) = guard.get(&key) {
+        return Some(cached);
+    }
+    let mapped = mmap_font_file_os(&key)?;
+    guard.insert(key, mapped);
+    Some(mapped)
+}
+
+fn load_system_font_data(path: &Path) -> Option<Arc<FontData>> {
+    if let Some(mapped_slice) = mmap_font_file_static(path) {
+        if !mapped_slice.is_empty() {
+            return Some(Arc::new(FontData::from_static(mapped_slice)));
+        }
+    }
+    std::fs::read(path)
+        .ok()
+        .filter(|bytes| !bytes.is_empty())
+        .map(|bytes| Arc::new(FontData::from_owned(bytes)))
+}
+
+/// Probes system CJK & symbol fonts and constructs `egui::FontDefinitions` with zero binary bloat
+/// and zero private heap duplication (`FontData::from_static` over read-only OS file mapping).
 /// Returns `(FontDefinitions, Option<loaded_primary_font_path>)`.
 pub fn build_system_font_definitions() -> (FontDefinitions, Option<String>) {
     let mut fonts = FontDefinitions::default();
@@ -340,45 +440,37 @@ pub fn build_system_font_definitions() -> (FontDefinitions, Option<String>) {
         if !path.is_file() {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(path) {
-            if !bytes.is_empty() {
-                let font_key = "system_cjk".to_string();
-                fonts
-                    .font_data
-                    .insert(font_key.clone(), Arc::new(FontData::from_owned(bytes)));
+        if let Some(font_data) = load_system_font_data(path) {
+            let font_key = "system_cjk".to_string();
+            fonts.font_data.insert(font_key.clone(), font_data);
 
-                if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-                    prop.insert(0, font_key.clone());
-                }
-                if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-                    let insert_idx = usize::from(!mono.is_empty());
-                    mono.insert(insert_idx, font_key);
-                }
-                loaded_cjk_path = Some((*candidate).to_string());
-                break;
+            if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+                prop.insert(0, font_key.clone());
             }
+            if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+                let insert_idx = usize::from(!mono.is_empty());
+                mono.insert(insert_idx, font_key);
+            }
+            loaded_cjk_path = Some((*candidate).to_string());
+            break;
         }
     }
 
-    for emoji_candidate in system_emoji_font_candidates() {
-        let path = Path::new(emoji_candidate);
+    for symbol_candidate in system_symbol_font_candidates() {
+        let path = Path::new(symbol_candidate);
         if !path.is_file() {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(path) {
-            if !bytes.is_empty() {
-                let emoji_key = "system_emoji".to_string();
-                fonts
-                    .font_data
-                    .insert(emoji_key.clone(), Arc::new(FontData::from_owned(bytes)));
-                if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-                    prop.push(emoji_key.clone());
-                }
-                if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-                    mono.push(emoji_key);
-                }
-                break;
+        if let Some(font_data) = load_system_font_data(path) {
+            let symbol_key = "system_emoji".to_string();
+            fonts.font_data.insert(symbol_key.clone(), font_data);
+            if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+                prop.push(symbol_key.clone());
             }
+            if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+                mono.push(symbol_key);
+            }
+            break;
         }
     }
 

@@ -2,7 +2,9 @@ use crate::fuzzy::fuzzy_score;
 use crate::i18n::{I18n, TextKey};
 use crate::theme::{tint_fill, ThemePalette};
 use crate::views::{is_group_visible_for_mode, is_manual_selectable_group};
-use cp_types::{AppConfig, CoreCommand, NavPage, OutboundMode, UiSnapshot};
+use cp_types::{
+    AppConfig, CoreCommand, FindProcessMode, NavPage, OutboundMode, ShellEnvKind, UiSnapshot,
+};
 use egui::{
     Align, Color32, Context, CornerRadius, FontFamily, FontId, Id, Key, Layout, Margin, Order,
     RichText, ScrollArea, Sense, Stroke, TextEdit, Ui,
@@ -14,14 +16,25 @@ pub enum PaletteAction {
     ToggleSystemProxy(bool),
     ToggleTun(bool),
     ToggleFloatingPill(bool),
+    ToggleLightweightTrayMode(bool),
+    QuitWithoutCore,
     AutoSelectBestInAllGroups,
     RestartCore,
     UpdateAllProfiles,
+    UpdateAllProviders,
+    UpdateGeoData,
+    EnableFullProcessLookup,
     FlushSmartCache,
-    CopyPowerShellProxyEnv { mixed_port: u16 },
-    CopyBashProxyEnv { mixed_port: u16 },
+    CopyShellProxyEnv {
+        shell: ShellEnvKind,
+        host: String,
+        mixed_port: u16,
+    },
     Navigate(NavPage),
-    SelectProxy { group: String, proxy: String },
+    SelectProxy {
+        group: String,
+        proxy: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -40,7 +53,7 @@ pub struct PaletteEntry {
 
 pub enum PaletteOutcome {
     None,
-    DispatchCommand(CoreCommand),
+    DispatchCommand(Box<CoreCommand>),
     DispatchBatch(Vec<CoreCommand>),
     Navigate(NavPage),
     CopiedText(String),
@@ -91,9 +104,11 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
     let sys_on = snap.app_config.sys_proxy.enable;
     let tun_on = snap.mihomo_config.tun.enable;
     let pill_on = snap.app_config.show_floating_window;
+    let light_close_on = snap.app_config.release_window_on_close;
+    let host = snap.app_config.sys_proxy.resolved_host().to_string();
     let port = snap.mihomo_config.mixed_port.max(7890);
 
-    let raw_commands: Vec<RawCommandSpec> = vec![
+    let mut raw_commands: Vec<RawCommandSpec> = vec![
         RawCommandSpec::new(
             if i18n.is_zh() {
                 "切换为 规则模式 (Rule)".to_string()
@@ -139,7 +154,7 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
             } else {
                 format!("{} System Proxy", if sys_on { "Disable" } else { "Enable" })
             },
-            format!("127.0.0.1:{port}"),
+            format!("{host}:{port}"),
             Some(if sys_on { "ON" } else { "OFF" }),
             sys_on,
             "sysproxy system proxy 系统代理 开关",
@@ -181,11 +196,41 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
                     if pill_on { "Hide" } else { "Show" }
                 )
             },
-            "170x52 GPU Capsule".to_string(),
+            "170x52 Topmost Capsule".to_string(),
             Some("HUD"),
             pill_on,
             "floating pill window 悬浮窗 迷你流量胶囊",
             PaletteAction::ToggleFloatingPill(!pill_on),
+        ),
+        RawCommandSpec::new(
+            if i18n.is_zh() {
+                "进入轻量模式（退出界面并保留后台内核运行）".to_string()
+            } else {
+                "Enter Lightweight Mode (Quit GUI & Keep Core Running)".to_string()
+            },
+            "Zero-GUI Background Proxy".to_string(),
+            Some("LITE"),
+            false,
+            "lightweight mode quit without core 轻量模式 仅保留内核 极省内存",
+            PaletteAction::QuitWithoutCore,
+        ),
+        RawCommandSpec::new(
+            if i18n.is_zh() {
+                format!(
+                    "{}关闭窗口极省内存休眠模式",
+                    if light_close_on { "关闭" } else { "开启" }
+                )
+            } else {
+                format!(
+                    "{} Tray Working-Set Trim Mode",
+                    if light_close_on { "Disable" } else { "Enable" }
+                )
+            },
+            "Trim Working Set on Close-to-Tray".to_string(),
+            Some(if light_close_on { "ON" } else { "OFF" }),
+            light_close_on,
+            "lightweight memory trim tray 极省内存 休眠 释放内存",
+            PaletteAction::ToggleLightweightTrayMode(!light_close_on),
         ),
         RawCommandSpec::new(
             i18n.tr(TextKey::TrayReloadCore).to_string(),
@@ -208,6 +253,46 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
             PaletteAction::UpdateAllProfiles,
         ),
         RawCommandSpec::new(
+            if i18n.is_zh() {
+                "热更新 GeoIP / GeoSite 数据库".to_string()
+            } else {
+                "Hot-Update GeoIP / GeoSite Databases".to_string()
+            },
+            "Mihomo GeoData Updater".to_string(),
+            Some("GEO"),
+            false,
+            "update geo geodata geoip geosite 更新 数据库",
+            PaletteAction::UpdateGeoData,
+        ),
+        RawCommandSpec::new(
+            if i18n.is_zh() {
+                "更新全部外部代理集合与规则集合 (Providers)".to_string()
+            } else {
+                "Update All Proxy & Rule Providers".to_string()
+            },
+            format!(
+                "{} proxy / {} rule providers",
+                snap.proxy_providers.len(),
+                snap.rule_providers.len()
+            ),
+            Some("PROV"),
+            false,
+            "update providers proxy rule 更新 代理集合 规则集合 外部资源",
+            PaletteAction::UpdateAllProviders,
+        ),
+        RawCommandSpec::new(
+            if i18n.is_zh() {
+                "开启全量连接进程名识别 (find-process-mode: always)".to_string()
+            } else {
+                "Enable Full Process Identification (find-process-mode: always)".to_string()
+            },
+            "Mihomo Process Lookup".to_string(),
+            Some("PROC"),
+            snap.mihomo_config.find_process_mode == FindProcessMode::Always,
+            "process lookup find-process-mode 进程识别 开启",
+            PaletteAction::EnableFullProcessLookup,
+        ),
+        RawCommandSpec::new(
             i18n.tr(TextKey::FlushSmartCache).to_string(),
             "Smart Core LightGBM".to_string(),
             Some("SMART"),
@@ -215,71 +300,103 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
             "flush clear smart cache 清空 缓存 权重",
             PaletteAction::FlushSmartCache,
         ),
-        RawCommandSpec::new(
-            i18n.tr(TextKey::CmdCopyPwshProxy).to_string(),
-            format!("$env:HTTPS_PROXY=\"http://127.0.0.1:{port}\""),
-            Some("PWSH"),
+    ];
+
+    // All 5 terminal proxy environment snippet exporters (`ShellEnvKind::ALL`)
+    for shell in ShellEnvKind::ALL {
+        let snippet = shell.format_env_snippet(&host, port);
+        let first_line = snippet.lines().next().unwrap_or("").to_string();
+        let title = if i18n.is_zh() {
+            format!("复制 {} 终端代理环境变量", shell.display_name())
+        } else {
+            format!("Copy {} Terminal Proxy Env", shell.display_name())
+        };
+        let keywords = match shell {
+            ShellEnvKind::PowerShell => {
+                "copy powershell pwsh terminal env proxy 复制 终端 环境变量"
+            }
+            ShellEnvKind::Cmd => "copy cmd bat windows terminal env proxy 复制 终端 环境变量",
+            ShellEnvKind::Bash => "copy bash zsh sh terminal env proxy 复制 终端 环境变量",
+            ShellEnvKind::Fish => "copy fish shell terminal env proxy 复制 终端 环境变量",
+            ShellEnvKind::Nushell => "copy nushell nu terminal env proxy 复制 终端 环境变量",
+        };
+        raw_commands.push(RawCommandSpec::new(
+            title,
+            first_line,
+            Some(shell.as_key()),
             false,
-            "copy powershell terminal env proxy 复制 终端 环境变量 pwsh",
-            PaletteAction::CopyPowerShellProxyEnv { mixed_port: port },
-        ),
-        RawCommandSpec::new(
-            i18n.tr(TextKey::CmdCopyBashProxy).to_string(),
-            format!("export https_proxy=http://127.0.0.1:{port}"),
-            Some("BASH"),
-            false,
-            "copy bash zsh shell terminal env proxy 复制 终端 环境变量",
-            PaletteAction::CopyBashProxyEnv { mixed_port: port },
-        ),
-        RawCommandSpec::new(
-            format!("→ {}", i18n.nav_label(NavPage::Proxies)),
-            "Navigation".to_string(),
-            Some("NAV"),
-            false,
+            keywords,
+            PaletteAction::CopyShellProxyEnv {
+                shell,
+                host: host.clone(),
+                mixed_port: port,
+            },
+        ));
+    }
+
+    // All 8 primary pages navigation
+    let nav_specs: &[(NavPage, Option<&str>, &'static str)] = &[
+        (
+            NavPage::Proxies,
+            None,
             "goto proxies page 跳转 代理节点",
-            PaletteAction::Navigate(NavPage::Proxies),
         ),
-        RawCommandSpec::new(
-            format!("→ {}", i18n.nav_label(NavPage::Profiles)),
-            "Navigation".to_string(),
-            Some("NAV"),
-            false,
+        (
+            NavPage::Profiles,
+            None,
             "goto profiles subscriptions 跳转 订阅配置",
-            PaletteAction::Navigate(NavPage::Profiles),
         ),
-        RawCommandSpec::new(
-            format!("→ {}", i18n.nav_label(NavPage::Connections)),
-            "Navigation".to_string(),
-            Some("NAV"),
-            false,
-            "goto connections 跳转 活跃连接",
-            PaletteAction::Navigate(NavPage::Connections),
+        (
+            NavPage::Overrides,
+            Some("Overrides / Providers / GeoData"),
+            "goto overrides providers geodata 跳转 覆写与资源 外部集合",
         ),
-        RawCommandSpec::new(
-            format!("→ {}", i18n.nav_label(NavPage::Rules)),
-            "Navigation".to_string(),
-            Some("NAV"),
-            false,
+        (
+            NavPage::Connections,
+            None,
+            "goto connections 跳转 活跃连接 已关闭连接",
+        ),
+        (
+            NavPage::Rules,
+            None,
             "goto rules 跳转 分流规则",
-            PaletteAction::Navigate(NavPage::Rules),
         ),
-        RawCommandSpec::new(
-            format!("→ {}", i18n.nav_label(NavPage::TrafficLogs)),
-            "Navigation".to_string(),
-            Some("NAV"),
-            false,
+        (
+            NavPage::Network,
+            Some(if i18n.is_zh() {
+                "路由预览 / 连通性测速 / 出口 IP 检测 / 实时拓扑"
+            } else {
+                "Route Preview / Connectivity / Exit IP / Live Topology"
+            }),
+            "goto network route preview dns latency exit ip topology 跳转 网络与测试 路由预览 连通性测速 IP检测 拓扑",
+        ),
+        (
+            NavPage::TrafficLogs,
+            None,
             "goto traffic logs 跳转 流量 日志",
-            PaletteAction::Navigate(NavPage::TrafficLogs),
         ),
-        RawCommandSpec::new(
-            format!("→ {}", i18n.nav_label(NavPage::Settings)),
-            "Navigation".to_string(),
-            Some("NAV"),
-            false,
-            "goto settings hud 跳转 设置 性能",
-            PaletteAction::Navigate(NavPage::Settings),
+        (
+            NavPage::Settings,
+            None,
+            "goto settings hud tun dns pac 跳转 设置 性能",
         ),
     ];
+
+    for &(page, custom_sub, kw) in nav_specs {
+        let title = if page == NavPage::Network && i18n.is_zh() {
+            "→ 网络与测试（路由预览 / 连通性测速 / IP 检测）".to_string()
+        } else {
+            format!("→ {}", i18n.nav_label(page))
+        };
+        raw_commands.push(RawCommandSpec::new(
+            title,
+            custom_sub.unwrap_or("Navigation").to_string(),
+            Some("NAV"),
+            false,
+            kw,
+            PaletteAction::Navigate(page),
+        ));
+    }
 
     for spec in raw_commands {
         let blob = format!("{} {} {}", spec.title, spec.subtitle, spec.keywords);
@@ -293,7 +410,7 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
                 is_command: true,
                 title: spec.title,
                 subtitle: spec.subtitle,
-                badge: spec.badge,
+                badge: spec.badge.map(|b| b.to_ascii_uppercase()),
                 delay_ms: None,
                 alive: true,
                 is_active: spec.is_active,
@@ -305,7 +422,7 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
     }
 
     if !command_only {
-        for group in &snap.groups {
+        for group in snap.groups.iter() {
             if !is_group_visible_for_mode(group, mode) {
                 continue;
             }
@@ -318,13 +435,11 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
                 }
                 let candidate = format!("{} {}", node.name, group.name);
                 if let Some(mut score) = fuzzy_score(effective_query, &candidate) {
-                    // Prefer matching directly on node name when query is non-empty.
                     if !effective_query.is_empty() {
                         if let Some(node_only_score) = fuzzy_score(effective_query, &node.name) {
                             score = score.max(node_only_score + 160);
                         }
                     }
-                    // Slight latency bonus for fast alive nodes.
                     if let Some(ms) = node.delay_ms {
                         if node.alive && ms > 0 && ms < 150 {
                             score += 25;
@@ -359,7 +474,7 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
                 .then_with(|| a.title.cmp(&b.title))
         });
     }
-    entries.truncate(80);
+    entries.truncate(90);
     entries
 }
 
@@ -375,12 +490,16 @@ pub fn bash_proxy_env_snippet(port: u16) -> String {
     )
 }
 
-fn build_update_prefs_cmd(cfg: &AppConfig, show_floating_window: bool) -> CoreCommand {
+fn build_update_prefs_cmd(
+    cfg: &AppConfig,
+    show_floating_window: bool,
+    release_window_on_close: bool,
+) -> CoreCommand {
     CoreCommand::UpdateAppPreferences {
         theme: cfg.app_theme,
         language: cfg.language,
         show_floating_window,
-        release_window_on_close: cfg.release_window_on_close,
+        release_window_on_close,
         hide_unavailable_proxies: cfg.hide_unavailable_proxies,
         enable_smart_override: cfg.enable_smart_override,
         smart_use_light_gbm: cfg.smart_core_use_light_gbm,
@@ -464,7 +583,6 @@ impl CommandPaletteState {
         }
 
         let screen_rect = ctx.screen_rect();
-        // Backdrop dimmer
         egui::Area::new(Id::new("cp_cmd_palette_backdrop"))
             .order(Order::Foreground)
             .fixed_pos(screen_rect.min)
@@ -492,7 +610,6 @@ impl CommandPaletteState {
                 palette.modal_frame().show(ui, |ui| {
                     ui.set_width(modal_width - 32.0);
 
-                    // Search header row
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("⌘").size(17.0).strong().color(palette.accent));
                         let prev_q = self.query.clone();
@@ -545,6 +662,7 @@ impl CommandPaletteState {
                                 let is_selected = idx == self.selected_idx;
                                 let row_resp = render_palette_row(
                                     ui,
+                                    idx,
                                     palette,
                                     i18n,
                                     item,
@@ -587,6 +705,7 @@ impl CommandPaletteState {
 
 fn render_palette_row(
     ui: &mut Ui,
+    idx: usize,
     palette: &ThemePalette,
     i18n: I18n,
     item: &PaletteEntry,
@@ -678,7 +797,7 @@ fn render_palette_row(
 
     let resp = ui.interact(
         inner.response.rect,
-        ui.make_persistent_id(("palette_row", &item.search_blob)),
+        ui.make_persistent_id(("palette_row", idx, &item.search_blob)),
         Sense::click(),
     );
     if is_selected && scroll_on_select {
@@ -694,16 +813,26 @@ fn execute_palette_action(
 ) -> PaletteOutcome {
     match action {
         PaletteAction::SetOutboundMode(m) => {
-            PaletteOutcome::DispatchCommand(CoreCommand::SetOutboundMode(*m))
+            PaletteOutcome::DispatchCommand(Box::new(CoreCommand::SetOutboundMode(*m)))
         }
         PaletteAction::ToggleSystemProxy(on) => {
-            PaletteOutcome::DispatchCommand(CoreCommand::ToggleSystemProxy(*on))
+            PaletteOutcome::DispatchCommand(Box::new(CoreCommand::ToggleSystemProxy(*on)))
         }
         PaletteAction::ToggleTun(on) => {
-            PaletteOutcome::DispatchCommand(CoreCommand::ToggleTun(*on))
+            PaletteOutcome::DispatchCommand(Box::new(CoreCommand::ToggleTun(*on)))
         }
         PaletteAction::ToggleFloatingPill(on) => {
-            PaletteOutcome::DispatchCommand(build_update_prefs_cmd(&snap.app_config, *on))
+            PaletteOutcome::DispatchCommand(Box::new(build_update_prefs_cmd(
+                &snap.app_config,
+                *on,
+                snap.app_config.release_window_on_close,
+            )))
+        }
+        PaletteAction::ToggleLightweightTrayMode(on) => PaletteOutcome::DispatchCommand(Box::new(
+            build_update_prefs_cmd(&snap.app_config, snap.app_config.show_floating_window, *on),
+        )),
+        PaletteAction::QuitWithoutCore => {
+            PaletteOutcome::DispatchCommand(Box::new(CoreCommand::QuitWithoutCore))
         }
         PaletteAction::AutoSelectBestInAllGroups => {
             let mode = snap.mihomo_config.mode;
@@ -720,29 +849,40 @@ fn execute_palette_action(
                 .collect();
             PaletteOutcome::DispatchBatch(cmds)
         }
-        PaletteAction::RestartCore => PaletteOutcome::DispatchCommand(CoreCommand::RestartCore),
+        PaletteAction::RestartCore => {
+            PaletteOutcome::DispatchCommand(Box::new(CoreCommand::RestartCore))
+        }
         PaletteAction::UpdateAllProfiles => {
-            PaletteOutcome::DispatchCommand(CoreCommand::UpdateAllProfiles)
+            PaletteOutcome::DispatchCommand(Box::new(CoreCommand::UpdateAllProfiles))
         }
+        PaletteAction::UpdateAllProviders => PaletteOutcome::DispatchBatch(vec![
+            CoreCommand::UpdateAllProxyProviders,
+            CoreCommand::UpdateAllRuleProviders,
+        ]),
+        PaletteAction::UpdateGeoData => {
+            PaletteOutcome::DispatchCommand(Box::new(CoreCommand::UpdateGeoData))
+        }
+        PaletteAction::EnableFullProcessLookup => PaletteOutcome::DispatchCommand(Box::new(
+            CoreCommand::SetFindProcessMode(FindProcessMode::Always),
+        )),
         PaletteAction::FlushSmartCache => {
-            PaletteOutcome::DispatchCommand(CoreCommand::FlushSmartCache)
+            PaletteOutcome::DispatchCommand(Box::new(CoreCommand::FlushSmartCache))
         }
-        PaletteAction::CopyPowerShellProxyEnv { mixed_port } => {
-            let text = powershell_proxy_env_snippet(*mixed_port);
-            ctx.copy_text(text.clone());
-            PaletteOutcome::CopiedText(text)
-        }
-        PaletteAction::CopyBashProxyEnv { mixed_port } => {
-            let text = bash_proxy_env_snippet(*mixed_port);
+        PaletteAction::CopyShellProxyEnv {
+            shell,
+            host,
+            mixed_port,
+        } => {
+            let text = shell.format_env_snippet(host, *mixed_port);
             ctx.copy_text(text.clone());
             PaletteOutcome::CopiedText(text)
         }
         PaletteAction::Navigate(page) => PaletteOutcome::Navigate(*page),
         PaletteAction::SelectProxy { group, proxy } => {
-            PaletteOutcome::DispatchCommand(CoreCommand::SelectProxy {
+            PaletteOutcome::DispatchCommand(Box::new(CoreCommand::SelectProxy {
                 group: group.clone(),
                 proxy: proxy.clone(),
-            })
+            }))
         }
     }
 }

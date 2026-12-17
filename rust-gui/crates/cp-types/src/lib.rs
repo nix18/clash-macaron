@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// Four-part version representation tracking upstream Clash Party (`X.Y.Z`) plus Rust edition patch (`.N`).
 /// Example: upstream `2.0.5` + fork patch `1` => display `2.0.5.1`, Cargo SemVer `2.0.5+1`, Windows PE `(2, 0, 5, 1)`.
@@ -321,6 +322,249 @@ impl<'de> Deserialize<'de> for SmartCoreStrategy {
     }
 }
 
+/// Mihomo `find-process-mode` setting (`always` | `strict` | `off`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FindProcessMode {
+    #[default]
+    Always,
+    Strict,
+    Off,
+}
+
+impl FindProcessMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Strict => "strict",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl Serialize for FindProcessMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for FindProcessMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let opt = Option::<serde_yaml_ng::Value>::deserialize(deserializer)?;
+        let Some(serde_yaml_ng::Value::String(raw)) = opt else {
+            return Ok(Self::default());
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" => Ok(Self::Strict),
+            "off" | "false" | "disable" | "disabled" => Ok(Self::Off),
+            _ => Ok(Self::Always),
+        }
+    }
+}
+
+/// Upstream exit IP GeoIP inspection provider (`networkIPProvider` in `config.yaml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IpProviderKind {
+    #[default]
+    IpSb,
+    IpWhoIs,
+    IpApiIs,
+    InternetData,
+    Ip2Location,
+}
+
+impl IpProviderKind {
+    pub const ALL: [Self; 5] = [
+        Self::IpSb,
+        Self::IpWhoIs,
+        Self::IpApiIs,
+        Self::InternetData,
+        Self::Ip2Location,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IpSb => "ip.sb",
+            Self::IpWhoIs => "ipwho.is",
+            Self::IpApiIs => "ipapi.is",
+            Self::InternetData => "internetdata",
+            Self::Ip2Location => "ip2location",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::IpSb => "IP.SB",
+            Self::IpWhoIs => "ipwho.is",
+            Self::IpApiIs => "ipapi.is",
+            Self::InternetData => "InternetData",
+            Self::Ip2Location => "IP2Location.io",
+        }
+    }
+
+    pub const fn endpoint_url(self) -> &'static str {
+        match self {
+            Self::IpSb => "https://api.ip.sb/geoip",
+            Self::IpWhoIs => "https://ipwho.is/",
+            Self::IpApiIs => "https://api.ipapi.is/",
+            Self::InternetData => "https://api.internetdata.io/myip",
+            Self::Ip2Location => "https://api.ip2location.io/",
+        }
+    }
+}
+
+impl Serialize for IpProviderKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for IpProviderKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let opt = Option::<serde_yaml_ng::Value>::deserialize(deserializer)?;
+        let Some(serde_yaml_ng::Value::String(raw)) = opt else {
+            return Ok(Self::default());
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ipwho.is" | "ipwhois" => Ok(Self::IpWhoIs),
+            "ipapi.is" | "ipapi" => Ok(Self::IpApiIs),
+            "internetdata" | "internetdata.io" => Ok(Self::InternetData),
+            "ip2location" | "ip2location.io" => Ok(Self::Ip2Location),
+            _ => Ok(Self::IpSb),
+        }
+    }
+}
+
+/// Custom website latency test entry persisted in `config.yaml` (`networkLatencyTargets`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkLatencyTarget {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub url: String,
+}
+
+pub fn default_builtin_latency_targets() -> Vec<NetworkLatencyTarget> {
+    vec![
+        NetworkLatencyTarget {
+            name: "Google".to_string(),
+            url: "https://www.google.com/generate_204".to_string(),
+        },
+        NetworkLatencyTarget {
+            name: "Cloudflare".to_string(),
+            url: "https://www.cloudflare.com/cdn-cgi/trace".to_string(),
+        },
+        NetworkLatencyTarget {
+            name: "GitHub".to_string(),
+            url: "https://github.com/".to_string(),
+        },
+    ]
+}
+
+/// Target directories openable from Tray menu, Settings, and Command Palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OpenDirTarget {
+    Data,
+    Work,
+    Core,
+    Logs,
+}
+
+/// Supported terminal shells for proxy environment variable snippet export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ShellEnvKind {
+    PowerShell,
+    Cmd,
+    Bash,
+    Fish,
+    Nushell,
+}
+
+impl ShellEnvKind {
+    pub const ALL: [Self; 5] = [
+        Self::PowerShell,
+        Self::Cmd,
+        Self::Bash,
+        Self::Fish,
+        Self::Nushell,
+    ];
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "powershell" | "pwsh" | "ps1" => Some(Self::PowerShell),
+            "cmd" | "bat" => Some(Self::Cmd),
+            "bash" | "zsh" | "sh" => Some(Self::Bash),
+            "fish" => Some(Self::Fish),
+            "nushell" | "nu" => Some(Self::Nushell),
+            _ => None,
+        }
+    }
+
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::PowerShell => "powershell",
+            Self::Cmd => "cmd",
+            Self::Bash => "bash",
+            Self::Fish => "fish",
+            Self::Nushell => "nushell",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::PowerShell => "PowerShell",
+            Self::Cmd => "CMD",
+            Self::Bash => "Bash / Zsh",
+            Self::Fish => "Fish",
+            Self::Nushell => "Nushell",
+        }
+    }
+
+    /// Formats the exact upstream Clash Party proxy environment variable command (`src/main/resolve/tray.ts`).
+    pub fn format_env_snippet(self, host: &str, mixed_port: u16) -> String {
+        let clean_host = if host.trim().is_empty() {
+            "127.0.0.1"
+        } else {
+            host.trim()
+        };
+        let proxy_url = format!("http://{clean_host}:{mixed_port}");
+        match self {
+            Self::Bash => format!(
+                "export https_proxy={proxy_url} http_proxy={proxy_url} all_proxy={proxy_url}"
+            ),
+            Self::Cmd => format!("set http_proxy={proxy_url}\r\nset https_proxy={proxy_url}"),
+            Self::PowerShell => {
+                format!("$env:HTTP_PROXY=\"{proxy_url}\"; $env:HTTPS_PROXY=\"{proxy_url}\"")
+            }
+            Self::Fish => format!(
+                "set -x http_proxy {proxy_url}; set -x https_proxy {proxy_url}; set -x all_proxy {proxy_url}"
+            ),
+            Self::Nushell => format!(
+                "$env.HTTP_PROXY = \"{proxy_url}\"; $env.HTTPS_PROXY = \"{proxy_url}\"; $env.ALL_PROXY = \"{proxy_url}\""
+            ),
+        }
+    }
+}
+
+/// Thread-safe native OS window wake/hide/clipboard bridge shared across Tray, Floating Capsule,
+/// Single-Instance IPC handoff, and `eframe` App shell (bypasses Win32 hidden-window `WM_PAINT` deadlock).
+pub trait WindowController: Send + Sync {
+    /// Restores `WS_VISIBLE` / unminimizes and brings the main window to the foreground, then requests repaint.
+    fn show_and_focus(&self);
+    /// Hides the main window to system tray and optionally trims idle working set pages.
+    fn hide_to_tray(&self, trim_working_set: bool);
+    /// Toggles main window visibility (`show_and_focus` if hidden/minimized, else `hide_to_tray`).
+    fn toggle_visibility(&self, trim_working_set: bool);
+    /// Returns `true` if the main window is currently visible on screen (not hidden to tray).
+    fn is_visible(&self) -> bool;
+    /// Wakes the UI event loop for a repaint when visible.
+    fn request_repaint(&self);
+    /// Posts an OS window close signal so process shutdown completes even if the window was hidden in the tray.
+    fn request_close(&self);
+    /// Copies UTF-8 text directly to the OS system clipboard from any thread.
+    fn copy_to_clipboard(&self, text: &str) -> bool;
+}
+
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -441,6 +685,8 @@ pub struct SysProxyConfig {
     pub mode: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub bypass: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pac_script: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -463,15 +709,24 @@ impl SysProxyConfig {
         self.mode.trim().eq_ignore_ascii_case("auto")
     }
 
+    /// Returns the raw configured PAC template (or `DEFAULT_PAC_SCRIPT` when unset/blank).
+    pub fn effective_pac_template(&self) -> &str {
+        self.pac_script
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.extra
+                    .get("pacScript")
+                    .and_then(serde_yaml_ng::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(DEFAULT_PAC_SCRIPT)
+    }
+
     /// Renders the configured `pacScript` (or upstream default PAC template), substituting `%mixed-port%`.
     pub fn render_pac_script(&self, proxy_port: u16) -> String {
-        let template = self
-            .extra
-            .get("pacScript")
-            .and_then(serde_yaml_ng::Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(DEFAULT_PAC_SCRIPT);
-        template.replace("%mixed-port%", &proxy_port.to_string())
+        self.effective_pac_template()
+            .replace("%mixed-port%", &proxy_port.to_string())
     }
 }
 
@@ -500,6 +755,7 @@ impl Default for SysProxyConfig {
                 "172.16.*".to_string(),
                 "192.168.*".to_string(),
             ],
+            pac_script: None,
             extra: BTreeMap::new(),
         }
     }
@@ -573,6 +829,37 @@ pub struct AppConfig {
     /// Rust Native Edition specific option: release GPU window when hidden to tray for ~8MB idle RAM.
     #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
     pub release_window_on_close: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub network_latency_targets: Vec<NetworkLatencyTarget>,
+    #[serde(rename = "networkIPProvider", default)]
+    pub network_ip_provider: IpProviderKind,
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    pub proxy_in_tray: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub show_current_proxy_in_tray: bool,
+    #[serde(
+        default = "default_tray_group_style",
+        deserialize_with = "deserialize_tray_group_style"
+    )]
+    pub tray_proxy_group_style: String,
+    #[serde(
+        default = "default_trigger_window_behavior",
+        deserialize_with = "deserialize_trigger_window_behavior"
+    )]
+    pub trigger_main_window_behavior: String,
+    #[serde(
+        default = "default_env_types",
+        deserialize_with = "deserialize_env_types"
+    )]
+    pub env_type: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub control_dns: bool,
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    pub control_sniff: bool,
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    pub auto_close_connection_only_group: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub disable_app_log: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -587,13 +874,52 @@ const fn default_delay_test_timeout() -> u32 {
     5000
 }
 const fn default_delay_test_concurrency() -> usize {
-    16
+    32
 }
 const fn default_subscription_timeout() -> u64 {
     30_000
 }
 const fn default_sider_width() -> f32 {
     220.0
+}
+fn default_tray_group_style() -> String {
+    "default".to_string()
+}
+fn default_trigger_window_behavior() -> String {
+    "show".to_string()
+}
+fn default_env_types() -> Vec<String> {
+    if cfg!(windows) {
+        vec![
+            "powershell".to_string(),
+            "cmd".to_string(),
+            "bash".to_string(),
+        ]
+    } else {
+        vec!["bash".to_string(), "fish".to_string()]
+    }
+}
+
+fn deserialize_tray_group_style<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_tray_group_style))
+}
+fn deserialize_trigger_window_behavior<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_trigger_window_behavior))
+}
+fn deserialize_env_types<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(default_env_types))
 }
 
 fn deserialize_delay_test_url<'de, D: serde::Deserializer<'de>>(
@@ -668,6 +994,17 @@ impl Default for AppConfig {
             hide_unavailable_proxies: false,
             sys_proxy: SysProxyConfig::default(),
             release_window_on_close: true,
+            network_latency_targets: Vec::new(),
+            network_ip_provider: IpProviderKind::default(),
+            proxy_in_tray: true,
+            show_current_proxy_in_tray: false,
+            tray_proxy_group_style: default_tray_group_style(),
+            trigger_main_window_behavior: default_trigger_window_behavior(),
+            env_type: default_env_types(),
+            control_dns: false,
+            control_sniff: true,
+            auto_close_connection_only_group: true,
+            disable_app_log: false,
             extra: BTreeMap::new(),
         }
     }
@@ -678,11 +1015,15 @@ impl Default for AppConfig {
 pub struct TunConfig {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub enable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     #[serde(
         default = "default_tun_stack",
         deserialize_with = "deserialize_tun_stack"
     )]
     pub stack: String,
+    #[serde(default = "default_tun_mtu", deserialize_with = "deserialize_tun_mtu")]
+    pub mtu: u32,
     #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
     pub auto_route: bool,
     #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
@@ -701,6 +1042,9 @@ pub struct TunConfig {
 fn default_tun_stack() -> String {
     "mixed".to_string()
 }
+const fn default_tun_mtu() -> u32 {
+    1500
+}
 fn default_dns_hijack() -> Vec<String> {
     vec!["any:53".to_string()]
 }
@@ -710,6 +1054,15 @@ fn deserialize_tun_stack<'de, D: serde::Deserializer<'de>>(
     Ok(Option::<String>::deserialize(deserializer)?
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(default_tun_stack))
+}
+fn deserialize_tun_mtu<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let val = Option::<serde_yaml_ng::Value>::deserialize(deserializer)?;
+    Ok(val
+        .as_ref()
+        .and_then(value_to_u64_lossy)
+        .filter(|&v| (576..=65535).contains(&v))
+        .map(|v| v as u32)
+        .unwrap_or_else(default_tun_mtu))
 }
 fn deserialize_dns_hijack<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -721,11 +1074,174 @@ impl Default for TunConfig {
     fn default() -> Self {
         Self {
             enable: false,
+            device: None,
             stack: default_tun_stack(),
+            mtu: default_tun_mtu(),
             auto_route: true,
             auto_detect_interface: true,
             strict_route: false,
             dns_hijack: default_dns_hijack(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct MihomoDnsConfig {
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    pub enable: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ipv6: bool,
+    #[serde(
+        default = "default_dns_enhanced_mode",
+        deserialize_with = "deserialize_dns_enhanced_mode"
+    )]
+    pub enhanced_mode: String,
+    #[serde(
+        default = "default_fake_ip_range",
+        deserialize_with = "deserialize_fake_ip_range"
+    )]
+    pub fake_ip_range: String,
+    #[serde(
+        default = "default_fake_ip_filter",
+        deserialize_with = "deserialize_fake_ip_filter"
+    )]
+    pub fake_ip_filter: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub respect_rules: bool,
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    pub use_hosts: bool,
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    pub use_system_hosts: bool,
+    #[serde(
+        default = "default_bootstrap_ns",
+        deserialize_with = "deserialize_bootstrap_ns"
+    )]
+    pub default_nameserver: Vec<String>,
+    #[serde(default = "default_main_ns", deserialize_with = "deserialize_main_ns")]
+    pub nameserver: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub direct_nameserver: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub proxy_server_nameserver: Vec<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+fn default_dns_enhanced_mode() -> String {
+    "fake-ip".to_string()
+}
+fn default_fake_ip_range() -> String {
+    "198.18.0.1/16".to_string()
+}
+fn default_fake_ip_filter() -> Vec<String> {
+    vec![
+        "*.lan".to_string(),
+        "*.local".to_string(),
+        "+.msftconnecttest.com".to_string(),
+        "+.msftncsi.com".to_string(),
+    ]
+}
+fn default_bootstrap_ns() -> Vec<String> {
+    vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()]
+}
+fn default_main_ns() -> Vec<String> {
+    vec![
+        "https://doh.pub/dns-query".to_string(),
+        "https://dns.alidns.com/dns-query".to_string(),
+    ]
+}
+fn deserialize_dns_enhanced_mode<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_dns_enhanced_mode))
+}
+fn deserialize_fake_ip_range<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_fake_ip_range))
+}
+fn deserialize_fake_ip_filter<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_else(default_fake_ip_filter))
+}
+fn deserialize_bootstrap_ns<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_else(default_bootstrap_ns))
+}
+fn deserialize_main_ns<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_else(default_main_ns))
+}
+
+impl Default for MihomoDnsConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            ipv6: false,
+            enhanced_mode: default_dns_enhanced_mode(),
+            fake_ip_range: default_fake_ip_range(),
+            fake_ip_filter: default_fake_ip_filter(),
+            respect_rules: false,
+            use_hosts: true,
+            use_system_hosts: true,
+            default_nameserver: default_bootstrap_ns(),
+            nameserver: default_main_ns(),
+            direct_nameserver: Vec::new(),
+            proxy_server_nameserver: Vec::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct MihomoSnifferConfig {
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    pub enable: bool,
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    pub parse_pure_ip: bool,
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    pub force_dns_mapping: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub override_destination: bool,
+    #[serde(
+        default = "default_skip_domain",
+        deserialize_with = "deserialize_skip_domain"
+    )]
+    pub skip_domain: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub force_domain: Vec<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+fn default_skip_domain() -> Vec<String> {
+    vec!["Mijia Cloud".to_string(), "+.push.apple.com".to_string()]
+}
+fn deserialize_skip_domain<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_else(default_skip_domain))
+}
+
+impl Default for MihomoSnifferConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            parse_pure_ip: true,
+            force_dns_mapping: true,
+            override_destination: false,
+            skip_domain: default_skip_domain(),
+            force_domain: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -767,8 +1283,14 @@ pub struct ControledMihomoConfig {
     pub unified_delay: bool,
     #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
     pub tcp_concurrent: bool,
+    #[serde(default)]
+    pub find_process_mode: FindProcessMode,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tun: TunConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<MihomoDnsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sniffer: Option<MihomoSnifferConfig>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -824,7 +1346,10 @@ impl Default for ControledMihomoConfig {
             secret: None,
             unified_delay: true,
             tcp_concurrent: true,
+            find_process_mode: FindProcessMode::Always,
             tun: TunConfig::default(),
+            dns: None,
+            sniffer: None,
             extra: BTreeMap::new(),
         }
     }
@@ -1019,14 +1544,40 @@ pub struct OverrideItem {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(
+        rename = "type",
+        default = "default_override_type",
+        deserialize_with = "deserialize_override_type"
+    )]
+    pub override_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(
         default = "default_override_ext",
         deserialize_with = "deserialize_override_ext"
     )]
     pub ext: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub global: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_tolerant_opt_u64"
+    )]
+    pub updated: Option<u64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+fn default_override_type() -> String {
+    "local".to_string()
+}
+
+fn deserialize_override_type<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_override_type))
 }
 
 fn default_override_ext() -> String {
@@ -1087,6 +1638,40 @@ impl Default for WindowSavedState {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FloatingWindowSavedState {
+    #[serde(default = "default_pill_width")]
+    pub width: u32,
+    #[serde(default = "default_pill_height")]
+    pub height: u32,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+const fn default_pill_width() -> u32 {
+    170
+}
+const fn default_pill_height() -> u32 {
+    52
+}
+
+impl Default for FloatingWindowSavedState {
+    fn default() -> Self {
+        Self {
+            width: default_pill_width(),
+            height: default_pill_height(),
+            x: None,
+            y: None,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProxyNodeView {
     pub name: String,
@@ -1095,6 +1680,29 @@ pub struct ProxyNodeView {
     pub delay_ms: Option<u32>,
     pub udp: bool,
     pub smart_weight: Option<f64>,
+    #[serde(default)]
+    pub provider_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProxyProviderView {
+    pub name: String,
+    pub vehicle_type: String,
+    pub node_count: usize,
+    pub updated_at: String,
+    pub sub_info: Option<SubscriptionUserInfo>,
+    pub updating: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuleProviderView {
+    pub name: String,
+    pub behavior: String,
+    pub format: String,
+    pub vehicle_type: String,
+    pub rule_count: usize,
+    pub updated_at: String,
+    pub updating: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1126,9 +1734,9 @@ pub struct ConnectionMetadata {
     pub network: String,
     #[serde(rename = "type", default)]
     pub conn_type: String,
-    #[serde(default)]
+    #[serde(rename = "sourceIP", alias = "sourceIp", default)]
     pub source_ip: String,
-    #[serde(default)]
+    #[serde(rename = "destinationIP", alias = "destinationIp", default)]
     pub destination_ip: String,
     #[serde(default)]
     pub source_port: String,
@@ -1137,23 +1745,55 @@ pub struct ConnectionMetadata {
     #[serde(default)]
     pub host: String,
     #[serde(default)]
+    pub sniff_host: String,
+    #[serde(default)]
+    pub remote_destination: String,
+    #[serde(default)]
     pub process: String,
     #[serde(default)]
     pub process_path: String,
+    #[serde(default)]
+    pub inbound_name: String,
+    #[serde(rename = "destinationGeoIP", default)]
+    pub destination_geo_ip: Vec<String>,
+    #[serde(rename = "destinationIPASN", default)]
+    pub destination_ip_asn: String,
 }
 
 impl ConnectionMetadata {
     pub fn display_target(&self) -> String {
         let host_part = if !self.host.is_empty() {
             self.host.as_str()
-        } else {
+        } else if !self.sniff_host.is_empty() {
+            self.sniff_host.as_str()
+        } else if !self.destination_ip.is_empty() {
             self.destination_ip.as_str()
+        } else {
+            self.remote_destination.as_str()
         };
         if self.destination_port.is_empty() {
             host_part.to_string()
         } else {
             format!("{host_part}:{}", self.destination_port)
         }
+    }
+
+    /// Returns `process` if reported by Mihomo, falling back to the executable basename of `process_path`, or `"-"`.
+    pub fn display_process(&self) -> &str {
+        if !self.process.trim().is_empty() {
+            return self.process.trim();
+        }
+        if !self.process_path.trim().is_empty() {
+            if let Some(base) = self
+                .process_path
+                .trim()
+                .rsplit(['/', '\\'])
+                .find(|seg| !seg.is_empty())
+            {
+                return base;
+            }
+        }
+        "-"
     }
 }
 
@@ -1167,6 +1807,10 @@ pub struct ConnectionItem {
     pub upload: u64,
     #[serde(default)]
     pub download: u64,
+    #[serde(default)]
+    pub upload_speed: u64,
+    #[serde(default)]
+    pub download_speed: u64,
     #[serde(default)]
     pub start: String,
     #[serde(default)]
@@ -1189,7 +1833,24 @@ pub struct ConnectionSnapshot {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleExtraInfo {
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub hit_count: u64,
+    #[serde(default)]
+    pub hit_at: String,
+    #[serde(default)]
+    pub miss_count: u64,
+    #[serde(default)]
+    pub miss_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuleItem {
+    #[serde(default)]
+    pub index: usize,
     #[serde(rename = "type", default)]
     pub rule_type: String,
     #[serde(default)]
@@ -1198,6 +1859,96 @@ pub struct RuleItem {
     pub proxy: String,
     #[serde(default)]
     pub size: Option<i64>,
+    #[serde(default)]
+    pub extra: Option<RuleExtraInfo>,
+}
+
+/// Per-profile custom rule overlay file (`rules/{profile_id}.yaml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileCustomRules {
+    #[serde(default)]
+    pub prepend: Vec<String>,
+    #[serde(default)]
+    pub append: Vec<String>,
+    #[serde(default)]
+    pub delete: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IpGeoInfo {
+    pub provider: IpProviderKind,
+    pub ip: String,
+    pub country: Option<String>,
+    pub country_code: Option<String>,
+    pub region: Option<String>,
+    pub city: Option<String>,
+    pub timezone: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub asn: Option<u64>,
+    pub org: Option<String>,
+    pub isp: Option<String>,
+    pub is_proxy: Option<bool>,
+    pub is_vpn: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MihomoDnsAnswer {
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "type", default)]
+    pub record_type: u16,
+    #[serde(rename = "TTL", default)]
+    pub ttl: u32,
+    #[serde(default)]
+    pub data: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutePreviewQuery {
+    pub host_or_ip: String,
+    pub dst_port: u16,
+    pub network: String,
+    pub process_name: String,
+}
+
+impl Default for RoutePreviewQuery {
+    fn default() -> Self {
+        Self {
+            host_or_ip: String::new(),
+            dst_port: 443,
+            network: "tcp".to_string(),
+            process_name: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoutePreviewOutcome {
+    pub query_target: String,
+    pub dst_port: u16,
+    pub network: String,
+    pub outbound_mode: OutboundMode,
+    pub dns_answers: Vec<MihomoDnsAnswer>,
+    pub resolved_ips: Vec<String>,
+    pub dns_error: Option<String>,
+    pub matched_rule_index: Option<usize>,
+    pub matched_rule_type: String,
+    pub matched_rule_payload: String,
+    pub outbound_chain: Vec<String>,
+    pub final_exit_node: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NetworkProbeSnapshot {
+    pub ip_loading: bool,
+    pub ip_error: Option<String>,
+    pub ip_info: Option<IpGeoInfo>,
+    pub latency_testing: bool,
+    pub latency_results: BTreeMap<String, Option<u32>>,
+    pub route_preview_loading: bool,
+    pub route_preview_error: Option<String>,
+    pub route_preview: Option<RoutePreviewOutcome>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
@@ -1254,8 +2005,11 @@ pub struct ToastMessage {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResourceMetrics {
-    /// Current GUI process resident memory (WorkingSet / RSS) in bytes.
+    /// Current GUI process total WorkingSet / RSS in bytes (includes shared OS/GPU driver DLL pages).
     pub gui_rss_bytes: u64,
+    /// Current GUI process dedicated Private Working Set / anonymous resident memory in bytes
+    /// (matches Windows Task Manager's primary "Memory" column).
+    pub gui_private_bytes: u64,
     /// Mihomo core reported in-use memory in bytes.
     pub core_inuse_bytes: u64,
     /// Cold startup duration from `main()` entry to UI/tray ready in milliseconds.
@@ -1273,8 +2027,10 @@ pub enum NavPage {
     #[default]
     Proxies,
     Profiles,
+    Overrides,
     Connections,
     Rules,
+    Network,
     TrafficLogs,
     Settings,
 }
@@ -1325,6 +2081,14 @@ pub enum CoreCommand {
     DeleteProfile {
         id: String,
     },
+    UpdateProfileMeta {
+        id: String,
+        name: String,
+        url: Option<String>,
+        auto_update: bool,
+        interval: Option<ProfileInterval>,
+        overrides: Vec<String>,
+    },
     LoadProfileRawYaml {
         id: String,
     },
@@ -1332,11 +2096,65 @@ pub enum CoreCommand {
         id: String,
         yaml_content: String,
     },
+    LoadProfileCustomRules {
+        id: String,
+    },
+    SaveProfileCustomRules {
+        id: String,
+        rules: ProfileCustomRules,
+    },
+    LoadRuntimeConfigYaml,
     AddQuickRule {
         rule_type: String,
         payload: String,
         target: String,
     },
+    SetRuleDisabled {
+        index: usize,
+        disabled: bool,
+    },
+    SetFindProcessMode(FindProcessMode),
+    RunNetworkLatencyProbe,
+    AddNetworkLatencyTarget(NetworkLatencyTarget),
+    RemoveNetworkLatencyTarget {
+        url: String,
+    },
+    RunExitIpProbe(Option<IpProviderKind>),
+    PreviewRoute(RoutePreviewQuery),
+    AddLocalOverride {
+        name: String,
+        content: String,
+    },
+    AddRemoteOverride {
+        name: String,
+        url: String,
+    },
+    UpdateRemoteOverride {
+        id: String,
+    },
+    ToggleGlobalOverride {
+        id: String,
+        global: bool,
+    },
+    DeleteOverride {
+        id: String,
+    },
+    LoadOverrideContent {
+        id: String,
+    },
+    SaveOverrideContent {
+        id: String,
+        content: String,
+    },
+    UpdateProxyProvider {
+        name: String,
+    },
+    UpdateAllProxyProviders,
+    UpdateRuleProvider {
+        name: String,
+    },
+    UpdateAllRuleProviders,
+    UpdateGeoData,
     CloseConnection(String),
     CloseAllConnections,
     UpdatePorts {
@@ -1345,6 +2163,29 @@ pub enum CoreCommand {
         http_port: u16,
         allow_lan: bool,
     },
+    UpdateSysProxySettings {
+        enable: bool,
+        mode: String,
+        host: Option<String>,
+        bypass: Vec<String>,
+        pac_script: Option<String>,
+    },
+    UpdateTunSettings {
+        enable: bool,
+        stack: String,
+        mtu: u32,
+        auto_route: bool,
+        strict_route: bool,
+        auto_detect_interface: bool,
+        dns_hijack: Vec<String>,
+    },
+    UpdateDnsSnifferSettings {
+        control_dns: bool,
+        dns: MihomoDnsConfig,
+        control_sniff: bool,
+        sniffer: MihomoSnifferConfig,
+    },
+    ResetWindowsFirewall,
     UpdateAppPreferences {
         theme: ThemeMode,
         language: AppLanguage,
@@ -1362,10 +2203,14 @@ pub enum CoreCommand {
     ClearLogs,
     DismissToast(u64),
     OpenDataDir,
+    OpenDirectory(OpenDirTarget),
+    QuitWithoutCore,
+    RestartApp,
     Shutdown,
 }
 
 /// Shared immutable-snapshot state read by `cp-ui` at 60 FPS without blocking on network/disk I/O.
+/// Heavy collections are wrapped in [`Arc`] so per-frame snapshot cloning performs zero heap allocations.
 #[derive(Debug, Clone)]
 pub struct UiSnapshot {
     pub display_version: String,
@@ -1377,18 +2222,34 @@ pub struct UiSnapshot {
     pub mihomo_config: ControledMihomoConfig,
     pub profiles: ProfileConfig,
     pub overrides: OverrideConfig,
-    pub groups: Vec<ProxyGroupView>,
-    pub connections: ConnectionSnapshot,
-    pub rules: Vec<RuleItem>,
+    pub groups: Arc<Vec<ProxyGroupView>>,
+    pub proxy_providers: Arc<Vec<ProxyProviderView>>,
+    pub rule_providers: Arc<Vec<RuleProviderView>>,
+    pub connections: Arc<ConnectionSnapshot>,
+    pub closed_connections: Arc<VecDeque<ConnectionItem>>,
+    pub rules: Arc<Vec<RuleItem>>,
     pub traffic_current: TrafficSample,
     pub traffic_history: VecDeque<TrafficSample>,
-    pub logs: VecDeque<LogEntry>,
+    pub logs: Arc<VecDeque<LogEntry>>,
     pub metrics: ResourceMetrics,
+    pub network_probe: NetworkProbeSnapshot,
     pub editing_profile_id: Option<String>,
-    pub editing_profile_yaml: String,
+    pub editing_profile_yaml: Arc<String>,
     pub editing_profile_revision: u64,
     pub editing_profile_loading: bool,
     pub editing_profile_saving: bool,
+    pub custom_rules_profile_id: Option<String>,
+    pub custom_rules: ProfileCustomRules,
+    pub custom_rules_revision: u64,
+    pub custom_rules_loading: bool,
+    pub editing_override_id: Option<String>,
+    pub editing_override_yaml: Arc<String>,
+    pub editing_override_revision: u64,
+    pub editing_override_loading: bool,
+    pub editing_override_saving: bool,
+    pub runtime_config_yaml: Arc<String>,
+    pub runtime_config_revision: u64,
+    pub runtime_config_loading: bool,
     pub toasts: Vec<ToastMessage>,
     pub show_window_requested: bool,
     pub open_command_palette_requested: bool,
@@ -1398,7 +2259,7 @@ pub struct UiSnapshot {
 impl Default for UiSnapshot {
     fn default() -> Self {
         Self {
-            display_version: "2.0.5.1".to_string(),
+            display_version: "2.0.5.2".to_string(),
             upstream_version: "2.0.5".to_string(),
             core_version: String::new(),
             core_running: false,
@@ -1407,18 +2268,34 @@ impl Default for UiSnapshot {
             mihomo_config: ControledMihomoConfig::default(),
             profiles: ProfileConfig::default(),
             overrides: OverrideConfig::default(),
-            groups: Vec::new(),
-            connections: ConnectionSnapshot::default(),
-            rules: Vec::new(),
+            groups: Arc::new(Vec::new()),
+            proxy_providers: Arc::new(Vec::new()),
+            rule_providers: Arc::new(Vec::new()),
+            connections: Arc::new(ConnectionSnapshot::default()),
+            closed_connections: Arc::new(VecDeque::new()),
+            rules: Arc::new(Vec::new()),
             traffic_current: TrafficSample::default(),
             traffic_history: VecDeque::with_capacity(64),
-            logs: VecDeque::with_capacity(512),
+            logs: Arc::new(VecDeque::with_capacity(512)),
             metrics: ResourceMetrics::default(),
+            network_probe: NetworkProbeSnapshot::default(),
             editing_profile_id: None,
-            editing_profile_yaml: String::new(),
+            editing_profile_yaml: Arc::new(String::new()),
             editing_profile_revision: 0,
             editing_profile_loading: false,
             editing_profile_saving: false,
+            custom_rules_profile_id: None,
+            custom_rules: ProfileCustomRules::default(),
+            custom_rules_revision: 0,
+            custom_rules_loading: false,
+            editing_override_id: None,
+            editing_override_yaml: Arc::new(String::new()),
+            editing_override_revision: 0,
+            editing_override_loading: false,
+            editing_override_saving: false,
+            runtime_config_yaml: Arc::new(String::new()),
+            runtime_config_revision: 0,
+            runtime_config_loading: false,
             toasts: Vec::new(),
             show_window_requested: false,
             open_command_palette_requested: false,

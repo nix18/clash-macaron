@@ -196,15 +196,12 @@ fn apply_yaml_overrides(
             }
         }
 
-        let yaml_path = dirs::override_file_path(data_dir, safe_ov_id, "yaml");
-        let yml_path = dirs::override_file_path(data_dir, safe_ov_id, "yml");
-        let target_path = if yaml_path.exists() {
-            yaml_path
-        } else if yml_path.exists() {
-            yml_path
-        } else {
+        let configured_ext = item_opt.map(|i| i.ext.as_str()).unwrap_or("yaml");
+        let target_path =
+            dirs::resolve_existing_override_path(data_dir, safe_ov_id, configured_ext);
+        if !target_path.exists() {
             continue;
-        };
+        }
 
         let Ok(raw) = fs::read_to_string(&target_path) else {
             continue;
@@ -235,6 +232,97 @@ pub struct RuleOverrideFile {
     pub delete: Vec<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// Validates that a YAML override text is either blank/empty or parses into a valid YAML Mapping
+/// (rejecting HTML error responses or non-mapping scalars/sequences).
+pub fn validate_override_yaml(yaml_text: &str) -> Result<()> {
+    let trimmed = yaml_text.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let head_lower = trimmed
+        .chars()
+        .take(128)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if head_lower.starts_with("<!doctype html") || head_lower.starts_with("<html") {
+        anyhow::bail!("覆写响应为 HTML 网页而非有效的 YAML 覆写配置");
+    }
+
+    let parsed: Value =
+        serde_yaml_ng::from_str(trimmed).context("覆写 YAML 语法解析失败，请检查缩进或格式")?;
+    match parsed {
+        Value::Null | Value::Mapping(_) => Ok(()),
+        _ => anyhow::bail!("YAML 覆写根节点必须是键值映射对象 (Mapping)"),
+    }
+}
+
+/// Loads per-profile custom rules (`rules/{profile_id}.yaml`), returning empty lists if absent.
+pub fn load_profile_custom_rules(
+    data_dir: &Path,
+    profile_id: &str,
+) -> Result<cp_types::ProfileCustomRules> {
+    let trimmed = profile_id.trim();
+    let safe_id = if trimmed.is_empty() {
+        "default"
+    } else {
+        dirs::validate_safe_id(trimmed)?
+    };
+    let path = dirs::custom_rules_file_path(data_dir, safe_id);
+    if !path.exists() {
+        return Ok(cp_types::ProfileCustomRules::default());
+    }
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("读取自定义规则文件失败: {}", path.display()))?;
+    let parsed = parse_rule_override_yaml(&raw)?;
+    Ok(cp_types::ProfileCustomRules {
+        prepend: parsed.prepend,
+        append: parsed.append,
+        delete: parsed.delete,
+    })
+}
+
+/// Atomically persists per-profile custom rules into `rules/{profile_id}.yaml`, preserving any unknown keys.
+pub fn save_profile_custom_rules(
+    data_dir: &Path,
+    profile_id: &str,
+    rules: &cp_types::ProfileCustomRules,
+) -> Result<cp_types::ProfileCustomRules> {
+    let trimmed = profile_id.trim();
+    let safe_id = if trimmed.is_empty() {
+        "default"
+    } else {
+        dirs::validate_safe_id(trimmed)?
+    };
+    let path = dirs::custom_rules_file_path(data_dir, safe_id);
+    let existing_extra = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| parse_rule_override_yaml(&raw).ok())
+        .map(|f| f.extra)
+        .unwrap_or_default();
+
+    let clean_vec = |items: &[String]| -> Vec<String> {
+        items
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let cleaned = cp_types::ProfileCustomRules {
+        prepend: clean_vec(&rules.prepend),
+        append: clean_vec(&rules.append),
+        delete: clean_vec(&rules.delete),
+    };
+    let file_obj = RuleOverrideFile {
+        prepend: cleaned.prepend.clone(),
+        append: cleaned.append.clone(),
+        delete: cleaned.delete.clone(),
+        extra: existing_extra,
+    };
+    let serialized = serde_yaml_ng::to_string(&file_obj).context("序列化自定义规则文件失败")?;
+    dirs::atomic_write_str(&path, &serialized)?;
+    Ok(cleaned)
 }
 
 /// Parses `rules/{id}.yaml` losslessly, supporting both Mapping (`prepend`/`append`/`delete`)
@@ -469,12 +557,12 @@ fn merge_controlled_mihomo_config(
         .extra
         .get("controlDns")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(app_cfg.control_dns);
     let control_sniff = app_cfg
         .extra
         .get("controlSniff")
         .and_then(Value::as_bool)
-        .unwrap_or(true);
+        .unwrap_or(app_cfg.control_sniff);
     let use_ns_policy = app_cfg
         .extra
         .get("useNameserverPolicy")
@@ -489,9 +577,18 @@ fn merge_controlled_mihomo_config(
         if !control_dns {
             ctrl_map.remove("dns");
             ctrl_map.remove("hosts");
-        } else if !use_ns_policy {
-            if let Some(Value::Mapping(dns_map)) = ctrl_map.get_mut("dns") {
-                dns_map.remove("nameserver-policy");
+        } else {
+            if !ctrl_map.contains_key("dns") {
+                if let Ok(default_dns) =
+                    serde_yaml_ng::to_value(cp_types::MihomoDnsConfig::default())
+                {
+                    ctrl_map.insert(ykey("dns"), default_dns);
+                }
+            }
+            if !use_ns_policy {
+                if let Some(Value::Mapping(dns_map)) = ctrl_map.get_mut("dns") {
+                    dns_map.remove("nameserver-policy");
+                }
             }
         }
 

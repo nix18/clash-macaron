@@ -4,9 +4,11 @@
 )]
 
 use anyhow::{anyhow, Context, Result};
-use cp_types::{CoreCommand, WindowSavedState};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use cp_types::{CoreCommand, WindowController, WindowSavedState};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -229,14 +231,132 @@ fn resolve_effective_data_dir(cli: &CliOptions) -> (PathBuf, bool) {
     }
 }
 
-fn init_tracing() {
+/// Converts UNIX epoch seconds into `(year, month, day)` using Howard Hinnant's civil calendar formula.
+fn civil_ymd_from_unix_secs(unix_secs: u64) -> (i32, u32, u32) {
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m, d)
+}
+
+fn current_log_date_string() -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        // SAFETY: `st` is stack-allocated and zero-initialized for `GetLocalTime`.
+        unsafe {
+            let mut st: SYSTEMTIME = std::mem::zeroed();
+            GetLocalTime(&mut st);
+            if st.wYear >= 2024 {
+                return format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay);
+            }
+        }
+    }
+
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, m, d) = civil_ymd_from_unix_secs(secs);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn detect_disable_app_log_in_yaml(raw_yaml: &str) -> bool {
+    for line in raw_yaml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim() == "disableAppLog" {
+                let val = v.split('#').next().unwrap_or("").trim();
+                return val.eq_ignore_ascii_case("true");
+            }
+        }
+    }
+    false
+}
+
+fn read_disable_app_log_flag(data_dir: &Path) -> bool {
+    let cfg_path = data_dir.join("config.yaml");
+    fs::read_to_string(cfg_path)
+        .map(|raw| detect_disable_app_log_in_yaml(&raw))
+        .unwrap_or(false)
+}
+
+#[derive(Clone)]
+struct TeeLogMakeWriter {
+    file: Option<Arc<Mutex<File>>>,
+}
+
+struct TeeLogWriter {
+    file: Option<Arc<Mutex<File>>>,
+}
+
+impl Write for TeeLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Some(ref shared_file) = self.file {
+            if let Ok(mut guard) = shared_file.lock() {
+                let _ = guard.write_all(buf);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        if let Some(ref shared_file) = self.file {
+            if let Ok(mut guard) = shared_file.lock() {
+                let _ = guard.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TeeLogMakeWriter {
+    type Writer = TeeLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        TeeLogWriter {
+            file: self.file.clone(),
+        }
+    }
+}
+
+fn init_tracing(data_dir: &Path, disable_file_log: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+    let file = if disable_file_log {
+        None
+    } else {
+        let logs_dir = data_dir.join("logs");
+        let _ = fs::create_dir_all(&logs_dir);
+        let log_name = format!("clash-party-rust-{}.log", current_log_date_string());
+        let log_path = logs_dir.join(log_name);
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .ok()
+            .map(|f| Arc::new(Mutex::new(f)))
+    };
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
-        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_writer(TeeLogMakeWriter { file })
         .try_init();
 }
 
@@ -278,15 +398,354 @@ fn ensure_linux_gtk_and_indicator_ready() -> Result<()> {
     Ok(())
 }
 
+/// Thread-safe native OS window & clipboard bridge solving Win32 hidden-window `WM_PAINT`
+/// wake deadlocks, close-from-tray hangs, working-set hibernation, and cross-thread clipboard copy.
+struct NativeWindowWaker {
+    hwnd_raw: AtomicIsize,
+    egui_ctx: Mutex<Option<egui::Context>>,
+    visible_flag: AtomicBool,
+    ui_hibernating: Arc<AtomicBool>,
+    snapshot: cp_ui::tray::SharedUiSnapshot,
+}
+
+impl NativeWindowWaker {
+    fn new(
+        initial_visible: bool,
+        ui_hibernating: Arc<AtomicBool>,
+        snapshot: cp_ui::tray::SharedUiSnapshot,
+    ) -> Self {
+        Self {
+            hwnd_raw: AtomicIsize::new(0),
+            egui_ctx: Mutex::new(None),
+            visible_flag: AtomicBool::new(initial_visible),
+            ui_hibernating,
+            snapshot,
+        }
+    }
+
+    fn set_hwnd(&self, hwnd: isize) {
+        self.hwnd_raw.store(hwnd, Ordering::Release);
+    }
+
+    fn set_egui_ctx(&self, ctx: egui::Context) {
+        if let Ok(mut guard) = self.egui_ctx.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
+    fn clear_egui_ctx(&self) {
+        if let Ok(mut guard) = self.egui_ctx.lock() {
+            *guard = None;
+        }
+    }
+
+    fn current_system_theme(&self) -> Option<egui::Theme> {
+        self.egui_ctx
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(egui::Context::system_theme))
+    }
+}
+
+impl WindowController for NativeWindowWaker {
+    fn show_and_focus(&self) {
+        self.ui_hibernating.store(false, Ordering::Release);
+        self.visible_flag.store(true, Ordering::Release);
+        self.snapshot.write().show_window_requested = true;
+
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 {
+                let hwnd = raw as windows_sys::Win32::Foundation::HWND;
+                // SAFETY: Restores `WS_VISIBLE` asynchronously via Win32 `ShowWindowAsync` before
+                // `ctx.request_repaint()` so Windows immediately delivers `WM_PAINT` to `winit`.
+                unsafe {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        IsIconic, SetForegroundWindow, ShowWindowAsync, SW_RESTORE, SW_SHOW,
+                    };
+                    if IsIconic(hwnd) != 0 {
+                        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                    } else {
+                        let _ = ShowWindowAsync(hwnd, SW_SHOW);
+                    }
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+
+        if let Ok(guard) = self.egui_ctx.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn hide_to_tray(&self, trim_working_set: bool) {
+        self.visible_flag.store(false, Ordering::Release);
+        self.ui_hibernating.store(true, Ordering::Release);
+
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 {
+                let hwnd = raw as windows_sys::Win32::Foundation::HWND;
+                // SAFETY: Asynchronously clears `WS_VISIBLE` (`SW_HIDE`) without blocking WndProc.
+                unsafe {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE};
+                    let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                }
+            } else if let Ok(guard) = self.egui_ctx.lock() {
+                if let Some(ctx) = guard.as_ref() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    ctx.request_repaint();
+                }
+            }
+
+            if trim_working_set {
+                cp_core::platform::trim_current_process_working_set();
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = &self.hwnd_raw;
+            if let Ok(guard) = self.egui_ctx.lock() {
+                if let Some(ctx) = guard.as_ref() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    ctx.request_repaint();
+                }
+            }
+            if trim_working_set {
+                cp_core::platform::trim_current_process_working_set();
+            }
+        }
+    }
+
+    fn toggle_visibility(&self, trim_working_set: bool) {
+        if self.is_visible() {
+            self.hide_to_tray(trim_working_set);
+        } else {
+            self.show_and_focus();
+        }
+    }
+
+    fn is_visible(&self) -> bool {
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 {
+                let hwnd = raw as windows_sys::Win32::Foundation::HWND;
+                // SAFETY: Thread-safe read-only query of Win32 visibility and iconic flags.
+                let vis = unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) != 0
+                        && windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd) == 0
+                };
+                return vis;
+            }
+        }
+        self.visible_flag.load(Ordering::Acquire)
+    }
+
+    fn request_repaint(&self) {
+        let should_force_wake = {
+            let s = self.snapshot.read();
+            s.show_window_requested || s.open_command_palette_requested || s.quit_requested
+        };
+        if should_force_wake {
+            self.ui_hibernating.store(false, Ordering::Release);
+        }
+        if should_force_wake || !self.ui_hibernating.load(Ordering::Acquire) {
+            if let Ok(guard) = self.egui_ctx.lock() {
+                if let Some(ctx) = guard.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    fn request_close(&self) {
+        self.ui_hibernating.store(false, Ordering::Release);
+        self.snapshot.write().quit_requested = true;
+
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 {
+                let hwnd = raw as windows_sys::Win32::Foundation::HWND;
+                // SAFETY: Posts `WM_CLOSE` asynchronously so `winit` terminates cleanly even when
+                // the main window is hidden in the system tray (`SW_HIDE`).
+                unsafe {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+            } else if let Ok(guard) = self.egui_ctx.lock() {
+                if let Some(ctx) = guard.as_ref() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        if let Ok(guard) = self.egui_ctx.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                #[cfg(not(windows))]
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn copy_to_clipboard(&self, text: &str) -> bool {
+        #[cfg(windows)]
+        {
+            use std::ptr::{copy_nonoverlapping, null_mut};
+            use windows_sys::Win32::Foundation::GlobalFree;
+            use windows_sys::Win32::System::DataExchange::{
+                CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+            };
+            use windows_sys::Win32::System::Memory::{
+                GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+            };
+
+            const CF_UNICODETEXT_FMT: u32 = 13;
+
+            let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let byte_len = utf16.len() * std::mem::size_of::<u16>();
+
+            // SAFETY: Allocates moveable global memory containing null-terminated UTF-16 text and
+            // hands ownership to the OS clipboard on `SetClipboardData` success.
+            unsafe {
+                let mut opened = false;
+                for _ in 0..5 {
+                    if OpenClipboard(null_mut()) != 0 {
+                        opened = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !opened {
+                    return false;
+                }
+
+                if EmptyClipboard() == 0 {
+                    let _ = CloseClipboard();
+                    return false;
+                }
+
+                let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+                if hmem.is_null() {
+                    let _ = CloseClipboard();
+                    return false;
+                }
+
+                let dst = GlobalLock(hmem) as *mut u16;
+                if dst.is_null() {
+                    let _ = GlobalFree(hmem);
+                    let _ = CloseClipboard();
+                    return false;
+                }
+
+                copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+                let _ = GlobalUnlock(hmem);
+
+                let handle = SetClipboardData(CF_UNICODETEXT_FMT, hmem);
+                let _ = CloseClipboard();
+                if handle.is_null() {
+                    let _ = GlobalFree(hmem);
+                    return false;
+                }
+                true
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut copied = false;
+            if let Ok(mut child) = std::process::Command::new("/usr/bin/pbcopy")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                copied = child.wait().is_ok_and(|s| s.success());
+            }
+            if let Ok(guard) = self.egui_ctx.lock() {
+                if let Some(ctx) = guard.as_ref() {
+                    ctx.copy_text(text.to_string());
+                    copied = true;
+                }
+            }
+            copied
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let candidates: &[(&str, &[&str])] = &[
+                ("wl-copy", &[]),
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ];
+            let mut copied = false;
+            for &(prog, args) in candidates {
+                if let Ok(mut child) = std::process::Command::new(prog)
+                    .args(args)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(text.as_bytes());
+                    }
+                    if child.wait().is_ok_and(|s| s.success()) {
+                        copied = true;
+                        break;
+                    }
+                }
+            }
+            if let Ok(guard) = self.egui_ctx.lock() {
+                if let Some(ctx) = guard.as_ref() {
+                    ctx.copy_text(text.to_string());
+                    copied = true;
+                }
+            }
+            copied
+        }
+
+        #[cfg(not(any(windows, unix)))]
+        {
+            if let Ok(guard) = self.egui_ctx.lock() {
+                if let Some(ctx) = guard.as_ref() {
+                    ctx.copy_text(text.to_string());
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+type ShellTraySlot = Arc<Mutex<Option<cp_ui::tray::SystemTrayController>>>;
+#[cfg(not(windows))]
+type ShellTraySlot = Option<cp_ui::tray::SystemTrayController>;
+
 /// Lightweight root `eframe::App` shell bridging `ClashPartyNativeApp`, `SystemTrayController`,
-/// window geometry persistence, and clean `CoreCommand::Shutdown` dispatch.
+/// `FloatingCapsuleController`, window geometry persistence, and clean `CoreCommand::Shutdown` dispatch.
 struct ClashPartyAppShell {
     inner: cp_ui::ClashPartyNativeApp,
     core: cp_core::CoreHandle,
-    tray: Option<cp_ui::tray::SystemTrayController>,
+    tray: ShellTraySlot,
+    floating_capsule: cp_ui::floating_pill::FloatingCapsuleController,
+    win_ctrl: Arc<dyn WindowController>,
     data_dir: PathBuf,
     last_window_state: WindowSavedState,
     ui_hibernating: Arc<AtomicBool>,
+    initial_hide_guard_frames: u8,
     quit_dispatched: bool,
     shutdown_completed: bool,
 }
@@ -325,14 +784,31 @@ impl ClashPartyAppShell {
         });
     }
 
+    fn drop_tray(&mut self) {
+        #[cfg(windows)]
+        if let Ok(mut guard) = self.tray.lock() {
+            *guard = None;
+        }
+        #[cfg(not(windows))]
+        {
+            self.tray = None;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_tray(&self) -> bool {
+        self.tray.is_some()
+    }
+
     fn perform_shutdown(&mut self) {
         if self.shutdown_completed {
             return;
         }
         self.shutdown_completed = true;
 
-        // Remove OS tray icon promptly
-        self.tray = None;
+        // Hide floating capsule and remove OS tray icon promptly
+        self.floating_capsule.sync(false, true);
+        self.drop_tray();
 
         if let Err(err) = cp_core::save_window_state(&self.data_dir, &self.last_window_state) {
             tracing::warn!(
@@ -355,7 +831,7 @@ impl Drop for ClashPartyAppShell {
 impl eframe::App for ClashPartyAppShell {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(target_os = "linux")]
-        if self.tray.is_some() && gtk::is_initialized_main_thread() {
+        if self.has_tray() && gtk::is_initialized_main_thread() {
             while gtk::events_pending() {
                 let _ = gtk::main_iteration_do(false);
             }
@@ -367,27 +843,63 @@ impl eframe::App for ClashPartyAppShell {
             self.capture_viewport_geometry(ctx);
         }
 
-        let quit_requested = {
+        let (quit_requested, show_floating, theme_mode, wake_pending, release_on_close) = {
             let snap = self.core.snapshot.read();
+            #[cfg(windows)]
+            if let Ok(mut guard) = self.tray.lock() {
+                if let Some(tray) = guard.as_mut() {
+                    tray.sync_from_snapshot(&snap);
+                }
+            }
+            #[cfg(not(windows))]
             if let Some(tray) = self.tray.as_mut() {
                 tray.sync_from_snapshot(&snap);
             }
-            snap.quit_requested
+
+            (
+                snap.quit_requested,
+                snap.app_config.show_floating_window,
+                snap.app_config.app_theme,
+                snap.show_window_requested || snap.open_command_palette_requested,
+                snap.app_config.release_window_on_close,
+            )
         };
+
+        let is_dark = cp_ui::theme::resolve_is_dark(theme_mode, ctx.system_theme());
+        self.floating_capsule.sync(show_floating, is_dark);
+
+        // Suppress eframe's automatic first-frame `window.set_visible(true)` when launched with
+        // `--minimized` / `--silent` / `silentStart: true`, and trim working set on the final
+        // guard frame when `release_window_on_close` is enabled.
+        if self.initial_hide_guard_frames > 0 {
+            self.initial_hide_guard_frames -= 1;
+            if self.ui_hibernating.load(Ordering::Acquire) && !wake_pending && !quit_requested {
+                let trim_now = self.initial_hide_guard_frames == 0 && release_on_close;
+                self.win_ctrl.hide_to_tray(trim_now);
+            } else {
+                self.initial_hide_guard_frames = 0;
+            }
+        }
 
         if quit_requested && !self.quit_dispatched {
             self.quit_dispatched = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.win_ctrl.request_close();
         }
 
         #[cfg(target_os = "linux")]
-        if self.tray.is_some() && !self.quit_dispatched {
+        if self.has_tray() && !self.quit_dispatched {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        eframe::App::clear_color(&self.inner, visuals)
+        let bg = cp_ui::theme::ThemePalette::for_dark_flag(visuals.dark_mode).bg_base;
+        [
+            bg.r() as f32 / 255.0,
+            bg.g() as f32 / 255.0,
+            bg.b() as f32 / 255.0,
+            1.0,
+        ]
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -401,10 +913,11 @@ impl eframe::App for ClashPartyAppShell {
 }
 
 fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
-    init_tracing();
+    let (data_dir, is_portable) = resolve_effective_data_dir(&cli);
+    let disable_file_log = cli.check_config || read_disable_app_log_flag(&data_dir);
+    init_tracing(&data_dir, disable_file_log);
 
     if cli.check_config {
-        let (data_dir, is_portable) = resolve_effective_data_dir(&cli);
         let compiled_path =
             cp_core::check_and_compile_runtime_config(&data_dir).with_context(|| {
                 format!(
@@ -421,8 +934,6 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         println!("{}", compiled_path.display());
         return Ok(());
     }
-
-    let (data_dir, is_portable) = resolve_effective_data_dir(&cli);
 
     // Per-data-directory single-instance guard & deep-link / focus handoff:
     // Ensures secondary launches (including `clash://install-config?...` protocol invocations)
@@ -446,47 +957,25 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .thread_stack_size(1024 * 1024)
         .enable_all()
         .thread_name("cp-core-worker")
         .build()
         .context("failed to build Tokio multi-thread runtime")?;
     let _rt_guard = rt.enter();
 
-    type WakeProbe = Box<dyn Fn() -> bool + Send + Sync>;
+    type NotifyHook = Arc<dyn Fn() + Send + Sync>;
 
-    let egui_ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
     let ui_hibernating = Arc::new(AtomicBool::new(cli.force_silent));
-    let wake_probe_slot: Arc<OnceLock<WakeProbe>> = Arc::new(OnceLock::new());
+    let notify_hook_slot: Arc<OnceLock<NotifyHook>> = Arc::new(OnceLock::new());
 
     let telemetry_repaint_notify: Arc<dyn Fn() + Send + Sync> = {
-        let slot = Arc::clone(&egui_ctx_slot);
-        let hibernating = Arc::clone(&ui_hibernating);
-        let probe_slot = Arc::clone(&wake_probe_slot);
+        let hook_slot = Arc::clone(&notify_hook_slot);
         Arc::new(move || {
-            if hibernating.load(Ordering::Acquire) {
-                let should_wake = probe_slot.get().is_some_and(|probe| probe());
-                if !should_wake {
-                    return;
-                }
-                hibernating.store(false, Ordering::Release);
-            }
-            if let Ok(guard) = slot.lock() {
-                if let Some(ctx) = guard.as_ref() {
-                    ctx.request_repaint();
-                }
-            }
-        })
-    };
-
-    let tray_wake_notify: Arc<dyn Fn() + Send + Sync> = {
-        let slot = Arc::clone(&egui_ctx_slot);
-        let hibernating = Arc::clone(&ui_hibernating);
-        Arc::new(move || {
-            hibernating.store(false, Ordering::Release);
-            if let Ok(guard) = slot.lock() {
-                if let Some(ctx) = guard.as_ref() {
-                    ctx.request_repaint();
-                }
+            if let Some(hook) = hook_slot.get() {
+                hook();
             }
         })
     };
@@ -507,28 +996,6 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         ))
         .context("failed to initialize Clash Party core runtime")?;
 
-    primary_instance_guard
-        .spawn_handoff_server(
-            core.cmd_tx.clone(),
-            core.snapshot.clone(),
-            Arc::clone(&tray_wake_notify),
-        )
-        .context("failed to start single-instance handoff server")?;
-
-    {
-        let snap_for_probe = Arc::clone(&core.snapshot);
-        let _ = wake_probe_slot.set(Box::new(move || {
-            let s = snap_for_probe.read();
-            s.show_window_requested || s.open_command_palette_requested || s.quit_requested
-        }));
-    }
-
-    if let Some((name, url)) = cli.deep_link_subscription {
-        let _ = core
-            .cmd_tx
-            .send(CoreCommand::AddRemoteProfile { name, url });
-    }
-
     let saved_win = cp_core::load_window_state(&data_dir);
     let app_cfg = core.snapshot.read().app_config.clone();
 
@@ -536,6 +1003,120 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     let force_silent = cli.force_silent;
     let initial_visible = !(force_silent || (app_cfg.silent_start && !disable_tray));
     ui_hibernating.store(!initial_visible, Ordering::Release);
+
+    let win_waker = Arc::new(NativeWindowWaker::new(
+        initial_visible,
+        Arc::clone(&ui_hibernating),
+        Arc::clone(&core.snapshot),
+    ));
+    let win_ctrl_dyn: Arc<dyn WindowController> = win_waker.clone();
+
+    let floating_capsule = cp_ui::floating_pill::FloatingCapsuleController::new(
+        core.snapshot.clone(),
+        core.cmd_tx.clone(),
+        data_dir.clone(),
+        Arc::clone(&win_ctrl_dyn),
+    );
+
+    #[cfg(windows)]
+    let shared_tray_slot: ShellTraySlot = Arc::new(Mutex::new(None));
+
+    // Unified background state synchronizer: drives floating capsule, Windows tray icon/menus,
+    // and main window wakeup/close even while `eframe::App::update` is completely hibernated.
+    let background_sync: Arc<dyn Fn() + Send + Sync> = {
+        let snap_ref = Arc::clone(&core.snapshot);
+        let waker_ref = Arc::clone(&win_waker);
+        let hibernating_ref = Arc::clone(&ui_hibernating);
+        let capsule_ref = floating_capsule.clone();
+        #[cfg(windows)]
+        let tray_slot_ref = Arc::clone(&shared_tray_slot);
+
+        Arc::new(move || {
+            let (show_req, palette_req, quit_req, show_floating, theme_mode) = {
+                let s = snap_ref.read();
+                (
+                    s.show_window_requested,
+                    s.open_command_palette_requested,
+                    s.quit_requested,
+                    s.app_config.show_floating_window,
+                    s.app_config.app_theme,
+                )
+            };
+
+            let is_dark =
+                cp_ui::theme::resolve_is_dark(theme_mode, waker_ref.current_system_theme());
+            let mut cap = capsule_ref.clone();
+            cap.sync(show_floating, is_dark);
+
+            #[cfg(windows)]
+            if let Ok(guard) = tray_slot_ref.lock() {
+                if let Some(tray) = guard.as_ref() {
+                    tray.notify_background_sync();
+                }
+            }
+
+            if quit_req {
+                waker_ref.request_close();
+            } else if show_req || palette_req {
+                waker_ref.show_and_focus();
+            } else if !hibernating_ref.load(Ordering::Acquire) {
+                waker_ref.request_repaint();
+            }
+        })
+    };
+
+    let _ = notify_hook_slot.set(Arc::clone(&background_sync));
+
+    let handoff_wake_notify: Arc<dyn Fn() + Send + Sync> = {
+        let snap_ref = Arc::clone(&core.snapshot);
+        let waker_ref = Arc::clone(&win_waker);
+        let bg_ref = Arc::clone(&background_sync);
+        Arc::new(move || {
+            let quit_req = snap_ref.read().quit_requested;
+            if quit_req {
+                waker_ref.request_close();
+            } else {
+                waker_ref.show_and_focus();
+            }
+            bg_ref();
+        })
+    };
+
+    primary_instance_guard
+        .spawn_handoff_server(
+            core.cmd_tx.clone(),
+            core.snapshot.clone(),
+            handoff_wake_notify,
+        )
+        .context("failed to start single-instance handoff server")?;
+
+    // Lightweight background heartbeat while hidden in tray so direct snapshot mutations
+    // (such as toggling floating capsule from tray while core is offline/idle) sync promptly.
+    {
+        let bg_watchdog = Arc::clone(&background_sync);
+        let hib_watchdog = Arc::clone(&ui_hibernating);
+        let mut done_rx = core.shutdown_done_rx.clone();
+        rt.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = done_rx.wait_for(|&done| done) => break,
+                    _ = ticker.tick() => {
+                        if hib_watchdog.load(Ordering::Acquire) {
+                            bg_watchdog();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    if let Some((name, url)) = cli.deep_link_subscription {
+        let _ = core
+            .cmd_tx
+            .send(CoreCommand::AddRemoteProfile { name, url });
+    }
 
     let init_width = (saved_win.width.max(840)) as f32;
     let init_height = (saved_win.height.max(560)) as f32;
@@ -572,16 +1153,20 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     let shutdown_tx = core.cmd_tx.clone();
     let mut shutdown_done_rx = core.shutdown_done_rx.clone();
     let emergency_cleanup = core.emergency_cleanup.clone();
-    let slot_for_creator = Arc::clone(&egui_ctx_slot);
+    let waker_for_creator = Arc::clone(&win_waker);
+    let win_ctrl_for_creator = Arc::clone(&win_ctrl_dyn);
     let hibernating_for_creator = Arc::clone(&ui_hibernating);
+    let mut capsule_for_creator = floating_capsule;
+    #[cfg(windows)]
+    let tray_slot_for_creator = Arc::clone(&shared_tray_slot);
 
     let run_res = eframe::run_native(
         "Clash Party",
         native_options,
         Box::new(move |cc| {
-            if let Ok(mut guard) = slot_for_creator.lock() {
-                *guard = Some(cc.egui_ctx.clone());
-            }
+            let hwnd = cp_ui::floating_pill::extract_win32_hwnd(cc);
+            waker_for_creator.set_hwnd(hwnd);
+            waker_for_creator.set_egui_ctx(cc.egui_ctx.clone());
 
             let mut initial_hidden = !initial_visible;
 
@@ -604,12 +1189,12 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
             #[cfg(not(target_os = "linux"))]
             let can_init_tray = !disable_tray;
 
-            let tray = if !disable_tray {
+            let tray_opt = if !disable_tray {
                 if can_init_tray {
                     match cp_ui::tray::init_system_tray(
                         core.snapshot.clone(),
                         core.cmd_tx.clone(),
-                        tray_wake_notify,
+                        Arc::clone(&win_ctrl_for_creator),
                     ) {
                         Ok(mut controller) => {
                             let snap = core.snapshot.read();
@@ -622,20 +1207,18 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                                 "system tray initialization failed; continuing without tray"
                             );
                             if !initial_visible {
-                                cc.egui_ctx
-                                    .send_viewport_cmd(egui::ViewportCommand::Visible(true));
                                 initial_hidden = false;
                                 hibernating_for_creator.store(false, Ordering::Release);
+                                win_ctrl_for_creator.show_and_focus();
                             }
                             None
                         }
                     }
                 } else {
                     if !initial_visible {
-                        cc.egui_ctx
-                            .send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         initial_hidden = false;
                         hibernating_for_creator.store(false, Ordering::Release);
+                        win_ctrl_for_creator.show_and_focus();
                     }
                     None
                 }
@@ -643,13 +1226,30 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 None
             };
 
-            let tray_available = tray.is_some();
+            let tray_available = tray_opt.is_some();
             if !tray_available && initial_hidden {
-                cc.egui_ctx
-                    .send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 initial_hidden = false;
                 hibernating_for_creator.store(false, Ordering::Release);
+                win_ctrl_for_creator.show_and_focus();
             }
+
+            let (init_floating, init_theme) = {
+                let s = core.snapshot.read();
+                (s.app_config.show_floating_window, s.app_config.app_theme)
+            };
+            let init_dark =
+                cp_ui::theme::resolve_is_dark(init_theme, cc.egui_ctx.system_theme());
+            capsule_for_creator.sync(init_floating, init_dark);
+
+            #[cfg(windows)]
+            let shell_tray = {
+                if let Ok(mut guard) = tray_slot_for_creator.lock() {
+                    *guard = tray_opt;
+                }
+                tray_slot_for_creator
+            };
+            #[cfg(not(windows))]
+            let shell_tray = tray_opt;
 
             let inner = cp_ui::ClashPartyNativeApp::new(
                 cc,
@@ -659,15 +1259,28 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 tray_available,
                 initial_hidden,
                 Arc::clone(&hibernating_for_creator),
+                Arc::clone(&win_ctrl_for_creator),
             );
+
+            let initial_hide_guard_frames = if initial_hidden && tray_available {
+                2
+            } else {
+                0
+            };
+            if initial_hide_guard_frames > 0 {
+                win_ctrl_for_creator.hide_to_tray(true);
+            }
 
             Ok(Box::new(ClashPartyAppShell {
                 inner,
                 core,
-                tray,
+                tray: shell_tray,
+                floating_capsule: capsule_for_creator,
+                win_ctrl: win_ctrl_for_creator,
                 data_dir,
                 last_window_state: saved_win,
                 ui_hibernating: hibernating_for_creator,
+                initial_hide_guard_frames,
                 quit_dispatched: false,
                 shutdown_completed: false,
             }))
@@ -675,9 +1288,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     )
     .map_err(|err| anyhow!("eframe native window loop terminated with error: {err}"));
 
-    if let Ok(mut guard) = egui_ctx_slot.lock() {
-        *guard = None;
-    }
+    win_waker.clear_egui_ctx();
     let _ = shutdown_tx.send(CoreCommand::Shutdown);
     let completed_cleanly = rt.block_on(async {
         tokio::time::timeout(
@@ -786,5 +1397,18 @@ mod tests {
             "relative --data-dir must be absolutized against CWD, got {}",
             resolved_rel.display()
         );
+    }
+
+    #[test]
+    fn civil_date_and_disable_app_log_parser_are_accurate() {
+        assert_eq!(civil_ymd_from_unix_secs(0), (1970, 1, 1));
+        assert_eq!(civil_ymd_from_unix_secs(1_734_393_600), (2024, 12, 17));
+
+        assert!(detect_disable_app_log_in_yaml(
+            "appTheme: dark\ndisableAppLog: true # user disabled\n"
+        ));
+        assert!(!detect_disable_app_log_in_yaml(
+            "# disableAppLog: true\ndisableAppLog: false\n"
+        ));
     }
 }

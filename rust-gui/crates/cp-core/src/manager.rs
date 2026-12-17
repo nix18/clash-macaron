@@ -2,13 +2,13 @@ use crate::dirs;
 use crate::ipc::{IpcEndpoint, MihomoClient};
 use anyhow::{Context, Result};
 use cp_types::{AppConfig, ControledMihomoConfig, CoreVariant};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
 #[cfg(windows)]
@@ -346,6 +346,68 @@ pub fn build_managed_ipc_endpoint() -> Result<IpcEndpoint> {
     }
 }
 
+/// Persistent marker written to `<data_dir>/work/detached-core.json` during `QuitWithoutCore`
+/// so the next GUI session reclaims the surviving Mihomo process as its own managed core
+/// (`attached_external = false`) instead of treating it as an untouchable foreign process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachedCoreMarker {
+    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+pub(crate) fn load_detached_core_marker(data_dir: &Path) -> Option<DetachedCoreMarker> {
+    let path = dirs::detached_core_marker_path(data_dir);
+    let raw = fs::read_to_string(&path).ok()?;
+    serde_json::from_str::<DetachedCoreMarker>(&raw)
+        .ok()
+        .filter(|m| !m.endpoint.trim().is_empty())
+}
+
+pub(crate) fn save_detached_core_marker(
+    data_dir: &Path,
+    marker: &DetachedCoreMarker,
+) -> Result<()> {
+    let path = dirs::detached_core_marker_path(data_dir);
+    let bytes =
+        serde_json::to_vec_pretty(marker).context("failed to serialize DetachedCoreMarker")?;
+    dirs::atomic_write(&path, &bytes)
+}
+
+pub(crate) fn remove_detached_core_marker(data_dir: &Path) {
+    let _ = fs::remove_file(dirs::detached_core_marker_path(data_dir));
+}
+
+/// Probes and reclaims a previously detached core recorded in `<data_dir>/work/detached-core.json`,
+/// removing the marker file once probed (whether alive and reclaimed, or stale and dead).
+pub(crate) async fn try_reclaim_detached_core(
+    data_dir: &Path,
+) -> Option<(MihomoClient, String, DetachedCoreMarker)> {
+    let marker = load_detached_core_marker(data_dir)?;
+    let Some(endpoint) = IpcEndpoint::parse(&marker.endpoint, marker.secret.clone()) else {
+        remove_detached_core_marker(data_dir);
+        return None;
+    };
+    let client = MihomoClient::new(endpoint);
+    if let Ok(Ok(version)) =
+        tokio::time::timeout(Duration::from_millis(1_500), client.get_version()).await
+    {
+        remove_detached_core_marker(data_dir);
+        tracing::info!(
+            endpoint = %client.endpoint().display_name(),
+            version = %version,
+            pid = ?marker.pid,
+            "reclaimed previously detached Mihomo core as managed instance"
+        );
+        Some((client, version, marker))
+    } else {
+        remove_detached_core_marker(data_dir);
+        None
+    }
+}
+
 /// Discovers any already-running upstream Clash Party or Mihomo instance on this machine
 /// (via Windows Named Pipe `\\.\pipe\MihomoParty\*`, Unix Socket `$XDG_RUNTIME_DIR/mihomo-party/*.sock`
 /// or `/tmp/mihomo-party-*.sock`, or `external-controller` HTTP port) so we can safely attach
@@ -458,15 +520,112 @@ pub async fn discover_existing_mihomo(
     None
 }
 
+/// Opens `log_path` directly in append mode (rotating to `<log_path>.old` or truncating first when
+/// size `>= max_bytes`) and clones the OS file handle for `(stdout, stderr)`.
+/// Redirecting child stdio directly to OS file descriptors ensures a detached Go `mihomo` process
+/// never receives `SIGPIPE` when the GUI process exits.
+pub(crate) fn open_rotated_core_log_stdio(log_path: &Path, max_bytes: u64) -> (Stdio, Stdio) {
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::metadata(log_path).is_ok_and(|m| m.len() >= max_bytes) {
+        let mut rotated_os = log_path.as_os_str().to_os_string();
+        rotated_os.push(".old");
+        let rotated_path = PathBuf::from(rotated_os);
+        let _ = fs::remove_file(&rotated_path);
+        if fs::rename(log_path, &rotated_path).is_err() {
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(log_path);
+        }
+    }
+
+    match fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        Ok(out_file) => match out_file.try_clone() {
+            Ok(err_file) => (Stdio::from(out_file), Stdio::from(err_file)),
+            Err(_) => (Stdio::from(out_file), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    }
+}
+
+async fn terminate_reclaimed_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        if pid <= 1 || pid == std::process::id() {
+            return;
+        }
+        let target = pid as libc::pid_t;
+        // SAFETY: `kill` sends `SIGTERM`/`0`/`SIGKILL` to the PID previously recorded from our own
+        // spawned `Child::id()` in `detached-core.json` and verified live over its dedicated IPC socket.
+        unsafe {
+            if libc::kill(target, libc::SIGTERM) == 0 {
+                for _ in 0..25 {
+                    if libc::kill(target, 0) != 0 {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                let _ = libc::kill(target, libc::SIGKILL);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+
+        const PROCESS_TERMINATE_RIGHT: u32 = 0x0001;
+        const PROCESS_SYNCHRONIZE_RIGHT: u32 = 0x0010_0000;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> HANDLE;
+            fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> i32;
+            fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: u32) -> u32;
+        }
+
+        if pid <= 4 || pid == std::process::id() {
+            return;
+        }
+        // SAFETY: `pid` comes from our own `detached-core.json` verified via its unique Named Pipe;
+        // handle is checked non-null and closed before returning.
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE_RIGHT | PROCESS_SYNCHRONIZE_RIGHT, 0, pid);
+            if !handle.is_null() {
+                let _ = TerminateProcess(handle, 0);
+                let _ = WaitForSingleObject(handle, 2_000);
+                CloseHandle(handle);
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn spawn_core_log_forwarder_with_limit<R>(
     mut reader: R,
     log_file_path: PathBuf,
-    written_counter: Arc<AtomicU64>,
+    written_counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
     max_bytes: u64,
 ) -> tokio::task::JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
+    use tokio::io::AsyncWriteExt;
     tokio::spawn(async move {
         let mut file_opt = if written_counter.load(Ordering::Relaxed) < max_bytes {
             tokio::fs::OpenOptions::new()
@@ -514,21 +673,10 @@ where
     })
 }
 
-fn spawn_core_log_forwarder<R>(reader: R, log_file_path: PathBuf, written_counter: Arc<AtomicU64>)
-where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-{
-    std::mem::drop(spawn_core_log_forwarder_with_limit(
-        reader,
-        log_file_path,
-        written_counter,
-        MAX_CORE_LOG_FILE_BYTES,
-    ));
-}
-
-/// Manages either a safely-attached external Mihomo instance or a locally spawned child process.
+/// Manages either a safely-attached external Mihomo instance or a locally spawned/reclaimed child process.
 pub struct CoreProcessManager {
     managed_child: Option<Child>,
+    reclaimed_pid: Option<u32>,
     active_client: Option<MihomoClient>,
     attached_external: bool,
     allow_attach: bool,
@@ -550,6 +698,7 @@ impl CoreProcessManager {
     pub fn with_allow_attach(allow_attach: bool) -> Self {
         Self {
             managed_child: None,
+            reclaimed_pid: None,
             active_client: None,
             attached_external: false,
             allow_attach,
@@ -566,7 +715,18 @@ impl CoreProcessManager {
         self.attached_external
     }
 
-    /// Connects to an existing Mihomo instance if `allow_attach` is true, or spawns a managed local process.
+    fn adopt_reclaimed_detached(&mut self, client: MihomoClient, marker: DetachedCoreMarker) {
+        self.active_client = Some(client.clone());
+        self.attached_external = false;
+        self.reclaimed_pid = marker.pid.filter(|&p| p > 1 && p != std::process::id());
+        #[cfg(unix)]
+        if let IpcEndpoint::UnixSocket(ref sock_path) = client.endpoint() {
+            self.managed_unix_socket = Some(sock_path.clone());
+        }
+    }
+
+    /// Connects to a previously detached own core (`<data_dir>/work/detached-core.json`), attaches
+    /// to an existing external Mihomo instance if `allow_attach` is true, or spawns a managed process.
     pub async fn connect_or_start(
         &mut self,
         data_dir: &Path,
@@ -576,11 +736,17 @@ impl CoreProcessManager {
         allow_attach: bool,
     ) -> Result<(MihomoClient, String)> {
         self.allow_attach = allow_attach;
-        if allow_attach && self.managed_child.is_none() {
-            if let Some((client, version)) = discover_existing_mihomo(mihomo_cfg).await {
-                self.active_client = Some(client.clone());
-                self.attached_external = true;
+        if self.managed_child.is_none() && self.reclaimed_pid.is_none() {
+            if let Some((client, version, marker)) = try_reclaim_detached_core(data_dir).await {
+                self.adopt_reclaimed_detached(client.clone(), marker);
                 return Ok((client, version));
+            }
+            if allow_attach {
+                if let Some((client, version)) = discover_existing_mihomo(mihomo_cfg).await {
+                    self.active_client = Some(client.clone());
+                    self.attached_external = true;
+                    return Ok((client, version));
+                }
             }
         }
 
@@ -619,18 +785,25 @@ impl CoreProcessManager {
 
         if !force_process_restart {
             if let Some(client) = self.active_client.clone() {
-                if self.is_managed_child_alive() {
+                if self.is_managed_child_alive() || self.reclaimed_pid.is_some() {
                     if let Ok(ver) = client.get_version().await {
                         client.reload_configs(true, compiled_config).await?;
                         return Ok((client, ver));
                     }
                 }
-            } else if self.allow_attach {
-                if let Some((client, ver)) = discover_existing_mihomo(mihomo_cfg).await {
+            } else {
+                if let Some((client, ver, marker)) = try_reclaim_detached_core(data_dir).await {
                     client.reload_configs(true, compiled_config).await?;
-                    self.active_client = Some(client.clone());
-                    self.attached_external = true;
+                    self.adopt_reclaimed_detached(client.clone(), marker);
                     return Ok((client, ver));
+                }
+                if self.allow_attach {
+                    if let Some((client, ver)) = discover_existing_mihomo(mihomo_cfg).await {
+                        client.reload_configs(true, compiled_config).await?;
+                        self.active_client = Some(client.clone());
+                        self.attached_external = true;
+                        return Ok((client, ver));
+                    }
                 }
             }
         }
@@ -665,6 +838,7 @@ impl CoreProcessManager {
 
         // Stop any previous managed child only AFTER pre-flight validation succeeded
         self.stop_managed().await;
+        remove_detached_core_marker(data_dir);
 
         let endpoint = build_managed_ipc_endpoint()?;
 
@@ -674,25 +848,12 @@ impl CoreProcessManager {
             self.managed_unix_socket = Some(sock_path.clone());
         }
 
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut std_cmd = std::process::Command::new(&core_bin);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            let parent_pid = unsafe { libc::getpid() };
-            // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGTERM)` and `getppid` are async-signal-safe
-            // syscalls invoked in the forked child before `exec` to prevent orphan cores on abort.
-            unsafe {
-                std_cmd.pre_exec(move || {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::getppid() != parent_pid {
-                        libc::_exit(1);
-                    }
-                    Ok(())
-                });
-            }
+            std_cmd.process_group(0);
         }
 
         let mut cmd = Command::from(std_cmd);
@@ -716,25 +877,19 @@ impl CoreProcessManager {
             }
         }
 
+        let today = chrono::Local::now().format("%Y-%m-%d");
+        let core_log_path = dirs::logs_dir(data_dir).join(format!("core-{today}.log"));
+        let (stdout_stdio, stderr_stdio) =
+            open_rotated_core_log_stdio(&core_log_path, MAX_CORE_LOG_FILE_BYTES);
+
         cmd.kill_on_drop(true)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(stdout_stdio)
+            .stderr(stderr_stdio);
 
         let mut child = cmd
             .spawn()
             .with_context(|| format!("拉起 Mihomo 内核进程失败: {}", core_bin.display()))?;
-
-        let today = chrono::Local::now().format("%Y-%m-%d");
-        let core_log_path = dirs::logs_dir(data_dir).join(format!("core-{today}.log"));
-        let initial_log_len = fs::metadata(&core_log_path).map(|m| m.len()).unwrap_or(0);
-        let written_counter = Arc::new(AtomicU64::new(initial_log_len));
-        if let Some(stdout) = child.stdout.take() {
-            spawn_core_log_forwarder(stdout, core_log_path.clone(), Arc::clone(&written_counter));
-        }
-        if let Some(stderr) = child.stderr.take() {
-            spawn_core_log_forwarder(stderr, core_log_path, written_counter);
-        }
 
         let client = MihomoClient::new(endpoint);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -746,6 +901,7 @@ impl CoreProcessManager {
 
             if let Ok(version) = client.get_version().await {
                 self.managed_child = Some(child);
+                self.reclaimed_pid = None;
                 self.active_client = Some(client.clone());
                 self.attached_external = false;
                 return Ok((client, version));
@@ -760,11 +916,50 @@ impl CoreProcessManager {
         }
     }
 
-    /// Terminates ONLY a locally spawned child process; never touches an externally attached Clash Party core.
+    /// Detaches any locally spawned (or previously reclaimed) Mihomo process so it continues running
+    /// after GUI exit (`CoreCommand::QuitWithoutCore`), recording `<data_dir>/work/detached-core.json`
+    /// so the next GUI launch reclaims full ownership of it.
+    pub fn detach_core_on_exit(&mut self, data_dir: &Path) {
+        let child_pid = if let Some(child) = self.managed_child.take() {
+            let pid = child.id();
+            std::mem::forget(child);
+            pid
+        } else {
+            self.reclaimed_pid.take()
+        };
+
+        if !self.attached_external {
+            if let Some(ref client) = self.active_client {
+                let marker = DetachedCoreMarker {
+                    endpoint: client.endpoint().display_name(),
+                    secret: client.endpoint().secret().map(str::to_string),
+                    pid: child_pid,
+                };
+                if let Err(err) = save_detached_core_marker(data_dir, &marker) {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to write detached-core.json marker during QuitWithoutCore"
+                    );
+                }
+            }
+        }
+
+        self.attached_external = true;
+        self.reclaimed_pid = None;
+        #[cfg(unix)]
+        {
+            self.managed_unix_socket = None;
+        }
+    }
+
+    /// Terminates ONLY a locally spawned or reclaimed own Mihomo process; never touches an externally attached foreign core.
     pub async fn stop_managed(&mut self) {
         if let Some(mut child) = self.managed_child.take() {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        }
+        if let Some(pid) = self.reclaimed_pid.take() {
+            terminate_reclaimed_pid(pid).await;
         }
         if !self.attached_external {
             self.active_client = None;

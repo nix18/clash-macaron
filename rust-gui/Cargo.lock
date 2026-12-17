@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "cp-app"
-version = "2.0.5+1"
+version = "2.0.5+2"
 dependencies = [
  "anyhow",
  "cp-core",
@@ -729,12 +729,13 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.59.0",
  "winresource",
 ]
 
 [[package]]
 name = "cp-core"
-version = "2.0.5+1"
+version = "2.0.5+2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -770,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "cp-types"
-version = "2.0.5+1"
+version = "2.0.5+2"
 dependencies = [
  "serde",
  "serde_yaml_ng",
@@ -779,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "cp-ui"
-version = "2.0.5+1"
+version = "2.0.5+2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -788,8 +789,10 @@ dependencies = [
  "egui",
  "egui_extras",
  "image",
+ "libc",
  "muda",
  "parking_lot",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
@@ -797,6 +800,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tray-icon",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

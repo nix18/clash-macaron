@@ -1,12 +1,14 @@
 use crate::i18n::{I18n, TextKey};
 use crate::theme::{tint_fill, ThemePalette};
-use crate::views::{pill_badge, stat_metric_tile, tinted_button, toggle_switch};
+use crate::views::{
+    pill_badge, search_input_capsule, stat_metric_tile, tinted_button, toggle_switch,
+};
 use cp_types::{
     format_bytes, format_speed, CoreCommand, LogEntry, LogLevel, TrafficSample, UiSnapshot,
 };
 use egui::{
-    pos2, vec2, Align, Color32, CornerRadius, FontId, Layout, Margin, Pos2, RichText, Sense, Shape,
-    Stroke, TextEdit, Ui,
+    pos2, vec2, Align, Color32, CornerRadius, FontId, Layout, Pos2, RichText, Sense, Shape, Stroke,
+    Ui,
 };
 use egui_extras::{Column, TableBuilder};
 use tokio::sync::mpsc::UnboundedSender;
@@ -152,22 +154,13 @@ impl TrafficLogsViewState {
                     }
                 }
 
-                egui::Frame::new()
-                    .fill(palette.bg_input)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("🔍").size(12.0).color(palette.text_muted));
-                            ui.add(
-                                TextEdit::singleline(&mut self.keyword)
-                                    .hint_text(i18n.tr(TextKey::LogFilterHint))
-                                    .desired_width(160.0)
-                                    .frame(false),
-                            );
-                        });
-                    });
+                search_input_capsule(
+                    ui,
+                    &mut self.keyword,
+                    i18n.tr(TextKey::LogFilterHint),
+                    190.0,
+                    palette,
+                );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if tinted_button(ui, i18n.tr(TextKey::ClearLogs), palette.danger, palette)
@@ -204,12 +197,14 @@ impl TrafficLogsViewState {
             ui.set_min_height(avail_h);
 
             TableBuilder::new(ui)
-                .id_salt("cp_kernel_logs_virtual_table")
+                .id_salt("cp_kernel_logs_virtual_table_v2")
                 .striped(true)
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .stick_to_bottom(!self.pause_scroll)
                 .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::exact(84.0))
-                .column(Column::exact(64.0))
+                .column(Column::exact(88.0))
+                .column(Column::exact(76.0))
                 .column(Column::remainder().clip(true))
                 .body(|body| {
                     body.rows(24.0, filtered_logs.len(), |mut row| {

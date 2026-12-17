@@ -2,19 +2,20 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use cp_types::{
     ConnectionItem, ConnectionMetadata, ConnectionSnapshot, LogEntry, LogLevel, MemorySample,
-    OutboundMode, ProxyGroupView, ProxyNodeView, RuleItem, TrafficSample, UiSnapshot,
+    MihomoDnsAnswer, OutboundMode, ProxyGroupView, ProxyNodeView, ProxyProviderView, RuleExtraInfo,
+    RuleItem, RuleProviderView, SubscriptionUserInfo, TrafficSample, UiSnapshot,
 };
 use futures_util::StreamExt;
 use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{watch, Semaphore};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -22,6 +23,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub const MAX_TRAFFIC_HISTORY_POINTS: usize = 60;
 pub const MAX_LOG_RING_ENTRIES: usize = 500;
+pub const MAX_CLOSED_CONNECTIONS: usize = 200;
 
 /// Transport endpoint supporting Windows Named Pipe, Unix Domain Socket, and cross-platform HTTP.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +92,22 @@ pub fn build_proxy_delay_path(proxy_name: &str, test_url: &str, timeout_ms: u32)
     let encoded_url = urlencoding::encode(test_url);
     let safe_timeout = timeout_ms.max(500);
     format!("/proxies/{encoded_proxy}/delay?url={encoded_url}&timeout={safe_timeout}")
+}
+
+/// Builds the URL-encoded REST path for provider-backed single-proxy healthcheck latency testing.
+pub fn build_provider_proxy_healthcheck_path(
+    provider_name: &str,
+    proxy_name: &str,
+    test_url: &str,
+    timeout_ms: u32,
+) -> String {
+    let encoded_provider = encode_path_segment(provider_name);
+    let encoded_proxy = encode_path_segment(proxy_name);
+    let encoded_url = urlencoding::encode(test_url);
+    let safe_timeout = timeout_ms.max(500);
+    format!(
+        "/providers/proxies/{encoded_provider}/{encoded_proxy}/healthcheck?url={encoded_url}&timeout={safe_timeout}"
+    )
 }
 
 impl IpcEndpoint {
@@ -244,13 +262,13 @@ impl MihomoClient {
         &self.endpoint
     }
 
-    async fn request_bytes(
+    async fn request_status_and_bytes(
         &self,
         method: Method,
         path_and_query: &str,
         json_body: Option<&Value>,
         timeout: Duration,
-    ) -> Result<Bytes> {
+    ) -> Result<(StatusCode, Bytes)> {
         let body_bytes = match json_body {
             Some(val) => Some(Bytes::from(
                 serde_json::to_vec(val).context("序列化请求 JSON 失败")?,
@@ -303,9 +321,21 @@ impl MihomoClient {
             }
         };
 
-        let (status, bytes) = tokio::time::timeout(timeout, fut)
+        tokio::time::timeout(timeout, fut)
             .await
-            .with_context(|| format!("Mihomo 接口调用超时 ({method} {path_and_query})"))??;
+            .with_context(|| format!("Mihomo 接口调用超时 ({method} {path_and_query})"))?
+    }
+
+    async fn request_bytes(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        json_body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<Bytes> {
+        let (status, bytes) = self
+            .request_status_and_bytes(method.clone(), path_and_query, json_body, timeout)
+            .await?;
 
         if !status.is_success() {
             let detail = serde_json::from_slice::<Value>(&bytes)
@@ -383,29 +413,46 @@ impl MihomoClient {
 
         let mut all_entries = parsed.proxies;
 
-        // Check whether any group references provider nodes absent from top-level `/proxies`
-        let missing_any = all_entries.values().any(|entry| {
-            entry
-                .all
-                .as_ref()
-                .is_some_and(|children| children.iter().any(|c| !all_entries.contains_key(c)))
-        });
+        // Enrich provider membership (`provider_name`) and backfill any provider nodes absent from `/proxies`
+        if let Ok(prov_bytes) = self
+            .request_bytes(
+                Method::GET,
+                "/providers/proxies",
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+        {
+            if let Ok(prov_env) = serde_json::from_slice::<RawProvidersEnvelope>(&prov_bytes) {
+                for (prov_key, provider) in prov_env.providers {
+                    let prov_name = if provider.name.trim().is_empty() {
+                        prov_key
+                    } else {
+                        provider.name.clone()
+                    };
+                    let is_external_provider = !prov_name.eq_ignore_ascii_case("default")
+                        && !provider.vehicle_type.eq_ignore_ascii_case("Compatible");
 
-        if missing_any {
-            if let Ok(prov_bytes) = self
-                .request_bytes(
-                    Method::GET,
-                    "/providers/proxies",
-                    None,
-                    Duration::from_secs(5),
-                )
-                .await
-            {
-                if let Ok(prov_env) = serde_json::from_slice::<RawProvidersEnvelope>(&prov_bytes) {
-                    for provider in prov_env.providers.into_values() {
-                        for node in provider.proxies {
-                            if !node.name.is_empty() {
-                                all_entries.entry(node.name.clone()).or_insert(node);
+                    for mut node in provider.proxies {
+                        if node.name.is_empty() {
+                            continue;
+                        }
+                        if is_external_provider
+                            && normalize_provider_tag(node.provider_name.as_deref()).is_none()
+                        {
+                            node.provider_name = Some(prov_name.clone());
+                        }
+                        match all_entries.get_mut(&node.name) {
+                            Some(existing) => {
+                                if is_external_provider
+                                    && normalize_provider_tag(existing.provider_name.as_deref())
+                                        .is_none()
+                                {
+                                    existing.provider_name = Some(prov_name.clone());
+                                }
+                            }
+                            None => {
+                                all_entries.insert(node.name.clone(), node);
                             }
                         }
                     }
@@ -448,15 +495,70 @@ impl MihomoClient {
         test_url: &str,
         timeout_ms: u32,
     ) -> Result<u32> {
+        self.test_proxy_delay_with_provider(proxy, None, test_url, timeout_ms)
+            .await
+    }
+
+    pub async fn test_proxy_delay_with_provider(
+        &self,
+        proxy: &str,
+        provider_name: Option<&str>,
+        test_url: &str,
+        timeout_ms: u32,
+    ) -> Result<u32> {
         let effective_url = if test_url.trim().is_empty() {
             "https://www.gstatic.com/generate_204"
         } else {
             test_url.trim()
         };
         let safe_timeout = timeout_ms.clamp(500, 30_000);
-        let path = build_proxy_delay_path(proxy, effective_url, safe_timeout);
         let req_timeout = Duration::from_millis(u64::from(safe_timeout) + 3_000);
 
+        if let Some(prov) = normalize_provider_tag(provider_name) {
+            let hc_path =
+                build_provider_proxy_healthcheck_path(prov, proxy, effective_url, safe_timeout);
+            let (status, bytes) = self
+                .request_status_and_bytes(Method::GET, &hc_path, None, req_timeout)
+                .await?;
+
+            if status != StatusCode::NOT_FOUND {
+                if !status.is_success() {
+                    let detail = serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string))
+                        .unwrap_or_else(|| String::from_utf8_lossy(&bytes).trim().to_string());
+                    anyhow::bail!("Mihomo API GET {hc_path} 返回错误 ({status}): {detail}");
+                }
+
+                if !bytes.is_empty() {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                        if let Some(delay_u64) = val.get("delay").and_then(Value::as_u64) {
+                            let delay = delay_u64 as u32;
+                            if delay == 0 {
+                                anyhow::bail!("节点 '{proxy}' 测速超时或不可用");
+                            }
+                            return Ok(delay);
+                        }
+                    }
+                }
+
+                // Some Mihomo builds respond `204 No Content` to provider healthcheck after recording delay in `/proxies/{proxy}`
+                let encoded_proxy = encode_path_segment(proxy);
+                let inspect_path = format!("/proxies/{encoded_proxy}");
+                if let Ok(inspect_bytes) = self
+                    .request_bytes(Method::GET, &inspect_path, None, Duration::from_secs(3))
+                    .await
+                {
+                    if let Ok(entry) = serde_json::from_slice::<RawProxyEntry>(&inspect_bytes) {
+                        if let Some(d) = entry.latest_delay() {
+                            return Ok(d);
+                        }
+                    }
+                }
+            }
+        }
+
+        let path = build_proxy_delay_path(proxy, effective_url, safe_timeout);
         let bytes = self
             .request_bytes(Method::GET, &path, None, req_timeout)
             .await?;
@@ -468,10 +570,10 @@ impl MihomoClient {
         Ok(delay)
     }
 
-    /// Concurrently tests delays for a list of proxy nodes bounded by a `tokio::sync::Semaphore`.
-    pub async fn test_group_delays_concurrent(
+    /// Concurrently tests delays for a list of `(proxy_name, provider_name)` nodes bounded by a `Semaphore`.
+    pub async fn test_group_nodes_concurrent(
         &self,
-        proxies: Vec<String>,
+        nodes: Vec<(String, Option<String>)>,
         test_url: &str,
         timeout_ms: u32,
         concurrency: usize,
@@ -479,10 +581,10 @@ impl MihomoClient {
         let limit = concurrency.clamp(1, 64);
         let sem = Arc::new(Semaphore::new(limit));
         let url_owned = test_url.to_string();
-        let mut handles = Vec::with_capacity(proxies.len());
+        let mut handles = Vec::with_capacity(nodes.len());
 
         let mut seen = HashSet::new();
-        for proxy_name in proxies {
+        for (proxy_name, provider_opt) in nodes {
             if !seen.insert(proxy_name.clone()) {
                 continue;
             }
@@ -492,7 +594,12 @@ impl MihomoClient {
             handles.push(tokio::spawn(async move {
                 let _permit = sem_clone.acquire_owned().await.ok();
                 let res = client
-                    .test_proxy_delay(&proxy_name, &url_clone, timeout_ms)
+                    .test_proxy_delay_with_provider(
+                        &proxy_name,
+                        provider_opt.as_deref(),
+                        &url_clone,
+                        timeout_ms,
+                    )
                     .await
                     .ok();
                 (proxy_name, res)
@@ -508,13 +615,100 @@ impl MihomoClient {
         results
     }
 
+    /// Concurrently tests delays for a list of proxy nodes bounded by a `tokio::sync::Semaphore`.
+    pub async fn test_group_delays_concurrent(
+        &self,
+        proxies: Vec<String>,
+        test_url: &str,
+        timeout_ms: u32,
+        concurrency: usize,
+    ) -> BTreeMap<String, Option<u32>> {
+        let pairs = proxies.into_iter().map(|p| (p, None)).collect();
+        self.test_group_nodes_concurrent(pairs, test_url, timeout_ms, concurrency)
+            .await
+    }
+
     pub async fn get_rules(&self) -> Result<Vec<RuleItem>> {
         let bytes = self
             .request_bytes(Method::GET, "/rules", None, Duration::from_secs(10))
             .await?;
-        let env: RawRulesEnvelope =
-            serde_json::from_slice(&bytes).context("解析 /rules JSON 失败")?;
-        Ok(env.rules.unwrap_or_default())
+        parse_rules_bytes(&bytes)
+    }
+
+    pub async fn set_rule_disabled(&self, index: usize, disabled: bool) -> Result<()> {
+        let mut map = serde_json::Map::new();
+        map.insert(index.to_string(), Value::Bool(disabled));
+        let body = Value::Object(map);
+        self.request_bytes(
+            Method::PATCH,
+            "/rules/disable",
+            Some(&body),
+            Duration::from_secs(5),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn query_dns(&self, name: &str, record_type: &str) -> Result<Vec<MihomoDnsAnswer>> {
+        let enc_name = urlencoding::encode(name.trim());
+        let enc_type = urlencoding::encode(record_type.trim());
+        let path = format!("/dns/query?name={enc_name}&type={enc_type}");
+        let bytes = self
+            .request_bytes(Method::GET, &path, None, Duration::from_secs(6))
+            .await?;
+        parse_dns_query_bytes(&bytes)
+    }
+
+    pub async fn get_proxy_providers(&self) -> Result<Vec<ProxyProviderView>> {
+        let bytes = self
+            .request_bytes(
+                Method::GET,
+                "/providers/proxies",
+                None,
+                Duration::from_secs(8),
+            )
+            .await?;
+        parse_proxy_providers_bytes(&bytes)
+    }
+
+    pub async fn update_proxy_provider(&self, name: &str) -> Result<()> {
+        let encoded = encode_path_segment(name);
+        let path = format!("/providers/proxies/{encoded}");
+        self.request_bytes(Method::PUT, &path, None, Duration::from_secs(30))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_rule_providers(&self) -> Result<Vec<RuleProviderView>> {
+        let bytes = self
+            .request_bytes(
+                Method::GET,
+                "/providers/rules",
+                None,
+                Duration::from_secs(8),
+            )
+            .await?;
+        parse_rule_providers_bytes(&bytes)
+    }
+
+    pub async fn update_rule_provider(&self, name: &str) -> Result<()> {
+        let encoded = encode_path_segment(name);
+        let path = format!("/providers/rules/{encoded}");
+        self.request_bytes(Method::PUT, &path, None, Duration::from_secs(30))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_geo_data(&self) -> Result<()> {
+        let empty = serde_json::json!({});
+        self.request_bytes(
+            Method::POST,
+            "/configs/geo",
+            Some(&empty),
+            Duration::from_secs(60),
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn get_connections(&self) -> Result<ConnectionSnapshot> {
@@ -550,6 +744,11 @@ impl MihomoClient {
     }
 }
 
+fn normalize_provider_tag(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RawProxyEntry {
     #[serde(default)]
@@ -568,6 +767,8 @@ struct RawProxyEntry {
     hidden: bool,
     #[serde(default)]
     history: Vec<RawHistoryEntry>,
+    #[serde(rename = "provider-name", alias = "providerName", default)]
+    provider_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -597,6 +798,10 @@ struct RawProxiesEnvelope {
 #[derive(Debug, Deserialize)]
 struct RawProviderItem {
     #[serde(default)]
+    name: String,
+    #[serde(rename = "vehicleType", default)]
+    vehicle_type: String,
+    #[serde(default)]
     proxies: Vec<RawProxyEntry>,
 }
 
@@ -606,10 +811,178 @@ struct RawProvidersEnvelope {
     providers: HashMap<String, RawProviderItem>,
 }
 
-#[derive(Debug, Deserialize)]
-struct RawRulesEnvelope {
-    #[serde(default)]
-    rules: Option<Vec<RuleItem>>,
+fn json_u64_lossy(v: Option<&Value>) -> Option<u64> {
+    match v? {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_i64().map(|i| i.max(0) as u64))
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f as u64)
+            }),
+        Value::String(s) => s.trim().parse::<u64>().ok().or_else(|| {
+            s.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f as u64)
+        }),
+        _ => None,
+    }
+}
+
+fn parse_mihomo_sub_info_value(val: &Value) -> Option<SubscriptionUserInfo> {
+    let obj = val.as_object()?;
+    let upload = json_u64_lossy(obj.get("Upload").or_else(|| obj.get("upload")));
+    let download = json_u64_lossy(obj.get("Download").or_else(|| obj.get("download")));
+    let total = json_u64_lossy(obj.get("Total").or_else(|| obj.get("total")));
+    let expire_raw = json_u64_lossy(obj.get("Expire").or_else(|| obj.get("expire")));
+
+    if upload.is_none() && download.is_none() && total.is_none() && expire_raw.is_none() {
+        return None;
+    }
+    Some(SubscriptionUserInfo {
+        upload: upload.unwrap_or(0),
+        download: download.unwrap_or(0),
+        total: total.unwrap_or(0),
+        expire: expire_raw.filter(|&e| e > 0),
+    })
+}
+
+/// Parses Mihomo `GET /rules` JSON, backfilling missing `index` from array position and parsing `extra` hit stats.
+pub fn parse_rules_bytes(bytes: &[u8]) -> Result<Vec<RuleItem>> {
+    let root: Value = serde_json::from_slice(bytes).context("解析 /rules JSON 失败")?;
+    let Some(Value::Array(arr)) = root.get("rules") else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let index = item
+            .get("index")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(idx);
+        let extra = item
+            .get("extra")
+            .and_then(Value::as_object)
+            .map(|ext| RuleExtraInfo {
+                disabled: ext
+                    .get("disabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                hit_count: json_u64_lossy(ext.get("hitCount")).unwrap_or(0),
+                hit_at: value_as_string(ext.get("hitAt")),
+                miss_count: json_u64_lossy(ext.get("missCount")).unwrap_or(0),
+                miss_at: value_as_string(ext.get("missAt")),
+            });
+
+        out.push(RuleItem {
+            index,
+            rule_type: value_as_string(item.get("type")),
+            payload: value_as_string(item.get("payload")),
+            proxy: value_as_string(item.get("proxy")),
+            size: item.get("size").and_then(Value::as_i64),
+            extra,
+        });
+    }
+    Ok(out)
+}
+
+/// Parses Mihomo `GET /dns/query` DoH JSON response into `MihomoDnsAnswer` records.
+pub fn parse_dns_query_bytes(bytes: &[u8]) -> Result<Vec<MihomoDnsAnswer>> {
+    let root: Value = serde_json::from_slice(bytes).context("解析 /dns/query JSON 失败")?;
+    let ans_val = root.get("Answer").or_else(|| root.get("answer"));
+    let Some(Value::Array(arr)) = ans_val else {
+        return Ok(Vec::new());
+    };
+
+    let mut answers = Vec::with_capacity(arr.len());
+    for item in arr {
+        let data = value_as_string(item.get("data"));
+        if data.trim().is_empty() {
+            continue;
+        }
+        answers.push(MihomoDnsAnswer {
+            name: value_as_string(item.get("name")),
+            record_type: json_u64_lossy(item.get("type")).unwrap_or(0) as u16,
+            ttl: json_u64_lossy(item.get("TTL").or_else(|| item.get("ttl"))).unwrap_or(0) as u32,
+            data,
+        });
+    }
+    Ok(answers)
+}
+
+/// Parses Mihomo `GET /providers/proxies` JSON, excluding virtual `"default"` and `"Compatible"` entries.
+pub fn parse_proxy_providers_bytes(bytes: &[u8]) -> Result<Vec<ProxyProviderView>> {
+    let root: Value = serde_json::from_slice(bytes).context("解析 /providers/proxies JSON 失败")?;
+    let Some(Value::Object(providers_map)) = root.get("providers") else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::with_capacity(providers_map.len());
+    for (key, item) in providers_map {
+        let raw_name = value_as_string(item.get("name"));
+        let name = if raw_name.trim().is_empty() {
+            key.clone()
+        } else {
+            raw_name
+        };
+        let vehicle_type = value_as_string(item.get("vehicleType"));
+        if name.eq_ignore_ascii_case("default") || vehicle_type.eq_ignore_ascii_case("Compatible") {
+            continue;
+        }
+        let node_count = item
+            .get("proxies")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let updated_at = value_as_string(item.get("updatedAt"));
+        let sub_info = item
+            .get("subscriptionInfo")
+            .and_then(parse_mihomo_sub_info_value);
+
+        out.push(ProxyProviderView {
+            name,
+            vehicle_type,
+            node_count,
+            updated_at,
+            sub_info,
+            updating: false,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// Parses Mihomo `GET /providers/rules` JSON into sorted `RuleProviderView` items.
+pub fn parse_rule_providers_bytes(bytes: &[u8]) -> Result<Vec<RuleProviderView>> {
+    let root: Value = serde_json::from_slice(bytes).context("解析 /providers/rules JSON 失败")?;
+    let Some(Value::Object(providers_map)) = root.get("providers") else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::with_capacity(providers_map.len());
+    for (key, item) in providers_map {
+        let raw_name = value_as_string(item.get("name"));
+        let name = if raw_name.trim().is_empty() {
+            key.clone()
+        } else {
+            raw_name
+        };
+        out.push(RuleProviderView {
+            name,
+            behavior: value_as_string(item.get("behavior")),
+            format: value_as_string(item.get("format")),
+            vehicle_type: value_as_string(item.get("vehicleType")),
+            rule_count: json_u64_lossy(item.get("ruleCount")).unwrap_or(0) as usize,
+            updated_at: value_as_string(item.get("updatedAt")),
+            updating: false,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
 }
 
 async fn parse_proxy_groups_from_map(
@@ -683,6 +1056,8 @@ async fn parse_proxy_groups_from_map(
                     delay_ms: node_entry.latest_delay(),
                     udp: node_entry.udp,
                     smart_weight: weights.as_ref().and_then(|w| w.get(child_name).copied()),
+                    provider_name: normalize_provider_tag(node_entry.provider_name.as_deref())
+                        .map(str::to_string),
                 });
             } else {
                 nodes.push(ProxyNodeView {
@@ -692,6 +1067,7 @@ async fn parse_proxy_groups_from_map(
                     delay_ms: None,
                     udp: false,
                     smart_weight: None,
+                    provider_name: None,
                 });
             }
         }
@@ -722,7 +1098,23 @@ fn value_as_string(v: Option<&Value>) -> String {
     }
 }
 
-/// Safely parses Mihomo `/connections` JSON payload, handling `"connections": null` and numeric port fields.
+fn value_as_string_vec(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect(),
+        Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        _ => Vec::new(),
+    }
+}
+
+/// Safely parses Mihomo `/connections` JSON payload, handling `"connections": null`, numeric port fields,
+/// SNI `sniffHost`, `remoteDestination`, `inboundName`, `destinationGeoIP`, and `destinationIPASN`.
 pub fn parse_connection_snapshot_bytes(bytes: &[u8]) -> Result<ConnectionSnapshot> {
     let root: Value = serde_json::from_slice(bytes).context("解析 /connections JSON 失败")?;
     let download_total = root
@@ -748,8 +1140,19 @@ pub fn parse_connection_snapshot_bytes(bytes: &[u8]) -> Result<ConnectionSnapsho
                 source_port: value_as_string(meta_val.and_then(|m| m.get("sourcePort"))),
                 destination_port: value_as_string(meta_val.and_then(|m| m.get("destinationPort"))),
                 host: value_as_string(meta_val.and_then(|m| m.get("host"))),
+                sniff_host: value_as_string(meta_val.and_then(|m| m.get("sniffHost"))),
+                remote_destination: value_as_string(
+                    meta_val.and_then(|m| m.get("remoteDestination")),
+                ),
                 process: value_as_string(meta_val.and_then(|m| m.get("process"))),
                 process_path: value_as_string(meta_val.and_then(|m| m.get("processPath"))),
+                inbound_name: value_as_string(meta_val.and_then(|m| m.get("inboundName"))),
+                destination_geo_ip: value_as_string_vec(
+                    meta_val.and_then(|m| m.get("destinationGeoIP")),
+                ),
+                destination_ip_asn: value_as_string(
+                    meta_val.and_then(|m| m.get("destinationIPASN")),
+                ),
             };
             let chains = item
                 .get("chains")
@@ -766,6 +1169,8 @@ pub fn parse_connection_snapshot_bytes(bytes: &[u8]) -> Result<ConnectionSnapsho
                 metadata,
                 upload: item.get("upload").and_then(Value::as_u64).unwrap_or(0),
                 download: item.get("download").and_then(Value::as_u64).unwrap_or(0),
+                upload_speed: 0,
+                download_speed: 0,
                 start: value_as_string(item.get("start")),
                 chains,
                 rule: value_as_string(item.get("rule")),
@@ -779,6 +1184,96 @@ pub fn parse_connection_snapshot_bytes(bytes: &[u8]) -> Result<ConnectionSnapsho
         upload_total,
         connections,
     })
+}
+
+/// Stateful per-connection throughput calculator and closed-connection ring detector.
+#[derive(Debug, Default)]
+pub struct ConnectionTracker {
+    prev_totals: HashMap<String, (u64, u64, Instant)>,
+    prev_items: Vec<ConnectionItem>,
+}
+
+impl ConnectionTracker {
+    pub fn reset(&mut self) {
+        self.prev_totals.clear();
+        self.prev_items.clear();
+    }
+
+    /// Reconciles an incoming `ConnectionSnapshot` against the previous frame:
+    /// 1. Computes per-connection `upload_speed` and `download_speed` (bytes/sec);
+    /// 2. Collects connections present in the previous frame that disappeared in this frame.
+    pub fn reconcile_frame(
+        &mut self,
+        mut incoming: ConnectionSnapshot,
+        now: Instant,
+    ) -> (ConnectionSnapshot, Vec<ConnectionItem>) {
+        let prev_speeds: HashMap<&str, (u64, u64)> = self
+            .prev_items
+            .iter()
+            .map(|c| (c.id.as_str(), (c.upload_speed, c.download_speed)))
+            .collect();
+
+        let mut next_totals = HashMap::with_capacity(incoming.connections.len());
+        let mut active_ids = HashSet::with_capacity(incoming.connections.len());
+
+        for conn in &mut incoming.connections {
+            active_ids.insert(conn.id.clone());
+            if let Some(&(prev_up, prev_down, prev_at)) = self.prev_totals.get(&conn.id) {
+                let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+                if dt >= 0.05 {
+                    conn.upload_speed =
+                        ((conn.upload.saturating_sub(prev_up)) as f64 / dt).round() as u64;
+                    conn.download_speed =
+                        ((conn.download.saturating_sub(prev_down)) as f64 / dt).round() as u64;
+                    next_totals.insert(conn.id.clone(), (conn.upload, conn.download, now));
+                } else {
+                    if let Some(&(up_spd, down_spd)) = prev_speeds.get(conn.id.as_str()) {
+                        conn.upload_speed = up_spd;
+                        conn.download_speed = down_spd;
+                    }
+                    next_totals.insert(conn.id.clone(), (prev_up, prev_down, prev_at));
+                }
+            } else {
+                conn.upload_speed = 0;
+                conn.download_speed = 0;
+                next_totals.insert(conn.id.clone(), (conn.upload, conn.download, now));
+            }
+        }
+
+        let mut newly_closed = Vec::new();
+        for mut old_conn in self.prev_items.drain(..) {
+            if !active_ids.contains(&old_conn.id) {
+                old_conn.upload_speed = 0;
+                old_conn.download_speed = 0;
+                newly_closed.push(old_conn);
+            }
+        }
+
+        self.prev_totals = next_totals;
+        self.prev_items = incoming.connections.clone();
+        (incoming, newly_closed)
+    }
+}
+
+/// Applies an incoming `ConnectionSnapshot` to `UiSnapshot`, updating per-connection speeds and
+/// pushing disappeared connections into `closed_connections` (bounded to [`MAX_CLOSED_CONNECTIONS`]).
+pub fn apply_connection_snapshot_with_tracker(
+    tracker: &Mutex<ConnectionTracker>,
+    snap: &mut UiSnapshot,
+    incoming: ConnectionSnapshot,
+    now: Instant,
+) {
+    let (enriched, newly_closed) = tracker.lock().reconcile_frame(incoming, now);
+    if !newly_closed.is_empty() {
+        let ring = Arc::make_mut(&mut snap.closed_connections);
+        for closed_item in newly_closed {
+            while ring.len() >= MAX_CLOSED_CONNECTIONS {
+                ring.pop_front();
+            }
+            ring.push_back(closed_item);
+        }
+    }
+    snap.connections = Arc::new(enriched);
 }
 
 fn build_ws_handshake_request(ws_uri: &str, secret: Option<&str>) -> Result<Request<()>> {
@@ -946,10 +1441,11 @@ pub fn push_traffic_sample_bounded(snap: &mut UiSnapshot, sample: TrafficSample)
 }
 
 pub fn push_log_entry_bounded(snap: &mut UiSnapshot, entry: LogEntry) {
-    while snap.logs.len() >= MAX_LOG_RING_ENTRIES {
-        snap.logs.pop_front();
+    let logs = Arc::make_mut(&mut snap.logs);
+    while logs.len() >= MAX_LOG_RING_ENTRIES {
+        logs.pop_front();
     }
-    snap.logs.push_back(entry);
+    logs.push_back(entry);
 }
 
 #[derive(Debug, Deserialize)]
@@ -992,6 +1488,18 @@ pub fn spawn_realtime_streams(
     client: MihomoClient,
     log_level: String,
     snapshot: Arc<RwLock<UiSnapshot>>,
+    repaint_notify: Arc<dyn Fn() + Send + Sync>,
+) -> RealtimeStreamsGuard {
+    let tracker = Arc::new(Mutex::new(ConnectionTracker::default()));
+    spawn_realtime_streams_with_tracker(client, log_level, snapshot, tracker, repaint_notify)
+}
+
+/// Spawns resilient realtime collectors sharing an explicit [`ConnectionTracker`] with the controller.
+pub fn spawn_realtime_streams_with_tracker(
+    client: MihomoClient,
+    log_level: String,
+    snapshot: Arc<RwLock<UiSnapshot>>,
+    conn_tracker: Arc<Mutex<ConnectionTracker>>,
     repaint_notify: Arc<dyn Fn() + Send + Sync>,
 ) -> RealtimeStreamsGuard {
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -1070,6 +1578,7 @@ pub fn spawn_realtime_streams(
     {
         let cli = client.clone();
         let snap = Arc::clone(&snapshot);
+        let tracker = Arc::clone(&conn_tracker);
         let notify = Arc::clone(&repaint_notify);
         let mut rx = stop_rx.clone();
         tokio::spawn(async move {
@@ -1079,7 +1588,12 @@ pub fn spawn_realtime_streams(
                     if let Ok(conn_snap) = parse_connection_snapshot_bytes(txt.as_bytes()) {
                         {
                             let mut guard = snap.write();
-                            guard.connections = conn_snap;
+                            apply_connection_snapshot_with_tracker(
+                                &tracker,
+                                &mut guard,
+                                conn_snap,
+                                Instant::now(),
+                            );
                         }
                         notify();
                     }
@@ -1095,7 +1609,12 @@ pub fn spawn_realtime_streams(
                     if let Ok(conn_snap) = cli.get_connections().await {
                         {
                             let mut guard = snap.write();
-                            guard.connections = conn_snap;
+                            apply_connection_snapshot_with_tracker(
+                                &tracker,
+                                &mut guard,
+                                conn_snap,
+                                Instant::now(),
+                            );
                         }
                         notify();
                     }

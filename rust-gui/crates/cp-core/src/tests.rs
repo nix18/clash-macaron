@@ -351,15 +351,21 @@ delete:
             OverrideItem {
                 id: "ov_global".to_string(),
                 name: "Global Ov".to_string(),
+                override_type: "local".to_string(),
+                url: None,
                 ext: "yaml".to_string(),
                 global: true,
+                updated: None,
                 extra: BTreeMap::new(),
             },
             OverrideItem {
                 id: "ov_sub".to_string(),
                 name: "Sub Ov".to_string(),
+                override_type: "local".to_string(),
+                url: None,
                 ext: "yaml".to_string(),
                 global: false,
+                updated: None,
                 extra: BTreeMap::new(),
             },
         ],
@@ -1005,8 +1011,11 @@ fn path_traversal_blocked_across_dirs_profile_and_factory() {
         items: vec![OverrideItem {
             id: "../secret".to_string(),
             name: "Evil".to_string(),
+            override_type: "local".to_string(),
+            url: None,
             ext: "yaml".to_string(),
             global: true,
+            updated: None,
             extra: BTreeMap::new(),
         }],
         extra: BTreeMap::new(),
@@ -2350,4 +2359,1296 @@ fn pac_auto_proxy_server_and_elevated_data_dir_relaunch_args_match_upstream() {
     // 3. When GUI does not own an active PAC server, attached-session PAC exit cleanup is a strict no-op
     assert!(!platform::has_owned_pac_server());
     assert!(!platform::cleanup_owned_pac_on_attached_exit(Some(7897), &app_cfg.sys_proxy).unwrap());
+}
+
+#[test]
+fn route_preview_engine_matches_cidr_domain_suffix_ports_and_outbound_chains() {
+    use crate::controller::{
+        domain_suffix_matches, evaluate_route_preview, ip_cidr_contains,
+        normalize_route_preview_target, resolve_outbound_chain,
+    };
+    use cp_types::{
+        MihomoDnsAnswer, OutboundMode, ProxyGroupView, RoutePreviewQuery, RuleExtraInfo, RuleItem,
+    };
+    use std::net::IpAddr;
+
+    // 1. Pure Rust IPv4 & IPv6 CIDR matching (including `,no-resolve` suffix & /0, /32, /128 edges)
+    assert!(ip_cidr_contains(
+        "192.168.0.0/16,no-resolve",
+        "192.168.42.99".parse::<IpAddr>().unwrap()
+    ));
+    assert!(!ip_cidr_contains(
+        "192.168.0.0/16",
+        "192.169.0.1".parse::<IpAddr>().unwrap()
+    ));
+    assert!(ip_cidr_contains(
+        "10.0.0.1/32",
+        "10.0.0.1".parse::<IpAddr>().unwrap()
+    ));
+    assert!(!ip_cidr_contains(
+        "10.0.0.1/32",
+        "10.0.0.2".parse::<IpAddr>().unwrap()
+    ));
+    assert!(ip_cidr_contains(
+        "0.0.0.0/0",
+        "8.8.8.8".parse::<IpAddr>().unwrap()
+    ));
+    assert!(ip_cidr_contains(
+        "2001:4860::/32,no-resolve",
+        "2001:4860:4860::8888".parse::<IpAddr>().unwrap()
+    ));
+    assert!(!ip_cidr_contains(
+        "2001:4860::/32",
+        "2001:4861::1".parse::<IpAddr>().unwrap()
+    ));
+    assert!(!ip_cidr_contains(
+        "10.0.0.0/33",
+        "10.0.0.1".parse::<IpAddr>().unwrap()
+    ));
+
+    // 2. DOMAIN-SUFFIX strict dot-boundary matching
+    assert!(domain_suffix_matches("google.com", "google.com"));
+    assert!(domain_suffix_matches("Mail.Google.COM.", "+.google.com"));
+    assert!(domain_suffix_matches("a.b.google.com", ".google.com"));
+    assert!(!domain_suffix_matches("notgoogle.com", "google.com"));
+
+    // 3. Target normalization
+    assert_eq!(
+        normalize_route_preview_target("https://www.google.com:8443/generate_204", 443),
+        Some(("www.google.com".to_string(), 8443))
+    );
+    assert_eq!(
+        normalize_route_preview_target("[2001:4860:4860::8888]:853", 443),
+        Some(("2001:4860:4860::8888".to_string(), 853))
+    );
+
+    // 4. Multi-hop outbound chain expansion & cycle protection
+    let groups = vec![
+        ProxyGroupView {
+            name: "GLOBAL".to_string(),
+            group_type: "Selector".to_string(),
+            now: "🔍 Google".to_string(),
+            all: Vec::new(),
+            hidden: false,
+            testing: false,
+        },
+        ProxyGroupView {
+            name: "🔍 Google".to_string(),
+            group_type: "Selector".to_string(),
+            now: "MESL".to_string(),
+            all: Vec::new(),
+            hidden: false,
+            testing: false,
+        },
+        ProxyGroupView {
+            name: "MESL".to_string(),
+            group_type: "Smart".to_string(),
+            now: "🇶🇦 卡塔尔".to_string(),
+            all: Vec::new(),
+            hidden: false,
+            testing: false,
+        },
+        ProxyGroupView {
+            name: "LoopA".to_string(),
+            group_type: "Selector".to_string(),
+            now: "LoopB".to_string(),
+            all: Vec::new(),
+            hidden: false,
+            testing: false,
+        },
+        ProxyGroupView {
+            name: "LoopB".to_string(),
+            group_type: "Selector".to_string(),
+            now: "LoopA".to_string(),
+            all: Vec::new(),
+            hidden: false,
+            testing: false,
+        },
+    ];
+
+    let (loop_chain, _) = resolve_outbound_chain("LoopA", &groups);
+    assert_eq!(loop_chain, vec!["LoopA", "LoopB", "LoopA"]);
+
+    let rules = vec![
+        // Disabled rule must be skipped
+        RuleItem {
+            index: 0,
+            rule_type: "DOMAIN-SUFFIX".to_string(),
+            payload: "google.com".to_string(),
+            proxy: "REJECT".to_string(),
+            size: None,
+            extra: Some(RuleExtraInfo {
+                disabled: true,
+                ..Default::default()
+            }),
+        },
+        RuleItem {
+            index: 1,
+            rule_type: "DOMAIN-SUFFIX".to_string(),
+            payload: "google.com".to_string(),
+            proxy: "🔍 Google".to_string(),
+            size: None,
+            extra: Some(RuleExtraInfo {
+                disabled: false,
+                hit_count: 18,
+                ..Default::default()
+            }),
+        },
+        RuleItem {
+            index: 2,
+            rule_type: "IP-CIDR".to_string(),
+            payload: "142.250.0.0/15".to_string(),
+            proxy: "MESL".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 3,
+            rule_type: "DST-PORT".to_string(),
+            payload: "8000-8090".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 4,
+            rule_type: "PROCESS-NAME".to_string(),
+            payload: "curl.exe".to_string(),
+            proxy: "DIRECT".to_string(),
+            size: None,
+            extra: None,
+        },
+        RuleItem {
+            index: 5,
+            rule_type: "MATCH".to_string(),
+            payload: String::new(),
+            proxy: "GLOBAL".to_string(),
+            size: None,
+            extra: None,
+        },
+    ];
+
+    // Rule mode: skips disabled index 0, matches DOMAIN-SUFFIX at index 1 -> expands chain
+    let q_dom = RoutePreviewQuery {
+        host_or_ip: "docs.google.com".to_string(),
+        dst_port: 443,
+        network: "tcp".to_string(),
+        process_name: String::new(),
+    };
+    let out_dom = evaluate_route_preview(
+        &q_dom,
+        "docs.google.com",
+        443,
+        OutboundMode::Rule,
+        &rules,
+        &groups,
+        vec![MihomoDnsAnswer {
+            name: "docs.google.com.".to_string(),
+            record_type: 1,
+            ttl: 300,
+            data: "142.250.188.14".to_string(),
+        }],
+        vec!["142.250.188.14".to_string()],
+        None,
+    );
+    assert_eq!(out_dom.matched_rule_index, Some(1));
+    assert_eq!(out_dom.matched_rule_type, "DOMAIN-SUFFIX");
+    assert_eq!(
+        out_dom.outbound_chain,
+        vec!["🔍 Google", "MESL", "🇶🇦 卡塔尔"]
+    );
+    assert_eq!(out_dom.final_exit_node, "🇶🇦 卡塔尔");
+
+    // Rule mode: pure IP skips DOMAIN-SUFFIX and hits IP-CIDR at index 2
+    let q_ip = RoutePreviewQuery {
+        host_or_ip: "142.251.32.46".to_string(),
+        dst_port: 443,
+        network: "tcp".to_string(),
+        process_name: String::new(),
+    };
+    let out_ip = evaluate_route_preview(
+        &q_ip,
+        "142.251.32.46",
+        443,
+        OutboundMode::Rule,
+        &rules,
+        &groups,
+        Vec::new(),
+        vec!["142.251.32.46".to_string()],
+        None,
+    );
+    assert_eq!(out_ip.matched_rule_index, Some(2));
+    assert_eq!(out_ip.matched_rule_type, "IP-CIDR");
+    assert_eq!(out_ip.outbound_chain, vec!["MESL", "🇶🇦 卡塔尔"]);
+
+    // Direct & Global mode overrides
+    let out_direct = evaluate_route_preview(
+        &q_dom,
+        "docs.google.com",
+        443,
+        OutboundMode::Direct,
+        &rules,
+        &groups,
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    assert_eq!(out_direct.outbound_chain, vec!["DIRECT"]);
+    assert_eq!(out_direct.final_exit_node, "DIRECT");
+
+    let out_global = evaluate_route_preview(
+        &q_dom,
+        "docs.google.com",
+        443,
+        OutboundMode::Global,
+        &rules,
+        &groups,
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    assert_eq!(
+        out_global.outbound_chain,
+        vec!["GLOBAL", "🔍 Google", "MESL", "🇶🇦 卡塔尔"]
+    );
+    assert_eq!(out_global.final_exit_node, "🇶🇦 卡塔尔");
+}
+
+#[test]
+fn private_memory_working_set_and_floating_window_state_roundtrip() {
+    use crate::{
+        cores_dir, current_process_private_bytes, current_process_rss_bytes,
+        custom_rules_file_path, load_floating_window_state, logs_dir, override_file_path,
+        save_floating_window_state, trim_current_process_working_set, work_dir,
+    };
+    use cp_types::FloatingWindowSavedState;
+
+    // 1. Windows PSAPI_WORKING_SET_INFORMATION `!Shared` (`Flags & 0x100 == 0`) counter
+    // 5 total pages: 3 private (0x004, 0x021, 0x000) and 2 shared DLL pages (0x104, 0x164)
+    let fake_ws: Vec<usize> = vec![5, 0x004, 0x104, 0x021, 0x164, 0x000];
+    assert_eq!(
+        platform::count_windows_private_working_set_bytes(&fake_ws, 4096),
+        Some(3 * 4096)
+    );
+    // Insufficient buffer (`NumberOfEntries > slice.len() - 1`) returns None for retry
+    assert_eq!(
+        platform::count_windows_private_working_set_bytes(&[10, 0x004, 0x004], 4096),
+        None
+    );
+
+    // 2. Linux `/proc/self/status` `RssAnon:` with fallback to `VmRSS:`
+    let status_with_anon =
+        "Name:\tclash-party\nVmRSS:\t   28400 kB\nRssAnon:\t    9200 kB\nRssFile:\t   19200 kB\n";
+    assert_eq!(
+        platform::parse_linux_status_private_bytes(status_with_anon),
+        Some(9200 * 1024)
+    );
+    let status_legacy = "Name:\tclash-party\nVmRSS:\t   16000 kB\n";
+    assert_eq!(
+        platform::parse_linux_status_private_bytes(status_legacy),
+        Some(16000 * 1024)
+    );
+
+    // 3. Live OS sampling & working-set trim smoke test
+    trim_current_process_working_set();
+    let rss = current_process_rss_bytes();
+    let priv_bytes = current_process_private_bytes();
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    {
+        assert!(
+            priv_bytes > 128 * 1024,
+            "current_process_private_bytes must be positive (>128 KB), got {priv_bytes}"
+        );
+        assert!(rss >= priv_bytes || rss > 128 * 1024);
+    }
+
+    // 4. Floating window saved state & newly exported `dirs` helpers
+    let tmp = TempTestDir::new("floating_state");
+    let def_pill = load_floating_window_state(tmp.path());
+    assert_eq!(def_pill.width, 170);
+    assert_eq!(def_pill.height, 52);
+
+    let mut saved_pill = FloatingWindowSavedState {
+        width: 40,
+        height: 12,
+        x: Some(1520),
+        y: Some(860),
+        extra: BTreeMap::new(),
+    };
+    saved_pill
+        .extra
+        .insert("locked".to_string(), Value::Bool(true));
+    save_floating_window_state(tmp.path(), &saved_pill).unwrap();
+
+    let reloaded_pill = load_floating_window_state(tmp.path());
+    assert_eq!(reloaded_pill.width, 80, "must clamp tiny width to >= 80");
+    assert_eq!(reloaded_pill.height, 28, "must clamp tiny height to >= 28");
+    assert_eq!(reloaded_pill.x, Some(1520));
+    assert_eq!(reloaded_pill.y, Some(860));
+    assert_eq!(reloaded_pill.extra.get("locked"), Some(&Value::Bool(true)));
+
+    assert_eq!(logs_dir(tmp.path()), tmp.path().join("logs"));
+    assert_eq!(work_dir(tmp.path()), tmp.path().join("work"));
+    assert_eq!(cores_dir(tmp.path()), tmp.path().join("cores"));
+    assert_eq!(
+        override_file_path(tmp.path(), "ov1", "yaml"),
+        tmp.path().join("override").join("ov1.yaml")
+    );
+    assert_eq!(
+        custom_rules_file_path(tmp.path(), "sub_abc"),
+        tmp.path().join("rules").join("sub_abc.yaml")
+    );
+    assert_eq!(
+        custom_rules_file_path(tmp.path(), "  "),
+        tmp.path().join("rules").join("default.yaml")
+    );
+}
+
+#[test]
+fn five_exit_ip_providers_json_parsing_unifies_all_schemas() {
+    use crate::controller::parse_exit_ip_geo_json;
+    use cp_types::IpProviderKind;
+
+    // 1. IP.SB (`api.ip.sb/geoip`)
+    let ipsb_json = r#"{
+        "organization": "Cloudflare, Inc.",
+        "longitude": -122.3933,
+        "city": "San Francisco",
+        "timezone": "America/Los_Angeles",
+        "isp": "Cloudflare, Inc.",
+        "region": "California",
+        "asn": 13335,
+        "asn_organization": "Cloudflare, Inc.",
+        "country": "United States",
+        "ip": "104.16.132.229",
+        "latitude": 37.7697,
+        "country_code": "US"
+    }"#;
+    let info1 = parse_exit_ip_geo_json(IpProviderKind::IpSb, ipsb_json).unwrap();
+    assert_eq!(info1.ip, "104.16.132.229");
+    assert_eq!(info1.country.as_deref(), Some("United States"));
+    assert_eq!(info1.country_code.as_deref(), Some("US"));
+    assert_eq!(info1.region.as_deref(), Some("California"));
+    assert_eq!(info1.city.as_deref(), Some("San Francisco"));
+    assert_eq!(info1.timezone.as_deref(), Some("America/Los_Angeles"));
+    assert_eq!(info1.asn, Some(13335));
+    assert_eq!(info1.org.as_deref(), Some("Cloudflare, Inc."));
+
+    // 2. ipwho.is (`ipwho.is/`) with nested `connection`, `timezone { id }`, `security`
+    let ipwhois_json = r#"{
+        "ip": "8.8.4.4",
+        "success": true,
+        "country": "United States",
+        "country_code": "US",
+        "region": "California",
+        "city": "Mountain View",
+        "latitude": 37.386,
+        "longitude": -122.0838,
+        "connection": {
+            "asn": 15169,
+            "org": "Google LLC",
+            "isp": "Google Fiber"
+        },
+        "timezone": {
+            "id": "America/Los_Angeles",
+            "utc": "-07:00"
+        },
+        "security": {
+            "proxy": false,
+            "vpn": true
+        }
+    }"#;
+    let info2 = parse_exit_ip_geo_json(IpProviderKind::IpWhoIs, ipwhois_json).unwrap();
+    assert_eq!(info2.ip, "8.8.4.4");
+    assert_eq!(info2.asn, Some(15169));
+    assert_eq!(info2.org.as_deref(), Some("Google LLC"));
+    assert_eq!(info2.isp.as_deref(), Some("Google Fiber"));
+    assert_eq!(info2.timezone.as_deref(), Some("America/Los_Angeles"));
+    assert_eq!(info2.is_proxy, Some(false));
+    assert_eq!(info2.is_vpn, Some(true));
+
+    // Verify `ipwho.is` failure detection
+    assert!(parse_exit_ip_geo_json(
+        IpProviderKind::IpWhoIs,
+        r#"{"ip":"invalid","success":false,"message":"Invalid IP address"}"#
+    )
+    .is_err());
+
+    // 3. ipapi.is (`api.ipapi.is/`) with nested `location`, `asn`, `company`
+    let ipapi_json = r#"{
+        "ip": "1.1.1.1",
+        "is_proxy": false,
+        "is_vpn": false,
+        "company": { "name": "Cloudflare Net" },
+        "asn": { "asn": 13335, "org": "APNIC Research" },
+        "location": {
+            "country": "Australia",
+            "country_code": "AU",
+            "state": "New South Wales",
+            "city": "Sydney",
+            "latitude": -33.8688,
+            "longitude": 151.2093,
+            "timezone": "Australia/Sydney"
+        }
+    }"#;
+    let info3 = parse_exit_ip_geo_json(IpProviderKind::IpApiIs, ipapi_json).unwrap();
+    assert_eq!(info3.ip, "1.1.1.1");
+    assert_eq!(info3.country.as_deref(), Some("Australia"));
+    assert_eq!(info3.country_code.as_deref(), Some("AU"));
+    assert_eq!(info3.region.as_deref(), Some("New South Wales"));
+    assert_eq!(info3.city.as_deref(), Some("Sydney"));
+    assert_eq!(info3.timezone.as_deref(), Some("Australia/Sydney"));
+    assert_eq!(info3.asn, Some(13335));
+    assert_eq!(info3.org.as_deref(), Some("APNIC Research"));
+    assert_eq!(info3.isp.as_deref(), Some("Cloudflare Net"));
+    assert_eq!(info3.is_proxy, Some(false));
+    assert_eq!(info3.is_vpn, Some(false));
+
+    // 4. InternetData (`api.internetdata.io/myip`) with `query`, `countryCode`, `"AS24940 Hetzner"`
+    let idata_json = r#"{
+        "query": "95.216.10.20",
+        "country": "Finland",
+        "countryCode": "FI",
+        "regionName": "Uusimaa",
+        "city": "Helsinki",
+        "lat": 60.1719,
+        "lon": 24.9347,
+        "timezone": "Europe/Helsinki",
+        "as": "AS24940 Hetzner Online GmbH",
+        "isp": "Hetzner Online",
+        "proxy": true
+    }"#;
+    let info4 = parse_exit_ip_geo_json(IpProviderKind::InternetData, idata_json).unwrap();
+    assert_eq!(info4.ip, "95.216.10.20");
+    assert_eq!(info4.country_code.as_deref(), Some("FI"));
+    assert_eq!(info4.region.as_deref(), Some("Uusimaa"));
+    assert_eq!(info4.asn, Some(24940));
+    assert_eq!(info4.org.as_deref(), Some("Hetzner Online GmbH"));
+    assert_eq!(info4.is_proxy, Some(true));
+
+    // 5. IP2Location (`api.ip2location.io/`) with string `asn`, `as`, `city_name`, `time_zone`
+    let ip2loc_json = r#"{
+        "ip": "8.8.8.8",
+        "country_code": "US",
+        "country_name": "United States of America",
+        "region_name": "California",
+        "city_name": "Mountain View",
+        "latitude": 37.405992,
+        "longitude": -122.078515,
+        "time_zone": "-07:00",
+        "asn": "15169",
+        "as": "Google LLC",
+        "is_proxy": false
+    }"#;
+    let info5 = parse_exit_ip_geo_json(IpProviderKind::Ip2Location, ip2loc_json).unwrap();
+    assert_eq!(info5.ip, "8.8.8.8");
+    assert_eq!(info5.country.as_deref(), Some("United States of America"));
+    assert_eq!(info5.country_code.as_deref(), Some("US"));
+    assert_eq!(info5.city.as_deref(), Some("Mountain View"));
+    assert_eq!(info5.timezone.as_deref(), Some("-07:00"));
+    assert_eq!(info5.asn, Some(15169));
+    assert_eq!(info5.org.as_deref(), Some("Google LLC"));
+    assert_eq!(info5.is_proxy, Some(false));
+}
+
+#[tokio::test]
+async fn custom_rules_overrides_dns_sniffer_providers_and_connection_tracker_e2e() {
+    use crate::{start_core_runtime, CoreInitOptions};
+    use cp_types::{
+        ConnectionItem, ConnectionSnapshot, CoreCommand, MihomoDnsConfig, MihomoSnifferConfig,
+        NetworkLatencyTarget, ProfileCustomRules, UiSnapshot,
+    };
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    // 1. Connection metadata extended fields + speed calculation + 200-cap closed ring queue
+    let rich_conn_json = br#"{
+        "downloadTotal": 5000,
+        "uploadTotal": 2000,
+        "connections": [{
+            "id": "c-1",
+            "upload": 1000,
+            "download": 4000,
+            "start": "2026-05-01T00:00:00Z",
+            "chains": ["GLOBAL", "HK-01"],
+            "rule": "DOMAIN-SUFFIX",
+            "rulePayload": "google.com",
+            "metadata": {
+                "network": "tcp",
+                "type": "HTTPS",
+                "sourceIP": "127.0.0.1",
+                "destinationIP": "142.250.1.1",
+                "sourcePort": "54321",
+                "destinationPort": "443",
+                "host": "",
+                "sniffHost": "www.google.com",
+                "remoteDestination": "142.250.1.1",
+                "inboundName": "mixed-in",
+                "destinationGeoIP": ["US", "Google"],
+                "destinationIPASN": "AS15169 Google LLC"
+            }
+        }]
+    }"#;
+    let parsed_snap = ipc::parse_connection_snapshot_bytes(rich_conn_json).unwrap();
+    let meta = &parsed_snap.connections[0].metadata;
+    assert_eq!(meta.sniff_host, "www.google.com");
+    assert_eq!(meta.remote_destination, "142.250.1.1");
+    assert_eq!(meta.inbound_name, "mixed-in");
+    assert_eq!(meta.destination_geo_ip, vec!["US", "Google"]);
+    assert_eq!(meta.destination_ip_asn, "AS15169 Google LLC");
+
+    let tracker = Mutex::new(ipc::ConnectionTracker::default());
+    let mut ui_snap = UiSnapshot::default();
+    let t0 = Instant::now();
+
+    let mut frame0_conns = Vec::with_capacity(205);
+    for idx in 0..205 {
+        frame0_conns.push(ConnectionItem {
+            id: format!("conn-{idx}"),
+            upload: 1000,
+            download: 2000,
+            ..Default::default()
+        });
+    }
+    ipc::apply_connection_snapshot_with_tracker(
+        &tracker,
+        &mut ui_snap,
+        ConnectionSnapshot {
+            download_total: 10_000,
+            upload_total: 5_000,
+            connections: frame0_conns,
+        },
+        t0,
+    );
+
+    // 1 second later: only `conn-0` remains active with +2048 B up and +8192 B down; 204 closed!
+    let t1 = t0 + Duration::from_secs(1);
+    ipc::apply_connection_snapshot_with_tracker(
+        &tracker,
+        &mut ui_snap,
+        ConnectionSnapshot {
+            download_total: 18_192,
+            upload_total: 7_048,
+            connections: vec![ConnectionItem {
+                id: "conn-0".to_string(),
+                upload: 3048,
+                download: 10_192,
+                ..Default::default()
+            }],
+        },
+        t1,
+    );
+    assert_eq!(ui_snap.connections.connections[0].upload_speed, 2048);
+    assert_eq!(ui_snap.connections.connections[0].download_speed, 8192);
+    assert_eq!(
+        ui_snap.closed_connections.len(),
+        ipc::MAX_CLOSED_CONNECTIONS,
+        "closed_connections ring must cap at 200"
+    );
+    assert_eq!(ui_snap.closed_connections.front().unwrap().id, "conn-5");
+    assert_eq!(ui_snap.closed_connections.back().unwrap().id, "conn-204");
+
+    // 2. `/rules` index backfill + `extra`, `/dns/query`, providers & healthcheck 404 fallback
+    let rules_json = br#"{"rules":[
+        {"type":"DOMAIN","payload":"a.com","proxy":"DIRECT","extra":{"disabled":true,"hitCount":5,"hitAt":"2026-05-01T12:00:00Z","missCount":1,"missAt":null}},
+        {"type":"MATCH","payload":"","proxy":"PROXY"}
+    ]}"#;
+    let parsed_rules = ipc::parse_rules_bytes(rules_json).unwrap();
+    assert_eq!(parsed_rules.len(), 2);
+    assert_eq!(parsed_rules[0].index, 0);
+    assert!(parsed_rules[0].extra.as_ref().unwrap().disabled);
+    assert_eq!(parsed_rules[0].extra.as_ref().unwrap().hit_count, 5);
+    assert_eq!(parsed_rules[1].index, 1);
+
+    let dns_json = br#"{"Status":0,"Answer":[{"name":"google.com.","type":1,"TTL":120,"data":"142.250.1.1"}]}"#;
+    let dns_ans = ipc::parse_dns_query_bytes(dns_json).unwrap();
+    assert_eq!(dns_ans.len(), 1);
+    assert_eq!(dns_ans[0].data, "142.250.1.1");
+
+    let prov_json = br#"{"providers":{
+        "default":{"name":"default","vehicleType":"Compatible","proxies":[{}]},
+        "AirportA":{"name":"AirportA","vehicleType":"HTTP","updatedAt":"2026-05-01T00:00:00Z","proxies":[{},{}],"subscriptionInfo":{"Upload":100,"Download":200,"Total":1000,"Expire":1890000000}}
+    }}"#;
+    let p_provs = ipc::parse_proxy_providers_bytes(prov_json).unwrap();
+    assert_eq!(p_provs.len(), 1);
+    assert_eq!(p_provs[0].name, "AirportA");
+    assert_eq!(p_provs[0].node_count, 2);
+    assert_eq!(p_provs[0].sub_info.as_ref().unwrap().total, 1000);
+
+    // Mock HTTP server verifying provider healthcheck 404 fallback to `/proxies/{proxy}/delay`
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let resp = if first.contains("/providers/proxies/AirportA/Node-1/healthcheck") {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    .to_string()
+            } else if first.contains("/proxies/Node-1/delay") {
+                let body = r#"{"delay":55}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let cli = ipc::MihomoClient::new(ipc::IpcEndpoint::Http {
+        base_url: format!("http://{addr}"),
+        secret: None,
+    });
+    let delay = cli
+        .test_proxy_delay_with_provider(
+            "Node-1",
+            Some("AirportA"),
+            "https://www.gstatic.com/generate_204",
+            3000,
+        )
+        .await
+        .expect("404 on provider healthcheck must fall back to /proxies/{proxy}/delay");
+    assert_eq!(delay, 55);
+    let _ = srv.await;
+
+    // 3. End-to-end controller commands: Overrides CRUD, Custom Rules, DNS/Sniffer, Runtime Config, Latency Target
+    let tmp = TempTestDir::new("e2e_new_cmds");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+    dirs::save_mihomo_config(
+        tmp.path(),
+        &ControledMihomoConfig {
+            mixed_port: 0,
+            external_controller: Some(String::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut handle = start_core_runtime(
+        CoreInitOptions {
+            display_version: "2.0.5.2".to_string(),
+            upstream_version: "2.0.5".to_string(),
+            force_portable: true,
+            startup_instant: Instant::now(),
+            data_dir_override: Some(tmp.path().to_path_buf()),
+            allow_external_attach: false,
+        },
+        Arc::new(|| {}),
+    )
+    .await
+    .unwrap();
+
+    handle
+        .cmd_tx
+        .send(CoreCommand::AddLocalOverride {
+            name: "My Local Ov".to_string(),
+            content: "ipv6: true\n".to_string(),
+        })
+        .unwrap();
+    handle
+        .cmd_tx
+        .send(CoreCommand::SaveProfileCustomRules {
+            id: "default".to_string(),
+            rules: ProfileCustomRules {
+                prepend: vec!["DOMAIN-SUFFIX,custom-rule.test,DIRECT".to_string()],
+                append: Vec::new(),
+                delete: Vec::new(),
+            },
+        })
+        .unwrap();
+    handle
+        .cmd_tx
+        .send(CoreCommand::UpdateDnsSnifferSettings {
+            control_dns: true,
+            dns: MihomoDnsConfig {
+                enable: true,
+                fake_ip_range: "198.18.0.1/16".to_string(),
+                nameserver: vec!["https://dns.alidns.com/dns-query".to_string()],
+                ..Default::default()
+            },
+            control_sniff: true,
+            sniffer: MihomoSnifferConfig {
+                enable: true,
+                override_destination: true,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    handle
+        .cmd_tx
+        .send(CoreCommand::AddNetworkLatencyTarget(NetworkLatencyTarget {
+            name: String::new(),
+            url: "example.org/ping".to_string(),
+        }))
+        .unwrap();
+    handle
+        .cmd_tx
+        .send(CoreCommand::LoadRuntimeConfigYaml)
+        .unwrap();
+
+    for _ in 0..60 {
+        if handle.snapshot.read().runtime_config_revision >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let ov_id = {
+        let snap = handle.snapshot.read();
+        assert_eq!(snap.overrides.items.len(), 1);
+        assert_eq!(snap.custom_rules_revision, 1);
+        assert_eq!(
+            snap.app_config.network_latency_targets[0].url,
+            "https://example.org/ping"
+        );
+        assert_eq!(
+            snap.app_config.network_latency_targets[0].name,
+            "example.org"
+        );
+        assert!(snap.runtime_config_yaml.contains("custom-rule.test"));
+        assert!(snap.runtime_config_yaml.contains("dns.alidns.com"));
+        assert!(snap
+            .runtime_config_yaml
+            .contains("override-destination: true"));
+        snap.overrides.items[0].id.clone()
+    };
+
+    handle
+        .cmd_tx
+        .send(CoreCommand::ToggleGlobalOverride {
+            id: ov_id.clone(),
+            global: true,
+        })
+        .unwrap();
+    handle
+        .cmd_tx
+        .send(CoreCommand::SaveOverrideContent {
+            id: ov_id.clone(),
+            content: "ipv6: true\n+rules:\n  - DOMAIN,from-ov-edit.test,DIRECT\n".to_string(),
+        })
+        .unwrap();
+    handle
+        .cmd_tx
+        .send(CoreCommand::LoadRuntimeConfigYaml)
+        .unwrap();
+
+    for _ in 0..60 {
+        if handle.snapshot.read().runtime_config_revision >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(handle
+        .snapshot
+        .read()
+        .runtime_config_yaml
+        .contains("from-ov-edit.test"));
+
+    handle.cmd_tx.send(CoreCommand::Shutdown).unwrap();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        handle.shutdown_done_rx.wait_for(|&done| done),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn detached_core_marker_reclaim_and_direct_file_log_rotation() {
+    use crate::manager::{
+        load_detached_core_marker, open_rotated_core_log_stdio, save_detached_core_marker,
+        try_reclaim_detached_core, CoreProcessManager, DetachedCoreMarker,
+    };
+
+    let tmp = TempTestDir::new("detached_reclaim");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+
+    // 1. Direct OS file Stdio rotation (`core-{date}.log` >= max_bytes rotates to `.old` and clones fd for stdout+stderr)
+    let log_path = dirs::logs_dir(tmp.path()).join("core-2026-05-01.log");
+    let oversized_seed = "A".repeat(64);
+    fs::write(&log_path, &oversized_seed).unwrap();
+
+    let (stdout_stdio, stderr_stdio) = open_rotated_core_log_stdio(&log_path, 32);
+    let old_log_path = dirs::logs_dir(tmp.path()).join("core-2026-05-01.log.old");
+    assert!(
+        old_log_path.exists(),
+        "oversized log file must rotate to .log.old before spawning core"
+    );
+    assert_eq!(fs::read_to_string(&old_log_path).unwrap(), oversized_seed);
+
+    // Verify a real child process can write to both stdout and stderr via the cloned file handles without pipes
+    #[cfg(windows)]
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "echo stdout-ok & echo stderr-ok 1>&2"])
+        .stdout(stdout_stdio)
+        .stderr(stderr_stdio)
+        .status()
+        .unwrap();
+    #[cfg(not(windows))]
+    let status = std::process::Command::new("sh")
+        .args(["-c", "echo stdout-ok; echo stderr-ok >&2"])
+        .stdout(stdout_stdio)
+        .stderr(stderr_stdio)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let fresh_logged = fs::read_to_string(&log_path).unwrap();
+    assert!(fresh_logged.contains("stdout-ok"));
+    assert!(fresh_logged.contains("stderr-ok"));
+
+    // 2. Detached core marker persistence, reclaim (`attached_external == false`), and stale cleanup
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock_core = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let body = r#"{"meta":true,"version":"Mihomo Meta v1.19.4-detached"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let marker = DetachedCoreMarker {
+        endpoint: format!("http://{addr}"),
+        secret: None,
+        pid: None,
+    };
+    save_detached_core_marker(tmp.path(), &marker).unwrap();
+    assert!(dirs::detached_core_marker_path(tmp.path()).exists());
+
+    let compiled_cfg = dirs::work_config_path(tmp.path());
+    fs::write(&compiled_cfg, "proxies: []\nrules:\n  - MATCH,DIRECT\n").unwrap();
+
+    let mut mgr = CoreProcessManager::with_allow_attach(false);
+    let (_cli, ver) = mgr
+        .connect_or_start(
+            tmp.path(),
+            &AppConfig::default(),
+            &ControledMihomoConfig::default(),
+            &compiled_cfg,
+            false,
+        )
+        .await
+        .expect("must reclaim surviving detached core from detached-core.json");
+
+    assert_eq!(ver, "Mihomo Meta v1.19.4-detached");
+    assert!(
+        !dirs::detached_core_marker_path(tmp.path()).exists(),
+        "detached-core.json must be removed upon reclaim"
+    );
+    assert!(
+        !mgr.is_attached_external(),
+        "reclaimed detached core must have attached_external == false (re-adopted as own core)"
+    );
+
+    // Re-detaching writes detached-core.json back and flips `attached_external` to true for exit
+    mgr.detach_core_on_exit(tmp.path());
+    assert!(mgr.is_attached_external());
+    assert_eq!(
+        load_detached_core_marker(tmp.path()).as_ref(),
+        Some(&marker)
+    );
+
+    mock_core.abort();
+    let _ = mock_core.await;
+
+    // Stale marker pointing to a dead endpoint must be cleaned up automatically
+    save_detached_core_marker(
+        tmp.path(),
+        &DetachedCoreMarker {
+            endpoint: "http://127.0.0.1:1".to_string(),
+            secret: None,
+            pid: None,
+        },
+    )
+    .unwrap();
+    assert!(try_reclaim_detached_core(tmp.path()).await.is_none());
+    assert!(!dirs::detached_core_marker_path(tmp.path()).exists());
+}
+
+#[tokio::test]
+async fn custom_rules_loading_flag_and_quick_rule_snapshot_sync() {
+    use crate::{start_core_runtime, CoreInitOptions};
+    use cp_types::CoreCommand;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempTestDir::new("custom_rules_sync");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+    dirs::save_mihomo_config(
+        tmp.path(),
+        &ControledMihomoConfig {
+            mixed_port: 0,
+            external_controller: Some(String::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut handle = start_core_runtime(
+        CoreInitOptions {
+            display_version: "2.0.5.2".to_string(),
+            upstream_version: "2.0.5".to_string(),
+            force_portable: true,
+            startup_instant: Instant::now(),
+            data_dir_override: Some(tmp.path().to_path_buf()),
+            allow_external_attach: false,
+        },
+        Arc::new(|| {}),
+    )
+    .await
+    .unwrap();
+
+    // 1. Invalid ID on LoadProfileCustomRules must reset `custom_rules_loading` back to false
+    handle
+        .cmd_tx
+        .send(CoreCommand::LoadProfileCustomRules {
+            id: "../bad_id".to_string(),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!handle.snapshot.read().custom_rules_loading);
+
+    // 2. Valid LoadProfileCustomRules populates profile_id, bumps revision to 1, and clears loading
+    handle
+        .cmd_tx
+        .send(CoreCommand::LoadProfileCustomRules {
+            id: "default".to_string(),
+        })
+        .unwrap();
+    for _ in 0..40 {
+        let ready = {
+            let snap = handle.snapshot.read();
+            snap.custom_rules_revision >= 1 && !snap.custom_rules_loading
+        };
+        if ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let snap = handle.snapshot.read();
+        assert!(!snap.custom_rules_loading);
+        assert_eq!(snap.custom_rules_profile_id.as_deref(), Some("default"));
+        assert_eq!(snap.custom_rules_revision, 1);
+        assert!(snap.custom_rules.prepend.is_empty());
+    }
+
+    // 3. AddQuickRule while custom_rules_profile_id matches active profile must immediately sync `custom_rules` & bump revision
+    handle
+        .cmd_tx
+        .send(CoreCommand::AddQuickRule {
+            rule_type: "DOMAIN-SUFFIX".to_string(),
+            payload: "sync-guard.example".to_string(),
+            target: "DIRECT".to_string(),
+        })
+        .unwrap();
+    for _ in 0..40 {
+        if handle.snapshot.read().custom_rules_revision >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let snap = handle.snapshot.read();
+        assert_eq!(snap.custom_rules_revision, 2);
+        assert_eq!(
+            snap.custom_rules.prepend,
+            vec!["DOMAIN-SUFFIX,sync-guard.example,DIRECT".to_string()]
+        );
+    }
+
+    handle.cmd_tx.send(CoreCommand::Shutdown).unwrap();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        handle.shutdown_done_rx.wait_for(|&done| done),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn override_yaml_yml_extension_resolution_prevents_split_brain_files() {
+    use crate::{resolve_existing_override_path, start_core_runtime, CoreInitOptions};
+    use cp_types::CoreCommand;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempTestDir::new("ov_ext_unify");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+
+    // Case A: item metadata says `ext: "yaml"`, but actual file on disk is `ov_legacy.yml`
+    let yml_on_disk = dirs::override_file_path(tmp.path(), "ov_legacy", "yml");
+    let yaml_sibling = dirs::override_file_path(tmp.path(), "ov_legacy", "yaml");
+    fs::write(&yml_on_disk, "ipv6: false\n").unwrap();
+    assert_eq!(
+        resolve_existing_override_path(tmp.path(), "ov_legacy", "yaml"),
+        yml_on_disk
+    );
+
+    // Case B: item metadata says `ext: "yml"`, but actual file on disk is `ov_swap.yaml`
+    let swap_yaml_on_disk = dirs::override_file_path(tmp.path(), "ov_swap", "yaml");
+    fs::write(&swap_yaml_on_disk, "allow-lan: true\n").unwrap();
+    assert_eq!(
+        resolve_existing_override_path(tmp.path(), "ov_swap", "yml"),
+        swap_yaml_on_disk
+    );
+
+    // Seed override.yaml with `ov_legacy` (`ext: "yaml"`, `global: true`)
+    dirs::save_override_config(
+        tmp.path(),
+        &OverrideConfig {
+            items: vec![OverrideItem {
+                id: "ov_legacy".to_string(),
+                name: "Legacy YML Override".to_string(),
+                override_type: "local".to_string(),
+                url: None,
+                ext: "yaml".to_string(),
+                global: true,
+                updated: None,
+                extra: BTreeMap::new(),
+            }],
+            extra: BTreeMap::new(),
+        },
+    )
+    .unwrap();
+    dirs::save_mihomo_config(
+        tmp.path(),
+        &ControledMihomoConfig {
+            mixed_port: 0,
+            external_controller: Some(String::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut handle = start_core_runtime(
+        CoreInitOptions {
+            display_version: "2.0.5.2".to_string(),
+            upstream_version: "2.0.5".to_string(),
+            force_portable: true,
+            startup_instant: Instant::now(),
+            data_dir_override: Some(tmp.path().to_path_buf()),
+            allow_external_attach: false,
+        },
+        Arc::new(|| {}),
+    )
+    .await
+    .unwrap();
+
+    // LoadOverrideContent must locate and read `ov_legacy.yml`
+    handle
+        .cmd_tx
+        .send(CoreCommand::LoadOverrideContent {
+            id: "ov_legacy".to_string(),
+        })
+        .unwrap();
+    for _ in 0..40 {
+        if handle.snapshot.read().editing_override_revision >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        handle.snapshot.read().editing_override_yaml.as_str(),
+        "ipv6: false\n"
+    );
+
+    // SaveOverrideContent must update `ov_legacy.yml` in-place WITHOUT creating `ov_legacy.yaml`
+    handle
+        .cmd_tx
+        .send(CoreCommand::SaveOverrideContent {
+            id: "ov_legacy".to_string(),
+            content: "+rules:\n  - DOMAIN,unified-yml.test,DIRECT\n".to_string(),
+        })
+        .unwrap();
+    for _ in 0..40 {
+        if handle.snapshot.read().editing_override_revision >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !yaml_sibling.exists(),
+        "SaveOverrideContent must not create duplicate .yaml sibling when .yml exists"
+    );
+    assert!(fs::read_to_string(&yml_on_disk)
+        .unwrap()
+        .contains("unified-yml.test"));
+    assert!(
+        fs::read_to_string(dirs::work_config_path(tmp.path()))
+            .unwrap()
+            .contains("unified-yml.test"),
+        "factory must apply updated .yml override without shadowed stale file"
+    );
+
+    // DeleteOverride must remove `ov_legacy.yml` cleanly
+    handle
+        .cmd_tx
+        .send(CoreCommand::DeleteOverride {
+            id: "ov_legacy".to_string(),
+        })
+        .unwrap();
+    for _ in 0..40 {
+        if handle.snapshot.read().overrides.items.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!yml_on_disk.exists());
+
+    handle.cmd_tx.send(CoreCommand::Shutdown).unwrap();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        handle.shutdown_done_rx.wait_for(|&done| done),
+    )
+    .await;
+}
+
+#[test]
+fn probe_generation_ids_discard_stale_out_of_order_responses() {
+    use crate::controller::{
+        try_commit_exit_ip_probe_result, try_commit_latency_probe_result,
+        try_commit_route_preview_result,
+    };
+    use cp_types::{IpGeoInfo, IpProviderKind, RoutePreviewOutcome, UiSnapshot};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let mut snap = UiSnapshot::default();
+
+    // 1. RoutePreview generation guard: stale seq=1 arriving while seq=2 is loading must NOT clear loading or overwrite
+    let route_seq = AtomicU64::new(0);
+    let seq1 = route_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    snap.network_probe.route_preview_loading = true;
+    let seq2 = route_seq.fetch_add(1, Ordering::AcqRel) + 1;
+
+    assert!(!try_commit_route_preview_result(
+        &mut snap,
+        &route_seq,
+        seq1,
+        RoutePreviewOutcome {
+            query_target: "stale.example".to_string(),
+            final_exit_node: "STALE".to_string(),
+            ..Default::default()
+        },
+    ));
+    assert!(
+        snap.network_probe.route_preview_loading,
+        "stale completion must not clear newer request's loading state"
+    );
+    assert!(snap.network_probe.route_preview.is_none());
+
+    assert!(try_commit_route_preview_result(
+        &mut snap,
+        &route_seq,
+        seq2,
+        RoutePreviewOutcome {
+            query_target: "fresh.example".to_string(),
+            final_exit_node: "FRESH-NODE".to_string(),
+            ..Default::default()
+        },
+    ));
+    assert!(!snap.network_probe.route_preview_loading);
+    assert_eq!(
+        snap.network_probe
+            .route_preview
+            .as_ref()
+            .unwrap()
+            .final_exit_node,
+        "FRESH-NODE"
+    );
+
+    // Late arrival of seq1 after seq2 already finished must also be discarded
+    assert!(!try_commit_route_preview_result(
+        &mut snap,
+        &route_seq,
+        seq1,
+        RoutePreviewOutcome {
+            query_target: "very-late.example".to_string(),
+            final_exit_node: "STALE".to_string(),
+            ..Default::default()
+        },
+    ));
+    assert_eq!(
+        snap.network_probe
+            .route_preview
+            .as_ref()
+            .unwrap()
+            .final_exit_node,
+        "FRESH-NODE"
+    );
+
+    // 2. ExitIpProbe generation guard
+    let ip_seq = AtomicU64::new(0);
+    let ip_s1 = ip_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    let ip_s2 = ip_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    snap.network_probe.ip_loading = true;
+
+    assert!(try_commit_exit_ip_probe_result(
+        &mut snap,
+        &ip_seq,
+        ip_s2,
+        Ok(IpGeoInfo {
+            provider: IpProviderKind::IpSb,
+            ip: "1.1.1.1".to_string(),
+            ..Default::default()
+        }),
+    ));
+    assert!(!try_commit_exit_ip_probe_result(
+        &mut snap,
+        &ip_seq,
+        ip_s1,
+        Err(anyhow::anyhow!("stale timeout")),
+    ));
+    assert_eq!(
+        snap.network_probe.ip_info.as_ref().unwrap().ip,
+        "1.1.1.1",
+        "stale error must not overwrite newer IP result"
+    );
+    assert!(snap.network_probe.ip_error.is_none());
+
+    // 3. LatencyProbe generation guard
+    let lat_seq = AtomicU64::new(0);
+    let lat_s1 = lat_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    let lat_s2 = lat_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    snap.network_probe.latency_testing = true;
+
+    let mut stale_map = BTreeMap::new();
+    stale_map.insert("https://a.test".to_string(), Some(999));
+    assert!(!try_commit_latency_probe_result(
+        &mut snap, &lat_seq, lat_s1, stale_map
+    ));
+    assert!(snap.network_probe.latency_testing);
+
+    let mut fresh_map = BTreeMap::new();
+    fresh_map.insert("https://a.test".to_string(), Some(42));
+    assert!(try_commit_latency_probe_result(
+        &mut snap, &lat_seq, lat_s2, fresh_map
+    ));
+    assert!(!snap.network_probe.latency_testing);
+    assert_eq!(
+        snap.network_probe.latency_results.get("https://a.test"),
+        Some(&Some(42))
+    );
 }

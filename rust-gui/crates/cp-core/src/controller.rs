@@ -1,20 +1,24 @@
 use crate::dirs;
 use crate::factory;
 use crate::ipc::{
-    push_log_entry_bounded, spawn_realtime_streams, MihomoClient, RealtimeStreamsGuard,
+    apply_connection_snapshot_with_tracker, push_log_entry_bounded,
+    spawn_realtime_streams_with_tracker, ConnectionTracker, MihomoClient, RealtimeStreamsGuard,
 };
 use crate::manager::CoreProcessManager;
 use crate::platform;
 use crate::profile;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use cp_types::{
-    AppConfig, ControledMihomoConfig, CoreCommand, CoreVariant, LogEntry, LogLevel, OutboundMode,
-    OverrideConfig, ProfileConfig, ResourceMetrics, SysProxyConfig, ToastLevel, ToastMessage,
-    UiSnapshot,
+    AppConfig, ControledMihomoConfig, CoreCommand, CoreVariant, IpGeoInfo, IpProviderKind,
+    LogEntry, LogLevel, MihomoDnsAnswer, NetworkLatencyTarget, OpenDirTarget, OutboundMode,
+    OverrideConfig, OverrideItem, ProfileConfig, ProfileCustomRules, ProxyGroupView,
+    ResourceMetrics, RoutePreviewOutcome, RoutePreviewQuery, RuleExtraInfo, RuleItem,
+    SysProxyConfig, ToastLevel, ToastMessage, UiSnapshot,
 };
 use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -141,6 +145,658 @@ enum InternalEvent {
     ScheduledTick {
         id: String,
     },
+    RemoteOverrideAdd {
+        name: String,
+        url: String,
+        result: Result<(String, String, bool)>,
+    },
+    RemoteOverrideUpdate {
+        id: String,
+        result: Result<(String, String, bool)>,
+    },
+}
+
+/// Pure Rust IPv4/IPv6 CIDR containment test (`"192.168.0.0/16"`, `"1.1.1.1/32,no-resolve"`, `"2001:db8::/32"`).
+pub fn ip_cidr_contains(cidr_payload: &str, candidate: IpAddr) -> bool {
+    let cidr_token = cidr_payload.split(',').next().unwrap_or("").trim();
+    if cidr_token.is_empty() {
+        return false;
+    }
+
+    let (net_ip, prefix_opt): (IpAddr, Option<u8>) = match cidr_token.split_once('/') {
+        Some((ip_part, prefix_part)) => {
+            let Ok(ip) = ip_part.trim().parse::<IpAddr>() else {
+                return false;
+            };
+            let Ok(p) = prefix_part.trim().parse::<u8>() else {
+                return false;
+            };
+            (ip, Some(p))
+        }
+        None => {
+            let Ok(ip) = cidr_token.parse::<IpAddr>() else {
+                return false;
+            };
+            (ip, None)
+        }
+    };
+
+    match net_ip {
+        IpAddr::V4(net_v4) => {
+            let prefix = prefix_opt.unwrap_or(32);
+            if prefix > 32 {
+                return false;
+            }
+            let cand_v4 = match candidate {
+                IpAddr::V4(v4) => v4,
+                IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                    Some(mapped) => mapped,
+                    None => return false,
+                },
+            };
+            let mask = if prefix == 0 {
+                0u32
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            (u32::from(net_v4) & mask) == (u32::from(cand_v4) & mask)
+        }
+        IpAddr::V6(net_v6) => {
+            let prefix = prefix_opt.unwrap_or(128);
+            if prefix > 128 {
+                return false;
+            }
+            let IpAddr::V6(cand_v6) = candidate else {
+                return false;
+            };
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            (u128::from(net_v6) & mask) == (u128::from(cand_v6) & mask)
+        }
+    }
+}
+
+/// Checks whether `domain` matches a `DOMAIN-SUFFIX` rule payload (exact match or `.{suffix}` boundary).
+pub fn domain_suffix_matches(domain: &str, suffix_payload: &str) -> bool {
+    let clean_dom = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let clean_suf = suffix_payload
+        .trim()
+        .trim_start_matches("+.")
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean_dom.is_empty() || clean_suf.is_empty() {
+        return false;
+    }
+    clean_dom == clean_suf
+        || (clean_dom.len() > clean_suf.len()
+            && clean_dom.ends_with(&clean_suf)
+            && clean_dom.as_bytes()[clean_dom.len() - clean_suf.len() - 1] == b'.')
+}
+
+fn port_rule_matches(payload: &str, dst_port: u16) -> bool {
+    if dst_port == 0 {
+        return false;
+    }
+    for token in payload.split([',', '/']) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("no-resolve") {
+            continue;
+        }
+        if let Some((start_s, end_s)) = trimmed.split_once('-') {
+            if let (Ok(a), Ok(b)) = (start_s.trim().parse::<u16>(), end_s.trim().parse::<u16>()) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                if (lo..=hi).contains(&dst_port) {
+                    return true;
+                }
+            }
+        } else if trimmed.parse::<u16>() == Ok(dst_port) {
+            return true;
+        }
+    }
+    false
+}
+
+fn process_name_matches(query_proc: &str, rule_payload: &str) -> bool {
+    let q = query_proc.trim();
+    let r = rule_payload.trim();
+    if q.is_empty() || r.is_empty() {
+        return false;
+    }
+    let q_base = q
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(q);
+    let r_base = r
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(r);
+    q_base.eq_ignore_ascii_case(r_base)
+}
+
+fn process_path_matches(query_proc: &str, rule_payload: &str) -> bool {
+    let q = query_proc.trim().replace('\\', "/").to_ascii_lowercase();
+    let r = rule_payload.trim().replace('\\', "/").to_ascii_lowercase();
+    if q.is_empty() || r.is_empty() {
+        return false;
+    }
+    q == r || (q.len() > r.len() && q.ends_with(&r) && q.as_bytes()[q.len() - r.len() - 1] == b'/')
+}
+
+/// Recursively follows `group.now` across `groups` (bounded to 16 hops with cycle detection)
+/// to produce `(outbound_chain, final_exit_node)`.
+pub fn resolve_outbound_chain(
+    start_proxy: &str,
+    groups: &[ProxyGroupView],
+) -> (Vec<String>, String) {
+    let mut chain = Vec::new();
+    let mut visited = HashSet::new();
+    let mut current = start_proxy.trim().to_string();
+    if current.is_empty() {
+        current = "DIRECT".to_string();
+    }
+
+    for _ in 0..16 {
+        chain.push(current.clone());
+        if !visited.insert(current.clone()) {
+            break;
+        }
+        if let Some(group) = groups.iter().find(|g| g.name == current) {
+            let next = group.now.trim();
+            if !next.is_empty() && next != current {
+                current = next.to_string();
+                continue;
+            }
+        }
+        break;
+    }
+
+    let final_exit = chain
+        .last()
+        .cloned()
+        .unwrap_or_else(|| "DIRECT".to_string());
+    (chain, final_exit)
+}
+
+/// Normalizes a user-provided host/IP/URL target into `(clean_host_or_ip, effective_port)`.
+pub fn normalize_route_preview_target(
+    raw_target: &str,
+    default_port: u16,
+) -> Option<(String, u16)> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        let parsed = url::Url::parse(trimmed).ok()?;
+        let host = parsed.host_str()?.trim_matches(['[', ']']).to_string();
+        if host.is_empty() {
+            return None;
+        }
+        let port = parsed
+            .port()
+            .or_else(|| {
+                if default_port > 0 {
+                    Some(default_port)
+                } else {
+                    parsed.port_or_known_default()
+                }
+            })
+            .unwrap_or(443);
+        return Some((host, port));
+    }
+
+    let unbracketed = trimmed.trim_matches(['[', ']']);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return Some((ip.to_string(), default_port));
+    }
+
+    // Handle `[2001:db8::1]:8443` or `example.com:8443`
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((v6_str, port_part)) = rest.split_once("]:") {
+            if let (Ok(ip), Ok(p)) = (v6_str.parse::<IpAddr>(), port_part.parse::<u16>()) {
+                return Some((ip.to_string(), p));
+            }
+        }
+    } else if let Some((host_part, port_part)) = trimmed.rsplit_once(':') {
+        if !host_part.contains(':') && !host_part.trim().is_empty() {
+            if let Ok(p) = port_part.trim().parse::<u16>() {
+                return Some((host_part.trim().to_string(), p));
+            }
+        }
+    }
+
+    Some((unbracketed.to_string(), default_port))
+}
+
+/// Pure deterministic route-matching simulation engine over `OutboundMode`, `rules`, and `groups`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_route_preview(
+    query: &RoutePreviewQuery,
+    clean_target: &str,
+    effective_port: u16,
+    outbound_mode: OutboundMode,
+    rules: &[RuleItem],
+    groups: &[ProxyGroupView],
+    dns_answers: Vec<MihomoDnsAnswer>,
+    resolved_ips: Vec<String>,
+    dns_error: Option<String>,
+) -> RoutePreviewOutcome {
+    let effective_network = if query.network.trim().is_empty() {
+        "tcp".to_string()
+    } else {
+        query.network.trim().to_ascii_lowercase()
+    };
+
+    match outbound_mode {
+        OutboundMode::Direct => {
+            return RoutePreviewOutcome {
+                query_target: clean_target.to_string(),
+                dst_port: effective_port,
+                network: effective_network,
+                outbound_mode,
+                dns_answers,
+                resolved_ips,
+                dns_error,
+                matched_rule_index: None,
+                matched_rule_type: "DIRECT".to_string(),
+                matched_rule_payload: String::new(),
+                outbound_chain: vec!["DIRECT".to_string()],
+                final_exit_node: "DIRECT".to_string(),
+            };
+        }
+        OutboundMode::Global => {
+            let (chain, final_exit) = resolve_outbound_chain("GLOBAL", groups);
+            return RoutePreviewOutcome {
+                query_target: clean_target.to_string(),
+                dst_port: effective_port,
+                network: effective_network,
+                outbound_mode,
+                dns_answers,
+                resolved_ips,
+                dns_error,
+                matched_rule_index: None,
+                matched_rule_type: "GLOBAL".to_string(),
+                matched_rule_payload: String::new(),
+                outbound_chain: chain,
+                final_exit_node: final_exit,
+            };
+        }
+        OutboundMode::Rule => {}
+    }
+
+    let is_ip_literal = clean_target.parse::<IpAddr>().is_ok();
+    let domain_opt = (!is_ip_literal).then_some(clean_target);
+    let parsed_ips: Vec<IpAddr> = resolved_ips
+        .iter()
+        .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+        .collect();
+
+    for rule in rules {
+        if rule.extra.as_ref().is_some_and(|e| e.disabled) {
+            continue;
+        }
+        let rtype = rule.rule_type.trim().to_ascii_uppercase();
+        let payload = rule.payload.trim();
+
+        let matched = match rtype.as_str() {
+            "DOMAIN" => domain_opt.is_some_and(|dom| {
+                dom.trim_end_matches('.')
+                    .eq_ignore_ascii_case(payload.trim_end_matches('.'))
+            }),
+            "DOMAIN-SUFFIX" => domain_opt.is_some_and(|dom| domain_suffix_matches(dom, payload)),
+            "DOMAIN-KEYWORD" => domain_opt.is_some_and(|dom| {
+                let kw = payload.to_ascii_lowercase();
+                !kw.is_empty() && dom.to_ascii_lowercase().contains(&kw)
+            }),
+            "IP-CIDR" | "IP-CIDR6" => parsed_ips
+                .iter()
+                .any(|&cand_ip| ip_cidr_contains(payload, cand_ip)),
+            "DST-PORT" => port_rule_matches(payload, effective_port),
+            "PROCESS-NAME" => process_name_matches(&query.process_name, payload),
+            "PROCESS-PATH" => process_path_matches(&query.process_name, payload),
+            "NETWORK" => effective_network.eq_ignore_ascii_case(payload),
+            "MATCH" | "FINAL" => true,
+            _ => false,
+        };
+
+        if matched {
+            let (chain, final_exit) = resolve_outbound_chain(&rule.proxy, groups);
+            return RoutePreviewOutcome {
+                query_target: clean_target.to_string(),
+                dst_port: effective_port,
+                network: effective_network,
+                outbound_mode,
+                dns_answers,
+                resolved_ips,
+                dns_error,
+                matched_rule_index: Some(rule.index),
+                matched_rule_type: rule.rule_type.clone(),
+                matched_rule_payload: rule.payload.clone(),
+                outbound_chain: chain,
+                final_exit_node: final_exit,
+            };
+        }
+    }
+
+    RoutePreviewOutcome {
+        query_target: clean_target.to_string(),
+        dst_port: effective_port,
+        network: effective_network,
+        outbound_mode,
+        dns_answers,
+        resolved_ips,
+        dns_error,
+        matched_rule_index: None,
+        matched_rule_type: "UNMATCHED".to_string(),
+        matched_rule_payload: String::new(),
+        outbound_chain: vec!["DIRECT".to_string()],
+        final_exit_node: "DIRECT".to_string(),
+    }
+}
+
+/// Validates and normalizes a custom website latency target URL (prepending `https://` if scheme is omitted).
+pub fn normalize_latency_target_url(raw_url: &str) -> Result<url::Url> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("测速目标 URL 不能为空");
+    }
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.contains("://") {
+        anyhow::bail!("测速目标仅支持 http:// 或 https:// 协议");
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = url::Url::parse(&with_scheme).context("测速目标 URL 格式无效")?;
+    if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+        anyhow::bail!("测速目标 URL 缺少有效主机名");
+    }
+    Ok(parsed)
+}
+
+fn pick_non_empty_str(candidates: &[Option<&serde_json::Value>]) -> Option<String> {
+    for opt in candidates {
+        if let Some(s) = opt.and_then(serde_json::Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn pick_f64(candidates: &[Option<&serde_json::Value>]) -> Option<f64> {
+    for opt in candidates {
+        let Some(val) = *opt else {
+            continue;
+        };
+        match val {
+            serde_json::Value::Number(n) => {
+                if let Some(f) = n.as_f64().filter(|v| v.is_finite()) {
+                    return Some(f);
+                }
+            }
+            serde_json::Value::String(s) => {
+                if let Ok(f) = s.trim().parse::<f64>() {
+                    if f.is_finite() {
+                        return Some(f);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn pick_bool(candidates: &[Option<&serde_json::Value>]) -> Option<bool> {
+    for opt in candidates {
+        let Some(val) = *opt else {
+            continue;
+        };
+        match val {
+            serde_json::Value::Bool(b) => return Some(*b),
+            serde_json::Value::String(s) => {
+                let lower = s.trim().to_ascii_lowercase();
+                if lower == "true" {
+                    return Some(true);
+                }
+                if lower == "false" {
+                    return Some(false);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_timezone_value(val: Option<&serde_json::Value>) -> Option<String> {
+    match val? {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        serde_json::Value::Object(map) => pick_non_empty_str(&[
+            map.get("id"),
+            map.get("name"),
+            map.get("tz"),
+            map.get("utc"),
+        ]),
+        _ => None,
+    }
+}
+
+fn extract_asn_number(val: Option<&serde_json::Value>) -> Option<u64> {
+    match val? {
+        serde_json::Value::Number(n) => n.as_u64().filter(|&v| v > 0),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            let without_prefix = if trimmed.len() >= 2 && trimmed[..2].eq_ignore_ascii_case("as") {
+                trimmed[2..].trim_start()
+            } else {
+                trimmed
+            };
+            let digits: String = without_prefix
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse::<u64>().ok().filter(|&v| v > 0)
+        }
+        serde_json::Value::Object(map) => {
+            extract_asn_number(map.get("asn").or_else(|| map.get("number")))
+        }
+        _ => None,
+    }
+}
+
+fn extract_as_org_text(raw_as: &str) -> Option<String> {
+    let trimmed = raw_as.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 2 && trimmed[..2].eq_ignore_ascii_case("as") {
+        let after_as = trimmed[2..].trim_start();
+        let rest = after_as.trim_start_matches(|c: char| c.is_ascii_digit());
+        let cleaned = rest.trim_start_matches([' ', '-', ':']).trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned.to_string());
+        }
+        return None;
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Parses JSON responses from all 5 supported exit-IP GeoIP providers (`ip.sb`, `ipwho.is`,
+/// `ipapi.is`, `internetdata.io`, `ip2location.io`) into a unified [`IpGeoInfo`].
+pub fn parse_exit_ip_geo_json(provider: IpProviderKind, raw_json: &str) -> Result<IpGeoInfo> {
+    let root: serde_json::Value =
+        serde_json::from_str(raw_json.trim()).context("解析出口 IP 检测 JSON 失败")?;
+    let Some(obj) = root.as_object() else {
+        anyhow::bail!("出口 IP 检测响应根节点不是 JSON 对象");
+    };
+
+    if obj.get("success") == Some(&serde_json::Value::Bool(false)) {
+        let msg = pick_non_empty_str(&[obj.get("message"), obj.get("error")])
+            .unwrap_or_else(|| "上游 IP 接口返回失败状态".to_string());
+        anyhow::bail!("出口 IP 检测失败: {msg}");
+    }
+
+    let loc = obj.get("location");
+    let conn = obj.get("connection");
+    let asn_obj = obj.get("asn").filter(|v| v.is_object());
+    let company = obj.get("company");
+    let security = obj.get("security");
+
+    let ip = pick_non_empty_str(&[
+        obj.get("ip"),
+        obj.get("query"),
+        obj.get("ipAddress"),
+        obj.get("ip_address"),
+    ])
+    .ok_or_else(|| {
+        let err_hint = pick_non_empty_str(&[obj.get("message"), obj.get("error")])
+            .unwrap_or_else(|| "响应缺少 ip/query 字段".to_string());
+        anyhow::anyhow!("解析出口 IP 失败: {err_hint}")
+    })?;
+
+    let mut country_code = pick_non_empty_str(&[
+        obj.get("country_code"),
+        obj.get("countryCode"),
+        loc.and_then(|l| l.get("country_code")),
+        loc.and_then(|l| l.get("countryCode")),
+    ])
+    .map(|c| c.to_ascii_uppercase());
+
+    let explicit_country_name = pick_non_empty_str(&[
+        obj.get("country_name"),
+        obj.get("countryName"),
+        loc.and_then(|l| l.get("country_name")),
+        loc.and_then(|l| l.get("countryName")),
+    ]);
+    let raw_country = pick_non_empty_str(&[obj.get("country"), loc.and_then(|l| l.get("country"))]);
+    if country_code.is_none() {
+        if let Some(ref rc) = raw_country {
+            if rc.len() == 2 && rc.chars().all(|c| c.is_ascii_alphabetic()) {
+                country_code = Some(rc.to_ascii_uppercase());
+            }
+        }
+    }
+    let country = explicit_country_name.or(raw_country);
+
+    let region = pick_non_empty_str(&[
+        obj.get("region_name"),
+        obj.get("regionName"),
+        obj.get("region"),
+        obj.get("state"),
+        loc.and_then(|l| l.get("state")),
+        loc.and_then(|l| l.get("region_name")),
+        loc.and_then(|l| l.get("region")),
+    ]);
+
+    let city = pick_non_empty_str(&[
+        obj.get("city"),
+        obj.get("city_name"),
+        obj.get("cityName"),
+        loc.and_then(|l| l.get("city")),
+        loc.and_then(|l| l.get("city_name")),
+    ]);
+
+    let timezone = [
+        obj.get("timezone"),
+        obj.get("time_zone"),
+        obj.get("timeZone"),
+        loc.and_then(|l| l.get("timezone")),
+        loc.and_then(|l| l.get("time_zone")),
+    ]
+    .into_iter()
+    .find_map(extract_timezone_value);
+
+    let latitude = pick_f64(&[
+        obj.get("latitude"),
+        obj.get("lat"),
+        loc.and_then(|l| l.get("latitude")),
+        loc.and_then(|l| l.get("lat")),
+    ]);
+    let longitude = pick_f64(&[
+        obj.get("longitude"),
+        obj.get("lon"),
+        obj.get("lng"),
+        loc.and_then(|l| l.get("longitude")),
+        loc.and_then(|l| l.get("lon")),
+    ]);
+
+    let asn = [
+        obj.get("asn"),
+        conn.and_then(|c| c.get("asn")),
+        obj.get("as"),
+        obj.get("asn_number"),
+    ]
+    .into_iter()
+    .find_map(extract_asn_number);
+
+    let org = pick_non_empty_str(&[
+        obj.get("org"),
+        obj.get("organization"),
+        obj.get("asn_organization"),
+        obj.get("as_org"),
+        obj.get("asOrg"),
+        obj.get("as_name"),
+        obj.get("asname"),
+        asn_obj.and_then(|a| a.get("org")),
+        asn_obj.and_then(|a| a.get("name")),
+        conn.and_then(|c| c.get("org")),
+        company.and_then(|c| c.get("name")),
+    ])
+    .or_else(|| {
+        obj.get("as")
+            .and_then(serde_json::Value::as_str)
+            .and_then(extract_as_org_text)
+    });
+
+    let isp = pick_non_empty_str(&[
+        obj.get("isp"),
+        conn.and_then(|c| c.get("isp")),
+        asn_obj.and_then(|a| a.get("isp")),
+        company.and_then(|c| c.get("name")),
+    ]);
+
+    let is_proxy = pick_bool(&[
+        obj.get("is_proxy"),
+        obj.get("isProxy"),
+        obj.get("proxy"),
+        security.and_then(|s| s.get("proxy")),
+        security.and_then(|s| s.get("is_proxy")),
+    ]);
+    let is_vpn = pick_bool(&[
+        obj.get("is_vpn"),
+        obj.get("isVpn"),
+        obj.get("vpn"),
+        security.and_then(|s| s.get("vpn")),
+        security.and_then(|s| s.get("is_vpn")),
+    ]);
+
+    Ok(IpGeoInfo {
+        provider,
+        ip,
+        country,
+        country_code,
+        region,
+        city,
+        timezone,
+        latitude,
+        longitude,
+        asn,
+        org,
+        isp,
+        is_proxy,
+        is_vpn,
+    })
 }
 
 fn load_config_with_backup<T, F>(
@@ -268,6 +924,7 @@ pub(crate) struct ControllerState {
     override_cfg: OverrideConfig,
     process_mgr: CoreProcessManager,
     streams_guard: Option<RealtimeStreamsGuard>,
+    conn_tracker: Arc<Mutex<ConnectionTracker>>,
     snapshot: Arc<RwLock<UiSnapshot>>,
     repaint_notify: Arc<dyn Fn() + Send + Sync>,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
@@ -276,9 +933,64 @@ pub(crate) struct ControllerState {
     inflight_sys_proxy_task: Option<tokio::task::JoinHandle<Result<()>>>,
     sys_proxy_touched_enable: bool,
     elevated_handoff_exit: bool,
+    relaunch_after_shutdown: bool,
     exit_cleanup: EmergencyExitCleanup,
     profile_updaters: HashMap<String, (String, tokio::task::JoinHandle<()>)>,
     inflight_scheduled_updates: Arc<Mutex<HashSet<String>>>,
+    route_preview_seq: Arc<AtomicU64>,
+    exit_ip_probe_seq: Arc<AtomicU64>,
+    latency_probe_seq: Arc<AtomicU64>,
+}
+
+pub(crate) fn try_commit_latency_probe_result(
+    snap: &mut UiSnapshot,
+    seq_counter: &AtomicU64,
+    my_seq: u64,
+    results: BTreeMap<String, Option<u32>>,
+) -> bool {
+    if seq_counter.load(Ordering::Acquire) != my_seq {
+        return false;
+    }
+    snap.network_probe.latency_results = results;
+    snap.network_probe.latency_testing = false;
+    true
+}
+
+pub(crate) fn try_commit_exit_ip_probe_result(
+    snap: &mut UiSnapshot,
+    seq_counter: &AtomicU64,
+    my_seq: u64,
+    probe_res: Result<IpGeoInfo>,
+) -> bool {
+    if seq_counter.load(Ordering::Acquire) != my_seq {
+        return false;
+    }
+    snap.network_probe.ip_loading = false;
+    match probe_res {
+        Ok(info) => {
+            snap.network_probe.ip_info = Some(info);
+            snap.network_probe.ip_error = None;
+        }
+        Err(err) => {
+            snap.network_probe.ip_error = Some(format!("{err:#}"));
+        }
+    }
+    true
+}
+
+pub(crate) fn try_commit_route_preview_result(
+    snap: &mut UiSnapshot,
+    seq_counter: &AtomicU64,
+    my_seq: u64,
+    outcome: RoutePreviewOutcome,
+) -> bool {
+    if seq_counter.load(Ordering::Acquire) != my_seq {
+        return false;
+    }
+    snap.network_probe.route_preview_loading = false;
+    snap.network_probe.route_preview_error = None;
+    snap.network_probe.route_preview = Some(outcome);
+    true
 }
 
 pub(crate) fn parse_live_outbound_mode(remote_cfg: &serde_json::Value) -> Option<OutboundMode> {
@@ -650,7 +1362,7 @@ impl ControllerState {
                 {
                     let mut snap = self.snapshot.write();
                     snap.editing_profile_id = Some(safe_id);
-                    snap.editing_profile_yaml = yaml_content;
+                    snap.editing_profile_yaml = Arc::new(yaml_content);
                     snap.editing_profile_loading = false;
                     snap.editing_profile_saving = false;
                     snap.editing_profile_revision = snap.editing_profile_revision.wrapping_add(1);
@@ -664,14 +1376,52 @@ impl ControllerState {
         }
     }
 
+    fn is_override_active_for_current(&self, ov_id: &str) -> bool {
+        if self
+            .override_cfg
+            .items
+            .iter()
+            .any(|item| item.id == ov_id && item.global)
+        {
+            return true;
+        }
+        if let Some(current_id) = self.profile_cfg.current.as_deref() {
+            if let Some(prof) = self.profile_cfg.items.iter().find(|p| p.id == current_id) {
+                if prof.overrides.iter().any(|bound| bound == ov_id) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn effective_probe_proxy_port(&self) -> Option<u16> {
+        let is_running = self.process_mgr.client().is_some() || self.snapshot.read().core_running;
+        if !is_running {
+            return None;
+        }
+        let mixed = self
+            .live_listener_ports
+            .map(|(m, _, _)| m)
+            .filter(|_| self.process_mgr.is_attached_external())
+            .unwrap_or(self.mihomo_cfg.mixed_port);
+        if mixed > 0 {
+            Some(mixed)
+        } else {
+            self.active_system_proxy_port()
+        }
+    }
+
     fn restart_realtime_streams(&mut self, client: &MihomoClient) {
         if let Some(old) = self.streams_guard.take() {
             old.stop();
         }
-        let guard = spawn_realtime_streams(
+        self.conn_tracker.lock().reset();
+        let guard = spawn_realtime_streams_with_tracker(
             client.clone(),
             self.mihomo_cfg.log_level.clone(),
             Arc::clone(&self.snapshot),
+            Arc::clone(&self.conn_tracker),
             Arc::clone(&self.repaint_notify),
         );
         self.streams_guard = Some(guard);
@@ -795,26 +1545,34 @@ impl ControllerState {
 
         // Resolve live `/configs` BEFORE requesting mode-dependent proxy groups so attaching to a
         // core running `rule`/`global` while local `mihomo.yaml` says `direct` never filters out groups.
-        let Ok((ver_res, rules_res, conns_res, (cfg_res, proxies_res))) =
-            abort_on_shutdown!(self.shutdown_req_rx, async {
-                Ok::<_, anyhow::Error>(tokio::join!(
-                    client.get_version(),
-                    client.get_rules(),
-                    client.get_connections(),
-                    async {
-                        let cfg_res = client.get_configs().await;
-                        let effective_mode = cfg_res
-                            .as_ref()
-                            .ok()
-                            .and_then(parse_live_outbound_mode)
-                            .unwrap_or(fallback_mode);
-                        let proxies_res = client
-                            .get_proxies_with_context(effective_mode, &group_order)
-                            .await;
-                        (cfg_res, proxies_res)
-                    },
-                ))
-            })
+        let Ok((
+            ver_res,
+            rules_res,
+            conns_res,
+            proxy_provs_res,
+            rule_provs_res,
+            (cfg_res, proxies_res),
+        )) = abort_on_shutdown!(self.shutdown_req_rx, async {
+            Ok::<_, anyhow::Error>(tokio::join!(
+                client.get_version(),
+                client.get_rules(),
+                client.get_connections(),
+                client.get_proxy_providers(),
+                client.get_rule_providers(),
+                async {
+                    let cfg_res = client.get_configs().await;
+                    let effective_mode = cfg_res
+                        .as_ref()
+                        .ok()
+                        .and_then(parse_live_outbound_mode)
+                        .unwrap_or(fallback_mode);
+                    let proxies_res = client
+                        .get_proxies_with_context(effective_mode, &group_order)
+                        .await;
+                    (cfg_res, proxies_res)
+                },
+            ))
+        })
         else {
             return;
         };
@@ -827,13 +1585,24 @@ impl ControllerState {
                 snap.metrics.ipc_endpoint = client.endpoint().display_name();
             }
             if let Ok(groups) = proxies_res {
-                snap.groups = groups;
+                snap.groups = Arc::new(groups);
+            }
+            if let Ok(proxy_provs) = proxy_provs_res {
+                snap.proxy_providers = Arc::new(proxy_provs);
+            }
+            if let Ok(rule_provs) = rule_provs_res {
+                snap.rule_providers = Arc::new(rule_provs);
             }
             if let Ok(rules) = rules_res {
-                snap.rules = rules;
+                snap.rules = Arc::new(rules);
             }
             if let Ok(conns) = conns_res {
-                snap.connections = conns;
+                apply_connection_snapshot_with_tracker(
+                    &self.conn_tracker,
+                    &mut snap,
+                    conns,
+                    Instant::now(),
+                );
             }
             if let Ok(remote_cfg) = cfg_res {
                 let parse_port = |key: &str| -> Option<u16> {
@@ -1329,6 +2098,131 @@ impl ControllerState {
                     });
                 });
             }
+
+            InternalEvent::RemoteOverrideAdd { name, url, result } => match result {
+                Ok((content, ext, via_proxy)) => {
+                    let id = profile::generate_profile_id();
+                    let display_name = if name.trim().is_empty() {
+                        url::Url::parse(url.trim())
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_string))
+                            .unwrap_or_else(|| format!("远程覆写 {id}"))
+                    } else {
+                        name.trim().to_string()
+                    };
+                    let path = dirs::override_file_path(&self.data_dir, &id, &ext);
+                    if let Err(err) = dirs::atomic_write_str(&path, &content) {
+                        self.toast(ToastLevel::Error, format!("写入远程覆写文件失败: {err:#}"));
+                        return;
+                    }
+                    let item = OverrideItem {
+                        id,
+                        name: display_name.clone(),
+                        override_type: "remote".to_string(),
+                        url: Some(url.trim().to_string()),
+                        ext,
+                        global: false,
+                        updated: Some(profile::now_unix_ms()),
+                        extra: BTreeMap::new(),
+                    };
+                    self.override_cfg.items.push(item);
+                    if let Err(err) = dirs::save_override_config(&self.data_dir, &self.override_cfg)
+                    {
+                        self.toast(ToastLevel::Error, format!("保存覆写列表失败: {err:#}"));
+                        return;
+                    }
+                    self.sync_configs_to_snapshot();
+                    let route_tag = if via_proxy {
+                        "（经本地代理）"
+                    } else {
+                        ""
+                    };
+                    self.toast(
+                        ToastLevel::Success,
+                        format!("已添加远程覆写「{display_name}」{route_tag}"),
+                    );
+                }
+                Err(err) => {
+                    self.toast(ToastLevel::Error, format!("拉取远程覆写失败: {err:#}"));
+                }
+            },
+
+            InternalEvent::RemoteOverrideUpdate { id, result } => match result {
+                Ok((content, ext, via_proxy)) => {
+                    let Ok(safe_id) = dirs::validate_safe_id(&id).map(str::to_string) else {
+                        return;
+                    };
+                    let Some(idx) = self
+                        .override_cfg
+                        .items
+                        .iter()
+                        .position(|item| item.id == safe_id)
+                    else {
+                        self.toast(ToastLevel::Warning, "待更新的远程覆写项已不存在");
+                        return;
+                    };
+                    let effective_ext = if self.override_cfg.items[idx].ext.trim().is_empty() {
+                        ext
+                    } else {
+                        self.override_cfg.items[idx].ext.clone()
+                    };
+                    let path = dirs::resolve_existing_override_path(
+                        &self.data_dir,
+                        &safe_id,
+                        &effective_ext,
+                    );
+                    let prev_content = fs::read_to_string(&path).ok();
+                    if let Err(err) = dirs::atomic_write_str(&path, &content) {
+                        self.toast(ToastLevel::Error, format!("写入远程覆写更新失败: {err:#}"));
+                        return;
+                    }
+                    self.override_cfg.items[idx].updated = Some(profile::now_unix_ms());
+                    let item_name = self.override_cfg.items[idx].name.clone();
+                    let _ = dirs::save_override_config(&self.data_dir, &self.override_cfg);
+
+                    if self.is_override_active_for_current(&safe_id) {
+                        if self.process_mgr.client().is_some() {
+                            if let Err(err) = self.apply_compiled_config(false).await {
+                                if let Some(prev) = prev_content {
+                                    let _ = dirs::atomic_write_str(&path, &prev);
+                                    let _ = self.compile_work_config();
+                                }
+                                self.toast(
+                                    ToastLevel::Error,
+                                    format!(
+                                        "远程覆写「{item_name}」热重载失败，已回滚原文件: {err:#}"
+                                    ),
+                                );
+                                return;
+                            }
+                        } else {
+                            let _ = self.compile_work_config();
+                        }
+                    }
+
+                    {
+                        let mut snap = self.snapshot.write();
+                        if snap.editing_override_id.as_deref() == Some(safe_id.as_str()) {
+                            snap.editing_override_yaml = Arc::new(content);
+                            snap.editing_override_revision =
+                                snap.editing_override_revision.wrapping_add(1);
+                        }
+                    }
+                    self.sync_configs_to_snapshot();
+                    let route_tag = if via_proxy {
+                        "（经本地代理）"
+                    } else {
+                        ""
+                    };
+                    self.toast(
+                        ToastLevel::Success,
+                        format!("远程覆写「{item_name}」更新完成{route_tag}"),
+                    );
+                }
+                Err(err) => {
+                    self.toast(ToastLevel::Error, format!("更新远程覆写失败: {err:#}"));
+                }
+            },
         }
     }
 
@@ -1444,7 +2338,10 @@ impl ControllerState {
                     Ok(()) => {
                         {
                             let mut snap = self.snapshot.write();
-                            if let Some(g) = snap.groups.iter_mut().find(|g| g.name == group) {
+                            if let Some(g) = Arc::make_mut(&mut snap.groups)
+                                .iter_mut()
+                                .find(|g| g.name == group)
+                            {
                                 g.now = proxy.clone();
                             }
                         }
@@ -1494,21 +2391,27 @@ impl ControllerState {
                     return true;
                 };
 
-                let node_names: Vec<String> = {
+                let nodes: Vec<(String, Option<String>)> = {
                     let mut snap = self.snapshot.write();
-                    if let Some(g) = snap.groups.iter_mut().find(|g| g.name == group) {
+                    if let Some(g) = Arc::make_mut(&mut snap.groups)
+                        .iter_mut()
+                        .find(|g| g.name == group)
+                    {
                         if g.testing {
                             return true;
                         }
                         g.testing = true;
-                        g.all.iter().map(|n| n.name.clone()).collect()
+                        g.all
+                            .iter()
+                            .map(|n| (n.name.clone(), n.provider_name.clone()))
+                            .collect()
                     } else {
                         Vec::new()
                     }
                 };
                 (self.repaint_notify)();
 
-                if node_names.is_empty() {
+                if nodes.is_empty() {
                     self.toast(
                         ToastLevel::Warning,
                         format!("策略组 [{group}] 为空或不存在"),
@@ -1524,12 +2427,7 @@ impl ControllerState {
 
                 tokio::spawn(async move {
                     let results = client
-                        .test_group_delays_concurrent(
-                            node_names,
-                            &test_url,
-                            timeout_ms,
-                            concurrency,
-                        )
+                        .test_group_nodes_concurrent(nodes, &test_url, timeout_ms, concurrency)
                         .await;
                     let mut ok_count = 0usize;
                     let mut best: Option<(String, u32)> = None;
@@ -1543,7 +2441,7 @@ impl ControllerState {
                     }
                     {
                         let mut snap = snap_clone.write();
-                        for g in &mut snap.groups {
+                        for g in Arc::make_mut(&mut snap.groups).iter_mut() {
                             if g.name == group {
                                 g.testing = false;
                             }
@@ -1577,9 +2475,12 @@ impl ControllerState {
                     return true;
                 };
 
-                let (existing_best, node_names) = {
+                let (existing_best, nodes) = {
                     let mut snap = self.snapshot.write();
-                    if let Some(g) = snap.groups.iter_mut().find(|g| g.name == group) {
+                    if let Some(g) = Arc::make_mut(&mut snap.groups)
+                        .iter_mut()
+                        .find(|g| g.name == group)
+                    {
                         let best = g
                             .all
                             .iter()
@@ -1587,18 +2488,22 @@ impl ControllerState {
                                 n.delay_ms.filter(|&d| d > 0).map(|d| (n.name.clone(), d))
                             })
                             .min_by_key(|(_, d)| *d);
-                        let names: Vec<String> = g.all.iter().map(|n| n.name.clone()).collect();
+                        let node_pairs: Vec<(String, Option<String>)> = g
+                            .all
+                            .iter()
+                            .map(|n| (n.name.clone(), n.provider_name.clone()))
+                            .collect();
                         if best.is_none() {
                             g.testing = true;
                         }
-                        (best, names)
+                        (best, node_pairs)
                     } else {
                         (None, Vec::new())
                     }
                 };
                 (self.repaint_notify)();
 
-                if node_names.is_empty() {
+                if nodes.is_empty() {
                     self.toast(
                         ToastLevel::Warning,
                         format!("策略组 [{group}] 不存在或无节点"),
@@ -1618,16 +2523,11 @@ impl ControllerState {
                         Some(pair)
                     } else {
                         let results = client
-                            .test_group_delays_concurrent(
-                                node_names,
-                                &test_url,
-                                timeout_ms,
-                                concurrency,
-                            )
+                            .test_group_nodes_concurrent(nodes, &test_url, timeout_ms, concurrency)
                             .await;
                         {
                             let mut snap = snap_clone.write();
-                            for g in &mut snap.groups {
+                            for g in Arc::make_mut(&mut snap.groups).iter_mut() {
                                 if g.name == group {
                                     g.testing = false;
                                 }
@@ -1654,8 +2554,9 @@ impl ControllerState {
                                     }
                                     {
                                         let mut snap = snap_clone.write();
-                                        if let Some(g) =
-                                            snap.groups.iter_mut().find(|g| g.name == group)
+                                        if let Some(g) = Arc::make_mut(&mut snap.groups)
+                                            .iter_mut()
+                                            .find(|g| g.name == group)
                                         {
                                             g.now = best_node.clone();
                                         }
@@ -1697,17 +2598,36 @@ impl ControllerState {
                     return true;
                 };
 
+                let provider_opt = {
+                    let snap = self.snapshot.read();
+                    snap.groups
+                        .iter()
+                        .filter(|g| g.name == group)
+                        .chain(snap.groups.iter())
+                        .flat_map(|g| g.all.iter())
+                        .find(|n| n.name == proxy)
+                        .and_then(|n| n.provider_name.clone())
+                };
+
                 let test_url = self.app_cfg.delay_test_url.clone();
                 let timeout_ms = self.app_cfg.delay_test_timeout;
                 let snap_clone = Arc::clone(&self.snapshot);
                 let notify_clone = Arc::clone(&self.repaint_notify);
 
                 tokio::spawn(async move {
-                    match client.test_proxy_delay(&proxy, &test_url, timeout_ms).await {
+                    match client
+                        .test_proxy_delay_with_provider(
+                            &proxy,
+                            provider_opt.as_deref(),
+                            &test_url,
+                            timeout_ms,
+                        )
+                        .await
+                    {
                         Ok(ms) => {
                             {
                                 let mut snap = snap_clone.write();
-                                for g in &mut snap.groups {
+                                for g in Arc::make_mut(&mut snap.groups).iter_mut() {
                                     for node in &mut g.all {
                                         if node.name == proxy {
                                             node.delay_ms = Some(ms);
@@ -1726,7 +2646,7 @@ impl ControllerState {
                         Err(err) => {
                             {
                                 let mut snap = snap_clone.write();
-                                for g in &mut snap.groups {
+                                for g in Arc::make_mut(&mut snap.groups).iter_mut() {
                                     for node in &mut g.all {
                                         if node.name == proxy {
                                             node.delay_ms = None;
@@ -2382,11 +3302,16 @@ impl ControllerState {
                     let mut snap = self.snapshot.write();
                     if snap.editing_profile_id.as_deref() == Some(safe_id.as_str()) {
                         snap.editing_profile_id = None;
-                        snap.editing_profile_yaml.clear();
+                        snap.editing_profile_yaml = Arc::new(String::new());
                         snap.editing_profile_loading = false;
                         snap.editing_profile_saving = false;
                         snap.editing_profile_revision =
                             snap.editing_profile_revision.wrapping_add(1);
+                    }
+                    if snap.custom_rules_profile_id.as_deref() == Some(safe_id.as_str()) {
+                        snap.custom_rules_profile_id = None;
+                        snap.custom_rules = ProfileCustomRules::default();
+                        snap.custom_rules_revision = snap.custom_rules_revision.wrapping_add(1);
                     }
                 }
                 self.reconcile_profile_auto_updaters(false);
@@ -2398,13 +3323,89 @@ impl ControllerState {
                 self.toast(ToastLevel::Success, format!("已删除订阅「{removed_name}」"));
             }
 
+            CoreCommand::UpdateProfileMeta {
+                id,
+                name,
+                url,
+                auto_update,
+                interval,
+                overrides,
+            } => {
+                let safe_id = match dirs::validate_safe_id(&id) {
+                    Ok(s) => s.to_string(),
+                    Err(err) => {
+                        self.toast(ToastLevel::Error, format!("非法订阅 ID: {err:#}"));
+                        return true;
+                    }
+                };
+                let prev_profile_cfg = self.profile_cfg.clone();
+                let Some(item) = self.profile_cfg.items.iter_mut().find(|p| p.id == safe_id) else {
+                    self.toast(ToastLevel::Warning, format!("未找到订阅 ID: {safe_id}"));
+                    return true;
+                };
+
+                if !name.trim().is_empty() {
+                    item.name = name.trim().to_string();
+                }
+                let cleaned_url = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+                if item.profile_type.eq_ignore_ascii_case("remote") || cleaned_url.is_some() {
+                    item.url = cleaned_url;
+                }
+                item.unknown.insert(
+                    "autoUpdate".to_string(),
+                    serde_yaml_ng::Value::Bool(auto_update),
+                );
+                item.interval = interval;
+
+                let clean_overrides: Vec<String> = overrides
+                    .into_iter()
+                    .filter_map(|oid| dirs::validate_safe_id(&oid).ok().map(str::to_string))
+                    .collect();
+                let overrides_changed = item.overrides != clean_overrides;
+                item.overrides = clean_overrides;
+                let updated_name = item.name.clone();
+
+                if let Err(err) = dirs::save_profile_config(&self.data_dir, &self.profile_cfg) {
+                    self.profile_cfg = prev_profile_cfg;
+                    self.toast(ToastLevel::Error, format!("保存订阅属性失败: {err:#}"));
+                    return true;
+                }
+
+                let is_current = self.profile_cfg.current.as_deref() == Some(safe_id.as_str());
+                if is_current && overrides_changed {
+                    if self.process_mgr.client().is_some() {
+                        if let Err(err) = self.apply_compiled_config(false).await {
+                            self.profile_cfg = prev_profile_cfg;
+                            let _ = dirs::save_profile_config(&self.data_dir, &self.profile_cfg);
+                            let _ = self.compile_work_config();
+                            self.reconcile_profile_auto_updaters(false);
+                            self.sync_configs_to_snapshot();
+                            self.toast(
+                                ToastLevel::Error,
+                                format!("订阅覆写组合热重载未通过，已回滚修改: {err:#}"),
+                            );
+                            return true;
+                        }
+                    } else {
+                        let _ = self.compile_work_config();
+                    }
+                }
+
+                self.reconcile_profile_auto_updaters(false);
+                self.sync_configs_to_snapshot();
+                self.toast(
+                    ToastLevel::Success,
+                    format!("已更新订阅「{updated_name}」属性设置"),
+                );
+            }
+
             CoreCommand::LoadProfileRawYaml { id } => {
                 {
                     let mut snap = self.snapshot.write();
                     snap.editing_profile_id = Some(id.clone());
                     snap.editing_profile_loading = true;
                     snap.editing_profile_saving = false;
-                    snap.editing_profile_yaml.clear();
+                    snap.editing_profile_yaml = Arc::new(String::new());
                 }
                 (self.repaint_notify)();
 
@@ -2413,7 +3414,7 @@ impl ControllerState {
                         {
                             let mut snap = self.snapshot.write();
                             snap.editing_profile_id = Some(id);
-                            snap.editing_profile_yaml = yaml;
+                            snap.editing_profile_yaml = Arc::new(yaml);
                             snap.editing_profile_loading = false;
                             snap.editing_profile_revision =
                                 snap.editing_profile_revision.wrapping_add(1);
@@ -2446,6 +3447,151 @@ impl ControllerState {
                 (self.repaint_notify)();
             }
 
+            CoreCommand::LoadProfileCustomRules { id } => {
+                {
+                    let mut snap = self.snapshot.write();
+                    snap.custom_rules_loading = true;
+                    snap.custom_rules_profile_id = Some(id.clone());
+                }
+                (self.repaint_notify)();
+
+                let effective_id = if id.trim().is_empty() {
+                    "default".to_string()
+                } else {
+                    match dirs::validate_safe_id(&id) {
+                        Ok(s) => s.to_string(),
+                        Err(err) => {
+                            self.snapshot.write().custom_rules_loading = false;
+                            self.toast(ToastLevel::Error, format!("非法订阅 ID: {err:#}"));
+                            return true;
+                        }
+                    }
+                };
+
+                match factory::load_profile_custom_rules(&self.data_dir, &effective_id) {
+                    Ok(rules) => {
+                        {
+                            let mut snap = self.snapshot.write();
+                            snap.custom_rules_profile_id = Some(effective_id);
+                            snap.custom_rules = rules;
+                            snap.custom_rules_revision = snap.custom_rules_revision.wrapping_add(1);
+                            snap.custom_rules_loading = false;
+                        }
+                        (self.repaint_notify)();
+                    }
+                    Err(err) => {
+                        {
+                            let mut snap = self.snapshot.write();
+                            snap.custom_rules_loading = false;
+                        }
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("加载订阅自定义规则失败: {err:#}"),
+                        );
+                    }
+                }
+            }
+
+            CoreCommand::SaveProfileCustomRules { id, rules } => {
+                let effective_id = if id.trim().is_empty() {
+                    "default".to_string()
+                } else {
+                    match dirs::validate_safe_id(&id) {
+                        Ok(s) => s.to_string(),
+                        Err(err) => {
+                            self.toast(ToastLevel::Error, format!("非法订阅 ID: {err:#}"));
+                            return true;
+                        }
+                    }
+                };
+                let rule_path = dirs::custom_rules_file_path(&self.data_dir, &effective_id);
+                let prev_raw = fs::read_to_string(&rule_path).ok();
+
+                match factory::save_profile_custom_rules(&self.data_dir, &effective_id, &rules) {
+                    Ok(cleaned) => {
+                        let current_effective = self
+                            .profile_cfg
+                            .current
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("default");
+                        if effective_id == current_effective {
+                            if !self.is_shutdown_requested() && self.process_mgr.client().is_some()
+                            {
+                                if let Err(err) = self.apply_compiled_config(false).await {
+                                    match prev_raw {
+                                        Some(prev) => {
+                                            let _ = dirs::atomic_write_str(&rule_path, &prev);
+                                        }
+                                        None => {
+                                            let _ = fs::remove_file(&rule_path);
+                                        }
+                                    }
+                                    let _ = self.compile_work_config();
+                                    self.toast(
+                                        ToastLevel::Error,
+                                        format!(
+                                            "自定义规则热重载未通过，已回滚原规则文件: {err:#}"
+                                        ),
+                                    );
+                                    return true;
+                                }
+                            } else {
+                                let _ = self.compile_work_config();
+                            }
+                        }
+
+                        {
+                            let mut snap = self.snapshot.write();
+                            snap.custom_rules_profile_id = Some(effective_id);
+                            snap.custom_rules = cleaned;
+                            snap.custom_rules_revision = snap.custom_rules_revision.wrapping_add(1);
+                        }
+                        self.toast(ToastLevel::Success, "自定义规则已保存并生效");
+                    }
+                    Err(err) => {
+                        self.toast(ToastLevel::Error, format!("保存自定义规则失败: {err:#}"));
+                    }
+                }
+            }
+
+            CoreCommand::LoadRuntimeConfigYaml => {
+                {
+                    let mut snap = self.snapshot.write();
+                    snap.runtime_config_loading = true;
+                }
+                (self.repaint_notify)();
+
+                let work_cfg_path = dirs::work_config_path(&self.data_dir);
+                if !work_cfg_path.exists() {
+                    let _ = self.compile_work_config();
+                }
+
+                match fs::read_to_string(&work_cfg_path) {
+                    Ok(yaml) => {
+                        {
+                            let mut snap = self.snapshot.write();
+                            snap.runtime_config_yaml = Arc::new(yaml);
+                            snap.runtime_config_loading = false;
+                            snap.runtime_config_revision =
+                                snap.runtime_config_revision.wrapping_add(1);
+                        }
+                        (self.repaint_notify)();
+                    }
+                    Err(err) => {
+                        {
+                            let mut snap = self.snapshot.write();
+                            snap.runtime_config_loading = false;
+                        }
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("读取运行时配置 work/config.yaml 失败: {err}"),
+                        );
+                    }
+                }
+            }
+
             CoreCommand::AddQuickRule {
                 rule_type,
                 payload,
@@ -2458,9 +3604,37 @@ impl ControllerState {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .and_then(|s| dirs::validate_safe_id(s).ok())
-                    .unwrap_or("default");
-                let rule_path = dirs::rule_file_path(&self.data_dir, rule_id);
+                    .unwrap_or("default")
+                    .to_string();
+                let rule_path = dirs::rule_file_path(&self.data_dir, &rule_id);
                 let prev_rule_content = fs::read_to_string(&rule_path).ok();
+
+                let sync_open_custom_rules = |this: &Self, active_id: &str| {
+                    if let Ok(loaded) =
+                        factory::load_profile_custom_rules(&this.data_dir, active_id)
+                    {
+                        let mut changed = false;
+                        {
+                            let mut snap = this.snapshot.write();
+                            let matches_open =
+                                snap.custom_rules_profile_id
+                                    .as_deref()
+                                    .is_some_and(|open_id| {
+                                        open_id == active_id
+                                            || (active_id == "default" && open_id.trim().is_empty())
+                                    });
+                            if matches_open {
+                                snap.custom_rules = loaded;
+                                snap.custom_rules_revision =
+                                    snap.custom_rules_revision.wrapping_add(1);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            (this.repaint_notify)();
+                        }
+                    }
+                };
 
                 match profile::add_quick_rule(
                     &self.data_dir,
@@ -2470,12 +3644,16 @@ impl ControllerState {
                     &target,
                 ) {
                     Ok(formatted) => {
+                        sync_open_custom_rules(self, &rule_id);
+
                         if !self.is_shutdown_requested() && self.process_mgr.client().is_some() {
                             match self.apply_compiled_config(false).await {
-                                Ok(()) => self.toast(
-                                    ToastLevel::Success,
-                                    format!("已添加快捷规则并热重载生效: {formatted}"),
-                                ),
+                                Ok(()) => {
+                                    self.toast(
+                                        ToastLevel::Success,
+                                        format!("已添加快捷规则并热重载生效: {formatted}"),
+                                    );
+                                }
                                 Err(err) => {
                                     match prev_rule_content {
                                         Some(prev) => {
@@ -2485,6 +3663,7 @@ impl ControllerState {
                                             let _ = fs::remove_file(&rule_path);
                                         }
                                     }
+                                    sync_open_custom_rules(self, &rule_id);
                                     let _ = self.compile_work_config();
                                     self.toast(
                                         ToastLevel::Error,
@@ -2505,6 +3684,1080 @@ impl ControllerState {
                 }
             }
 
+            CoreCommand::SetRuleDisabled { index, disabled } => {
+                let Some(client) = self.process_mgr.client().cloned() else {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "Mihomo 内核未运行，无法切换规则启用状态",
+                    );
+                    return true;
+                };
+
+                {
+                    let mut snap = self.snapshot.write();
+                    let rules = Arc::make_mut(&mut snap.rules);
+                    let pos_opt = rules
+                        .iter()
+                        .position(|r| r.index == index)
+                        .or_else(|| (index < rules.len()).then_some(index));
+                    if let Some(pos) = pos_opt {
+                        rules[pos]
+                            .extra
+                            .get_or_insert_with(RuleExtraInfo::default)
+                            .disabled = disabled;
+                    }
+                }
+                (self.repaint_notify)();
+
+                match abort_on_shutdown!(
+                    self.shutdown_req_rx,
+                    client.set_rule_disabled(index, disabled)
+                ) {
+                    Ok(()) => {
+                        if let Ok(fresh_rules) = client.get_rules().await {
+                            self.snapshot.write().rules = Arc::new(fresh_rules);
+                            (self.repaint_notify)();
+                        }
+                        let action = if disabled {
+                            "已临时禁用"
+                        } else {
+                            "已恢复启用"
+                        };
+                        self.toast(ToastLevel::Info, format!("规则 #{index} {action}"));
+                    }
+                    Err(err) => {
+                        if let Ok(fresh_rules) = client.get_rules().await {
+                            self.snapshot.write().rules = Arc::new(fresh_rules);
+                            (self.repaint_notify)();
+                        }
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("切换规则 #{index} 启用状态失败: {err:#}"),
+                        );
+                    }
+                }
+            }
+
+            CoreCommand::SetFindProcessMode(mode) => {
+                let prev_mode = self.mihomo_cfg.find_process_mode;
+                self.mihomo_cfg.find_process_mode = mode;
+                if let Err(err) = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg) {
+                    self.mihomo_cfg.find_process_mode = prev_mode;
+                    self.toast(ToastLevel::Error, format!("保存进程匹配模式失败: {err:#}"));
+                    return true;
+                }
+                let _ = self.compile_work_config();
+                self.sync_configs_to_snapshot();
+
+                if let Some(client) = self
+                    .process_mgr
+                    .client()
+                    .cloned()
+                    .filter(|_| !self.is_shutdown_requested())
+                {
+                    let patch = serde_json::json!({ "find-process-mode": mode.as_str() });
+                    if let Err(err) =
+                        abort_on_shutdown!(self.shutdown_req_rx, client.patch_configs(&patch))
+                    {
+                        self.mihomo_cfg.find_process_mode = prev_mode;
+                        let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
+                        let _ = self.compile_work_config();
+                        self.sync_configs_to_snapshot();
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("热更新内核进程匹配模式失败: {err:#}"),
+                        );
+                        return true;
+                    }
+                }
+                self.toast(
+                    ToastLevel::Success,
+                    format!("进程查找模式已更新为 {}", mode.as_str()),
+                );
+            }
+
+            CoreCommand::AddNetworkLatencyTarget(target) => {
+                let parsed_url = match normalize_latency_target_url(&target.url) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        self.toast(ToastLevel::Warning, format!("{err:#}"));
+                        return true;
+                    }
+                };
+                let url_str = parsed_url.to_string();
+                let name = if target.name.trim().is_empty() {
+                    parsed_url.host_str().unwrap_or("Custom").to_string()
+                } else {
+                    target.name.trim().to_string()
+                };
+
+                if let Some(existing) = self
+                    .app_cfg
+                    .network_latency_targets
+                    .iter_mut()
+                    .find(|t| t.url.eq_ignore_ascii_case(&url_str))
+                {
+                    existing.name = name.clone();
+                } else {
+                    self.app_cfg
+                        .network_latency_targets
+                        .push(NetworkLatencyTarget {
+                            name: name.clone(),
+                            url: url_str,
+                        });
+                }
+
+                if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
+                    self.toast(
+                        ToastLevel::Error,
+                        format!("保存自定义测速目标失败: {err:#}"),
+                    );
+                    return true;
+                }
+                self.sync_configs_to_snapshot();
+                self.toast(
+                    ToastLevel::Success,
+                    format!("已保存连通性测速目标「{name}」"),
+                );
+            }
+
+            CoreCommand::RemoveNetworkLatencyTarget { url } => {
+                let trimmed = url.trim();
+                let normalized_opt = normalize_latency_target_url(trimmed)
+                    .ok()
+                    .map(|u| u.to_string());
+                let before_len = self.app_cfg.network_latency_targets.len();
+                self.app_cfg.network_latency_targets.retain(|t| {
+                    !t.url.eq_ignore_ascii_case(trimmed)
+                        && normalized_opt
+                            .as_deref()
+                            .is_none_or(|norm| !t.url.eq_ignore_ascii_case(norm))
+                });
+                if self.app_cfg.network_latency_targets.len() != before_len {
+                    if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
+                        self.toast(ToastLevel::Error, format!("保存测速目标列表失败: {err:#}"));
+                        return true;
+                    }
+                    {
+                        let mut snap = self.snapshot.write();
+                        snap.network_probe.latency_results.remove(trimmed);
+                        if let Some(ref norm) = normalized_opt {
+                            snap.network_probe.latency_results.remove(norm);
+                        }
+                    }
+                    self.sync_configs_to_snapshot();
+                    self.toast(ToastLevel::Info, "已移除自定义测速目标");
+                }
+            }
+
+            CoreCommand::RunNetworkLatencyProbe => {
+                let mut targets = cp_types::default_builtin_latency_targets();
+                let mut seen_urls: HashSet<String> =
+                    targets.iter().map(|t| t.url.to_ascii_lowercase()).collect();
+                for custom in &self.app_cfg.network_latency_targets {
+                    if !custom.url.trim().is_empty()
+                        && seen_urls.insert(custom.url.trim().to_ascii_lowercase())
+                    {
+                        targets.push(custom.clone());
+                    }
+                }
+
+                let proxy_port = self.effective_probe_proxy_port();
+                let my_seq = {
+                    let mut snap = self.snapshot.write();
+                    let seq = self.latency_probe_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    snap.network_probe.latency_testing = true;
+                    seq
+                };
+                (self.repaint_notify)();
+
+                let snap_clone = Arc::clone(&self.snapshot);
+                let seq_clone = Arc::clone(&self.latency_probe_seq);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+                tokio::spawn(async move {
+                    let builder = reqwest::Client::builder()
+                        .timeout(Duration::from_millis(5_000))
+                        .user_agent("Mozilla/5.0 (compatible; ClashParty-Rust/2.0)");
+                    let client_res = match proxy_port {
+                        Some(port) => reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+                            .and_then(|p| builder.proxy(p).build()),
+                        None => builder.no_proxy().build(),
+                    };
+
+                    let mut results = BTreeMap::new();
+                    match client_res {
+                        Ok(http_cli) => {
+                            let mut handles = Vec::with_capacity(targets.len());
+                            for target in targets {
+                                let cli = http_cli.clone();
+                                let url = target.url.clone();
+                                handles.push(tokio::spawn(async move {
+                                    let started = Instant::now();
+                                    let elapsed_opt = match cli.get(&url).send().await {
+                                        Ok(resp)
+                                            if !matches!(resp.status().as_u16(), 502..=504) =>
+                                        {
+                                            Some((started.elapsed().as_millis() as u32).max(1))
+                                        }
+                                        _ => None,
+                                    };
+                                    (url, elapsed_opt)
+                                }));
+                            }
+                            for h in handles {
+                                if let Ok((u, ms_opt)) = h.await {
+                                    results.insert(u, ms_opt);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            for target in targets {
+                                results.insert(target.url, None);
+                            }
+                            tracing::warn!(error = %err, "failed to build network latency probe client");
+                        }
+                    }
+
+                    let committed = {
+                        let mut snap = snap_clone.write();
+                        try_commit_latency_probe_result(&mut snap, &seq_clone, my_seq, results)
+                    };
+                    if committed {
+                        notify_clone();
+                    }
+                });
+            }
+
+            CoreCommand::RunExitIpProbe(provider_opt) => {
+                if let Some(new_provider) = provider_opt {
+                    if self.app_cfg.network_ip_provider != new_provider {
+                        self.app_cfg.network_ip_provider = new_provider;
+                        let _ = dirs::save_app_config(&self.data_dir, &self.app_cfg);
+                        self.sync_configs_to_snapshot();
+                    }
+                }
+                let provider = self.app_cfg.network_ip_provider;
+                let proxy_port = self.effective_probe_proxy_port();
+
+                let my_seq = {
+                    let mut snap = self.snapshot.write();
+                    let seq = self.exit_ip_probe_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    snap.network_probe.ip_loading = true;
+                    snap.network_probe.ip_error = None;
+                    seq
+                };
+                (self.repaint_notify)();
+
+                let snap_clone = Arc::clone(&self.snapshot);
+                let seq_clone = Arc::clone(&self.exit_ip_probe_seq);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+                tokio::spawn(async move {
+                    let probe_res = async {
+                        let builder = reqwest::Client::builder()
+                            .timeout(Duration::from_secs(10))
+                            .user_agent("curl/8.7.1");
+                        let cli = match proxy_port {
+                            Some(port) => {
+                                let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+                                    .context("构造本地混合端口代理失败")?;
+                                builder.proxy(proxy).build()
+                            }
+                            None => builder.no_proxy().build(),
+                        }
+                        .context("初始化出口 IP 检测客户端失败")?;
+
+                        let resp = cli
+                            .get(provider.endpoint_url())
+                            .header(reqwest::header::ACCEPT, "application/json")
+                            .send()
+                            .await
+                            .with_context(|| {
+                                format!("请求 {} 出口 IP 接口失败", provider.display_name())
+                            })?;
+                        let status = resp.status();
+                        if !status.is_success() {
+                            anyhow::bail!(
+                                "{} 返回异常 HTTP 状态码: {status}",
+                                provider.display_name()
+                            );
+                        }
+                        let body = resp.text().await.context("读取出口 IP 响应内容失败")?;
+                        parse_exit_ip_geo_json(provider, &body)
+                    }
+                    .await;
+
+                    let committed = {
+                        let mut snap = snap_clone.write();
+                        try_commit_exit_ip_probe_result(&mut snap, &seq_clone, my_seq, probe_res)
+                    };
+                    if committed {
+                        notify_clone();
+                    }
+                });
+            }
+
+            CoreCommand::PreviewRoute(query) => {
+                let Some((clean_target, effective_port)) =
+                    normalize_route_preview_target(&query.host_or_ip, query.dst_port)
+                else {
+                    {
+                        let mut snap = self.snapshot.write();
+                        let _ = self.route_preview_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                        snap.network_probe.route_preview_loading = false;
+                        snap.network_probe.route_preview_error =
+                            Some("请输入有效的主机域名或 IP 地址".to_string());
+                    }
+                    (self.repaint_notify)();
+                    return true;
+                };
+
+                let my_seq = {
+                    let mut snap = self.snapshot.write();
+                    let seq = self.route_preview_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    snap.network_probe.route_preview_loading = true;
+                    snap.network_probe.route_preview_error = None;
+                    seq
+                };
+                (self.repaint_notify)();
+
+                let client_opt = self.process_mgr.client().cloned();
+                let snap_clone = Arc::clone(&self.snapshot);
+                let seq_clone = Arc::clone(&self.route_preview_seq);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+
+                tokio::spawn(async move {
+                    let mut dns_answers = Vec::new();
+                    let mut resolved_ips = Vec::new();
+                    let mut dns_error = None;
+
+                    if let Ok(ip) = clean_target.parse::<IpAddr>() {
+                        resolved_ips.push(ip.to_string());
+                    } else if let Some(ref cli) = client_opt {
+                        let (a_res, aaaa_res) = tokio::join!(
+                            cli.query_dns(&clean_target, "A"),
+                            cli.query_dns(&clean_target, "AAAA")
+                        );
+                        let mut seen_ips = HashSet::new();
+                        match (&a_res, &aaaa_res) {
+                            (Err(e1), Err(_)) => {
+                                dns_error = Some(format!("{e1:#}"));
+                            }
+                            _ => {
+                                for ans in a_res
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .chain(aaaa_res.unwrap_or_default())
+                                {
+                                    let trimmed_data = ans.data.trim();
+                                    if let Ok(ip) = trimmed_data.parse::<IpAddr>() {
+                                        let ip_s = ip.to_string();
+                                        if seen_ips.insert(ip_s.clone()) {
+                                            resolved_ips.push(ip_s);
+                                        }
+                                    }
+                                    dns_answers.push(ans);
+                                }
+                            }
+                        }
+                    }
+
+                    let (mode, rules_arc, groups_arc) = {
+                        let snap = snap_clone.read();
+                        (
+                            snap.mihomo_config.mode,
+                            Arc::clone(&snap.rules),
+                            Arc::clone(&snap.groups),
+                        )
+                    };
+
+                    let outcome = evaluate_route_preview(
+                        &query,
+                        &clean_target,
+                        effective_port,
+                        mode,
+                        &rules_arc,
+                        &groups_arc,
+                        dns_answers,
+                        resolved_ips,
+                        dns_error,
+                    );
+
+                    let committed = {
+                        let mut snap = snap_clone.write();
+                        try_commit_route_preview_result(&mut snap, &seq_clone, my_seq, outcome)
+                    };
+                    if committed {
+                        notify_clone();
+                    }
+                });
+            }
+
+            CoreCommand::AddLocalOverride { name, content } => {
+                if let Err(err) = factory::validate_override_yaml(&content) {
+                    self.toast(ToastLevel::Error, format!("本地覆写语法无效: {err:#}"));
+                    return true;
+                }
+                let id = profile::generate_profile_id();
+                let display_name = if name.trim().is_empty() {
+                    format!("本地覆写 {id}")
+                } else {
+                    name.trim().to_string()
+                };
+                let path = dirs::override_file_path(&self.data_dir, &id, "yaml");
+                if let Err(err) = dirs::atomic_write_str(&path, &content) {
+                    self.toast(ToastLevel::Error, format!("写入本地覆写文件失败: {err:#}"));
+                    return true;
+                }
+                self.override_cfg.items.push(OverrideItem {
+                    id,
+                    name: display_name.clone(),
+                    override_type: "local".to_string(),
+                    url: None,
+                    ext: "yaml".to_string(),
+                    global: false,
+                    updated: Some(profile::now_unix_ms()),
+                    extra: BTreeMap::new(),
+                });
+                if let Err(err) = dirs::save_override_config(&self.data_dir, &self.override_cfg) {
+                    self.toast(ToastLevel::Error, format!("保存覆写配置失败: {err:#}"));
+                    return true;
+                }
+                self.sync_configs_to_snapshot();
+                self.toast(
+                    ToastLevel::Success,
+                    format!("已新建本地覆写「{display_name}」"),
+                );
+            }
+
+            CoreCommand::AddRemoteOverride { name, url } => {
+                self.toast(ToastLevel::Info, "正在拉取远程覆写配置...");
+                let upstream_ver = self.upstream_version.clone();
+                let display_ver = self.display_version.clone();
+                let timeout_ms = self.app_cfg.subscription_timeout;
+                let mixed_port = self
+                    .active_system_proxy_port()
+                    .unwrap_or(self.mihomo_cfg.mixed_port);
+                let tx = self.internal_tx.clone();
+
+                tokio::spawn(async move {
+                    let params = profile::SubscriptionFetchParams {
+                        upstream_version: &upstream_ver,
+                        display_version: &display_ver,
+                        timeout_ms,
+                        mixed_port,
+                        auth_token: None,
+                        user_agent_override: None,
+                        prefer_proxy: false,
+                    };
+                    let result = profile::fetch_remote_override(&url, None, &params).await;
+                    let _ = tx.send(InternalEvent::RemoteOverrideAdd { name, url, result });
+                });
+            }
+
+            CoreCommand::UpdateRemoteOverride { id } => {
+                let safe_id = match dirs::validate_safe_id(&id) {
+                    Ok(s) => s.to_string(),
+                    Err(err) => {
+                        self.toast(ToastLevel::Error, format!("非法覆写 ID: {err:#}"));
+                        return true;
+                    }
+                };
+                let Some(item) = self.override_cfg.items.iter().find(|i| i.id == safe_id) else {
+                    self.toast(ToastLevel::Warning, "未找到对应的远程覆写项");
+                    return true;
+                };
+                let Some(url) = item
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_string)
+                else {
+                    self.toast(ToastLevel::Warning, "该覆写项为本地文件，无远程更新链接");
+                    return true;
+                };
+                let ext_hint = item.ext.clone();
+
+                self.toast(
+                    ToastLevel::Info,
+                    format!("正在更新远程覆写「{}」...", item.name),
+                );
+                let upstream_ver = self.upstream_version.clone();
+                let display_ver = self.display_version.clone();
+                let timeout_ms = self.app_cfg.subscription_timeout;
+                let mixed_port = self
+                    .active_system_proxy_port()
+                    .unwrap_or(self.mihomo_cfg.mixed_port);
+                let tx = self.internal_tx.clone();
+
+                tokio::spawn(async move {
+                    let params = profile::SubscriptionFetchParams {
+                        upstream_version: &upstream_ver,
+                        display_version: &display_ver,
+                        timeout_ms,
+                        mixed_port,
+                        auth_token: None,
+                        user_agent_override: None,
+                        prefer_proxy: false,
+                    };
+                    let result =
+                        profile::fetch_remote_override(&url, Some(&ext_hint), &params).await;
+                    let _ = tx.send(InternalEvent::RemoteOverrideUpdate {
+                        id: safe_id,
+                        result,
+                    });
+                });
+            }
+
+            CoreCommand::ToggleGlobalOverride { id, global } => {
+                let safe_id = match dirs::validate_safe_id(&id) {
+                    Ok(s) => s.to_string(),
+                    Err(err) => {
+                        self.toast(ToastLevel::Error, format!("非法覆写 ID: {err:#}"));
+                        return true;
+                    }
+                };
+                let Some(idx) = self.override_cfg.items.iter().position(|i| i.id == safe_id) else {
+                    self.toast(ToastLevel::Warning, "未找到对应的覆写项");
+                    return true;
+                };
+
+                let prev_global = self.override_cfg.items[idx].global;
+                self.override_cfg.items[idx].global = global;
+                let ov_name = self.override_cfg.items[idx].name.clone();
+                if let Err(err) = dirs::save_override_config(&self.data_dir, &self.override_cfg) {
+                    self.override_cfg.items[idx].global = prev_global;
+                    self.toast(ToastLevel::Error, format!("保存全局覆写状态失败: {err:#}"));
+                    return true;
+                }
+                self.sync_configs_to_snapshot();
+
+                if self.process_mgr.client().is_some() {
+                    if let Err(err) = self.apply_compiled_config(false).await {
+                        self.override_cfg.items[idx].global = prev_global;
+                        let _ = dirs::save_override_config(&self.data_dir, &self.override_cfg);
+                        let _ = self.compile_work_config();
+                        self.sync_configs_to_snapshot();
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("全局覆写「{ov_name}」热重载失败，已自动回退: {err:#}"),
+                        );
+                        return true;
+                    }
+                } else {
+                    let _ = self.compile_work_config();
+                }
+
+                let state_str = if global {
+                    "已开启全局生效"
+                } else {
+                    "已关闭全局生效"
+                };
+                self.toast(ToastLevel::Success, format!("覆写「{ov_name}」{state_str}"));
+            }
+
+            CoreCommand::DeleteOverride { id } => {
+                let safe_id = match dirs::validate_safe_id(&id) {
+                    Ok(s) => s.to_string(),
+                    Err(err) => {
+                        self.toast(ToastLevel::Error, format!("非法覆写 ID: {err:#}"));
+                        return true;
+                    }
+                };
+                let was_active = self.is_override_active_for_current(&safe_id);
+                let Some(pos) = self.override_cfg.items.iter().position(|i| i.id == safe_id) else {
+                    self.toast(ToastLevel::Warning, "要删除的覆写项已不存在");
+                    return true;
+                };
+                let removed = self.override_cfg.items.remove(pos);
+
+                let resolved_path =
+                    dirs::resolve_existing_override_path(&self.data_dir, &safe_id, &removed.ext);
+                let _ = fs::remove_file(resolved_path);
+                for ext in [&removed.ext as &str, "yaml", "yml", "js", "log"] {
+                    let _ =
+                        fs::remove_file(dirs::override_file_path(&self.data_dir, &safe_id, ext));
+                }
+
+                let mut profiles_touched = false;
+                for prof in &mut self.profile_cfg.items {
+                    let before = prof.overrides.len();
+                    prof.overrides.retain(|oid| oid != &safe_id);
+                    if prof.overrides.len() != before {
+                        profiles_touched = true;
+                    }
+                }
+                if profiles_touched {
+                    let _ = dirs::save_profile_config(&self.data_dir, &self.profile_cfg);
+                }
+                let _ = dirs::save_override_config(&self.data_dir, &self.override_cfg);
+
+                {
+                    let mut snap = self.snapshot.write();
+                    if snap.editing_override_id.as_deref() == Some(safe_id.as_str()) {
+                        snap.editing_override_id = None;
+                        snap.editing_override_yaml = Arc::new(String::new());
+                        snap.editing_override_loading = false;
+                        snap.editing_override_saving = false;
+                        snap.editing_override_revision =
+                            snap.editing_override_revision.wrapping_add(1);
+                    }
+                }
+                self.sync_configs_to_snapshot();
+
+                if was_active {
+                    if self.process_mgr.client().is_some() {
+                        let _ = self.apply_compiled_config(false).await;
+                    } else {
+                        let _ = self.compile_work_config();
+                    }
+                }
+                self.toast(
+                    ToastLevel::Success,
+                    format!("已删除覆写「{}」", removed.name),
+                );
+            }
+
+            CoreCommand::LoadOverrideContent { id } => {
+                {
+                    let mut snap = self.snapshot.write();
+                    snap.editing_override_id = Some(id.clone());
+                    snap.editing_override_loading = true;
+                    snap.editing_override_saving = false;
+                    snap.editing_override_yaml = Arc::new(String::new());
+                }
+                (self.repaint_notify)();
+
+                let safe_id = match dirs::validate_safe_id(&id) {
+                    Ok(s) => s.to_string(),
+                    Err(err) => {
+                        self.snapshot.write().editing_override_loading = false;
+                        self.toast(ToastLevel::Error, format!("非法覆写 ID: {err:#}"));
+                        return true;
+                    }
+                };
+                let ext = self
+                    .override_cfg
+                    .items
+                    .iter()
+                    .find(|i| i.id == safe_id)
+                    .map(|i| i.ext.as_str())
+                    .unwrap_or("yaml");
+                let target_path =
+                    dirs::resolve_existing_override_path(&self.data_dir, &safe_id, ext);
+
+                let read_res = if target_path.exists() {
+                    fs::read_to_string(&target_path)
+                } else {
+                    Ok(String::new())
+                };
+
+                match read_res {
+                    Ok(content) => {
+                        {
+                            let mut snap = self.snapshot.write();
+                            snap.editing_override_id = Some(safe_id);
+                            snap.editing_override_yaml = Arc::new(content);
+                            snap.editing_override_loading = false;
+                            snap.editing_override_revision =
+                                snap.editing_override_revision.wrapping_add(1);
+                        }
+                        (self.repaint_notify)();
+                    }
+                    Err(err) => {
+                        self.snapshot.write().editing_override_loading = false;
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("读取覆写文件 {} 失败: {err}", target_path.display()),
+                        );
+                    }
+                }
+            }
+
+            CoreCommand::SaveOverrideContent { id, content } => {
+                {
+                    let mut snap = self.snapshot.write();
+                    snap.editing_override_saving = true;
+                }
+                (self.repaint_notify)();
+
+                let safe_id = match dirs::validate_safe_id(&id) {
+                    Ok(s) => s.to_string(),
+                    Err(err) => {
+                        self.snapshot.write().editing_override_saving = false;
+                        self.toast(ToastLevel::Error, format!("非法覆写 ID: {err:#}"));
+                        return true;
+                    }
+                };
+                let ext = self
+                    .override_cfg
+                    .items
+                    .iter()
+                    .find(|i| i.id == safe_id)
+                    .map(|i| dirs::sanitize_override_ext(&i.ext))
+                    .unwrap_or("yaml");
+
+                if ext == "yaml" || ext == "yml" {
+                    if let Err(err) = factory::validate_override_yaml(&content) {
+                        self.snapshot.write().editing_override_saving = false;
+                        self.toast(ToastLevel::Error, format!("保存覆写失败: {err:#}"));
+                        return true;
+                    }
+                }
+
+                let path = dirs::resolve_existing_override_path(&self.data_dir, &safe_id, ext);
+                let prev_content = fs::read_to_string(&path).ok();
+                if let Err(err) = dirs::atomic_write_str(&path, &content) {
+                    self.snapshot.write().editing_override_saving = false;
+                    self.toast(ToastLevel::Error, format!("写入覆写文件失败: {err:#}"));
+                    return true;
+                }
+
+                if let Some(item) = self.override_cfg.items.iter_mut().find(|i| i.id == safe_id) {
+                    item.updated = Some(profile::now_unix_ms());
+                    let _ = dirs::save_override_config(&self.data_dir, &self.override_cfg);
+                }
+
+                if self.is_override_active_for_current(&safe_id) {
+                    if !self.is_shutdown_requested() && self.process_mgr.client().is_some() {
+                        if let Err(err) = self.apply_compiled_config(false).await {
+                            match prev_content {
+                                Some(prev) => {
+                                    let _ = dirs::atomic_write_str(&path, &prev);
+                                }
+                                None => {
+                                    let _ = fs::remove_file(&path);
+                                }
+                            }
+                            let _ = self.compile_work_config();
+                            self.snapshot.write().editing_override_saving = false;
+                            self.toast(
+                                ToastLevel::Error,
+                                format!("覆写配置热重载被内核拒绝，已自动回滚原文件: {err:#}"),
+                            );
+                            return true;
+                        }
+                    } else {
+                        let _ = self.compile_work_config();
+                    }
+                }
+
+                {
+                    let mut snap = self.snapshot.write();
+                    snap.editing_override_id = Some(safe_id);
+                    snap.editing_override_yaml = Arc::new(content);
+                    snap.editing_override_saving = false;
+                    snap.editing_override_revision = snap.editing_override_revision.wrapping_add(1);
+                }
+                self.sync_configs_to_snapshot();
+                self.toast(ToastLevel::Success, "覆写内容已保存生效");
+            }
+
+            CoreCommand::UpdateProxyProvider { name } => {
+                let Some(client) = self.process_mgr.client().cloned() else {
+                    self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法更新代理提供者");
+                    return true;
+                };
+                {
+                    let mut snap = self.snapshot.write();
+                    if let Some(p) = Arc::make_mut(&mut snap.proxy_providers)
+                        .iter_mut()
+                        .find(|p| p.name == name)
+                    {
+                        if p.updating {
+                            return true;
+                        }
+                        p.updating = true;
+                    }
+                }
+                (self.repaint_notify)();
+
+                let group_order = configured_group_order_from_work_config(&self.data_dir);
+                let mode = self.snapshot.read().mihomo_config.mode;
+                let snap_clone = Arc::clone(&self.snapshot);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+
+                tokio::spawn(async move {
+                    let upd_res = client.update_proxy_provider(&name).await;
+                    let (provs_res, groups_res) = tokio::join!(
+                        client.get_proxy_providers(),
+                        client.get_proxies_with_context(mode, &group_order)
+                    );
+                    {
+                        let mut snap = snap_clone.write();
+                        if let Ok(provs) = provs_res {
+                            snap.proxy_providers = Arc::new(provs);
+                        } else if let Some(p) = Arc::make_mut(&mut snap.proxy_providers)
+                            .iter_mut()
+                            .find(|p| p.name == name)
+                        {
+                            p.updating = false;
+                        }
+                        if let Ok(groups) = groups_res {
+                            snap.groups = Arc::new(groups);
+                        }
+                    }
+                    match upd_res {
+                        Ok(()) => push_toast_and_notify(
+                            &snap_clone,
+                            &notify_clone,
+                            ToastLevel::Success,
+                            format!("代理集合「{name}」已更新"),
+                        ),
+                        Err(err) => push_toast_and_notify(
+                            &snap_clone,
+                            &notify_clone,
+                            ToastLevel::Error,
+                            format!("更新代理集合「{name}」失败: {err:#}"),
+                        ),
+                    }
+                });
+            }
+
+            CoreCommand::UpdateAllProxyProviders => {
+                let Some(client) = self.process_mgr.client().cloned() else {
+                    self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法更新代理提供者");
+                    return true;
+                };
+                let names: Vec<String> = {
+                    let mut snap = self.snapshot.write();
+                    let list = Arc::make_mut(&mut snap.proxy_providers);
+                    for p in list.iter_mut() {
+                        p.updating = true;
+                    }
+                    list.iter().map(|p| p.name.clone()).collect()
+                };
+                if names.is_empty() {
+                    self.toast(
+                        ToastLevel::Info,
+                        "当前订阅未配置外部代理集合 (Proxy Providers)",
+                    );
+                    return true;
+                }
+                (self.repaint_notify)();
+
+                let group_order = configured_group_order_from_work_config(&self.data_dir);
+                let mode = self.snapshot.read().mihomo_config.mode;
+                let snap_clone = Arc::clone(&self.snapshot);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+
+                tokio::spawn(async move {
+                    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                    let mut handles = Vec::with_capacity(names.len());
+                    for n in names {
+                        let cli = client.clone();
+                        let sem_c = Arc::clone(&sem);
+                        handles.push(tokio::spawn(async move {
+                            let _permit = sem_c.acquire_owned().await.ok();
+                            cli.update_proxy_provider(&n).await.is_ok()
+                        }));
+                    }
+                    let mut ok_cnt = 0usize;
+                    let mut err_cnt = 0usize;
+                    for h in handles {
+                        if h.await.unwrap_or(false) {
+                            ok_cnt += 1;
+                        } else {
+                            err_cnt += 1;
+                        }
+                    }
+                    let (provs_res, groups_res) = tokio::join!(
+                        client.get_proxy_providers(),
+                        client.get_proxies_with_context(mode, &group_order)
+                    );
+                    {
+                        let mut snap = snap_clone.write();
+                        if let Ok(provs) = provs_res {
+                            snap.proxy_providers = Arc::new(provs);
+                        } else {
+                            for p in Arc::make_mut(&mut snap.proxy_providers).iter_mut() {
+                                p.updating = false;
+                            }
+                        }
+                        if let Ok(groups) = groups_res {
+                            snap.groups = Arc::new(groups);
+                        }
+                    }
+                    if err_cnt == 0 {
+                        push_toast_and_notify(
+                            &snap_clone,
+                            &notify_clone,
+                            ToastLevel::Success,
+                            format!("全部 {ok_cnt} 个代理集合已更新完成"),
+                        );
+                    } else {
+                        push_toast_and_notify(
+                            &snap_clone,
+                            &notify_clone,
+                            ToastLevel::Warning,
+                            format!("代理集合更新完成: 成功 {ok_cnt} 个，失败 {err_cnt} 个"),
+                        );
+                    }
+                });
+            }
+
+            CoreCommand::UpdateRuleProvider { name } => {
+                let Some(client) = self.process_mgr.client().cloned() else {
+                    self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法更新规则提供者");
+                    return true;
+                };
+                {
+                    let mut snap = self.snapshot.write();
+                    if let Some(rp) = Arc::make_mut(&mut snap.rule_providers)
+                        .iter_mut()
+                        .find(|p| p.name == name)
+                    {
+                        if rp.updating {
+                            return true;
+                        }
+                        rp.updating = true;
+                    }
+                }
+                (self.repaint_notify)();
+
+                let snap_clone = Arc::clone(&self.snapshot);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+                tokio::spawn(async move {
+                    let upd_res = client.update_rule_provider(&name).await;
+                    let (provs_res, rules_res) =
+                        tokio::join!(client.get_rule_providers(), client.get_rules());
+                    {
+                        let mut snap = snap_clone.write();
+                        if let Ok(provs) = provs_res {
+                            snap.rule_providers = Arc::new(provs);
+                        } else if let Some(rp) = Arc::make_mut(&mut snap.rule_providers)
+                            .iter_mut()
+                            .find(|p| p.name == name)
+                        {
+                            rp.updating = false;
+                        }
+                        if let Ok(rules) = rules_res {
+                            snap.rules = Arc::new(rules);
+                        }
+                    }
+                    match upd_res {
+                        Ok(()) => push_toast_and_notify(
+                            &snap_clone,
+                            &notify_clone,
+                            ToastLevel::Success,
+                            format!("规则集合「{name}」已更新"),
+                        ),
+                        Err(err) => push_toast_and_notify(
+                            &snap_clone,
+                            &notify_clone,
+                            ToastLevel::Error,
+                            format!("更新规则集合「{name}」失败: {err:#}"),
+                        ),
+                    }
+                });
+            }
+
+            CoreCommand::UpdateAllRuleProviders => {
+                let Some(client) = self.process_mgr.client().cloned() else {
+                    self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法更新规则提供者");
+                    return true;
+                };
+                let names: Vec<String> = {
+                    let mut snap = self.snapshot.write();
+                    let list = Arc::make_mut(&mut snap.rule_providers);
+                    for rp in list.iter_mut() {
+                        rp.updating = true;
+                    }
+                    list.iter().map(|p| p.name.clone()).collect()
+                };
+                if names.is_empty() {
+                    self.toast(
+                        ToastLevel::Info,
+                        "当前订阅未配置外部规则集合 (Rule Providers)",
+                    );
+                    return true;
+                }
+                (self.repaint_notify)();
+
+                let snap_clone = Arc::clone(&self.snapshot);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+                tokio::spawn(async move {
+                    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                    let mut handles = Vec::with_capacity(names.len());
+                    for n in names {
+                        let cli = client.clone();
+                        let sem_c = Arc::clone(&sem);
+                        handles.push(tokio::spawn(async move {
+                            let _permit = sem_c.acquire_owned().await.ok();
+                            cli.update_rule_provider(&n).await.is_ok()
+                        }));
+                    }
+                    let mut ok_cnt = 0usize;
+                    let mut err_cnt = 0usize;
+                    for h in handles {
+                        if h.await.unwrap_or(false) {
+                            ok_cnt += 1;
+                        } else {
+                            err_cnt += 1;
+                        }
+                    }
+                    let (provs_res, rules_res) =
+                        tokio::join!(client.get_rule_providers(), client.get_rules());
+                    {
+                        let mut snap = snap_clone.write();
+                        if let Ok(provs) = provs_res {
+                            snap.rule_providers = Arc::new(provs);
+                        } else {
+                            for rp in Arc::make_mut(&mut snap.rule_providers).iter_mut() {
+                                rp.updating = false;
+                            }
+                        }
+                        if let Ok(rules) = rules_res {
+                            snap.rules = Arc::new(rules);
+                        }
+                    }
+                    if err_cnt == 0 {
+                        push_toast_and_notify(
+                            &snap_clone,
+                            &notify_clone,
+                            ToastLevel::Success,
+                            format!("全部 {ok_cnt} 个规则集合已更新完成"),
+                        );
+                    } else {
+                        push_toast_and_notify(
+                            &snap_clone,
+                            &notify_clone,
+                            ToastLevel::Warning,
+                            format!("规则集合更新完成: 成功 {ok_cnt} 个，失败 {err_cnt} 个"),
+                        );
+                    }
+                });
+            }
+
+            CoreCommand::UpdateGeoData => {
+                let Some(client) = self.process_mgr.client().cloned() else {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "Mihomo 内核未运行，无法在线更新 Geo 数据库",
+                    );
+                    return true;
+                };
+                self.toast(ToastLevel::Info, "正在后台更新 GeoIP / GeoSite 数据库...");
+                let snap_clone = Arc::clone(&self.snapshot);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+                tokio::spawn(async move {
+                    match client.update_geo_data().await {
+                        Ok(()) => push_toast_and_notify(
+                            &snap_clone,
+                            &notify_clone,
+                            ToastLevel::Success,
+                            "GeoIP / GeoSite 数据库更新完成",
+                        ),
+                        Err(err) => push_toast_and_notify(
+                            &snap_clone,
+                            &notify_clone,
+                            ToastLevel::Error,
+                            format!("更新 Geo 数据库失败: {err:#}"),
+                        ),
+                    }
+                });
+            }
+
             CoreCommand::CloseConnection(conn_id) => {
                 let Some(client) = self.process_mgr.client().cloned() else {
                     self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法断开连接");
@@ -2514,7 +4767,9 @@ impl ControllerState {
                     Ok(()) => {
                         {
                             let mut snap = self.snapshot.write();
-                            snap.connections.connections.retain(|c| c.id != conn_id);
+                            Arc::make_mut(&mut snap.connections)
+                                .connections
+                                .retain(|c| c.id != conn_id);
                         }
                         self.toast(ToastLevel::Info, "已断开指定连接");
                     }
@@ -2533,7 +4788,7 @@ impl ControllerState {
                     Ok(()) => {
                         {
                             let mut snap = self.snapshot.write();
-                            snap.connections.connections.clear();
+                            Arc::make_mut(&mut snap.connections).connections.clear();
                         }
                         self.toast(ToastLevel::Success, "已关闭全部活跃代理连接");
                     }
@@ -2621,6 +4876,213 @@ impl ControllerState {
                 );
             }
 
+            CoreCommand::UpdateSysProxySettings {
+                enable,
+                mode,
+                host,
+                bypass,
+                pac_script,
+            } => {
+                let resolved_port = self.active_system_proxy_port();
+                if enable && resolved_port.is_none() {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "开启系统代理需要先启用 Mixed 混合端口或 HTTP 端口",
+                    );
+                    return true;
+                }
+
+                let mut next_sys_cfg = self.app_cfg.sys_proxy.clone();
+                next_sys_cfg.enable = enable;
+                next_sys_cfg.mode = if mode.trim().eq_ignore_ascii_case("auto") {
+                    "auto".to_string()
+                } else {
+                    "manual".to_string()
+                };
+                next_sys_cfg.host = host.map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
+                next_sys_cfg.bypass = bypass
+                    .into_iter()
+                    .map(|b| b.trim().to_string())
+                    .filter(|b| !b.is_empty())
+                    .collect();
+                next_sys_cfg.pac_script = pac_script.filter(|s| !s.trim().is_empty());
+                next_sys_cfg.extra.remove("pacScript");
+
+                let was_enabled = self.app_cfg.sys_proxy.enable;
+                if enable || was_enabled {
+                    let port = resolved_port.unwrap_or(7890);
+                    match self
+                        .run_system_proxy_op(enable, port, next_sys_cfg.clone())
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            self.toast(ToastLevel::Error, format!("应用系统代理设置失败: {err:#}"));
+                            return true;
+                        }
+                        Err(join_err) => {
+                            self.toast(
+                                ToastLevel::Error,
+                                format!("应用系统代理后台任务异常: {join_err}"),
+                            );
+                            return true;
+                        }
+                    }
+                }
+
+                self.app_cfg.sys_proxy = next_sys_cfg;
+                if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
+                    self.toast(ToastLevel::Error, format!("保存系统代理设置失败: {err:#}"));
+                    return true;
+                }
+                self.sync_configs_to_snapshot();
+                self.toast(ToastLevel::Success, "系统代理与 PAC 设置已保存生效");
+            }
+
+            CoreCommand::UpdateTunSettings {
+                enable,
+                stack,
+                mtu,
+                auto_route,
+                strict_route,
+                auto_detect_interface,
+                dns_hijack,
+            } => {
+                #[cfg(not(target_os = "linux"))]
+                if enable
+                    && !platform::is_process_elevated()
+                    && !self.process_mgr.is_attached_external()
+                {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "启用 TUN 虚拟网卡需要管理员/Root 权限，请先点击「以管理员重启」",
+                    );
+                    return true;
+                }
+
+                let prev_tun = self.mihomo_cfg.tun.clone();
+                let prev_live_tun = self.live_tun_enabled;
+
+                self.mihomo_cfg.tun.enable = enable;
+                self.mihomo_cfg.tun.stack = if stack.trim().is_empty() {
+                    "mixed".to_string()
+                } else {
+                    stack.trim().to_string()
+                };
+                self.mihomo_cfg.tun.mtu = mtu.clamp(576, 65535);
+                self.mihomo_cfg.tun.auto_route = auto_route;
+                self.mihomo_cfg.tun.strict_route = strict_route;
+                self.mihomo_cfg.tun.auto_detect_interface = auto_detect_interface;
+                self.mihomo_cfg.tun.dns_hijack = dns_hijack
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+
+                if let Err(err) = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg) {
+                    self.mihomo_cfg.tun = prev_tun;
+                    self.toast(ToastLevel::Error, format!("保存 TUN 设置失败: {err:#}"));
+                    return true;
+                }
+                if self.process_mgr.is_attached_external() {
+                    self.live_tun_enabled = Some(enable);
+                }
+                self.sync_configs_to_snapshot();
+
+                if !self.is_shutdown_requested() && self.process_mgr.client().is_some() {
+                    if let Err(err) = self.apply_compiled_config(false).await {
+                        self.mihomo_cfg.tun = prev_tun;
+                        self.live_tun_enabled = prev_live_tun;
+                        let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
+                        let _ = self.compile_work_config();
+                        self.sync_configs_to_snapshot();
+                        self.toast(ToastLevel::Error, format!("重载 TUN 配置失败: {err:#}"));
+                        return true;
+                    }
+                    self.live_tun_enabled = Some(enable);
+                } else {
+                    let _ = self.compile_work_config();
+                }
+                self.toast(ToastLevel::Success, "TUN 虚拟网卡高级设置已保存生效");
+            }
+
+            CoreCommand::UpdateDnsSnifferSettings {
+                control_dns,
+                dns,
+                control_sniff,
+                sniffer,
+            } => {
+                let prev_app = self.app_cfg.clone();
+                let prev_mihomo = self.mihomo_cfg.clone();
+
+                self.app_cfg.control_dns = control_dns;
+                self.app_cfg.extra.remove("controlDns");
+                self.app_cfg.control_sniff = control_sniff;
+                self.app_cfg.extra.remove("controlSniff");
+
+                self.mihomo_cfg.dns = Some(dns);
+                self.mihomo_cfg.extra.remove("dns");
+                self.mihomo_cfg.sniffer = Some(sniffer);
+                self.mihomo_cfg.extra.remove("sniffer");
+
+                if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg)
+                    .and_then(|()| dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg))
+                {
+                    self.app_cfg = prev_app;
+                    self.mihomo_cfg = prev_mihomo;
+                    self.toast(
+                        ToastLevel::Error,
+                        format!("保存 DNS 与域名嗅探设置失败: {err:#}"),
+                    );
+                    return true;
+                }
+                self.sync_configs_to_snapshot();
+
+                if !self.is_shutdown_requested() && self.process_mgr.client().is_some() {
+                    if let Err(err) = self.apply_compiled_config(false).await {
+                        self.app_cfg = prev_app;
+                        self.mihomo_cfg = prev_mihomo;
+                        let _ = dirs::save_app_config(&self.data_dir, &self.app_cfg);
+                        let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
+                        let _ = self.compile_work_config();
+                        self.sync_configs_to_snapshot();
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("重载 DNS / 嗅探配置失败，已自动回滚: {err:#}"),
+                        );
+                        return true;
+                    }
+                } else {
+                    let _ = self.compile_work_config();
+                }
+                self.toast(ToastLevel::Success, "DNS 与域名嗅探设置已保存生效");
+            }
+
+            CoreCommand::ResetWindowsFirewall => {
+                let data_dir = self.data_dir.clone();
+                match tokio::task::spawn_blocking(move || {
+                    platform::reset_windows_firewall_for_cores(&data_dir)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {
+                        self.toast(
+                            ToastLevel::Success,
+                            "已重置 Mihomo 内核 Windows 防火墙入站放行规则",
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        self.toast(ToastLevel::Warning, format!("{err:#}"));
+                    }
+                    Err(join_err) => {
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("执行防火墙重置后台任务异常: {join_err}"),
+                        );
+                    }
+                }
+            }
+
             CoreCommand::UpdateAppPreferences {
                 theme,
                 language,
@@ -2680,7 +5142,7 @@ impl ControllerState {
             CoreCommand::ClearLogs => {
                 {
                     let mut snap = self.snapshot.write();
-                    snap.logs.clear();
+                    Arc::make_mut(&mut snap.logs).clear();
                 }
                 self.toast(ToastLevel::Info, "实时日志列表已清空");
             }
@@ -2711,6 +5173,43 @@ impl ControllerState {
                         format!("打开数据目录失败 ({}): {err}", dir.display()),
                     ),
                 });
+            }
+
+            CoreCommand::OpenDirectory(target) => {
+                let (label, dir) = match target {
+                    OpenDirTarget::Data => ("数据目录", self.data_dir.clone()),
+                    OpenDirTarget::Work => ("运行工作目录", dirs::work_dir(&self.data_dir)),
+                    OpenDirTarget::Core => ("内核目录", dirs::cores_dir(&self.data_dir)),
+                    OpenDirTarget::Logs => ("日志目录", dirs::logs_dir(&self.data_dir)),
+                };
+                let _ = fs::create_dir_all(&dir);
+                let snap_clone = Arc::clone(&self.snapshot);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+                tokio::task::spawn_blocking(move || match open::that(&dir) {
+                    Ok(()) => push_toast_and_notify(
+                        &snap_clone,
+                        &notify_clone,
+                        ToastLevel::Info,
+                        format!("已打开{label}: {}", dir.display()),
+                    ),
+                    Err(err) => push_toast_and_notify(
+                        &snap_clone,
+                        &notify_clone,
+                        ToastLevel::Error,
+                        format!("打开{label}失败 ({}): {err}", dir.display()),
+                    ),
+                });
+            }
+
+            CoreCommand::QuitWithoutCore => {
+                self.process_mgr.detach_core_on_exit(&self.data_dir);
+                self.sync_exit_cleanup_state();
+                return false;
+            }
+
+            CoreCommand::RestartApp => {
+                self.relaunch_after_shutdown = true;
+                return false;
             }
 
             CoreCommand::Shutdown => {
@@ -2766,10 +5265,21 @@ impl ControllerState {
         self.live_tun_enabled = None;
         self.live_outbound_mode = None;
         self.process_mgr.stop_managed().await;
+
+        if self.relaunch_after_shutdown {
+            let dir_for_relaunch = self.data_dir.clone();
+            let is_portable = self.snapshot.read().metrics.is_portable;
+            if let Err(err) = platform::spawn_relaunch_process(&dir_for_relaunch, is_portable) {
+                tracing::error!(error = %err, "failed to spawn replacement process during RestartApp");
+            }
+        }
+
         {
             let mut snap = self.snapshot.write();
             snap.core_running = false;
             snap.editing_profile_saving = false;
+            snap.editing_override_saving = false;
+            snap.custom_rules_loading = false;
             snap.quit_requested = true;
         }
         (self.repaint_notify)();
@@ -2829,6 +5339,7 @@ pub async fn start_core_runtime(
 
     let is_elevated = platform::is_process_elevated();
     let gui_rss_bytes = platform::current_process_rss_bytes();
+    let gui_private_bytes = platform::current_process_private_bytes();
     let startup_ms = opts.startup_instant.elapsed().as_millis() as u64;
 
     let initial_snapshot = UiSnapshot {
@@ -2843,6 +5354,7 @@ pub async fn start_core_runtime(
         overrides: override_cfg.clone(),
         metrics: ResourceMetrics {
             gui_rss_bytes,
+            gui_private_bytes,
             core_inuse_bytes: 0,
             startup_ms,
             is_portable,
@@ -2879,7 +5391,10 @@ pub async fn start_core_runtime(
         let shutdown_req_tx = shutdown_req_tx.clone();
         tokio::spawn(async move {
             while let Some(cmd) = ingress_rx.recv().await {
-                let is_shutdown = matches!(cmd, CoreCommand::Shutdown);
+                let is_shutdown = matches!(
+                    cmd,
+                    CoreCommand::Shutdown | CoreCommand::QuitWithoutCore | CoreCommand::RestartApp
+                );
                 if is_shutdown {
                     shutdown_req_tx.send_replace(true);
                 }
@@ -2891,7 +5406,7 @@ pub async fn start_core_runtime(
         });
     }
 
-    // 2-second GUI process RSS sampler & expired toast sweeper
+    // 2-second GUI process RSS + Private Working Set sampler & expired toast sweeper
     {
         let snap_metrics = Arc::clone(&snapshot);
         let notify_metrics = Arc::clone(&repaint_notify);
@@ -2902,14 +5417,17 @@ pub async fn start_core_runtime(
                 tokio::select! {
                     _ = ticker.tick() => {
                         let rss = platform::current_process_rss_bytes();
+                        let private_bytes = platform::current_process_private_bytes();
                         let now_ms = profile::now_unix_ms();
                         let changed = {
                             let mut snap = snap_metrics.write();
                             let prev_rss = snap.metrics.gui_rss_bytes;
+                            let prev_priv = snap.metrics.gui_private_bytes;
                             snap.metrics.gui_rss_bytes = rss;
+                            snap.metrics.gui_private_bytes = private_bytes;
                             let before_toasts = snap.toasts.len();
                             snap.toasts.retain(|t| now_ms.saturating_sub(t.created_unix_ms) < TOAST_TTL_MS);
-                            prev_rss != rss || snap.toasts.len() != before_toasts
+                            prev_rss != rss || prev_priv != private_bytes || snap.toasts.len() != before_toasts
                         };
                         if changed {
                             notify_metrics();
@@ -2943,6 +5461,7 @@ pub async fn start_core_runtime(
             override_cfg,
             process_mgr: CoreProcessManager::with_allow_attach(opts.allow_external_attach),
             streams_guard: None,
+            conn_tracker: Arc::new(Mutex::new(ConnectionTracker::default())),
             snapshot: snap_loop,
             repaint_notify: notify_loop,
             internal_tx,
@@ -2951,9 +5470,13 @@ pub async fn start_core_runtime(
             inflight_sys_proxy_task: None,
             sys_proxy_touched_enable: false,
             elevated_handoff_exit: false,
+            relaunch_after_shutdown: false,
             exit_cleanup: emergency_cleanup.clone(),
             profile_updaters: HashMap::new(),
             inflight_scheduled_updates: Arc::new(Mutex::new(HashSet::new())),
+            route_preview_seq: Arc::new(AtomicU64::new(0)),
+            exit_ip_probe_seq: Arc::new(AtomicU64::new(0)),
+            latency_probe_seq: Arc::new(AtomicU64::new(0)),
         };
 
         tokio::spawn(async move {

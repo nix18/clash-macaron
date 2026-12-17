@@ -1,14 +1,15 @@
-use crate::fuzzy::fuzzy_score;
+use crate::fuzzy::{fuzzy_matches, fuzzy_score};
 use crate::i18n::{I18n, TextKey};
 use crate::theme::{tint_fill, ThemePalette};
 use crate::views::{
     is_group_visible_for_mode, is_manual_selectable_group, is_unfixable_group,
-    outbound_mode_segmented, pill_badge, prefs_command_from_config, tinted_button, toggle_switch,
+    outbound_mode_segmented, pill_badge, prefs_command_from_config, search_input_capsule,
+    tinted_button, toggle_switch,
 };
 use cp_types::{CoreCommand, ProxyGroupView, ProxyNodeView, UiSnapshot};
 use egui::{
-    pos2, vec2, Align, Color32, CornerRadius, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
-    TextEdit, Ui,
+    pos2, vec2, Align, Color32, ComboBox, CornerRadius, Layout, RichText, ScrollArea, Sense,
+    Stroke, Ui,
 };
 use std::collections::HashSet;
 use tokio::sync::mpsc::UnboundedSender;
@@ -24,8 +25,10 @@ pub enum ProxySortOrder {
 #[derive(Debug, Default)]
 pub struct ProxiesViewState {
     pub search_query: String,
+    pub group_filter_query: String,
     pub sort_order: ProxySortOrder,
     pub active_group_tab: Option<String>,
+    pub groups_expanded: bool,
     pub collapsed_groups: HashSet<String>,
 }
 
@@ -38,8 +41,9 @@ impl ProxiesViewState {
         i18n: I18n,
         cmd_tx: &UnboundedSender<CoreCommand>,
     ) {
-        // Top control bar
+        // Top control bar — strictly 28px aligned
         palette.toolbar_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 if let Some(next_mode) =
                     outbound_mode_segmented(ui, snap.mihomo_config.mode, palette, i18n)
@@ -47,36 +51,14 @@ impl ProxiesViewState {
                     let _ = cmd_tx.send(CoreCommand::SetOutboundMode(next_mode));
                 }
 
-                ui.add_space(6.0);
-
-                // Search input capsule
-                egui::Frame::new()
-                    .fill(palette.bg_input)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(8, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("🔍").size(12.5).color(palette.text_muted));
-                            ui.add(
-                                TextEdit::singleline(&mut self.search_query)
-                                    .hint_text(i18n.tr(TextKey::ProxySearchHint))
-                                    .desired_width(210.0)
-                                    .frame(false),
-                            );
-                            if !self.search_query.is_empty()
-                                && ui
-                                    .small_button(
-                                        RichText::new("✕").size(11.0).color(palette.text_muted),
-                                    )
-                                    .clicked()
-                            {
-                                self.search_query.clear();
-                            }
-                        });
-                    });
-
-                ui.add_space(4.0);
+                let search_w = (ui.available_width() - 430.0).clamp(220.0, 360.0);
+                search_input_capsule(
+                    ui,
+                    &mut self.search_query,
+                    i18n.tr(TextKey::ProxySearchHint),
+                    search_w,
+                    palette,
+                );
 
                 // Sort selector pills
                 for (order, key) in [
@@ -159,35 +141,8 @@ impl ProxiesViewState {
             }
         }
 
-        // Group filter tabs strip
-        ScrollArea::horizontal()
-            .id_salt("cp_proxy_group_tabs")
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let all_active = self.active_group_tab.is_none();
-                    let all_label = if i18n.is_zh() {
-                        format!("全部策略组 ({})", visible_groups.len())
-                    } else {
-                        format!("All Groups ({})", visible_groups.len())
-                    };
-                    if render_group_tab_pill(ui, &all_label, None, all_active, palette).clicked() {
-                        self.active_group_tab = None;
-                    }
-
-                    for g in &visible_groups {
-                        let is_sel = self.active_group_tab.as_deref() == Some(g.name.as_str());
-                        let sub = if g.now.is_empty() {
-                            None
-                        } else {
-                            Some(g.now.as_str())
-                        };
-                        if render_group_tab_pill(ui, &g.name, sub, is_sel, palette).clicked() {
-                            self.active_group_tab = Some(g.name.clone());
-                        }
-                    }
-                });
-            });
+        // Multi-line flow capsule grid for policy groups (replaces overflowing single-line horizontal scroll)
+        self.render_group_selector_card(ui, &visible_groups, palette, i18n);
 
         ui.add_space(8.0);
 
@@ -206,6 +161,171 @@ impl ProxiesViewState {
                     ui.add_space(10.0);
                 }
             });
+    }
+
+    fn render_group_selector_card(
+        &mut self,
+        ui: &mut Ui,
+        visible_groups: &[&ProxyGroupView],
+        palette: &ThemePalette,
+        i18n: I18n,
+    ) {
+        let total = visible_groups.len();
+        let has_many = total > 10;
+
+        palette.toolbar_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+
+            // When > 10 groups, render a sleek quick-filter & jump header above the wrapped capsules
+            if has_many {
+                ui.horizontal(|ui| {
+                    let all_active = self.active_group_tab.is_none();
+                    let all_label = if i18n.is_zh() {
+                        format!("全部策略组 ({total})")
+                    } else {
+                        format!("All Groups ({total})")
+                    };
+                    if render_group_tab_pill(ui, &all_label, None, all_active, palette).clicked() {
+                        self.active_group_tab = None;
+                    }
+
+                    let expand_lbl = if self.groups_expanded {
+                        if i18n.is_zh() {
+                            "收起策略组 ▴".to_string()
+                        } else {
+                            "Collapse ▴".to_string()
+                        }
+                    } else if i18n.is_zh() {
+                        format!("展开全部 {total} 个组 ▾")
+                    } else {
+                        format!("Expand All {total} Groups ▾")
+                    };
+                    if tinted_button(ui, &expand_lbl, palette.accent_cyan, palette).clicked() {
+                        self.groups_expanded = !self.groups_expanded;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let jump_preview =
+                            self.active_group_tab.as_deref().unwrap_or(if i18n.is_zh() {
+                                "快速跳转..."
+                            } else {
+                                "Quick Jump..."
+                            });
+                        ComboBox::from_id_salt("cp_proxy_group_quick_jump")
+                            .width(145.0)
+                            .selected_text(jump_preview)
+                            .show_ui(ui, |ui| {
+                                let all_txt = if i18n.is_zh() {
+                                    "全部策略组"
+                                } else {
+                                    "All Groups"
+                                };
+                                if ui
+                                    .selectable_label(self.active_group_tab.is_none(), all_txt)
+                                    .clicked()
+                                {
+                                    self.active_group_tab = None;
+                                }
+                                for g in visible_groups {
+                                    let is_sel =
+                                        self.active_group_tab.as_deref() == Some(g.name.as_str());
+                                    let entry_txt = if g.now.is_empty() {
+                                        g.name.clone()
+                                    } else {
+                                        format!("{}  · {}", g.name, truncate_chars(&g.now, 14))
+                                    };
+                                    if ui.selectable_label(is_sel, entry_txt).clicked() {
+                                        self.active_group_tab = Some(g.name.clone());
+                                    }
+                                }
+                            });
+
+                        search_input_capsule(
+                            ui,
+                            &mut self.group_filter_query,
+                            if i18n.is_zh() {
+                                "过滤策略组..."
+                            } else {
+                                "Filter groups..."
+                            },
+                            155.0,
+                            palette,
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+            }
+
+            // Multi-line flow capsule grid (`horizontal_wrapped`) — zero horizontal overflow!
+            let gq = self.group_filter_query.trim();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+
+                if !has_many {
+                    let all_active = self.active_group_tab.is_none();
+                    let all_label = if i18n.is_zh() {
+                        format!("全部策略组 ({total})")
+                    } else {
+                        format!("All Groups ({total})")
+                    };
+                    if render_group_tab_pill(ui, &all_label, None, all_active, palette).clicked() {
+                        self.active_group_tab = None;
+                    }
+                }
+
+                let show_all = !has_many || self.groups_expanded || !gq.is_empty();
+                let mut active_shown_in_head = false;
+
+                for (idx, g) in visible_groups.iter().enumerate() {
+                    if !gq.is_empty() && !fuzzy_matches(gq, &g.name) {
+                        continue;
+                    }
+                    let is_sel = self.active_group_tab.as_deref() == Some(g.name.as_str());
+                    if !show_all && idx >= 9 {
+                        if is_sel && !active_shown_in_head {
+                            // Always keep currently selected group visible even when collapsed
+                        } else {
+                            continue;
+                        }
+                    }
+                    if is_sel {
+                        active_shown_in_head = true;
+                    }
+
+                    let tip = if i18n.is_zh() {
+                        format!(
+                            "当前节点: {} | 类型: {} ({} 节点)",
+                            if g.now.is_empty() { "-" } else { &g.now },
+                            g.group_type,
+                            g.all.len()
+                        )
+                    } else {
+                        format!(
+                            "Current: {} | Type: {} ({} nodes)",
+                            if g.now.is_empty() { "-" } else { &g.now },
+                            g.group_type,
+                            g.all.len()
+                        )
+                    };
+
+                    if render_group_tab_pill(ui, &g.name, Some(&tip), is_sel, palette).clicked() {
+                        self.active_group_tab = Some(g.name.clone());
+                    }
+                }
+
+                if has_many && !self.groups_expanded && gq.is_empty() {
+                    let hidden_cnt = total.saturating_sub(9);
+                    let more_lbl = if i18n.is_zh() {
+                        format!("+{hidden_cnt} 更多 ▾")
+                    } else {
+                        format!("+{hidden_cnt} more ▾")
+                    };
+                    if tinted_button(ui, &more_lbl, palette.accent, palette).clicked() {
+                        self.groups_expanded = true;
+                    }
+                }
+            });
+        });
     }
 
     fn render_group_card(
@@ -283,7 +403,7 @@ impl ProxiesViewState {
                 if !group.now.is_empty() {
                     pill_badge(
                         ui,
-                        &format!("● {}", group.now),
+                        &format!("● {}", truncate_chars(&group.now, 24)),
                         palette.success,
                         tint_fill(palette.success, 0.14),
                     );
@@ -355,11 +475,14 @@ impl ProxiesViewState {
                 .floor()
                 .max(150.0);
 
-            for chunk in filtered_nodes.chunks(cols) {
+            for (chunk_idx, chunk) in filtered_nodes.chunks(cols).enumerate() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    for (node, _) in chunk {
-                        render_proxy_node_card(ui, group, node, card_w, palette, i18n, cmd_tx);
+                    for (offset, (node, _)) in chunk.iter().enumerate() {
+                        let node_idx = chunk_idx * cols + offset;
+                        render_proxy_node_card(
+                            ui, group, node, node_idx, card_w, palette, i18n, cmd_tx,
+                        );
                     }
                 });
                 ui.add_space(6.0);
@@ -371,7 +494,7 @@ impl ProxiesViewState {
 fn render_group_tab_pill(
     ui: &mut Ui,
     name: &str,
-    active_node: Option<&str>,
+    hover_tooltip: Option<&str>,
     selected: bool,
     palette: &ThemePalette,
 ) -> egui::Response {
@@ -388,9 +511,10 @@ fn render_group_tab_pill(
             palette.border
         },
     );
-    let label = match active_node {
-        Some(now) => format!("{name} · {}", truncate_chars(now, 14)),
-        None => name.to_string(),
+    let label = if selected {
+        format!("● {name}")
+    } else {
+        name.to_string()
     };
     let fg = if selected {
         palette.accent
@@ -398,18 +522,25 @@ fn render_group_tab_pill(
         palette.text_secondary
     };
 
-    ui.add(
+    let resp = ui.add(
         egui::Button::new(RichText::new(label).size(12.0).strong().color(fg))
             .fill(fill)
             .stroke(stroke)
             .corner_radius(CornerRadius::same(8)),
-    )
+    );
+    if let Some(tip) = hover_tooltip {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_proxy_node_card(
     ui: &mut Ui,
     group: &ProxyGroupView,
     node: &ProxyNodeView,
+    node_idx: usize,
     card_w: f32,
     palette: &ThemePalette,
     i18n: I18n,
@@ -418,7 +549,12 @@ fn render_proxy_node_card(
     let is_selected = group.now == node.name;
     let can_select = is_manual_selectable_group(&group.group_type);
     let card_h = 62.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+    let (rect, _) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::hover());
+    let resp = ui.interact(
+        rect,
+        ui.make_persistent_id(("node_card", &group.name, node_idx, &node.name)),
+        Sense::click(),
+    );
 
     let bg = if is_selected {
         palette.accent_soft_bg
@@ -460,7 +596,7 @@ fn render_proxy_node_card(
     let test_resp = ui
         .interact(
             test_btn_rect,
-            ui.make_persistent_id(("node_ping", &group.name, &node.name)),
+            ui.make_persistent_id(("node_ping", &group.name, node_idx, &node.name)),
             Sense::click(),
         )
         .on_hover_text(i18n.tr(TextKey::TestNodeDelay));
@@ -553,10 +689,16 @@ fn render_proxy_node_card(
         });
     }
 
-    resp.clone().on_hover_text(format!(
-        "{}\n{} · {}",
-        node.name, group.name, node.proxy_type
-    ));
+    let hover_txt = match &node.provider_name {
+        Some(prov) if !prov.is_empty() => {
+            format!(
+                "{}\n{} · {} ({prov})",
+                node.name, group.name, node.proxy_type
+            )
+        }
+        _ => format!("{}\n{} · {}", node.name, group.name, node.proxy_type),
+    };
+    resp.clone().on_hover_text(hover_txt);
 
     resp.context_menu(|ui| {
         if ui.button(i18n.tr(TextKey::TestNodeDelay)).clicked() {

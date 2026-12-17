@@ -1,4 +1,6 @@
 pub mod connections;
+pub mod network;
+pub mod overrides;
 pub mod profiles;
 pub mod proxies;
 pub mod rules;
@@ -8,7 +10,10 @@ pub mod traffic_logs;
 use crate::i18n::I18n;
 use crate::theme::{tint_fill, ThemePalette};
 use cp_types::{AppConfig, CoreCommand, OutboundMode, ProxyGroupView};
-use egui::{pos2, vec2, Color32, CornerRadius, Margin, Response, RichText, Sense, Stroke, Ui};
+use egui::{
+    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Response, RichText,
+    Sense, Stroke, TextEdit, Ui,
+};
 
 /// Smooth animated iOS/macOS-style pill toggle switch.
 pub fn toggle_switch(ui: &mut Ui, on: &mut bool, palette: &ThemePalette) -> Response {
@@ -58,6 +63,95 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let [br, bg, bb, ba] = b.to_array();
     let mix = |x: u8, y: u8| ((x as f32) + ((y as f32) - (x as f32)) * t).round() as u8;
     Color32::from_rgba_unmultiplied(mix(ar, br), mix(ag, bg), mix(ab, bb), mix(aa, ba))
+}
+
+/// Fixed 28.0px height rounded search capsule that aligns with 0px vertical error alongside
+/// standard 28.0px toolbar buttons and `ComboBox` controls.
+pub fn search_input_capsule(
+    ui: &mut Ui,
+    query: &mut String,
+    hint: &str,
+    width: f32,
+    palette: &ThemePalette,
+) -> Response {
+    let target_w = width.max(108.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(target_w, 28.0), Sense::hover());
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+
+    let inner_rect = rect.shrink2(vec2(8.0, 0.0));
+    let mut child_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    child_ui.spacing_mut().interact_size.y = 20.0;
+    child_ui.spacing_mut().item_spacing.x = 5.0;
+
+    let (icon_rect, _) = child_ui.allocate_exact_size(vec2(14.0, 20.0), Sense::hover());
+    child_ui.painter().text(
+        icon_rect.center(),
+        Align2::CENTER_CENTER,
+        "🔍",
+        FontId::proportional(12.0),
+        palette.text_muted,
+    );
+
+    let has_clear = !query.is_empty();
+    let clear_reserve = if has_clear { 23.0 } else { 0.0 };
+    let edit_w = (inner_rect.width() - 19.0 - clear_reserve).max(36.0);
+
+    let text_resp = child_ui.add(
+        TextEdit::singleline(query)
+            .hint_text(hint)
+            .desired_width(edit_w)
+            .frame(false),
+    );
+
+    if has_clear {
+        let (clear_rect, clear_resp) =
+            child_ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+        if clear_resp.hovered() {
+            child_ui.painter().rect_filled(
+                clear_rect,
+                CornerRadius::same(4),
+                tint_fill(palette.text_muted, 0.20),
+            );
+        }
+        child_ui.painter().text(
+            clear_rect.center(),
+            Align2::CENTER_CENTER,
+            "✕",
+            FontId::proportional(10.5),
+            if clear_resp.hovered() {
+                palette.text_primary
+            } else {
+                palette.text_muted
+            },
+        );
+        if clear_resp.clicked() {
+            query.clear();
+        }
+    }
+
+    let border_col = if text_resp.has_focus() {
+        palette.accent
+    } else if text_resp.hovered() {
+        tint_fill(palette.accent, 0.55)
+    } else {
+        palette.border
+    };
+    ui.painter().set(
+        bg_idx,
+        egui::Shape::rect_filled(rect, CornerRadius::same(8), palette.bg_input),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, border_col),
+        egui::StrokeKind::Inside,
+    );
+
+    text_resp
 }
 
 /// Renders a compact rounded pill badge.
