@@ -1,7 +1,7 @@
 use crate::i18n::{I18n, TextKey};
 use crate::icons::{
-    compact_ghost_button, icon_primary_button, icon_secondary_button, neutral_tag, ui_icon,
-    VectorIcon,
+    compact_ghost_button, compact_secondary_button, icon_primary_button, icon_secondary_button,
+    neutral_tag, ui_icon, VectorIcon,
 };
 use crate::macaron_art::paint_cloud_network_spot;
 use crate::primitives::{
@@ -24,6 +24,7 @@ use egui::{
 };
 use parking_lot::RwLock;
 use std::hash::Hash;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -93,7 +94,9 @@ pub struct SettingsViewState {
     // App Update Mirror Proxy
     last_ext_github_proxy: String,
     pub github_proxy_draft: String,
-    // Historical Mihomo Tag Picker
+    // Historical Mihomo Tag Picker & State-Driven Core Panel Selection
+    last_ext_core: CoreVariant,
+    pub selected_core_panel: Option<CoreVariant>,
     pub selected_mihomo_tag: String,
     pub mihomo_tag_filter: String,
     // System Proxy & PAC
@@ -146,6 +149,8 @@ impl Default for SettingsViewState {
             delay_test_concurrency: 32,
             last_ext_github_proxy: String::new(),
             github_proxy_draft: String::new(),
+            last_ext_core: CoreVariant::Mihomo,
+            selected_core_panel: None,
             selected_mihomo_tag: String::new(),
             mihomo_tag_filter: String::new(),
             last_ext_sysproxy_sig: String::new(),
@@ -208,6 +213,13 @@ impl SettingsViewState {
         if !self.initialized || self.last_ext_github_proxy != snap.app_config.github_proxy {
             self.github_proxy_draft = snap.app_config.github_proxy.clone();
             self.last_ext_github_proxy = snap.app_config.github_proxy.clone();
+        }
+
+        if !self.initialized {
+            self.last_ext_core = snap.app_config.core;
+        } else if self.last_ext_core != snap.app_config.core {
+            self.last_ext_core = snap.app_config.core;
+            self.selected_core_panel = None;
         }
 
         if self.selected_mihomo_tag.trim().is_empty() {
@@ -329,8 +341,30 @@ impl SettingsViewState {
                         self.render_runtime_summary_card(ui, snap, palette, i18n);
                         ui.add_space(18.0);
 
-                        // 2. Appearance, Window & Floating Capsule Preferences
-                        self.render_general_appearance_section(
+                        // 2. Startup & Window Behavior
+                        self.render_startup_window_section(
+                            ui,
+                            snap,
+                            snapshot_lock,
+                            palette,
+                            i18n,
+                            cmd_tx,
+                        );
+                        ui.add_space(18.0);
+
+                        // 3. Appearance & Desktop Floating Capsule
+                        self.render_appearance_floating_section(
+                            ui,
+                            snap,
+                            snapshot_lock,
+                            palette,
+                            i18n,
+                            cmd_tx,
+                        );
+                        ui.add_space(18.0);
+
+                        // 4. Proxy & Latency Preferences
+                        self.render_proxy_latency_section(
                             ui,
                             col_w,
                             snap,
@@ -341,7 +375,7 @@ impl SettingsViewState {
                         );
                         ui.add_space(18.0);
 
-                        // 3. Mihomo Kernel Management & Historical Version Picker + Smart Routing
+                        // 5. Mihomo Kernel Management (State-Driven) & Dynamic Smart Routing
                         self.render_core_smart_section(
                             ui,
                             snap,
@@ -577,105 +611,34 @@ impl SettingsViewState {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_general_appearance_section(
+    fn render_startup_window_section(
         &mut self,
         ui: &mut Ui,
-        col_w: f32,
         snap: &UiSnapshot,
         snapshot_lock: &Arc<RwLock<UiSnapshot>>,
         palette: &ThemePalette,
         i18n: I18n,
         cmd_tx: &UnboundedSender<CoreCommand>,
     ) {
-        let trimmed_url = self.delay_test_url.trim().to_string();
-        let url_valid = is_valid_delay_test_url(&trimmed_url);
-        let save_lbl = i18n.tr(TextKey::SavePreferences);
-        let save_w = measure_btn_width(ui, false, save_lbl, true);
-
         settings_section_header(
             ui,
-            "sec_hdr_general",
-            i18n.tr(TextKey::PreferencesSection),
-            save_w,
-            palette,
-            |ui| {
-                ui.add_enabled_ui(url_valid, |ui| {
-                    if icon_primary_button(ui, None, save_lbl, palette).clicked() {
-                        let timeout = self.delay_test_timeout.clamp(500, 30_000);
-                        let concurrency = self.delay_test_concurrency.clamp(1, 64);
-                        self.delay_test_url = trimmed_url.clone();
-                        self.delay_test_timeout = timeout;
-                        self.delay_test_concurrency = concurrency;
-                        self.last_ext_bench = (trimmed_url.clone(), timeout, concurrency);
-                        dispatch_updated_prefs(snap, snapshot_lock, cmd_tx, |cfg| {
-                            cfg.delay_test_url = trimmed_url.clone();
-                            cfg.delay_test_timeout = timeout;
-                            cfg.delay_test_concurrency = concurrency;
-                        });
-                    }
-                });
+            "sec_hdr_startup_window",
+            if i18n.is_zh() {
+                "启动与窗口行为"
+            } else {
+                "Startup & Window"
             },
+            0.0,
+            palette,
+            |_| {},
         );
 
-        let mut next_theme = snap.app_config.app_theme;
         let mut next_lang = snap.app_config.language;
-        let mut use_window_frame = snap.app_config.use_window_frame;
-        let mut show_float = snap.app_config.show_floating_window;
-        let mut spin_float = snap.app_config.spin_floating_icon;
-        let mut disable_anims = snap.app_config.disable_animations;
+        let mut silent_start = snap.app_config.silent_start;
         let mut release_on_close = snap.app_config.release_window_on_close;
-        let mut hide_unavailable = snap.app_config.hide_unavailable_proxies;
         let mut instant_changed = false;
 
         settings_group_card(ui, palette, |ui| {
-            let theme_opts = [
-                (
-                    ThemeMode::System,
-                    if i18n.is_zh() {
-                        "跟随系统"
-                    } else {
-                        "System"
-                    },
-                ),
-                (
-                    ThemeMode::Light,
-                    if i18n.is_zh() {
-                        "奶油马卡龙"
-                    } else {
-                        "Cream Light"
-                    },
-                ),
-                (
-                    ThemeMode::Dark,
-                    if i18n.is_zh() {
-                        "暮色可可"
-                    } else {
-                        "Twilight Dark"
-                    },
-                ),
-            ];
-            let theme_w = measure_segmented_width(ui, next_theme, &theme_opts);
-            settings_row(
-                ui,
-                "row_general_theme",
-                i18n.tr(TextKey::ThemeLabel),
-                Some(if i18n.is_zh() {
-                    "在浅色奶油马卡龙与深色暮色可可主题间切换"
-                } else {
-                    "Switch between Studio Cream light and Twilight Cocoa dark themes"
-                }),
-                theme_w,
-                false,
-                palette,
-                |ui| {
-                    if let Some(th) = segmented_control(ui, next_theme, &theme_opts, palette) {
-                        next_theme = th;
-                        instant_changed = true;
-                    }
-                },
-            );
-
             let lang_opts = [
                 (AppLanguage::ZhCn, "简体中文"),
                 (AppLanguage::EnUs, "English"),
@@ -683,7 +646,7 @@ impl SettingsViewState {
             let lang_w = measure_segmented_width(ui, next_lang, &lang_opts);
             settings_row(
                 ui,
-                "row_general_lang",
+                "row_startup_lang",
                 i18n.tr(TextKey::LanguageLabel),
                 None,
                 lang_w,
@@ -699,99 +662,7 @@ impl SettingsViewState {
 
             settings_row(
                 ui,
-                "row_general_native_frame",
-                if i18n.is_zh() {
-                    "使用系统原生标题栏"
-                } else {
-                    "Use native OS titlebar"
-                },
-                Some(if i18n.is_zh() {
-                    "启用系统默认窗口边框与标题栏（重启应用后生效）"
-                } else {
-                    "Use standard OS window decorations and titlebar (restart required)"
-                }),
-                36.0,
-                false,
-                palette,
-                |ui| {
-                    if toggle_switch(ui, &mut use_window_frame, palette).changed() {
-                        instant_changed = true;
-                    }
-                },
-            );
-
-            settings_row(
-                ui,
-                "row_general_float",
-                if i18n.is_zh() {
-                    "桌面悬浮窗"
-                } else {
-                    "Floating speed capsule"
-                },
-                Some(if i18n.is_zh() {
-                    "在桌面显示实时速率与快捷出站模式切换悬浮窗"
-                } else {
-                    "Show floating desktop capsule for live speed and mode switching"
-                }),
-                36.0,
-                false,
-                palette,
-                |ui| {
-                    if toggle_switch(ui, &mut show_float, palette).changed() {
-                        instant_changed = true;
-                    }
-                },
-            );
-
-            settings_row(
-                ui,
-                "row_general_float_spin",
-                if i18n.is_zh() {
-                    "悬浮窗图标随流量旋转"
-                } else {
-                    "Rotate capsule mascot on traffic"
-                },
-                Some(if i18n.is_zh() {
-                    "存在实时网络吞吐时让悬浮窗图标缓慢旋转提示"
-                } else {
-                    "Gently rotate the capsule icon while network traffic is active"
-                }),
-                36.0,
-                false,
-                palette,
-                |ui| {
-                    if toggle_switch(ui, &mut spin_float, palette).changed() {
-                        instant_changed = true;
-                    }
-                },
-            );
-
-            settings_row(
-                ui,
-                "row_general_disable_anim",
-                if i18n.is_zh() {
-                    "减弱界面微动效"
-                } else {
-                    "Reduce UI animations"
-                },
-                Some(if i18n.is_zh() {
-                    "减少界面过渡动画以保持低开销静态显示"
-                } else {
-                    "Minimize interface transition animations for lower overhead"
-                }),
-                36.0,
-                false,
-                palette,
-                |ui| {
-                    if toggle_switch(ui, &mut disable_anims, palette).changed() {
-                        instant_changed = true;
-                    }
-                },
-            );
-
-            settings_row(
-                ui,
-                "row_general_auto_launch",
+                "row_startup_auto_launch",
                 if i18n.is_zh() {
                     "开机自动启动"
                 } else {
@@ -815,7 +686,30 @@ impl SettingsViewState {
 
             settings_row(
                 ui,
-                "row_general_tray_close",
+                "row_startup_silent_start",
+                if i18n.is_zh() {
+                    "启动时隐藏主窗口（静默启动至托盘）"
+                } else {
+                    "Start hidden in tray (Silent Start)"
+                },
+                Some(if i18n.is_zh() {
+                    "默认关闭：启动后直接显示主界面；开启后启动自动隐藏至托盘"
+                } else {
+                    "Off by default: show main window on launch; enable to start hidden in tray"
+                }),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    if toggle_switch(ui, &mut silent_start, palette).changed() {
+                        instant_changed = true;
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_startup_tray_close",
                 if i18n.is_zh() {
                     "关闭窗口至托盘释放内存"
                 } else {
@@ -827,7 +721,7 @@ impl SettingsViewState {
                     "Minimize to tray on close and trim background memory pages"
                 }),
                 36.0,
-                false,
+                true,
                 palette,
                 |ui| {
                     if toggle_switch(ui, &mut release_on_close, palette).changed() {
@@ -835,10 +729,250 @@ impl SettingsViewState {
                     }
                 },
             );
+        });
+
+        if instant_changed {
+            dispatch_updated_prefs(snap, snapshot_lock, cmd_tx, |cfg| {
+                cfg.language = next_lang;
+                cfg.silent_start = silent_start;
+                cfg.release_window_on_close = release_on_close;
+            });
+        }
+    }
+
+    fn render_appearance_floating_section(
+        &mut self,
+        ui: &mut Ui,
+        snap: &UiSnapshot,
+        snapshot_lock: &Arc<RwLock<UiSnapshot>>,
+        palette: &ThemePalette,
+        i18n: I18n,
+        cmd_tx: &UnboundedSender<CoreCommand>,
+    ) {
+        settings_section_header(
+            ui,
+            "sec_hdr_appearance_floating",
+            if i18n.is_zh() {
+                "外观与桌面悬浮窗"
+            } else {
+                "Appearance & Floating Capsule"
+            },
+            0.0,
+            palette,
+            |_| {},
+        );
+
+        let mut next_theme = snap.app_config.app_theme;
+        let mut use_window_frame = snap.app_config.use_window_frame;
+        let mut show_float = snap.app_config.show_floating_window;
+        let mut spin_float = snap.app_config.spin_floating_icon;
+        let mut disable_anims = snap.app_config.disable_animations;
+        let mut instant_changed = false;
+
+        settings_group_card(ui, palette, |ui| {
+            let theme_opts = [
+                (
+                    ThemeMode::System,
+                    if i18n.is_zh() {
+                        "跟随系统"
+                    } else {
+                        "System"
+                    },
+                ),
+                (
+                    ThemeMode::Light,
+                    if i18n.is_zh() {
+                        "燕麦奶霜"
+                    } else {
+                        "Oat Cream"
+                    },
+                ),
+                (
+                    ThemeMode::Dark,
+                    if i18n.is_zh() {
+                        "午夜可可"
+                    } else {
+                        "Midnight Cocoa"
+                    },
+                ),
+            ];
+            let theme_w = measure_segmented_width(ui, next_theme, &theme_opts);
+            settings_row(
+                ui,
+                "row_appear_theme",
+                i18n.tr(TextKey::ThemeLabel),
+                Some(if i18n.is_zh() {
+                    "在浅色燕麦奶霜与深色午夜可可护眼主题间切换"
+                } else {
+                    "Switch between Oat Cream light and Midnight Cocoa dark eye-comfort themes"
+                }),
+                theme_w,
+                false,
+                palette,
+                |ui| {
+                    if let Some(th) = segmented_control(ui, next_theme, &theme_opts, palette) {
+                        next_theme = th;
+                        instant_changed = true;
+                    }
+                },
+            );
 
             settings_row(
                 ui,
-                "row_general_hide_unavail",
+                "row_appear_native_frame",
+                if i18n.is_zh() {
+                    "使用系统原生标题栏"
+                } else {
+                    "Use native OS titlebar"
+                },
+                Some(if i18n.is_zh() {
+                    "启用系统默认窗口边框与标题栏（重启应用后生效）"
+                } else {
+                    "Use standard OS window decorations and titlebar (restart required)"
+                }),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    if toggle_switch(ui, &mut use_window_frame, palette).changed() {
+                        instant_changed = true;
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_appear_float",
+                if i18n.is_zh() {
+                    "桌面悬浮窗"
+                } else {
+                    "Floating speed capsule"
+                },
+                Some(if i18n.is_zh() {
+                    "在桌面悬浮展示实时速率、代理状态与当前出站模式"
+                } else {
+                    "Show floating desktop capsule with live speed, proxy status, and active mode"
+                }),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    if toggle_switch(ui, &mut show_float, palette).changed() {
+                        instant_changed = true;
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_appear_float_spin",
+                if i18n.is_zh() {
+                    "悬浮窗图标随流量旋转"
+                } else {
+                    "Rotate capsule icon on traffic"
+                },
+                Some(if i18n.is_zh() {
+                    "存在实时网络吞吐时让悬浮窗图标缓慢旋转提示"
+                } else {
+                    "Gently rotate the capsule icon while network traffic is active"
+                }),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    if toggle_switch(ui, &mut spin_float, palette).changed() {
+                        instant_changed = true;
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_appear_disable_anim",
+                if i18n.is_zh() {
+                    "减弱界面微动效"
+                } else {
+                    "Reduce UI animations"
+                },
+                Some(if i18n.is_zh() {
+                    "减少界面过渡动画以保持低开销静态显示"
+                } else {
+                    "Minimize interface transition animations for lower overhead"
+                }),
+                36.0,
+                true,
+                palette,
+                |ui| {
+                    if toggle_switch(ui, &mut disable_anims, palette).changed() {
+                        instant_changed = true;
+                    }
+                },
+            );
+        });
+
+        if instant_changed {
+            dispatch_updated_prefs(snap, snapshot_lock, cmd_tx, |cfg| {
+                cfg.app_theme = next_theme;
+                cfg.use_window_frame = use_window_frame;
+                cfg.show_floating_window = show_float;
+                cfg.spin_floating_icon = spin_float;
+                cfg.disable_animations = disable_anims;
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_proxy_latency_section(
+        &mut self,
+        ui: &mut Ui,
+        col_w: f32,
+        snap: &UiSnapshot,
+        snapshot_lock: &Arc<RwLock<UiSnapshot>>,
+        palette: &ThemePalette,
+        i18n: I18n,
+        cmd_tx: &UnboundedSender<CoreCommand>,
+    ) {
+        let trimmed_url = self.delay_test_url.trim().to_string();
+        let url_valid = is_valid_delay_test_url(&trimmed_url);
+        let save_lbl = i18n.tr(TextKey::SavePreferences);
+        let save_w = measure_btn_width(ui, false, save_lbl, true);
+
+        settings_section_header(
+            ui,
+            "sec_hdr_proxy_latency",
+            if i18n.is_zh() {
+                "代理与测速偏好"
+            } else {
+                "Proxy & Latency Preferences"
+            },
+            save_w,
+            palette,
+            |ui| {
+                ui.add_enabled_ui(url_valid, |ui| {
+                    if icon_primary_button(ui, None, save_lbl, palette).clicked() {
+                        let timeout = self.delay_test_timeout.clamp(500, 30_000);
+                        let concurrency = self.delay_test_concurrency.clamp(1, 64);
+                        self.delay_test_url = trimmed_url.clone();
+                        self.delay_test_timeout = timeout;
+                        self.delay_test_concurrency = concurrency;
+                        self.last_ext_bench = (trimmed_url.clone(), timeout, concurrency);
+                        dispatch_updated_prefs(snap, snapshot_lock, cmd_tx, |cfg| {
+                            cfg.delay_test_url = trimmed_url.clone();
+                            cfg.delay_test_timeout = timeout;
+                            cfg.delay_test_concurrency = concurrency;
+                        });
+                    }
+                });
+            },
+        );
+
+        let mut hide_unavailable = snap.app_config.hide_unavailable_proxies;
+        let mut hide_changed = false;
+
+        settings_group_card(ui, palette, |ui| {
+            settings_row(
+                ui,
+                "row_proxy_hide_unavail",
                 if i18n.is_zh() {
                     "隐藏不可用节点"
                 } else {
@@ -854,7 +988,7 @@ impl SettingsViewState {
                 palette,
                 |ui| {
                     if toggle_switch(ui, &mut hide_unavailable, palette).changed() {
-                        instant_changed = true;
+                        hide_changed = true;
                     }
                 },
             );
@@ -871,7 +1005,7 @@ impl SettingsViewState {
             };
             settings_row(
                 ui,
-                "row_general_delay_url",
+                "row_proxy_delay_url",
                 i18n.tr(TextKey::DelayTestUrlLabel),
                 url_sub,
                 url_box_w,
@@ -890,7 +1024,7 @@ impl SettingsViewState {
 
             settings_row(
                 ui,
-                "row_general_delay_timeout",
+                "row_proxy_delay_timeout",
                 i18n.tr(TextKey::DelayTestTimeoutLabel),
                 None,
                 96.0,
@@ -908,7 +1042,7 @@ impl SettingsViewState {
 
             settings_row(
                 ui,
-                "row_general_delay_conc",
+                "row_proxy_delay_conc",
                 i18n.tr(TextKey::DelayTestConcurrencyLabel),
                 None,
                 96.0,
@@ -923,15 +1057,8 @@ impl SettingsViewState {
             );
         });
 
-        if instant_changed {
+        if hide_changed {
             dispatch_updated_prefs(snap, snapshot_lock, cmd_tx, |cfg| {
-                cfg.app_theme = next_theme;
-                cfg.language = next_lang;
-                cfg.use_window_frame = use_window_frame;
-                cfg.show_floating_window = show_float;
-                cfg.spin_floating_icon = spin_float;
-                cfg.disable_animations = disable_anims;
-                cfg.release_window_on_close = release_on_close;
                 cfg.hide_unavailable_proxies = hide_unavailable;
             });
         }
@@ -947,40 +1074,38 @@ impl SettingsViewState {
         cmd_tx: &UnboundedSender<CoreCommand>,
     ) {
         let reload_lbl = i18n.tr(TextKey::ReloadCore);
-        let flush_lbl = i18n.tr(TextKey::FlushSmartCache);
-        let hdr_right_w = measure_btn_width(ui, true, reload_lbl, false)
-            + 8.0
-            + measure_btn_width(ui, false, flush_lbl, false);
+        let hdr_right_w = measure_btn_width(ui, true, reload_lbl, false);
 
         settings_section_header(
             ui,
             "sec_hdr_core_smart",
             if i18n.is_zh() {
-                "Mihomo 内核管理与 Smart 路由"
+                "Mihomo 内核管理"
             } else {
-                "Mihomo Core Management & Smart Routing"
+                "Mihomo Core Management"
             },
             hdr_right_w,
             palette,
             |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
                 if icon_secondary_button(ui, Some(VectorIcon::Refresh), reload_lbl, palette)
                     .clicked()
                 {
                     let _ = cmd_tx.send(CoreCommand::RestartCore);
                 }
-                if icon_secondary_button(ui, None, flush_lbl, palette).clicked() {
-                    let _ = cmd_tx.send(CoreCommand::FlushSmartCache);
-                }
             },
         );
 
+        // Use disk-verified `core_update.specific_version` so stale `config.yaml` entries
+        // never deadlock the historical version picker when `cores/mihomo-specific` is absent.
         let installed_specific = snap
             .core_update
             .specific_version
             .as_deref()
-            .or(snap.app_config.specific_core_version.as_deref())
             .filter(|s| !s.trim().is_empty());
+
+        let displayed_core = self.selected_core_panel.unwrap_or(snap.app_config.core);
+        let show_smart_panel = displayed_core == CoreVariant::MihomoSmart;
+        let core_source = classify_core_source(snap.active_core_path.as_deref(), &snap.data_dir);
 
         let specific_seg_lbl = match installed_specific {
             Some(tag) => {
@@ -1003,10 +1128,10 @@ impl SettingsViewState {
         let mut light_gbm = snap.app_config.smart_core_use_light_gbm;
         let mut collect_data = snap.app_config.smart_core_collect_data;
         let mut strategy = snap.app_config.smart_core_strategy;
-        let mut changed = false;
+        let mut smart_changed = false;
 
         settings_group_card(ui, palette, |ui| {
-            // 1. Core Variant Switcher (4 variants including Specific with installed tag)
+            // 1. Core Channel Selector Header + Active Version & Source Pills + Open Core Dir Shortcut
             let variant_resp =
                 Frame::new()
                     .inner_margin(Margin::symmetric(16, 12))
@@ -1014,40 +1139,103 @@ impl SettingsViewState {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 8.0;
 
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                            ui.label(
-                                RichText::new(i18n.tr(TextKey::CoreVariantLabel))
-                                    .size(FONT_BODY)
-                                    .strong()
-                                    .color(palette.text_primary),
-                            );
-                            if !snap.core_version.is_empty() {
-                                macaron_pill_badge(
-                                    ui,
-                                    &format!(
-                                        "{}: {}",
-                                        if i18n.is_zh() { "当前" } else { "Active" },
-                                        snap.core_version
-                                    ),
-                                    palette.mint,
-                                );
-                            }
-                            if let Some(tag) = installed_specific {
-                                macaron_pill_badge(
-                                    ui,
-                                    &format!(
-                                        "{}: {tag}",
-                                        if i18n.is_zh() {
-                                            "已装历史版"
-                                        } else {
-                                            "Pinned"
+                        let open_dir_lbl = if i18n.is_zh() {
+                            "打开内核目录"
+                        } else {
+                            "Open Core Dir"
+                        };
+                        let open_dir_w = measure_compact_btn_width(ui, true, open_dir_lbl) + 2.0;
+
+                        split_row(
+                            ui,
+                            "cp_settings_core_top_bar",
+                            24.0,
+                            open_dir_w,
+                            360.0,
+                            |ui, left_w| {
+                                ui.scope(|ui| {
+                                    ui.set_max_width(left_w);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                        ui.label(
+                                            RichText::new(i18n.tr(TextKey::CoreVariantLabel))
+                                                .size(FONT_BODY)
+                                                .strong()
+                                                .color(palette.text_primary),
+                                        );
+                                        if !snap.core_version.trim().is_empty() {
+                                            macaron_pill_badge(
+                                                ui,
+                                                &format!(
+                                                    "{}: {}",
+                                                    if i18n.is_zh() { "当前" } else { "Active" },
+                                                    snap.core_version.trim()
+                                                ),
+                                                palette.mint,
+                                            );
                                         }
-                                    ),
-                                    palette.lavender,
-                                );
-                            }
-                        });
+                                        if let Some(source) = core_source {
+                                            let (src_lbl, src_triad) = match source {
+                                                CoreSourceKind::BundledSidecar => (
+                                                    if i18n.is_zh() {
+                                                        "内置 sidecar"
+                                                    } else {
+                                                        "Bundled sidecar"
+                                                    },
+                                                    palette.sky,
+                                                ),
+                                                CoreSourceKind::UserCores => (
+                                                    if i18n.is_zh() {
+                                                        "用户 cores"
+                                                    } else {
+                                                        "User cores"
+                                                    },
+                                                    palette.lavender,
+                                                ),
+                                                CoreSourceKind::CustomPath => (
+                                                    if i18n.is_zh() {
+                                                        "自定义路径"
+                                                    } else {
+                                                        "Custom path"
+                                                    },
+                                                    palette.peach,
+                                                ),
+                                            };
+                                            macaron_pill_badge(ui, src_lbl, src_triad);
+                                        }
+                                        if let Some(tag) = installed_specific {
+                                            if displayed_core == CoreVariant::MihomoSpecific {
+                                                macaron_pill_badge(
+                                                    ui,
+                                                    &format!(
+                                                        "{}: {tag}",
+                                                        if i18n.is_zh() {
+                                                            "已装历史版"
+                                                        } else {
+                                                            "Pinned"
+                                                        }
+                                                    ),
+                                                    palette.lavender,
+                                                );
+                                            }
+                                        }
+                                    });
+                                });
+                            },
+                            |ui| {
+                                if compact_secondary_button(
+                                    ui,
+                                    Some(VectorIcon::Folder),
+                                    open_dir_lbl,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    let _ = cmd_tx
+                                        .send(CoreCommand::OpenDirectory(OpenDirTarget::Core));
+                                }
+                            },
+                        );
 
                         let wide_seg = ui.available_width() >= 540.0;
                         let variant_opts = if wide_seg {
@@ -1083,290 +1271,394 @@ impl SettingsViewState {
                             ]
                         };
                         if let Some(next_var) =
-                            segmented_control(ui, snap.app_config.core, &variant_opts, palette)
+                            segmented_control(ui, displayed_core, &variant_opts, palette)
                         {
                             self.core_notice_tracker.reset();
-                            let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(next_var));
+                            if next_var == CoreVariant::MihomoSpecific
+                                && installed_specific.is_none()
+                            {
+                                self.selected_core_panel = Some(CoreVariant::MihomoSpecific);
+                            } else {
+                                self.selected_core_panel = None;
+                                if next_var != snap.app_config.core {
+                                    let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(next_var));
+                                }
+                            }
                         }
                     });
             paint_row_hairline(ui, variant_resp.response.rect, palette);
 
-            // 2. Online Core Version Check & Active Core Upgrade Row
-            let online_resp = Frame::new()
+            // 2. State-Driven Channel Body:
+            //    - Stable / Alpha / Smart => Version Check & Online Upgrade ONLY
+            //    - Specific => Historical Version Picker (MetaCubeX/mihomo) ONLY
+            let (core_icon, core_msg, core_triad, core_timeout) =
+                if let Some(ref err) = snap.core_update.last_error {
+                    (
+                        VectorIcon::AlertTriangle,
+                        Some(err.as_str()),
+                        palette.sakura,
+                        Some(12.0),
+                    )
+                } else {
+                    (
+                        VectorIcon::CheckCircle,
+                        snap.core_update.status_message.as_deref(),
+                        palette.mint,
+                        Some(6.0),
+                    )
+                };
+
+            let body_resp = Frame::new()
                 .inner_margin(Margin::symmetric(16, 12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 8.0;
 
-                    let check_lbl = if snap.core_update.checking {
-                        if i18n.is_zh() {
-                            "检查中..."
-                        } else {
-                            "Checking..."
-                        }
-                    } else if i18n.is_zh() {
-                        "检查内核版本"
-                    } else {
-                        "Check Versions"
-                    };
-                    let upgrade_lbl = if snap.core_update.upgrading {
-                        if i18n.is_zh() {
-                            "升级中..."
-                        } else {
-                            "Upgrading..."
-                        }
-                    } else if i18n.is_zh() {
-                        "在线升级当前内核"
-                    } else {
-                        "Upgrade Active Core"
-                    };
-                    let can_upgrade = !snap.core_update.upgrading
-                        && snap.app_config.core != CoreVariant::MihomoSpecific;
+                    if displayed_core != CoreVariant::MihomoSpecific {
+                        let active_channel_remote = match displayed_core {
+                            CoreVariant::Mihomo => snap.core_update.latest_stable.as_deref(),
+                            CoreVariant::MihomoAlpha => snap.core_update.latest_alpha.as_deref(),
+                            CoreVariant::MihomoSmart => snap.core_update.latest_smart.as_deref(),
+                            CoreVariant::MihomoSpecific => None,
+                        };
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                        ui.add_enabled_ui(!snap.core_update.checking, |ui| {
-                            if icon_secondary_button(
-                                ui,
-                                Some(VectorIcon::Refresh),
-                                check_lbl,
-                                palette,
-                            )
-                            .clicked()
-                            {
-                                self.core_notice_tracker.reset();
-                                let _ = cmd_tx.send(CoreCommand::CheckCoreVersions);
-                            }
-                        });
-                        ui.add_enabled_ui(can_upgrade, |ui| {
-                            if icon_primary_button(
-                                ui,
-                                Some(VectorIcon::Download),
-                                upgrade_lbl,
-                                palette,
-                            )
-                            .on_disabled_hover_text(if i18n.is_zh() {
-                                "指定历史版本模式下请通过下方历史版本选择器切换"
-                            } else {
-                                "Use the historical version picker below while Specific core is active"
-                            })
-                            .clicked()
-                            {
-                                self.core_notice_tracker.reset();
-                                let _ = cmd_tx.send(CoreCommand::UpgradeActiveCore);
-                            }
-                        });
-                    });
-
-                    let has_any_latest = snap.core_update.latest_stable.is_some()
-                        || snap.core_update.latest_alpha.is_some()
-                        || snap.core_update.latest_smart.is_some();
-                    if has_any_latest {
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                            if let Some(ref v) = snap.core_update.latest_stable {
-                                macaron_pill_badge(ui, &format!("Stable: {v}"), palette.mint);
-                            }
-                            if let Some(ref v) = snap.core_update.latest_alpha {
-                                macaron_pill_badge(ui, &format!("Alpha: {v}"), palette.sky);
-                            }
-                            if let Some(ref v) = snap.core_update.latest_smart {
-                                macaron_pill_badge(ui, &format!("Smart: {v}"), palette.lavender);
-                            }
-                        });
-                    }
-                });
-            paint_row_hairline(ui, online_resp.response.rect, palette);
-
-            // 3. Historical Version Picker (MetaCubeX/mihomo tags)
-            let picker_resp = Frame::new()
-                .inner_margin(Margin::symmetric(16, 12))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 8.0;
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                        ui.label(
-                            RichText::new(if i18n.is_zh() {
-                                "历史版本选择 (MetaCubeX/mihomo)"
-                            } else {
-                                "Historical Version Picker (MetaCubeX/mihomo)"
-                            })
-                            .size(FONT_BODY)
-                            .strong()
-                            .color(palette.text_primary),
-                        );
-                        if !snap.core_update.available_tags.is_empty() {
-                            let tag_cnt = if i18n.is_zh() {
-                                format!("{} 个可选版本", snap.core_update.available_tags.len())
-                            } else {
-                                format!("{} tags", snap.core_update.available_tags.len())
-                            };
-                            macaron_pill_badge(ui, &tag_cnt, palette.sky);
-                        }
-                    });
-
-                    ui.label(
-                        RichText::new(if i18n.is_zh() {
-                            "按需拉取官方历史发行标签，下载校验后自动切换为指定内核版本"
-                        } else {
-                            "Fetch MetaCubeX/mihomo release tags to download and switch to any specific version"
-                        })
-                        .size(FONT_CAPTION)
-                        .color(palette.text_muted),
-                    );
-
-                    let fetch_lbl = if snap.core_update.tags_loading {
-                        if i18n.is_zh() {
-                            "获取中..."
-                        } else {
-                            "Fetching..."
-                        }
-                    } else if i18n.is_zh() {
-                        "获取版本列表"
-                    } else {
-                        "Fetch Tags"
-                    };
-
-                    let installing_now = snap.core_update.installing_tag.is_some();
-                    let install_lbl = match snap.core_update.installing_tag.as_deref() {
-                        Some(t) => {
-                            if i18n.is_zh() {
-                                format!("正在安装 {t}...")
-                            } else {
-                                format!("Installing {t}...")
-                            }
-                        }
-                        None => {
-                            if i18n.is_zh() {
-                                "下载并切换内核".to_string()
-                            } else {
-                                "Install Selected".to_string()
-                            }
-                        }
-                    };
-
-                    let filter_lower = self.mihomo_tag_filter.trim().to_ascii_lowercase();
-                    let filtered_tags: Vec<&String> = snap
-                        .core_update
-                        .available_tags
-                        .iter()
-                        .filter(|t| {
-                            filter_lower.is_empty()
-                                || t.to_ascii_lowercase().contains(&filter_lower)
-                        })
-                        .collect();
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-
-                        ui.add_enabled_ui(!snap.core_update.tags_loading, |ui| {
-                            if icon_secondary_button(
-                                ui,
-                                Some(VectorIcon::Refresh),
-                                fetch_lbl,
-                                palette,
-                            )
-                            .clicked()
-                            {
-                                self.core_notice_tracker.reset();
-                                let _ = cmd_tx.send(CoreCommand::FetchMihomoTags);
-                            }
-                        });
-
-                        if !snap.core_update.available_tags.is_empty() {
-                            text_input_box(
-                                ui,
-                                &mut self.mihomo_tag_filter,
-                                if i18n.is_zh() {
-                                    "筛选标签 (如 v1.19)"
+                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                            ui.label(
+                                RichText::new(if i18n.is_zh() {
+                                    "版本检查与在线升级"
                                 } else {
-                                    "Filter tags (v1.19)"
-                                },
-                                136.0,
-                                palette,
+                                    "Version Check & Online Upgrade"
+                                })
+                                .size(FONT_BODY)
+                                .strong()
+                                .color(palette.text_primary),
+                            );
+                            if let Some(remote) = active_channel_remote {
+                                let active_ver = snap.core_version.trim();
+                                let active_known = !active_ver.is_empty()
+                                    && !active_ver.eq_ignore_ascii_case("unknown");
+                                if !active_known {
+                                    let latest_badge = if i18n.is_zh() {
+                                        format!("最新: {remote}")
+                                    } else {
+                                        format!("Latest: {remote}")
+                                    };
+                                    macaron_pill_badge(ui, &latest_badge, palette.lavender);
+                                } else if core_versions_match(active_ver, remote) {
+                                    macaron_pill_badge(
+                                        ui,
+                                        if i18n.is_zh() {
+                                            "已是最新"
+                                        } else {
+                                            "Up to date"
+                                        },
+                                        palette.mint,
+                                    );
+                                } else {
+                                    let upg_badge = if i18n.is_zh() {
+                                        format!("可升级至 {remote}")
+                                    } else {
+                                        format!("Upgrade to {remote}")
+                                    };
+                                    macaron_pill_badge(ui, &upg_badge, palette.sky);
+                                }
+                            }
+                        });
+
+                        let check_lbl = if snap.core_update.checking {
+                            if i18n.is_zh() {
+                                "检查中..."
+                            } else {
+                                "Checking..."
+                            }
+                        } else if i18n.is_zh() {
+                            "检查内核版本"
+                        } else {
+                            "Check Versions"
+                        };
+                        let upgrade_lbl = if snap.core_update.upgrading {
+                            if i18n.is_zh() {
+                                "升级中..."
+                            } else {
+                                "Upgrading..."
+                            }
+                        } else if i18n.is_zh() {
+                            "在线升级当前内核"
+                        } else {
+                            "Upgrade Active Core"
+                        };
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                            ui.add_enabled_ui(!snap.core_update.checking, |ui| {
+                                if icon_secondary_button(
+                                    ui,
+                                    Some(VectorIcon::Refresh),
+                                    check_lbl,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    self.core_notice_tracker.reset();
+                                    let _ = cmd_tx.send(CoreCommand::CheckCoreVersions);
+                                }
+                            });
+                            ui.add_enabled_ui(!snap.core_update.upgrading, |ui| {
+                                if icon_primary_button(
+                                    ui,
+                                    Some(VectorIcon::Download),
+                                    upgrade_lbl,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    self.core_notice_tracker.reset();
+                                    let _ = cmd_tx.send(CoreCommand::UpgradeActiveCore);
+                                }
+                            });
+                        });
+
+                        let has_any_latest = snap.core_update.latest_stable.is_some()
+                            || snap.core_update.latest_alpha.is_some()
+                            || snap.core_update.latest_smart.is_some();
+                        if has_any_latest {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                if let Some(ref v) = snap.core_update.latest_stable {
+                                    macaron_pill_badge(ui, &format!("Stable: {v}"), palette.mint);
+                                }
+                                if let Some(ref v) = snap.core_update.latest_alpha {
+                                    macaron_pill_badge(ui, &format!("Alpha: {v}"), palette.sky);
+                                }
+                                if let Some(ref v) = snap.core_update.latest_smart {
+                                    macaron_pill_badge(
+                                        ui,
+                                        &format!("Smart: {v}"),
+                                        palette.lavender,
+                                    );
+                                }
+                            });
+                        }
+                    } else {
+                        // Historical Version Picker (MetaCubeX/mihomo)
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                            ui.label(
+                                RichText::new(if i18n.is_zh() {
+                                    "历史版本选择 (MetaCubeX/mihomo)"
+                                } else {
+                                    "Historical Version Picker (MetaCubeX/mihomo)"
+                                })
+                                .size(FONT_BODY)
+                                .strong()
+                                .color(palette.text_primary),
+                            );
+                            if !snap.core_update.available_tags.is_empty() {
+                                let tag_cnt = if i18n.is_zh() {
+                                    format!("{} 个可选版本", snap.core_update.available_tags.len())
+                                } else {
+                                    format!("{} tags", snap.core_update.available_tags.len())
+                                };
+                                macaron_pill_badge(ui, &tag_cnt, palette.sky);
+                            }
+                        });
+
+                        if installed_specific.is_none() {
+                            Frame::new()
+                                .fill(palette.lavender.wash)
+                                .stroke(Stroke::new(1.0_f32, palette.lavender.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                        ui_icon(ui, VectorIcon::Info, 14.0, palette.lavender.ink);
+                                        ui.label(
+                                            RichText::new(if i18n.is_zh() {
+                                                "请选择并下载历史版本，校验完成后自动切换启用"
+                                            } else {
+                                                "Select and download a historical version; it activates automatically after verification"
+                                            })
+                                            .size(FONT_CAPTION)
+                                            .color(palette.lavender.ink),
+                                        );
+                                    });
+                                });
+                        } else {
+                            ui.label(
+                                RichText::new(if i18n.is_zh() {
+                                    "按需拉取官方历史发行标签，下载校验后自动切换为指定内核版本"
+                                } else {
+                                    "Fetch MetaCubeX/mihomo release tags to download and switch to any specific version"
+                                })
+                                .size(FONT_CAPTION)
+                                .color(palette.text_muted),
                             );
                         }
 
-                        let combo_selected = if self.selected_mihomo_tag.trim().is_empty() {
+                        let fetch_lbl = if snap.core_update.tags_loading {
                             if i18n.is_zh() {
-                                "选择历史版本..."
+                                "获取中..."
                             } else {
-                                "Select version tag..."
+                                "Fetching..."
                             }
+                        } else if i18n.is_zh() {
+                            "获取版本列表"
                         } else {
-                            self.selected_mihomo_tag.as_str()
+                            "Fetch Tags"
                         };
 
-                        ComboBox::from_id_salt("cp_settings_mihomo_tag_combo")
-                            .width(168.0)
-                            .truncate()
-                            .selected_text(combo_selected)
-                            .show_ui(ui, |ui| {
-                                if filtered_tags.is_empty() {
-                                    ui.label(
-                                        RichText::new(if snap.core_update.available_tags.is_empty()
-                                        {
-                                            if i18n.is_zh() {
-                                                "请先点击「获取版本列表」"
-                                            } else {
-                                                "Click Fetch Tags first"
-                                            }
-                                        } else if i18n.is_zh() {
-                                            "无匹配的标签"
-                                        } else {
-                                            "No matching tags"
-                                        })
-                                        .size(FONT_CAPTION)
-                                        .color(palette.text_muted),
-                                    );
+                        let installing_now = snap.core_update.installing_tag.is_some();
+                        let install_lbl = match snap.core_update.installing_tag.as_deref() {
+                            Some(t) => {
+                                if i18n.is_zh() {
+                                    format!("正在安装 {t}...")
                                 } else {
-                                    for tag in &filtered_tags {
-                                        ui.selectable_value(
-                                            &mut self.selected_mihomo_tag,
-                                            (*tag).clone(),
-                                            (*tag).as_str(),
-                                        );
-                                    }
+                                    format!("Installing {t}...")
+                                }
+                            }
+                            None => {
+                                if i18n.is_zh() {
+                                    "下载并切换内核".to_string()
+                                } else {
+                                    "Install Selected".to_string()
+                                }
+                            }
+                        };
+
+                        let filter_lower = self.mihomo_tag_filter.trim().to_ascii_lowercase();
+                        let filtered_tags: Vec<&String> = snap
+                            .core_update
+                            .available_tags
+                            .iter()
+                            .filter(|t| {
+                                filter_lower.is_empty()
+                                    || t.to_ascii_lowercase().contains(&filter_lower)
+                            })
+                            .collect();
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+
+                            ui.add_enabled_ui(!snap.core_update.tags_loading, |ui| {
+                                if icon_secondary_button(
+                                    ui,
+                                    Some(VectorIcon::Refresh),
+                                    fetch_lbl,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    self.core_notice_tracker.reset();
+                                    let _ = cmd_tx.send(CoreCommand::FetchMihomoTags);
                                 }
                             });
 
-                        let selected_clean = self.selected_mihomo_tag.trim().to_string();
-                        let can_install = !installing_now && !selected_clean.is_empty();
-                        ui.add_enabled_ui(can_install, |ui| {
-                            if icon_primary_button(
-                                ui,
-                                Some(VectorIcon::Download),
-                                &install_lbl,
-                                palette,
-                            )
-                            .clicked()
-                            {
-                                self.core_notice_tracker.reset();
-                                let _ = cmd_tx.send(CoreCommand::InstallSpecificCore {
-                                    tag: selected_clean,
+                            if !snap.core_update.available_tags.is_empty() {
+                                text_input_box(
+                                    ui,
+                                    &mut self.mihomo_tag_filter,
+                                    if i18n.is_zh() {
+                                        "筛选标签 (如 v1.19)"
+                                    } else {
+                                        "Filter tags (v1.19)"
+                                    },
+                                    136.0,
+                                    palette,
+                                );
+                            }
+
+                            let combo_selected = if self.selected_mihomo_tag.trim().is_empty() {
+                                if i18n.is_zh() {
+                                    "选择历史版本..."
+                                } else {
+                                    "Select version tag..."
+                                }
+                            } else {
+                                self.selected_mihomo_tag.as_str()
+                            };
+
+                            ComboBox::from_id_salt("cp_settings_mihomo_tag_combo")
+                                .width(168.0)
+                                .truncate()
+                                .selected_text(combo_selected)
+                                .show_ui(ui, |ui| {
+                                    if filtered_tags.is_empty() {
+                                        ui.label(
+                                            RichText::new(
+                                                if snap.core_update.available_tags.is_empty() {
+                                                    if i18n.is_zh() {
+                                                        "请先点击「获取版本列表」"
+                                                    } else {
+                                                        "Click Fetch Tags first"
+                                                    }
+                                                } else if i18n.is_zh() {
+                                                    "无匹配的标签"
+                                                } else {
+                                                    "No matching tags"
+                                                },
+                                            )
+                                            .size(FONT_CAPTION)
+                                            .color(palette.text_muted),
+                                        );
+                                    } else {
+                                        for tag in &filtered_tags {
+                                            ui.selectable_value(
+                                                &mut self.selected_mihomo_tag,
+                                                (*tag).clone(),
+                                                (*tag).as_str(),
+                                            );
+                                        }
+                                    }
                                 });
+
+                            let selected_clean = self.selected_mihomo_tag.trim().to_string();
+                            let can_install = !installing_now && !selected_clean.is_empty();
+                            ui.add_enabled_ui(can_install, |ui| {
+                                if icon_primary_button(
+                                    ui,
+                                    Some(VectorIcon::Download),
+                                    &install_lbl,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    self.core_notice_tracker.reset();
+                                    let _ = cmd_tx.send(CoreCommand::InstallSpecificCore {
+                                        tag: selected_clean,
+                                    });
+                                }
+                            });
+
+                            if let Some(installed_tag) = installed_specific {
+                                if snap.app_config.core != CoreVariant::MihomoSpecific {
+                                    let use_lbl = if i18n.is_zh() {
+                                        "启用已安装历史版"
+                                    } else {
+                                        "Use Installed Version"
+                                    };
+                                    if icon_secondary_button(
+                                        ui,
+                                        Some(VectorIcon::Play),
+                                        use_lbl,
+                                        palette,
+                                    )
+                                    .on_hover_text(installed_tag)
+                                    .clicked()
+                                    {
+                                        self.core_notice_tracker.reset();
+                                        self.selected_core_panel = None;
+                                        let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(
+                                            CoreVariant::MihomoSpecific,
+                                        ));
+                                    }
+                                }
                             }
                         });
-                    });
+                    }
 
-                    let (core_icon, core_msg, core_triad, core_timeout) =
-                        if let Some(ref err) = snap.core_update.last_error {
-                            (
-                                VectorIcon::AlertTriangle,
-                                Some(err.as_str()),
-                                palette.sakura,
-                                Some(12.0),
-                            )
-                        } else {
-                            (
-                                VectorIcon::CheckCircle,
-                                snap.core_update.status_message.as_deref(),
-                                palette.mint,
-                                Some(6.0),
-                            )
-                        };
                     dismissible_notice_banner(
                         ui,
                         "cp_settings_core_notice",
@@ -1378,83 +1670,132 @@ impl SettingsViewState {
                         snap.app_config.disable_animations,
                     );
                 });
-            paint_row_hairline(ui, picker_resp.response.rect, palette);
 
-            // 4. Smart Routing Toggles
-            settings_row(
-                ui,
-                "row_smart_override",
-                i18n.tr(TextKey::SmartOverrideLabel),
-                None,
-                36.0,
-                false,
-                palette,
-                |ui| {
-                    if toggle_switch(ui, &mut smart_override, palette).changed() {
-                        changed = true;
-                    }
-                },
-            );
+            // 3. Dynamic Smart Routing Sub-section (ONLY visible when Smart is selected or active)
+            if show_smart_panel {
+                paint_row_hairline(ui, body_resp.response.rect, palette);
 
-            settings_row(
-                ui,
-                "row_smart_lgbm",
-                i18n.tr(TextKey::SmartLightGbmLabel),
-                None,
-                36.0,
-                false,
-                palette,
-                |ui| {
-                    if toggle_switch(ui, &mut light_gbm, palette).changed() {
-                        changed = true;
-                    }
-                },
-            );
+                let flush_lbl = i18n.tr(TextKey::FlushSmartCache);
+                let flush_w = measure_compact_btn_width(ui, true, flush_lbl) + 2.0;
+                let smart_hdr_resp =
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(16, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            split_row(
+                                ui,
+                                "cp_settings_smart_subhdr",
+                                24.0,
+                                flush_w,
+                                320.0,
+                                |ui, _| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                        ui.label(
+                                            RichText::new(if i18n.is_zh() {
+                                                "Smart 智能选路参数"
+                                            } else {
+                                                "Smart Routing Parameters"
+                                            })
+                                            .size(FONT_BODY)
+                                            .strong()
+                                            .color(palette.text_primary),
+                                        );
+                                        macaron_pill_badge(ui, "LightGBM", palette.lavender);
+                                    });
+                                },
+                                |ui| {
+                                    if compact_secondary_button(
+                                        ui,
+                                        Some(VectorIcon::Trash),
+                                        flush_lbl,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        let _ = cmd_tx.send(CoreCommand::FlushSmartCache);
+                                    }
+                                },
+                            );
+                        });
+                paint_row_hairline(ui, smart_hdr_resp.response.rect, palette);
 
-            settings_row(
-                ui,
-                "row_smart_collect",
-                i18n.tr(TextKey::SmartCollectDataLabel),
-                None,
-                36.0,
-                false,
-                palette,
-                |ui| {
-                    if toggle_switch(ui, &mut collect_data, palette).changed() {
-                        changed = true;
-                    }
-                },
-            );
+                settings_row(
+                    ui,
+                    "row_smart_override",
+                    i18n.tr(TextKey::SmartOverrideLabel),
+                    None,
+                    36.0,
+                    false,
+                    palette,
+                    |ui| {
+                        if toggle_switch(ui, &mut smart_override, palette).changed() {
+                            smart_changed = true;
+                        }
+                    },
+                );
 
-            let strat_opts = [
-                (
-                    SmartCoreStrategy::StickySessions,
-                    i18n.smart_strategy_label(SmartCoreStrategy::StickySessions),
-                ),
-                (
-                    SmartCoreStrategy::RoundRobin,
-                    i18n.smart_strategy_label(SmartCoreStrategy::RoundRobin),
-                ),
-            ];
-            let strat_w = measure_segmented_width(ui, strategy, &strat_opts);
-            settings_row(
-                ui,
-                "row_smart_strategy",
-                i18n.tr(TextKey::SmartStrategyLabel),
-                None,
-                strat_w,
-                true,
-                palette,
-                |ui| {
-                    if let Some(next_st) = segmented_control(ui, strategy, &strat_opts, palette) {
-                        strategy = next_st;
-                        changed = true;
-                    }
-                },
-            );
+                settings_row(
+                    ui,
+                    "row_smart_lgbm",
+                    i18n.tr(TextKey::SmartLightGbmLabel),
+                    None,
+                    36.0,
+                    false,
+                    palette,
+                    |ui| {
+                        if toggle_switch(ui, &mut light_gbm, palette).changed() {
+                            smart_changed = true;
+                        }
+                    },
+                );
+
+                settings_row(
+                    ui,
+                    "row_smart_collect",
+                    i18n.tr(TextKey::SmartCollectDataLabel),
+                    None,
+                    36.0,
+                    false,
+                    palette,
+                    |ui| {
+                        if toggle_switch(ui, &mut collect_data, palette).changed() {
+                            smart_changed = true;
+                        }
+                    },
+                );
+
+                let strat_opts = [
+                    (
+                        SmartCoreStrategy::StickySessions,
+                        i18n.smart_strategy_label(SmartCoreStrategy::StickySessions),
+                    ),
+                    (
+                        SmartCoreStrategy::RoundRobin,
+                        i18n.smart_strategy_label(SmartCoreStrategy::RoundRobin),
+                    ),
+                ];
+                let strat_w = measure_segmented_width(ui, strategy, &strat_opts);
+                settings_row(
+                    ui,
+                    "row_smart_strategy",
+                    i18n.tr(TextKey::SmartStrategyLabel),
+                    None,
+                    strat_w,
+                    true,
+                    palette,
+                    |ui| {
+                        if let Some(next_st) = segmented_control(ui, strategy, &strat_opts, palette)
+                        {
+                            strategy = next_st;
+                            smart_changed = true;
+                        }
+                    },
+                );
+            }
         });
 
-        if changed {
+        if smart_changed {
             dispatch_updated_prefs(snap, snapshot_lock, cmd_tx, |cfg| {
                 cfg.enable_smart_override = smart_override;
                 cfg.smart_core_use_light_gbm = light_gbm;
@@ -2930,7 +3271,36 @@ impl SettingsViewState {
                 },
             );
 
-            // 4 VectorIcon::Folder directory quick-open buttons
+            // Resolved Core Directory row displaying active core parent path (or <data_dir>/cores)
+            let resolved_core_dir = resolved_core_dir_display(snap);
+            let open_core_lbl = if i18n.is_zh() {
+                "打开内核目录"
+            } else {
+                "Open Core Dir"
+            };
+            let open_core_w = measure_btn_width(ui, true, open_core_lbl, false);
+            settings_row(
+                ui,
+                "row_about_core_dir",
+                if i18n.is_zh() {
+                    "内核目录"
+                } else {
+                    "Core Directory"
+                },
+                Some(resolved_core_dir.as_str()),
+                open_core_w,
+                false,
+                palette,
+                |ui| {
+                    if icon_secondary_button(ui, Some(VectorIcon::Folder), open_core_lbl, palette)
+                        .clicked()
+                    {
+                        let _ = cmd_tx.send(CoreCommand::OpenDirectory(OpenDirTarget::Core));
+                    }
+                },
+            );
+
+            // Remaining VectorIcon::Folder directory quick-open buttons
             Frame::new()
                 .inner_margin(Margin::symmetric(16, 12))
                 .show(ui, |ui| {
@@ -2940,7 +3310,6 @@ impl SettingsViewState {
                         let dirs: &[(OpenDirTarget, &str, &str)] = &[
                             (OpenDirTarget::Data, "数据目录", "Data Directory"),
                             (OpenDirTarget::Work, "工作目录", "Work Directory"),
-                            (OpenDirTarget::Core, "内核目录", "Core Directory"),
                             (OpenDirTarget::Logs, "日志目录", "Logs Directory"),
                         ];
                         for &(target, zh_lbl, en_lbl) in dirs {
@@ -2957,10 +3326,75 @@ impl SettingsViewState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreSourceKind {
+    BundledSidecar,
+    UserCores,
+    CustomPath,
+}
+
+fn classify_core_source(
+    active_core_path: Option<&Path>,
+    data_dir: &Path,
+) -> Option<CoreSourceKind> {
+    let path = active_core_path?;
+    let parent_name = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str());
+    if (!data_dir.as_os_str().is_empty() && path.starts_with(data_dir.join("cores")))
+        || parent_name.is_some_and(|n| n.eq_ignore_ascii_case("cores"))
+    {
+        Some(CoreSourceKind::UserCores)
+    } else if parent_name.is_some_and(|n| n.eq_ignore_ascii_case("sidecar")) {
+        Some(CoreSourceKind::BundledSidecar)
+    } else {
+        Some(CoreSourceKind::CustomPath)
+    }
+}
+
+fn normalize_core_version(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mut s = lower.as_str();
+    loop {
+        if let Some(rest) = s.strip_prefix("mihomo ") {
+            s = rest.trim();
+        } else if let Some(rest) = s.strip_prefix("meta ") {
+            s = rest.trim();
+        } else {
+            break;
+        }
+    }
+    s.strip_prefix("smart-")
+        .unwrap_or(s)
+        .trim_start_matches('v')
+        .to_string()
+}
+
+fn core_versions_match(active: &str, remote: &str) -> bool {
+    let a = normalize_core_version(active);
+    let r = normalize_core_version(remote);
+    !a.is_empty() && a == r
+}
+
+fn resolved_core_dir_display(snap: &UiSnapshot) -> String {
+    if let Some(parent) = snap.active_core_path.as_deref().and_then(Path::parent) {
+        let s = parent.display().to_string();
+        if !s.trim().is_empty() {
+            return s;
+        }
+    }
+    if !snap.data_dir.as_os_str().is_empty() {
+        snap.data_dir.join("cores").display().to_string()
+    } else {
+        "<data_dir>/cores".to_string()
+    }
+}
+
 fn format_display_version(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        "v2.0.5.4".to_string()
+        "v2.0.5.6".to_string()
     } else if trimmed.starts_with('v') {
         trimmed.to_string()
     } else {
@@ -3490,5 +3924,291 @@ mod tests {
                 });
             });
         }
+    }
+
+    fn collect_shapes_flat<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
+        match shape {
+            Shape::Vec(children) => {
+                for ch in children {
+                    collect_shapes_flat(ch, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+
+    fn collect_rendered_texts(out: &egui::FullOutput) -> Vec<String> {
+        let mut flat = Vec::new();
+        for clipped in &out.shapes {
+            collect_shapes_flat(&clipped.shape, &mut flat);
+        }
+        flat.into_iter()
+            .filter_map(|s| match s {
+                Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn find_text_rect(out: &egui::FullOutput, exact: &str) -> Option<Rect> {
+        let mut flat = Vec::new();
+        for clipped in &out.shapes {
+            collect_shapes_flat(&clipped.shape, &mut flat);
+        }
+        flat.into_iter().find_map(|s| match s {
+            Shape::Text(ts) if ts.galley.text() == exact => {
+                Some(Rect::from_min_size(ts.pos, ts.galley.size()))
+            }
+            _ => None,
+        })
+    }
+
+    fn run_settings_frame(
+        ctx: &egui::Context,
+        view: &mut SettingsViewState,
+        snap: &UiSnapshot,
+        snap_lock: &Arc<RwLock<UiSnapshot>>,
+        cmd_tx: &UnboundedSender<CoreCommand>,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1040.0, 4200.0))),
+            events,
+            ..Default::default()
+        };
+        let palette = ThemePalette::studio_cream_light();
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                view.show(
+                    ui,
+                    snap,
+                    snap_lock,
+                    &palette,
+                    I18n::new(AppLanguage::ZhCn),
+                    cmd_tx,
+                );
+            });
+        })
+    }
+
+    #[test]
+    fn stable_mode_hides_historical_picker_and_smart_controls_and_shows_source_and_dir() {
+        let ctx = egui::Context::default();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut snap = UiSnapshot {
+            core_running: true,
+            core_version: "v1.19.10".to_string(),
+            active_core_path: Some(PathBuf::from("C:/App/resources/sidecar/mihomo.exe")),
+            data_dir: PathBuf::from("C:/Data"),
+            ..Default::default()
+        };
+        snap.app_config.core = CoreVariant::Mihomo;
+        snap.core_update.latest_stable = Some("v1.19.10".to_string());
+
+        let snap_lock = Arc::new(RwLock::new(snap.clone()));
+        let mut view = SettingsViewState::default();
+        let out = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts = collect_rendered_texts(&out);
+
+        assert!(texts.iter().any(|t| t == "启动与窗口行为"));
+        assert!(texts.iter().any(|t| t == "外观与桌面悬浮窗"));
+        assert!(texts.iter().any(|t| t == "代理与测速偏好"));
+        assert!(texts.iter().any(|t| t == "燕麦奶霜"));
+        assert!(texts.iter().any(|t| t == "午夜可可"));
+        assert!(texts.iter().any(|t| t == "版本检查与在线升级"));
+        assert!(texts.iter().any(|t| t == "已是最新"));
+        assert!(texts.iter().any(|t| t == "内置 sidecar"));
+        assert!(texts.iter().any(|t| t.contains("resources/sidecar")));
+
+        assert!(
+            !texts.iter().any(|t| t.contains("历史版本选择")),
+            "Stable mode must hide historical version picker"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "获取版本列表"),
+            "Stable mode must hide historical tag fetch button"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Smart 智能选路参数"),
+            "Stable mode must hide Smart parameters"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == I18n::new(AppLanguage::ZhCn).tr(TextKey::FlushSmartCache)),
+            "Stable mode must hide Flush Smart Cache button"
+        );
+
+        // Upgrade available + user cores path classification
+        snap.core_update.latest_stable = Some("v1.19.11".to_string());
+        snap.active_core_path = Some(PathBuf::from("C:/Data/cores/mihomo.exe"));
+        let out2 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts2 = collect_rendered_texts(&out2);
+        assert!(texts2.iter().any(|t| t == "可升级至 v1.19.11"));
+        assert!(texts2.iter().any(|t| t == "用户 cores"));
+        assert!(texts2.iter().any(|t| t.contains("Data/cores")));
+    }
+
+    #[test]
+    fn specific_mode_expands_picker_without_blind_switch_when_uninstalled() {
+        let ctx = egui::Context::default();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut snap = UiSnapshot {
+            core_running: true,
+            core_version: "v1.19.10".to_string(),
+            ..Default::default()
+        };
+        snap.app_config.core = CoreVariant::Mihomo;
+        snap.core_update.specific_version = None;
+        snap.app_config.specific_core_version = None;
+
+        let snap_lock = Arc::new(RwLock::new(snap.clone()));
+        let mut view = SettingsViewState::default();
+
+        let out1 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let spec_rect = find_text_rect(&out1, "指定历史版本 (Specific)")
+            .expect("Specific segment label must be rendered");
+        let click_pos = spec_rect.center();
+
+        for pressed in [true, false] {
+            let _ = run_settings_frame(
+                &ctx,
+                &mut view,
+                &snap,
+                &snap_lock,
+                &cmd_tx,
+                vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+
+        assert_eq!(
+            view.selected_core_panel,
+            Some(CoreVariant::MihomoSpecific),
+            "clicking Specific when uninstalled must expand panel locally"
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "clicking Specific when uninstalled must NOT blindly dispatch SwitchCoreVariant"
+        );
+
+        let out2 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts2 = collect_rendered_texts(&out2);
+        assert!(texts2.iter().any(|t| t.contains("历史版本选择")));
+        assert!(texts2
+            .iter()
+            .any(|t| t.contains("请选择并下载历史版本，校验完成后自动切换启用")));
+        assert!(texts2.iter().any(|t| t == "获取版本列表"));
+        assert!(!texts2.iter().any(|t| t == "版本检查与在线升级"));
+        assert!(!texts2.iter().any(|t| t == "Smart 智能选路参数"));
+
+        // When an installed historical version exists while active core is still Stable, offer quick activate button
+        snap.core_update.specific_version = Some("v1.19.9".to_string());
+        let out3 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts3 = collect_rendered_texts(&out3);
+        assert!(texts3.iter().any(|t| t == "启用已安装历史版"));
+    }
+
+    #[test]
+    fn smart_mode_expands_smart_parameters_and_flush_cache() {
+        let ctx = egui::Context::default();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut snap = UiSnapshot {
+            core_running: true,
+            core_version: "smart-v1.19.10".to_string(),
+            ..Default::default()
+        };
+        snap.app_config.core = CoreVariant::MihomoSmart;
+        snap.core_update.latest_smart = Some("v1.19.10".to_string());
+
+        let snap_lock = Arc::new(RwLock::new(snap.clone()));
+        let mut view = SettingsViewState::default();
+        let out = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts = collect_rendered_texts(&out);
+
+        assert!(texts.iter().any(|t| t == "版本检查与在线升级"));
+        assert!(texts.iter().any(|t| t == "已是最新"));
+        assert!(texts.iter().any(|t| t == "Smart 智能选路参数"));
+        assert!(texts
+            .iter()
+            .any(|t| t == I18n::new(AppLanguage::ZhCn).tr(TextKey::FlushSmartCache)));
+        assert!(texts
+            .iter()
+            .any(|t| t == I18n::new(AppLanguage::ZhCn).tr(TextKey::SmartOverrideLabel)));
+        assert!(!texts.iter().any(|t| t.contains("历史版本选择")));
+    }
+
+    #[test]
+    fn silent_start_toggle_dispatches_update_app_preferences_with_silent_start_true() {
+        let ctx = egui::Context::default();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut snap = UiSnapshot::default();
+        snap.app_config.silent_start = false;
+
+        let snap_lock = Arc::new(RwLock::new(snap.clone()));
+        let mut view = SettingsViewState::default();
+
+        let out1 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let label_rect = find_text_rect(&out1, "启动时隐藏主窗口（静默启动至托盘）")
+            .expect("silent_start label must be rendered");
+
+        // Locate the right-aligned 36x20 toggle switch on the same row:
+        // col_w = 880, centered in 1040 -> left margin ~76, card right edge ~956,
+        // inner right margin 16 -> switch spans ~[902..938], vertically aligned with row center.
+        let mut flat = Vec::new();
+        for clipped in &out1.shapes {
+            collect_shapes_flat(&clipped.shape, &mut flat);
+        }
+        let toggle_rect = flat
+            .iter()
+            .find_map(|s| match s {
+                Shape::Rect(rs)
+                    if (rs.rect.width() - 36.0).abs() < 1.5
+                        && (rs.rect.height() - 20.0).abs() < 1.5
+                        && (rs.rect.center().y - (label_rect.top() + 16.0)).abs() < 22.0 =>
+                {
+                    Some(rs.rect)
+                }
+                _ => None,
+            })
+            .expect("silent_start toggle switch rect must exist on the same row");
+
+        let click_pos = toggle_rect.center();
+        for pressed in [true, false] {
+            let _ = run_settings_frame(
+                &ctx,
+                &mut view,
+                &snap,
+                &snap_lock,
+                &cmd_tx,
+                vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+
+        match cmd_rx
+            .try_recv()
+            .expect("toggling silent_start must emit UpdateAppPreferences")
+        {
+            CoreCommand::UpdateAppPreferences { silent_start, .. } => {
+                assert!(silent_start, "silent_start must be true after toggling");
+            }
+            other => panic!("expected UpdateAppPreferences, got {other:?}"),
+        }
+        assert!(snap_lock.read().app_config.silent_start);
     }
 }

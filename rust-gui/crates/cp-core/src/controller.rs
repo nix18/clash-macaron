@@ -3,7 +3,8 @@ use crate::factory;
 use crate::geoip;
 use crate::ipc::{
     apply_connection_snapshot_with_tracker, push_log_entry_bounded,
-    spawn_realtime_streams_with_hibernation, ConnectionTracker, MihomoClient, RealtimeStreamsGuard,
+    spawn_realtime_streams_with_hibernation, ConnectionTracker, CoreUpgradeOutcome, MihomoClient,
+    RealtimeStreamsGuard,
 };
 use crate::manager::CoreProcessManager;
 use crate::platform;
@@ -183,7 +184,7 @@ enum InternalEvent {
         id: String,
         result: Result<(String, String, bool)>,
     },
-    CoreUpgradeFinished(Result<()>),
+    CoreUpgradeFinished(Result<CoreUpgradeOutcome>),
     SpecificCoreStaged {
         tag: String,
         result: Result<updater::StagedSpecificCore>,
@@ -2313,6 +2314,11 @@ impl ControllerState {
         }
     }
 
+    fn sync_active_core_path_to_snapshot(&self) {
+        let active_path = crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core);
+        self.snapshot.write().active_core_path = active_path;
+    }
+
     fn sync_configs_to_snapshot(&self) {
         self.sync_exit_cleanup_state();
         {
@@ -2666,10 +2672,13 @@ impl ControllerState {
             Ok((client, version)) => {
                 let ep_name = client.endpoint().display_name();
                 let was_attached = self.process_mgr.is_attached_external();
+                let active_core_path =
+                    crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core);
                 {
                     let mut snap = self.snapshot.write();
                     snap.core_running = true;
                     snap.core_version = version.clone();
+                    snap.active_core_path = active_core_path;
                     snap.metrics.ipc_endpoint = ep_name.clone();
                 }
                 self.live_listener_ports = None;
@@ -2721,10 +2730,13 @@ impl ControllerState {
             )
         )?;
 
+        let active_core_path =
+            crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core);
         {
             let mut snap = self.snapshot.write();
             snap.core_running = true;
             snap.core_version = version;
+            snap.active_core_path = active_core_path;
             snap.metrics.ipc_endpoint = client.endpoint().display_name();
         }
         self.live_listener_ports = None;
@@ -3431,7 +3443,7 @@ impl ControllerState {
             },
 
             InternalEvent::CoreUpgradeFinished(res) => match res {
-                Ok(()) => {
+                Ok(CoreUpgradeOutcome::Upgraded) => {
                     if let Some(client) = self.process_mgr.client().cloned() {
                         tokio::time::sleep(Duration::from_millis(600)).await;
                         if client.get_version().await.is_ok() {
@@ -3452,15 +3464,34 @@ impl ControllerState {
                         format!("Mihomo 内核在线升级完成 ({ver})"),
                     );
                 }
+                Ok(CoreUpgradeOutcome::AlreadyLatest { version, .. }) => {
+                    let message = {
+                        let mut snap = self.snapshot.write();
+                        let ver = version
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(snap.core_version.as_str());
+                        let status_text = if ver.is_empty() {
+                            "当前内核已是最新版本".to_string()
+                        } else {
+                            format!("当前内核已是最新版本 ({ver})")
+                        };
+                        snap.core_update.upgrading = false;
+                        snap.core_update.last_error = None;
+                        snap.core_update.status_message = Some(status_text.clone());
+                        status_text
+                    };
+                    self.toast(ToastLevel::Success, message);
+                }
                 Err(err) => {
-                    let msg = format!("{err:#}");
+                    let msg = format!("Mihomo 内核在线升级失败: {err:#}");
                     {
                         let mut snap = self.snapshot.write();
                         snap.core_update.upgrading = false;
                         snap.core_update.last_error = Some(msg.clone());
                         snap.core_update.status_message = None;
                     }
-                    self.toast(ToastLevel::Error, format!("Mihomo 内核在线升级失败: {msg}"));
+                    self.toast(ToastLevel::Error, msg);
                 }
             },
 
@@ -3517,10 +3548,12 @@ impl ControllerState {
                         return true;
                     }
                     self.sync_configs_to_snapshot();
+                    self.sync_active_core_path_to_snapshot();
 
                     match self.apply_compiled_config(true).await {
                         Ok(()) => {
                             updater::cleanup_core_binary_backup(&staged);
+                            self.sync_active_core_path_to_snapshot();
                             {
                                 let mut snap = self.snapshot.write();
                                 snap.core_update.installing_tag = None;
@@ -3545,6 +3578,7 @@ impl ControllerState {
                             self.app_cfg.specific_core_version = prev_specific;
                             let _ = dirs::save_app_config(&self.data_dir, &self.app_cfg);
                             self.sync_configs_to_snapshot();
+                            self.sync_active_core_path_to_snapshot();
                             let _ = self.apply_compiled_config(true).await;
 
                             let msg = format!("{err:#}");
@@ -4479,6 +4513,20 @@ impl ControllerState {
             }
 
             CoreCommand::SwitchCoreVariant(variant) => {
+                if variant == CoreVariant::MihomoSpecific
+                    && !crate::manager::has_installed_specific_core(&self.data_dir)
+                {
+                    let msg = "尚未安装指定历史版本，请在下方拉取版本列表并下载安装".to_string();
+                    {
+                        let mut snap = self.snapshot.write();
+                        snap.core_update.specific_version = None;
+                        snap.core_update.last_error = None;
+                        snap.core_update.status_message = Some(msg.clone());
+                    }
+                    self.toast(ToastLevel::Info, msg);
+                    return true;
+                }
+
                 let prev_core = self.app_cfg.core;
                 let prev_smart = self.app_cfg.enable_smart_core;
                 self.app_cfg.core = variant;
@@ -4491,6 +4539,7 @@ impl ControllerState {
                     return true;
                 }
                 self.sync_configs_to_snapshot();
+                self.sync_active_core_path_to_snapshot();
 
                 match self.apply_compiled_config(true).await {
                     Ok(()) => self.toast(
@@ -7128,6 +7177,7 @@ impl ControllerState {
             CoreCommand::UpdateAppPreferences {
                 theme,
                 language,
+                silent_start,
                 use_window_frame,
                 show_floating_window,
                 spin_floating_icon,
@@ -7144,6 +7194,7 @@ impl ControllerState {
                 delay_test_timeout,
                 delay_test_concurrency,
             } => {
+                let prev_silent_start = self.app_cfg.silent_start;
                 let smart_changed = self.app_cfg.enable_smart_override != enable_smart_override
                     || self.app_cfg.smart_core_use_light_gbm != smart_use_light_gbm
                     || self.app_cfg.smart_core_collect_data != smart_collect_data
@@ -7151,6 +7202,7 @@ impl ControllerState {
 
                 self.app_cfg.app_theme = theme;
                 self.app_cfg.language = language;
+                self.app_cfg.silent_start = silent_start;
                 self.app_cfg.use_window_frame = use_window_frame;
                 self.app_cfg.show_floating_window = show_floating_window;
                 self.app_cfg.spin_floating_icon = spin_floating_icon;
@@ -7174,6 +7226,37 @@ impl ControllerState {
                     return true;
                 }
                 self.sync_configs_to_snapshot();
+
+                if silent_start != prev_silent_start
+                    && !self.is_shutdown_requested()
+                    && self.snapshot.read().auto_launch_enabled
+                {
+                    let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                    let sync_res = tokio::task::spawn_blocking(move || {
+                        platform::set_auto_launch(true, silent_start)
+                    })
+                    .await;
+                    let err_detail = match sync_res {
+                        Ok(Ok(())) => None,
+                        Ok(Err(err)) => Some(format!("{err:#}")),
+                        Err(join_err) => Some(format!("autostart sync task failed: {join_err}")),
+                    };
+                    if let Some(detail) = err_detail {
+                        tracing::warn!(
+                            silent_start,
+                            error = %detail,
+                            "failed to sync auto-launch silent_start argument after preference change"
+                        );
+                        let msg = if is_en {
+                            format!(
+                                "Preferences saved, but failed to sync launch-at-login silent flag: {detail}"
+                            )
+                        } else {
+                            format!("偏好已保存，但同步开机自启静默参数失败: {detail}")
+                        };
+                        self.toast(ToastLevel::Warning, msg);
+                    }
+                }
 
                 if smart_changed
                     && !self.is_shutdown_requested()
@@ -7231,10 +7314,15 @@ impl ControllerState {
                 let (label, dir) = match target {
                     OpenDirTarget::Data => ("数据目录", self.data_dir.clone()),
                     OpenDirTarget::Work => ("运行工作目录", dirs::work_dir(&self.data_dir)),
-                    OpenDirTarget::Core => ("内核目录", dirs::cores_dir(&self.data_dir)),
+                    OpenDirTarget::Core => (
+                        "内核目录",
+                        crate::manager::resolve_active_core_dir(&self.data_dir, self.app_cfg.core),
+                    ),
                     OpenDirTarget::Logs => ("日志目录", dirs::logs_dir(&self.data_dir)),
                 };
-                let _ = fs::create_dir_all(&dir);
+                if !dir.is_dir() {
+                    let _ = fs::create_dir_all(&dir);
+                }
                 let snap_clone = Arc::clone(&self.snapshot);
                 let notify_clone = Arc::clone(&self.repaint_notify);
                 tokio::task::spawn_blocking(move || match open::that(&dir) {
@@ -7403,12 +7491,14 @@ pub async fn start_core_runtime(
     };
     let ui_hibernating = opts.ui_hibernating;
 
+    let active_core_path = crate::manager::locate_core_binary(&data_dir, app_cfg.core);
     let mut initial_snapshot = UiSnapshot {
         display_version: opts.display_version.clone(),
         upstream_version: opts.upstream_version.clone(),
         release_repo: release_repo.clone(),
         core_version: String::new(),
         core_running: false,
+        active_core_path,
         auto_launch_enabled,
         data_dir: data_dir.clone(),
         app_config: app_cfg.clone(),
@@ -7426,7 +7516,12 @@ pub async fn start_core_runtime(
         },
         ..UiSnapshot::default()
     };
-    initial_snapshot.core_update.specific_version = app_cfg.specific_core_version.clone();
+    initial_snapshot.core_update.specific_version =
+        if crate::manager::has_installed_specific_core(&data_dir) {
+            app_cfg.specific_core_version.clone()
+        } else {
+            None
+        };
 
     let snapshot = Arc::new(RwLock::new(initial_snapshot));
     for warn_msg in init_warnings {

@@ -19,6 +19,7 @@ pub enum PaletteAction {
     ToggleSystemProxy(bool),
     ToggleTun(bool),
     ToggleAutoLaunch(bool),
+    ToggleSilentStart(bool),
     ToggleFloatingPill(bool),
     ToggleLightweightTrayMode(bool),
     ToggleWindowFrame(bool),
@@ -108,6 +109,13 @@ fn icon_for_palette_action(action: &PaletteAction) -> VectorIcon {
         PaletteAction::ToggleSystemProxy(_) => VectorIcon::Desktop,
         PaletteAction::ToggleTun(_) => VectorIcon::Shield,
         PaletteAction::ToggleAutoLaunch(_) => VectorIcon::Play,
+        PaletteAction::ToggleSilentStart(on) => {
+            if *on {
+                VectorIcon::EyeOff
+            } else {
+                VectorIcon::Eye
+            }
+        }
         PaletteAction::ToggleFloatingPill(on) => {
             if *on {
                 VectorIcon::Eye
@@ -158,6 +166,7 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
     let sys_on = snap.app_config.sys_proxy.enable;
     let tun_on = snap.mihomo_config.tun.enable;
     let auto_launch_on = snap.auto_launch_enabled;
+    let silent_start_on = snap.app_config.silent_start;
     let pill_on = snap.app_config.show_floating_window;
     let light_close_on = snap.app_config.release_window_on_close;
     let use_frame = snap.app_config.use_window_frame;
@@ -252,6 +261,27 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
             auto_launch_on,
             "autolaunch auto launch startup boot login 开机 自启 自启动 登录 启动",
             PaletteAction::ToggleAutoLaunch(!auto_launch_on),
+        ),
+        RawCommandSpec::new(
+            if i18n.is_zh() {
+                format!(
+                    "{}启动时隐藏主窗口（静默启动）",
+                    if silent_start_on { "关闭" } else { "开启" }
+                )
+            } else if silent_start_on {
+                "Disable Start Hidden in Tray".to_string()
+            } else {
+                "Enable Start Hidden in Tray".to_string()
+            },
+            if i18n.is_zh() {
+                "启动应用后自动隐藏主窗口至系统托盘".to_string()
+            } else {
+                "Start silently hidden in the system tray without showing main window".to_string()
+            },
+            Some(if silent_start_on { "ON" } else { "OFF" }),
+            silent_start_on,
+            "silent start hidden tray startup minimize 静默 启动 隐藏 主窗口 托盘",
+            PaletteAction::ToggleSilentStart(!silent_start_on),
         ),
         RawCommandSpec::new(
             if i18n.is_zh() {
@@ -644,6 +674,7 @@ fn build_update_prefs_cmd(cfg: &AppConfig) -> CoreCommand {
     CoreCommand::UpdateAppPreferences {
         theme: cfg.app_theme,
         language: cfg.language,
+        silent_start: cfg.silent_start,
         use_window_frame: cfg.use_window_frame,
         show_floating_window: cfg.show_floating_window,
         spin_floating_icon: cfg.spin_floating_icon,
@@ -1171,6 +1202,11 @@ fn execute_palette_action(
         PaletteAction::ToggleAutoLaunch(on) => {
             PaletteOutcome::DispatchCommand(Box::new(CoreCommand::ToggleAutoLaunch(*on)))
         }
+        PaletteAction::ToggleSilentStart(on) => {
+            let mut cfg = snap.app_config.clone();
+            cfg.silent_start = *on;
+            PaletteOutcome::DispatchCommand(Box::new(build_update_prefs_cmd(&cfg)))
+        }
         PaletteAction::ToggleFloatingPill(on) => {
             let mut cfg = snap.app_config.clone();
             cfg.show_floating_window = *on;
@@ -1257,8 +1293,9 @@ mod tests {
     use cp_types::{AppLanguage, ThemeMode};
 
     #[test]
-    fn quick_palette_actions_include_updates_and_titlebar_and_preserve_all_17_prefs() {
+    fn quick_palette_actions_include_updates_silent_start_and_preserve_all_18_prefs() {
         let mut snap = UiSnapshot::default();
+        snap.app_config.silent_start = false;
         snap.app_config.use_window_frame = false;
         snap.app_config.spin_floating_icon = false;
         snap.app_config.disable_animations = true;
@@ -1278,13 +1315,22 @@ mod tests {
         assert!(entries.iter().any(
             |e| e.action == PaletteAction::ToggleAutoLaunch(true) && e.title == "开启开机自启"
         ));
+        assert!(entries.iter().any(|e| {
+            e.action == PaletteAction::ToggleSilentStart(true)
+                && e.title.contains("启动时隐藏主窗口（静默启动）")
+        }));
 
         let mut snap_enabled = snap.clone();
         snap_enabled.auto_launch_enabled = true;
+        snap_enabled.app_config.silent_start = true;
         let en_entries = build_palette_entries(&snap_enabled, ">", I18n::new(AppLanguage::EnUs));
         assert!(en_entries.iter().any(|e| {
             e.action == PaletteAction::ToggleAutoLaunch(false)
                 && e.title == "Disable Launch at Login"
+        }));
+        assert!(en_entries.iter().any(|e| {
+            e.action == PaletteAction::ToggleSilentStart(false)
+                && e.title.contains("Start Hidden in Tray")
         }));
 
         let ctx = Context::default();
@@ -1294,6 +1340,29 @@ mod tests {
                 assert!(matches!(*cmd, CoreCommand::ToggleAutoLaunch(true)));
             }
             _ => panic!("ToggleAutoLaunch must dispatch CoreCommand::ToggleAutoLaunch"),
+        }
+
+        match execute_palette_action(&ctx, &PaletteAction::ToggleSilentStart(true), &snap) {
+            PaletteOutcome::DispatchCommand(cmd) => match *cmd {
+                CoreCommand::UpdateAppPreferences {
+                    silent_start,
+                    use_window_frame,
+                    spin_floating_icon,
+                    disable_animations,
+                    auto_check_update,
+                    github_proxy,
+                    ..
+                } => {
+                    assert!(silent_start);
+                    assert!(!use_window_frame);
+                    assert!(!spin_floating_icon);
+                    assert!(disable_animations);
+                    assert!(!auto_check_update);
+                    assert_eq!(github_proxy, "https://ghproxy.example/");
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            _ => panic!("ToggleSilentStart must dispatch UpdateAppPreferences"),
         }
 
         match execute_palette_action(&ctx, &PaletteAction::CheckAppUpdate, &snap) {
@@ -1315,9 +1384,10 @@ mod tests {
             _ => panic!("CheckCoreVersions must dispatch version check and navigate to Settings"),
         }
 
-        match execute_palette_action(&ctx, &PaletteAction::ToggleWindowFrame(true), &snap) {
+        match execute_palette_action(&ctx, &PaletteAction::ToggleWindowFrame(true), &snap_enabled) {
             PaletteOutcome::DispatchCommand(cmd) => match *cmd {
                 CoreCommand::UpdateAppPreferences {
+                    silent_start,
                     use_window_frame,
                     spin_floating_icon,
                     disable_animations,
@@ -1325,6 +1395,7 @@ mod tests {
                     github_proxy,
                     ..
                 } => {
+                    assert!(silent_start);
                     assert!(use_window_frame);
                     assert!(!spin_floating_icon);
                     assert!(disable_animations);
@@ -1360,6 +1431,26 @@ mod tests {
                 },
             );
             assert!(!out.shapes.is_empty());
+        }
+    }
+
+    #[test]
+    fn command_palette_source_has_zero_emoji_and_zero_rtl() {
+        let src = include_str!("command_palette.rs");
+        let needle_rtl = ["right", "to", "left"].join("_");
+        assert!(
+            !src.contains(&needle_rtl),
+            "command_palette.rs must not contain reverse horizontal layout"
+        );
+        for ch in src.chars() {
+            let cp = ch as u32;
+            let forbidden = (0x2190..=0x2BFF).contains(&cp)
+                || (0x1F000..=0x1FFFF).contains(&cp)
+                || (0xFE00..=0xFE0F).contains(&cp);
+            assert!(
+                !forbidden,
+                "forbidden symbol U+{cp:04X} ('{ch}') in command_palette.rs"
+            );
         }
     }
 }

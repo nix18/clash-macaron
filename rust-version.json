@@ -1,8 +1,8 @@
 {
   "upstreamBase": "2.0.5",
-  "forkPatch": 5,
-  "releaseVersion": "2.0.5.5",
-  "cargoVersion": "2.0.5+5",
+  "forkPatch": 6,
+  "releaseVersion": "2.0.5.6",
+  "cargoVersion": "2.0.5+6",
   "releaseRepo": "nix18/clash-party",
   "lastSyncedUpstreamCommit": "5a77c8f"
 }

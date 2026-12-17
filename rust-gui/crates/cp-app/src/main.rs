@@ -219,6 +219,15 @@ fn parse_cli_args() -> CliOptions {
     }
 }
 
+fn compute_initial_window_visible(
+    force_silent: bool,
+    replace_running: bool,
+    silent_start: bool,
+    disable_tray: bool,
+) -> bool {
+    !force_silent && (replace_running || !silent_start || disable_tray)
+}
+
 fn resolve_effective_data_dir(cli: &CliOptions) -> (PathBuf, bool) {
     match cli.data_dir.as_ref() {
         Some(explicit_dir) => {
@@ -1517,7 +1526,12 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
 
     let disable_tray = app_cfg.disable_tray;
     let force_silent = cli.force_silent;
-    let initial_visible = !(force_silent || (app_cfg.silent_start && !disable_tray));
+    let initial_visible = compute_initial_window_visible(
+        force_silent,
+        cli.replace_running,
+        app_cfg.silent_start,
+        disable_tray,
+    );
     let initial_hibernating = !initial_visible && (cfg!(windows) || !app_cfg.show_floating_window);
     ui_hibernating.store(initial_hibernating, Ordering::Release);
 
@@ -2245,6 +2259,45 @@ mod tests {
             assert!(!waker.is_visible());
             assert_eq!(IsWindowVisible(hwnd), 0);
             let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn compute_initial_window_visible_covers_all_combinations() {
+        // Explicit static 16-row truth table: (force_silent, replace_running, silent_start, disable_tray) -> expected
+        const TRUTH_TABLE: [(bool, bool, bool, bool, bool); 16] = [
+            // force_silent = false, replace_running = false
+            (false, false, false, false, true), // default launch -> show GUI
+            (false, false, false, true, true),  // tray disabled -> show GUI
+            (false, false, true, false, false), // silent_start enabled -> hide to tray
+            (false, false, true, true, true),   // silent_start + no tray -> show GUI
+            // force_silent = false, replace_running = true (post-update / UAC relaunch -> always show GUI)
+            (false, true, false, false, true),
+            (false, true, false, true, true),
+            (false, true, true, false, true),
+            (false, true, true, true, true),
+            // force_silent = true (--minimized / --silent -> always hidden)
+            (true, false, false, false, false),
+            (true, false, false, true, false),
+            (true, false, true, false, false),
+            (true, false, true, true, false),
+            (true, true, false, false, false),
+            (true, true, false, true, false),
+            (true, true, true, false, false),
+            (true, true, true, true, false),
+        ];
+
+        for (force_silent, replace_running, silent_start, disable_tray, expected) in TRUTH_TABLE {
+            assert_eq!(
+                compute_initial_window_visible(
+                    force_silent,
+                    replace_running,
+                    silent_start,
+                    disable_tray,
+                ),
+                expected,
+                "mismatch for force_silent={force_silent}, replace_running={replace_running}, silent_start={silent_start}, disable_tray={disable_tray}"
+            );
         }
     }
 }

@@ -1,5 +1,7 @@
 use crate::i18n::I18n;
 use crate::theme::ThemePalette;
+#[cfg(any(windows, test))]
+use cp_types::AppLanguage;
 use cp_types::{AppConfig, CoreCommand, OutboundMode, ThemeMode, UiSnapshot, WindowController};
 use egui::Context;
 use parking_lot::RwLock;
@@ -19,14 +21,73 @@ use egui::{
 #[cfg(not(windows))]
 use std::time::Duration;
 
-pub const PILL_WIDTH: f32 = 148.0;
-pub const PILL_HEIGHT: f32 = 44.0;
+pub const PILL_WIDTH: f32 = 196.0;
+pub const PILL_HEIGHT: f32 = 48.0;
+
+// Shared 3-zone logical coordinates (used identically by Win32 layered DIB and non-Windows egui):
+// Zone 1 (0..48): rotating mascot medallion; Zone 2 (49..118): dual live speeds; Zone 3 (120..188): proxy badge & mode.
+const MEDALLION_CX: f32 = 24.0;
+const MEDALLION_CY: f32 = 24.0;
+const MEDALLION_RADIUS: f32 = 17.5;
+const MEDALLION_RING_RADIUS: f32 = 14.4;
+const MEDALLION_CLICK_ZONE_W: f32 = 48.0;
+
+const SPEED_ARROW_X: f32 = 49.5;
+const SPEED_UP_Y: f32 = 16.0;
+const SPEED_DOWN_Y: f32 = 32.0;
+const SPEED_TEXT_LEFT: f32 = 54.5;
+#[cfg(windows)]
+const SPEED_TEXT_RIGHT: f32 = 119.0;
+
+const BADGE_LEFT: f32 = 121.0;
+const BADGE_RIGHT: f32 = 187.0;
+const BADGE_TOP: f32 = 7.0;
+const BADGE_BOTTOM: f32 = 25.0;
+const BADGE_RADIUS: f32 = 9.0;
+const BADGE_BORDER_W: f32 = 1.0;
+
+const MODE_ROW_Y: f32 = 35.5;
+const MODE_DOT_RADIUS: f32 = 2.6;
+const MODE_DOT_X_ZH: f32 = 141.5;
+const MODE_DOT_X_EN: f32 = 138.0;
+const MODE_TEXT_GAP: f32 = 6.0;
+#[cfg(windows)]
+const MODE_TEXT_RIGHT: f32 = 185.0;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FloatingPillAction {
     pub wake_main_window: bool,
     pub toggle_sys_proxy: Option<bool>,
     pub closed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BadgeTriad {
+    fill: (u8, u8, u8),
+    border: (u8, u8, u8),
+    ink: (u8, u8, u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PillProxyKind {
+    Stopped,
+    Dual,
+    Tun,
+    SysProxy,
+    Idle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PillProxyBadge {
+    #[cfg_attr(not(test), allow(dead_code))]
+    kind: PillProxyKind,
+    status_text: &'static str,
+    badge_fill: (u8, u8, u8),
+    badge_border: (u8, u8, u8),
+    badge_ink: (u8, u8, u8),
+    mode_dot: (u8, u8, u8),
+    mode_text: &'static str,
+    mode_ink: (u8, u8, u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,14 +108,18 @@ struct MacaronPillColors {
     mode_global_lavender: (u8, u8, u8),
     mode_direct_peach: (u8, u8, u8),
     mode_stopped_sakura: (u8, u8, u8),
-    tun_ring_mint: (u8, u8, u8),
-    tun_halo_fill: (u8, u8, u8),
+    mode_text: (u8, u8, u8),
+    badge_stopped: BadgeTriad,
+    badge_dual: BadgeTriad,
+    badge_tun: BadgeTriad,
+    badge_sys_proxy: BadgeTriad,
+    badge_idle: BadgeTriad,
 }
 
 impl MacaronPillColors {
     const fn for_dark(is_dark: bool) -> Self {
         if is_dark {
-            // Midnight Cocoa Macaron (Dark)
+            // Midnight Cocoa Macaron (Dark) — WCAG AA verified >= 6.5:1 across all badge triads
             Self {
                 card_bg: (0x2B, 0x27, 0x31),
                 card_alpha: 246,
@@ -72,11 +137,35 @@ impl MacaronPillColors {
                 mode_global_lavender: (0xC5, 0xB7, 0xEC),
                 mode_direct_peach: (0xE6, 0xBC, 0x98),
                 mode_stopped_sakura: (0xE6, 0xA9, 0xB2),
-                tun_ring_mint: (0x98, 0xD4, 0xBA),
-                tun_halo_fill: (0x22, 0x32, 0x2C),
+                mode_text: (0xBD, 0xB4, 0xAD),
+                badge_stopped: BadgeTriad {
+                    fill: (0x38, 0x25, 0x2A),
+                    border: (0x82, 0x4C, 0x56),
+                    ink: (0xE6, 0xA9, 0xB2),
+                },
+                badge_dual: BadgeTriad {
+                    fill: (0x2E, 0x28, 0x3D),
+                    border: (0x68, 0x5B, 0x8E),
+                    ink: (0xC5, 0xB7, 0xEC),
+                },
+                badge_tun: BadgeTriad {
+                    fill: (0x22, 0x32, 0x2C),
+                    border: (0x43, 0x70, 0x5D),
+                    ink: (0x98, 0xD4, 0xBA),
+                },
+                badge_sys_proxy: BadgeTriad {
+                    fill: (0x24, 0x30, 0x3B),
+                    border: (0x49, 0x67, 0x82),
+                    ink: (0xA6, 0xCC, 0xEA),
+                },
+                badge_idle: BadgeTriad {
+                    fill: (0x33, 0x2E, 0x3A),
+                    border: (0x56, 0x4E, 0x61),
+                    ink: (0xBE, 0xB5, 0xAE),
+                },
             }
         } else {
-            // Vanilla Oat Patisserie (Light)
+            // Vanilla Oat Patisserie (Light) — WCAG AA verified >= 5.0:1 across all badge triads
             Self {
                 card_bg: (0xFC, 0xF9, 0xF4),
                 card_alpha: 246,
@@ -94,8 +183,32 @@ impl MacaronPillColors {
                 mode_global_lavender: (0x65, 0x55, 0x99),
                 mode_direct_peach: (0x94, 0x53, 0x28),
                 mode_stopped_sakura: (0xA6, 0x48, 0x56),
-                tun_ring_mint: (0x2E, 0x6E, 0x56),
-                tun_halo_fill: (0xEC, 0xF5, 0xF0),
+                mode_text: (0x6B, 0x61, 0x5D),
+                badge_stopped: BadgeTriad {
+                    fill: (0xF9, 0xEE, 0xF0),
+                    border: (0xE7, 0xC4, 0xC9),
+                    ink: (0xA6, 0x48, 0x56),
+                },
+                badge_dual: BadgeTriad {
+                    fill: (0xF2, 0xEF, 0xF9),
+                    border: (0xD1, 0xC7, 0xE8),
+                    ink: (0x65, 0x55, 0x99),
+                },
+                badge_tun: BadgeTriad {
+                    fill: (0xEC, 0xF5, 0xF0),
+                    border: (0xBD, 0xD9, 0xCB),
+                    ink: (0x2E, 0x6E, 0x56),
+                },
+                badge_sys_proxy: BadgeTriad {
+                    fill: (0xEE, 0xF4, 0xFA),
+                    border: (0xC3, 0xD7, 0xE8),
+                    ink: (0x3B, 0x65, 0x8E),
+                },
+                badge_idle: BadgeTriad {
+                    fill: (0xF1, 0xEC, 0xE4),
+                    border: (0xD8, 0xCF, 0xC2),
+                    ink: (0x64, 0x5B, 0x56),
+                },
             }
         }
     }
@@ -112,10 +225,83 @@ impl MacaronPillColors {
     }
 }
 
+const fn resolve_pill_status_badge(
+    core_running: bool,
+    sys_proxy: bool,
+    tun: bool,
+    mode: OutboundMode,
+    is_zh: bool,
+    colors: &MacaronPillColors,
+) -> PillProxyBadge {
+    let (kind, status_text, triad) = if !core_running {
+        (
+            PillProxyKind::Stopped,
+            if is_zh { "已停止" } else { "OFF" },
+            colors.badge_stopped,
+        )
+    } else if sys_proxy && tun {
+        (
+            PillProxyKind::Dual,
+            if is_zh { "双开" } else { "DUAL" },
+            colors.badge_dual,
+        )
+    } else if tun {
+        (PillProxyKind::Tun, "TUN", colors.badge_tun)
+    } else if sys_proxy {
+        (
+            PillProxyKind::SysProxy,
+            if is_zh { "系统代理" } else { "SYS" },
+            colors.badge_sys_proxy,
+        )
+    } else {
+        (
+            PillProxyKind::Idle,
+            if is_zh { "未代理" } else { "IDLE" },
+            colors.badge_idle,
+        )
+    };
+
+    let mode_text = match mode {
+        OutboundMode::Rule => {
+            if is_zh {
+                "规则"
+            } else {
+                "Rule"
+            }
+        }
+        OutboundMode::Global => {
+            if is_zh {
+                "全局"
+            } else {
+                "Global"
+            }
+        }
+        OutboundMode::Direct => {
+            if is_zh {
+                "直连"
+            } else {
+                "Direct"
+            }
+        }
+    };
+
+    PillProxyBadge {
+        kind,
+        status_text,
+        badge_fill: triad.fill,
+        badge_border: triad.border,
+        badge_ink: triad.ink,
+        mode_dot: colors.mode_dot_rgb(core_running, mode),
+        mode_text,
+        mode_ink: colors.mode_text,
+    }
+}
+
 fn build_update_prefs_cmd(cfg: &AppConfig) -> CoreCommand {
     CoreCommand::UpdateAppPreferences {
         theme: cfg.app_theme,
         language: cfg.language,
+        silent_start: cfg.silent_start,
         use_window_frame: cfg.use_window_frame,
         show_floating_window: cfg.show_floating_window,
         spin_floating_icon: cfg.spin_floating_icon,
@@ -158,6 +344,7 @@ struct CapsuleRenderKey {
     sys_proxy: bool,
     tun: bool,
     mode: OutboundMode,
+    language: AppLanguage,
     up_text: String,
     down_text: String,
     angle_step: u16,
@@ -174,6 +361,7 @@ impl CapsuleRenderKey {
             sys_proxy: snap.app_config.sys_proxy.enable,
             tun: snap.mihomo_config.tun.enable,
             mode: snap.mihomo_config.mode,
+            language: snap.app_config.language,
             up_text: cp_types::format_speed(snap.traffic_current.up),
             down_text: cp_types::format_speed(snap.traffic_current.down),
             angle_step,
@@ -303,7 +491,7 @@ fn render_pill_contents(
     let desired = vec2(PILL_WIDTH, PILL_HEIGHT);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click_and_drag());
 
-    if is_standalone_viewport && resp.drag_started() {
+    if is_standalone_viewport && resp.drag_started_by(egui::PointerButton::Primary) {
         vp_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
 
@@ -348,15 +536,19 @@ fn render_pill_contents(
         StrokeKind::Inside,
     );
 
-    // 2. Left circular mascot medallion + rotating dashed orbital ring + rotated cat emblem
-    let med_center = pos2(rect.left() + 22.0, rect.center().y);
-    painter.circle_filled(med_center, 16.5, rgb_color32(colors.medallion_bg, 255));
+    // 2. Zone 1 (0..48): Left circular mascot medallion + rotating dashed orbital ring + rotated cat emblem
+    let med_center = pos2(rect.left() + MEDALLION_CX, rect.top() + MEDALLION_CY);
+    painter.circle_filled(
+        med_center,
+        MEDALLION_RADIUS,
+        rgb_color32(colors.medallion_bg, 255),
+    );
 
     let orbital_col = rgb_color32(colors.orbital_ring, 235);
     let n_dashes = 14usize;
     let sector = TAU / (n_dashes as f32);
     let dash_span = sector * 0.54;
-    let r_ring = 13.6_f32;
+    let r_ring = MEDALLION_RING_RADIUS;
     for idx in 0..n_dashes {
         let a0 = angle_rad + (idx as f32) * sector;
         let a1 = a0 + dash_span;
@@ -451,16 +643,16 @@ fn render_pill_contents(
         rgb_color32(colors.cat_nose, 255),
     );
 
-    // 3. Right-column dual speeds (upload Sky top, download Mint bottom) with crisp vector arrows
+    // 3. Zone 2 (49..118): Dual speeds (upload Sky top, download Mint bottom) with crisp vector arrows
     let up_col = rgb_color32(colors.up_sky, 255);
     let down_col = rgb_color32(colors.down_mint, 255);
-    let arrow_x = rect.left() + 48.0;
-    let up_y = rect.top() + 14.0;
-    let down_y = rect.top() + 30.0;
+    let arrow_x = rect.left() + SPEED_ARROW_X;
+    let up_y = rect.top() + SPEED_UP_Y;
+    let down_y = rect.top() + SPEED_DOWN_Y;
 
     let draw_vec_arrow = |cx: f32, cy: f32, pointing_down: bool, col: Color32| {
-        let half_h = 3.6_f32;
-        let wing = 2.4_f32;
+        let half_h = 3.5_f32;
+        let wing = 2.3_f32;
         let (tip_y, tail_y, wing_y) = if pointing_down {
             (cy + half_h, cy - half_h, cy + half_h - wing)
         } else {
@@ -475,16 +667,21 @@ fn render_pill_contents(
     draw_vec_arrow(arrow_x, up_y, false, up_col);
     draw_vec_arrow(arrow_x, down_y, true, down_col);
 
-    let speed_font = FontId::monospace(10.8);
-    let text_x = rect.left() + 54.0;
-    painter.text(
+    let speed_font = FontId::monospace(10.5);
+    let text_x = rect.left() + SPEED_TEXT_LEFT;
+    let speed_clip = Rect::from_min_max(
+        pos2(text_x, rect.top()),
+        pos2(rect.left() + BADGE_LEFT - 2.0, rect.bottom()),
+    );
+    let speed_painter = painter.with_clip_rect(speed_clip);
+    speed_painter.text(
         pos2(text_x, up_y),
         Align2::LEFT_CENTER,
         format_speed(snap.traffic_current.up),
         speed_font.clone(),
         up_col,
     );
-    painter.text(
+    speed_painter.text(
         pos2(text_x, down_y),
         Align2::LEFT_CENTER,
         format_speed(snap.traffic_current.down),
@@ -492,21 +689,53 @@ fn render_pill_contents(
         down_col,
     );
 
-    // 4. Right mode dot (Sky=Rule, Lavender=Global, Peach=Direct; soft Mint ring when TUN active)
-    let dot_center = pos2(rect.right() - 12.5, rect.center().y);
-    let mode_rgb = colors.mode_dot_rgb(snap.core_running, snap.mihomo_config.mode);
-    if snap.mihomo_config.tun.enable {
-        painter.circle(
-            dot_center,
-            5.4,
-            rgb_color32(colors.tun_halo_fill, 220),
-            Stroke::new(1.4_f32, rgb_color32(colors.tun_ring_mint, 240)),
-        );
-    }
-    painter.circle_filled(dot_center, 3.2, rgb_color32(mode_rgb, 255));
+    // 4. Zone 3 (120..188): Two-row proxy status badge capsule + outbound mode row
+    let zh = i18n.is_zh();
+    let badge = resolve_pill_status_badge(
+        snap.core_running,
+        snap.app_config.sys_proxy.enable,
+        snap.mihomo_config.tun.enable,
+        snap.mihomo_config.mode,
+        zh,
+        &colors,
+    );
 
-    // Left-click (no drag) on the left mascot medallion (~44px zone) wakes/toggles main window
-    let medallion_zone = Rect::from_min_size(rect.min, vec2(44.0, PILL_HEIGHT));
+    let badge_rect = Rect::from_min_max(
+        pos2(rect.left() + BADGE_LEFT, rect.top() + BADGE_TOP),
+        pos2(rect.left() + BADGE_RIGHT, rect.top() + BADGE_BOTTOM),
+    );
+    painter.rect(
+        badge_rect,
+        CornerRadius::same(BADGE_RADIUS.round() as u8),
+        rgb_color32(badge.badge_fill, 255),
+        Stroke::new(BADGE_BORDER_W, rgb_color32(badge.badge_border, 255)),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        badge_rect.center(),
+        Align2::CENTER_CENTER,
+        badge.status_text,
+        FontId::proportional(10.0),
+        rgb_color32(badge.badge_ink, 255),
+    );
+
+    let dot_cx = rect.left() + if zh { MODE_DOT_X_ZH } else { MODE_DOT_X_EN };
+    let mode_y = rect.top() + MODE_ROW_Y;
+    painter.circle_filled(
+        pos2(dot_cx, mode_y),
+        MODE_DOT_RADIUS,
+        rgb_color32(badge.mode_dot, 255),
+    );
+    painter.text(
+        pos2(dot_cx + MODE_TEXT_GAP, mode_y),
+        Align2::LEFT_CENTER,
+        badge.mode_text,
+        FontId::proportional(9.8),
+        rgb_color32(badge.mode_ink, 255),
+    );
+
+    // Left-click (no drag) on the left mascot medallion (48px zone) wakes/toggles main window
+    let medallion_zone = Rect::from_min_size(rect.min, vec2(MEDALLION_CLICK_ZONE_W, PILL_HEIGHT));
     if resp.clicked()
         && resp
             .interact_pointer_pos()
@@ -519,7 +748,6 @@ fn render_pill_contents(
     }
 
     // Compact right-click context menu matching native Win32 popup actions
-    let zh = i18n.is_zh();
     let mode = snap.mihomo_config.mode;
     let sys_on = snap.app_config.sys_proxy.enable;
     let tun_on = snap.mihomo_config.tun.enable;
@@ -622,9 +850,9 @@ mod win32_capsule {
         CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
         SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
         BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-        DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-        FF_DONTCARE, FW_BOLD, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, RGBQUAD,
-        TRANSPARENT,
+        DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+        FF_DONTCARE, FW_BOLD, FW_MEDIUM, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS,
+        RGBQUAD, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
@@ -645,7 +873,6 @@ mod win32_capsule {
 
     const LOGICAL_CAPSULE_W: f32 = PILL_WIDTH;
     const LOGICAL_CAPSULE_H: f32 = PILL_HEIGHT;
-    const MEDALLION_CLICK_ZONE_W: f32 = 44.0;
     const TIMER_ID_ANIM: usize = 1;
     const ANIM_INTERVAL_MS: u32 = 50;
 
@@ -670,6 +897,7 @@ mod win32_capsule {
         tun: bool,
         core_running: bool,
         mode: OutboundMode,
+        language: AppLanguage,
         spin_floating_icon: bool,
         disable_animations: bool,
         up_bps: u64,
@@ -905,8 +1133,7 @@ mod win32_capsule {
 
     struct CapsuleSampleParams {
         colors: MacaronPillColors,
-        mode_rgb: (u8, u8, u8),
-        tun_on: bool,
+        badge: PillProxyBadge,
         cx: f32,
         cy: f32,
         hw: f32,
@@ -916,8 +1143,15 @@ mod win32_capsule {
         med_cx: f32,
         med_cy: f32,
         med_r: f32,
+        badge_cx: f32,
+        badge_cy: f32,
+        badge_hw: f32,
+        badge_hh: f32,
+        badge_r: f32,
+        badge_border_t: f32,
         dot_cx: f32,
         dot_cy: f32,
+        dot_r: f32,
         scale: f32,
         inv_scale: f32,
         cos_neg: f32,
@@ -951,7 +1185,7 @@ mod win32_capsule {
             );
         }
 
-        // Left circular mascot medallion + rotating dashed orbital ring + rotated cat emblem
+        // Zone 1: Left circular mascot medallion + rotating dashed orbital ring + rotated cat emblem
         let dx_m = px - p.med_cx;
         let dy_m = py - p.med_cy;
         let d_med = dx_m.hypot(dy_m) - p.med_r;
@@ -972,8 +1206,8 @@ mod win32_capsule {
 
                 // Dotted orbital ring inside medallion
                 let r_local = lx.hypot(ly);
-                if (11.5..=15.8).contains(&r_local) {
-                    let d_ring = dashed_ring_sdf(lx, ly, 13.6, 0.62) * p.scale;
+                if (12.2..=16.6).contains(&r_local) {
+                    let d_ring = dashed_ring_sdf(lx, ly, MEDALLION_RING_RADIUS, 0.62) * p.scale;
                     let ring_cov = (0.5 - d_ring).clamp(0.0, 1.0) * med_cov;
                     if ring_cov > 0.0 {
                         pixel = blend_over_premul(
@@ -987,7 +1221,7 @@ mod win32_capsule {
                 }
 
                 // Cat silhouette (plump rounded face + two soft-tipped ears)
-                if r_local < 11.5 {
+                if r_local < 11.8 {
                     let d_face = ellipse_sdf(lx, ly - 1.4, 6.5, 5.2);
                     let d_ear_l = triangle_sdf(lx, ly, -5.7, 0.2, -5.9, -6.5, -1.1, -3.3) - 0.72;
                     let d_ear_r = triangle_sdf(lx, ly, 5.7, 0.2, 5.9, -6.5, 1.1, -3.3) - 0.72;
@@ -1062,43 +1296,43 @@ mod win32_capsule {
             }
         }
 
-        // Far-right mode indicator dot + optional soft Mint outer ring when TUN is active
-        let d_dot_center = (px - p.dot_cx).hypot(py - p.dot_cy);
-        if p.tun_on {
-            let halo_r = 5.6 * p.scale;
-            if d_dot_center < halo_r + 1.0 {
-                let halo_cov = (0.5 - (d_dot_center - halo_r)).clamp(0.0, 1.0);
-                if halo_cov > 0.0 {
+        // Zone 3 (top): Right-top rounded proxy status badge capsule (pastel fill + 1px hairline border)
+        if px >= p.badge_cx - p.badge_hw - 1.5 && py <= p.badge_cy + p.badge_hh + 1.5 {
+            let d_badge = rounded_box_sdf(
+                px, py, p.badge_cx, p.badge_cy, p.badge_hw, p.badge_hh, p.badge_r,
+            );
+            let badge_cov = (0.5 - d_badge).clamp(0.0, 1.0) * outer_cov;
+            if badge_cov > 0.0 {
+                pixel = blend_over_premul(
+                    pixel,
+                    p.badge.badge_fill.0,
+                    p.badge.badge_fill.1,
+                    p.badge.badge_fill.2,
+                    (255.0 * badge_cov).round() as u8,
+                );
+                let b_border_cov = (0.5 + d_badge + p.badge_border_t).clamp(0.0, 1.0) * badge_cov;
+                if b_border_cov > 0.0 {
                     pixel = blend_over_premul(
                         pixel,
-                        p.colors.tun_halo_fill.0,
-                        p.colors.tun_halo_fill.1,
-                        p.colors.tun_halo_fill.2,
-                        (215.0 * halo_cov).round() as u8,
+                        p.badge.badge_border.0,
+                        p.badge.badge_border.1,
+                        p.badge.badge_border.2,
+                        (255.0 * b_border_cov).round() as u8,
                     );
-                    let ring_dist = (d_dot_center - 5.1 * p.scale).abs() - 0.72 * p.scale;
-                    let ring_cov = (0.5 - ring_dist).clamp(0.0, 1.0);
-                    if ring_cov > 0.0 {
-                        pixel = blend_over_premul(
-                            pixel,
-                            p.colors.tun_ring_mint.0,
-                            p.colors.tun_ring_mint.1,
-                            p.colors.tun_ring_mint.2,
-                            (240.0 * ring_cov).round() as u8,
-                        );
-                    }
                 }
             }
         }
-        let dot_r = 3.2 * p.scale;
-        if d_dot_center < dot_r + 1.0 {
-            let dot_cov = (0.5 - (d_dot_center - dot_r)).clamp(0.0, 1.0);
+
+        // Zone 3 (bottom): Outbound mode semantic indicator dot (radius 2.6px)
+        let d_dot = (px - p.dot_cx).hypot(py - p.dot_cy) - p.dot_r;
+        if d_dot < 1.0 {
+            let dot_cov = (0.5 - d_dot).clamp(0.0, 1.0) * outer_cov;
             if dot_cov > 0.0 {
                 pixel = blend_over_premul(
                     pixel,
-                    p.mode_rgb.0,
-                    p.mode_rgb.1,
-                    p.mode_rgb.2,
+                    p.badge.mode_dot.0,
+                    p.badge.mode_dot.1,
+                    p.badge.mode_dot.2,
                     (255.0 * dot_cov).round() as u8,
                 );
             }
@@ -1114,6 +1348,8 @@ mod win32_capsule {
         bits_ptr: *mut u32,
         font_speed_up: HFONT,
         font_speed_down: HFONT,
+        font_badge: HFONT,
+        font_mode: HFONT,
         phys_w: i32,
         phys_h: i32,
         scale: f32,
@@ -1122,8 +1358,8 @@ mod win32_capsule {
 
     impl GdiCapsuleSurface {
         unsafe fn create(scale: f32) -> anyhow::Result<Self> {
-            let phys_w = (LOGICAL_CAPSULE_W * scale).round().max(112.0) as i32;
-            let phys_h = (LOGICAL_CAPSULE_H * scale).round().max(34.0) as i32;
+            let phys_w = (LOGICAL_CAPSULE_W * scale).round().max(148.0) as i32;
+            let phys_h = (LOGICAL_CAPSULE_H * scale).round().max(36.0) as i32;
 
             let mem_dc = CreateCompatibleDC(null_mut());
             if mem_dc.is_null() {
@@ -1184,8 +1420,10 @@ mod win32_capsule {
                 )
             };
 
-            let font_speed_up = make_font(11.5, FW_SEMIBOLD, "Consolas");
-            let font_speed_down = make_font(11.5, FW_BOLD, "Consolas");
+            let font_speed_up = make_font(11.0, FW_SEMIBOLD, "Consolas");
+            let font_speed_down = make_font(11.0, FW_BOLD, "Consolas");
+            let font_badge = make_font(10.0, FW_SEMIBOLD, "Microsoft YaHei UI");
+            let font_mode = make_font(9.8, FW_MEDIUM, "Microsoft YaHei UI");
 
             let pixel_len = (phys_w * phys_h) as usize;
             Ok(Self {
@@ -1195,6 +1433,8 @@ mod win32_capsule {
                 bits_ptr: raw_bits as *mut u32,
                 font_speed_up,
                 font_speed_down,
+                font_badge,
+                font_mode,
                 phys_w,
                 phys_h,
                 scale,
@@ -1282,26 +1522,44 @@ mod win32_capsule {
             let s = self.scale;
 
             let colors = MacaronPillColors::for_dark(is_dark);
-            let tun_on = snap.mihomo_config.tun.enable;
-            let mode_rgb = colors.mode_dot_rgb(snap.core_running, snap.mihomo_config.mode);
+            let is_zh = I18n::new(snap.app_config.language).is_zh();
+            let badge = resolve_pill_status_badge(
+                snap.core_running,
+                snap.app_config.sys_proxy.enable,
+                snap.mihomo_config.tun.enable,
+                snap.mihomo_config.mode,
+                is_zh,
+                &colors,
+            );
+            let dot_cx_logical = if is_zh { MODE_DOT_X_ZH } else { MODE_DOT_X_EN };
 
             let margin = 1.0 * s;
             let hh = hf * 0.5 - margin;
+            let badge_cx = ((BADGE_LEFT + BADGE_RIGHT) * 0.5) * s;
+            let badge_cy = ((BADGE_TOP + BADGE_BOTTOM) * 0.5) * s;
+            let badge_hw = ((BADGE_RIGHT - BADGE_LEFT) * 0.5) * s;
+            let badge_hh = ((BADGE_BOTTOM - BADGE_TOP) * 0.5) * s;
             let params = CapsuleSampleParams {
                 colors,
-                mode_rgb,
-                tun_on,
+                badge,
                 cx: wf * 0.5,
                 cy: hf * 0.5,
                 hw: wf * 0.5 - margin,
                 hh,
                 radius: hh,
                 border_t: 1.35 * s,
-                med_cx: 22.0 * s,
-                med_cy: hf * 0.5,
-                med_r: 16.5 * s,
-                dot_cx: wf - 12.5 * s,
-                dot_cy: hf * 0.5,
+                med_cx: MEDALLION_CX * s,
+                med_cy: MEDALLION_CY * s,
+                med_r: MEDALLION_RADIUS * s,
+                badge_cx,
+                badge_cy,
+                badge_hw,
+                badge_hh,
+                badge_r: BADGE_RADIUS * s,
+                badge_border_t: BADGE_BORDER_W * s,
+                dot_cx: dot_cx_logical * s,
+                dot_cy: MODE_ROW_Y * s,
+                dot_r: MODE_DOT_RADIUS * s,
                 scale: s,
                 inv_scale: 1.0 / s,
                 cos_neg: (-rotation_rad).cos(),
@@ -1314,8 +1572,10 @@ mod win32_capsule {
                 colors.card_bg.2,
                 colors.card_alpha,
             );
-            let flat_x_min = (42.0 * s).ceil() as i32;
-            let flat_x_max = (wf - 21.0 * s).floor() as i32;
+            // Flat-fill optimization strictly stays inside middle speed zone (between medallion and right badge)
+            // so left medallion, right rounded proxy status badge, and mode dot always receive 2x2 supersampling.
+            let flat_x_min = ((MEDALLION_CX + MEDALLION_RADIUS + 2.5) * s).ceil() as i32;
+            let flat_x_max = ((BADGE_LEFT - 2.0) * s).floor() as i32;
             let flat_y_min = (4.5 * s).ceil() as i32;
             let flat_y_max = (hf - 4.5 * s).floor() as i32;
 
@@ -1330,7 +1590,7 @@ mod win32_capsule {
                         self.canvas[row_off + x as usize] = flat_bg_pixel;
                         continue;
                     }
-                    // 2x2 supersampling for razor-sharp rounded pill, orbital ring, rotated cat & mode dot
+                    // 2x2 supersampling for razor-sharp outer pill, orbital ring, rotated cat, status badge & mode dot
                     let xf = x as f32;
                     let s0 = sample_macaron_capsule(xf + 0.25, yf + 0.25, &params);
                     let s1 = sample_macaron_capsule(xf + 0.75, yf + 0.25, &params);
@@ -1347,8 +1607,8 @@ mod win32_capsule {
                               pointing_down: bool,
                               rgb: (u8, u8, u8)| {
                 let half_h = 3.5 * s;
-                let wing_w = 2.4 * s;
-                let wing_h = 2.4 * s;
+                let wing_w = 2.3 * s;
+                let wing_h = 2.3 * s;
                 let half_stroke = (0.72 * s).max(0.55);
                 let tip_y = if pointing_down {
                     cy_a + half_h
@@ -1409,25 +1669,37 @@ mod win32_capsule {
                 }
             };
 
-            draw_arrow(&mut self.canvas, 48.0 * s, 14.0 * s, false, colors.up_sky);
-            draw_arrow(&mut self.canvas, 48.0 * s, 30.0 * s, true, colors.down_mint);
+            draw_arrow(
+                &mut self.canvas,
+                SPEED_ARROW_X * s,
+                SPEED_UP_Y * s,
+                false,
+                colors.up_sky,
+            );
+            draw_arrow(
+                &mut self.canvas,
+                SPEED_ARROW_X * s,
+                SPEED_DOWN_Y * s,
+                true,
+                colors.down_mint,
+            );
 
             let up_str = format_speed(snap.traffic_current.up);
             let down_str = format_speed(snap.traffic_current.down);
 
-            let text_left = (53.5 * s).round() as i32;
-            let text_right = (wf - 19.5 * s).round() as i32;
+            let text_left = (SPEED_TEXT_LEFT * s).round() as i32;
+            let text_right = (SPEED_TEXT_RIGHT * s).round() as i32;
             let up_rc = RECT {
                 left: text_left,
-                top: (4.0 * s).round() as i32,
+                top: (7.5 * s).round() as i32,
                 right: text_right,
-                bottom: (23.0 * s).round() as i32,
+                bottom: (24.5 * s).round() as i32,
             };
             let down_rc = RECT {
                 left: text_left,
-                top: (21.0 * s).round() as i32,
+                top: (23.5 * s).round() as i32,
                 right: text_right,
-                bottom: (40.0 * s).round() as i32,
+                bottom: (40.5 * s).round() as i32,
             };
 
             self.composite_gdi_text(self.font_speed_up, &up_str, up_rc, DT_LEFT, colors.up_sky);
@@ -1437,6 +1709,36 @@ mod win32_capsule {
                 down_rc,
                 DT_LEFT,
                 colors.down_mint,
+            );
+
+            // Right-top status badge label (centered inside rounded badge capsule)
+            let badge_rc = RECT {
+                left: ((BADGE_LEFT + 1.5) * s).round() as i32,
+                top: (BADGE_TOP * s).round() as i32,
+                right: ((BADGE_RIGHT - 1.5) * s).round() as i32,
+                bottom: (BADGE_BOTTOM * s).round() as i32,
+            };
+            self.composite_gdi_text(
+                self.font_badge,
+                badge.status_text,
+                badge_rc,
+                DT_CENTER,
+                badge.badge_ink,
+            );
+
+            // Right-bottom outbound mode label next to semantic dot
+            let mode_rc = RECT {
+                left: ((dot_cx_logical + MODE_TEXT_GAP) * s).round() as i32,
+                top: (28.5 * s).round() as i32,
+                right: (MODE_TEXT_RIGHT * s).round() as i32,
+                bottom: (42.5 * s).round() as i32,
+            };
+            self.composite_gdi_text(
+                self.font_mode,
+                badge.mode_text,
+                mode_rc,
+                DT_LEFT,
+                badge.mode_ink,
             );
 
             let dib_slice =
@@ -1473,7 +1775,12 @@ mod win32_capsule {
                 if !self.prev_bmp.is_null() && !self.mem_dc.is_null() {
                     let _ = SelectObject(self.mem_dc, self.prev_bmp);
                 }
-                for font in [self.font_speed_up, self.font_speed_down] {
+                for font in [
+                    self.font_speed_up,
+                    self.font_speed_down,
+                    self.font_badge,
+                    self.font_mode,
+                ] {
                     if !font.is_null() {
                         let _ = DeleteObject(font as HGDIOBJ);
                     }
@@ -2043,6 +2350,7 @@ mod win32_capsule {
                 tun: s.mihomo_config.tun.enable,
                 core_running: s.core_running,
                 mode: s.mihomo_config.mode,
+                language: s.app_config.language,
                 spin_floating_icon: s.app_config.spin_floating_icon,
                 disable_animations: s.app_config.disable_animations,
                 up_bps: s.traffic_current.up,
@@ -2337,6 +2645,10 @@ mod tests {
             traffic_current: TrafficSample { up: 0, down: 0 },
             ..UiSnapshot::default()
         };
+        snap.app_config.language = AppLanguage::ZhCn;
+        snap.app_config.sys_proxy.enable = false;
+        snap.mihomo_config.tun.enable = false;
+        snap.mihomo_config.mode = OutboundMode::Rule;
 
         let k1 = CapsuleRenderKey::from_state(&snap, false, 0.0);
         let k2 = CapsuleRenderKey::from_state(&snap, false, 0.0);
@@ -2345,9 +2657,34 @@ mod tests {
         let k_dark = CapsuleRenderKey::from_state(&snap, true, 0.0);
         assert_ne!(k1, k_dark, "theme switch must invalidate render key");
 
+        snap.app_config.sys_proxy.enable = true;
+        let k_sys = CapsuleRenderKey::from_state(&snap, false, 0.0);
+        assert_ne!(
+            k1, k_sys,
+            "sys_proxy state change must invalidate render key"
+        );
+
         snap.mihomo_config.tun.enable = true;
         let k_tun = CapsuleRenderKey::from_state(&snap, false, 0.0);
-        assert_ne!(k1, k_tun, "TUN state change must invalidate render key");
+        assert_ne!(k_sys, k_tun, "TUN state change must invalidate render key");
+
+        snap.mihomo_config.mode = OutboundMode::Global;
+        let k_mode = CapsuleRenderKey::from_state(&snap, false, 0.0);
+        assert_ne!(
+            k_tun, k_mode,
+            "outbound mode change must invalidate render key"
+        );
+
+        snap.app_config.language = AppLanguage::EnUs;
+        let k_lang = CapsuleRenderKey::from_state(&snap, false, 0.0);
+        assert_ne!(k_mode, k_lang, "language switch must invalidate render key");
+
+        snap.core_running = false;
+        let k_stopped = CapsuleRenderKey::from_state(&snap, false, 0.0);
+        assert_ne!(
+            k_lang, k_stopped,
+            "core_running change must invalidate render key"
+        );
 
         snap.traffic_current = TrafficSample {
             up: 4096,
@@ -2355,13 +2692,14 @@ mod tests {
         };
         let k_active = CapsuleRenderKey::from_state(&snap, false, 0.0);
         let k_rotated = CapsuleRenderKey::from_state(&snap, false, 0.25);
-        assert_ne!(k_tun, k_active);
+        assert_ne!(k_stopped, k_active);
         assert_ne!(k_active, k_rotated);
     }
 
     #[test]
     fn floating_capsule_prefs_command_preserves_all_app_config_fields() {
         let cfg = AppConfig {
+            silent_start: true,
             use_window_frame: true,
             show_floating_window: false,
             spin_floating_icon: false,
@@ -2373,6 +2711,7 @@ mod tests {
 
         match build_update_prefs_cmd(&cfg) {
             CoreCommand::UpdateAppPreferences {
+                silent_start,
                 use_window_frame,
                 show_floating_window,
                 spin_floating_icon,
@@ -2381,6 +2720,7 @@ mod tests {
                 github_proxy,
                 ..
             } => {
+                assert!(silent_start);
                 assert!(use_window_frame);
                 assert!(!show_floating_window);
                 assert!(!spin_floating_icon);
@@ -2389,6 +2729,150 @@ mod tests {
                 assert_eq!(github_proxy, "https://mirror.example.com");
             }
             other => panic!("expected UpdateAppPreferences, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_pill_status_badge_covers_all_five_states_bilingual_and_wcag_aa() {
+        use crate::theme::contrast_ratio;
+
+        let to_c32 = |rgb: (u8, u8, u8)| egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+
+        for is_dark in [false, true] {
+            let colors = MacaronPillColors::for_dark(is_dark);
+            let theme_name = if is_dark { "Dark" } else { "Light" };
+
+            let cases = [
+                (
+                    false,
+                    true,
+                    true,
+                    PillProxyKind::Stopped,
+                    "已停止",
+                    "OFF",
+                    colors.badge_stopped,
+                ),
+                (
+                    true,
+                    true,
+                    true,
+                    PillProxyKind::Dual,
+                    "双开",
+                    "DUAL",
+                    colors.badge_dual,
+                ),
+                (
+                    true,
+                    false,
+                    true,
+                    PillProxyKind::Tun,
+                    "TUN",
+                    "TUN",
+                    colors.badge_tun,
+                ),
+                (
+                    true,
+                    true,
+                    false,
+                    PillProxyKind::SysProxy,
+                    "系统代理",
+                    "SYS",
+                    colors.badge_sys_proxy,
+                ),
+                (
+                    true,
+                    false,
+                    false,
+                    PillProxyKind::Idle,
+                    "未代理",
+                    "IDLE",
+                    colors.badge_idle,
+                ),
+            ];
+
+            for (running, sys, tun, expected_kind, zh_label, en_label, expected_triad) in cases {
+                let b_zh =
+                    resolve_pill_status_badge(running, sys, tun, OutboundMode::Rule, true, &colors);
+                let b_en = resolve_pill_status_badge(
+                    running,
+                    sys,
+                    tun,
+                    OutboundMode::Rule,
+                    false,
+                    &colors,
+                );
+
+                assert_eq!(b_zh.kind, expected_kind);
+                assert_eq!(b_en.kind, expected_kind);
+                assert_eq!(b_zh.status_text, zh_label);
+                assert_eq!(b_en.status_text, en_label);
+                assert_eq!(b_zh.badge_fill, expected_triad.fill);
+                assert_eq!(b_zh.badge_border, expected_triad.border);
+                assert_eq!(b_zh.badge_ink, expected_triad.ink);
+
+                let cr_badge = contrast_ratio(to_c32(b_zh.badge_ink), to_c32(b_zh.badge_fill));
+                assert!(
+                    cr_badge >= 4.5,
+                    "{theme_name} {expected_kind:?}: badge ink/fill contrast {cr_badge:.2} < 4.5"
+                );
+            }
+
+            let cr_mode = contrast_ratio(to_c32(colors.mode_text), to_c32(colors.card_bg));
+            assert!(
+                cr_mode >= 4.5,
+                "{theme_name}: mode label on card_bg contrast {cr_mode:.2} < 4.5"
+            );
+
+            // Outbound mode labels & indicator dots across all 3 modes plus stopped override
+            for (mode, zh_mode, en_mode, dot_rgb) in [
+                (OutboundMode::Rule, "规则", "Rule", colors.mode_rule_sky),
+                (
+                    OutboundMode::Global,
+                    "全局",
+                    "Global",
+                    colors.mode_global_lavender,
+                ),
+                (
+                    OutboundMode::Direct,
+                    "直连",
+                    "Direct",
+                    colors.mode_direct_peach,
+                ),
+            ] {
+                let b_zh = resolve_pill_status_badge(true, true, false, mode, true, &colors);
+                let b_en = resolve_pill_status_badge(true, true, false, mode, false, &colors);
+                assert_eq!(b_zh.mode_text, zh_mode);
+                assert_eq!(b_en.mode_text, en_mode);
+                assert_eq!(b_zh.mode_dot, dot_rgb);
+
+                let b_stopped = resolve_pill_status_badge(false, true, false, mode, true, &colors);
+                assert_eq!(b_stopped.mode_dot, colors.mode_stopped_sakura);
+                assert_eq!(b_stopped.mode_text, zh_mode);
+            }
+        }
+    }
+
+    #[test]
+    fn pill_dimensions_and_static_hygiene_enforce_compact_layout_without_emoji_or_rtl() {
+        assert_eq!(PILL_WIDTH, 196.0);
+        assert_eq!(PILL_HEIGHT, 48.0);
+
+        let src = include_str!("floating_pill.rs");
+        let forbidden_rtl = ["Layout::", "right_", "to_", "left"].concat();
+        assert!(
+            !src.contains(&forbidden_rtl),
+            "floating_pill.rs must never use RTL layout"
+        );
+        for ch in src.chars() {
+            let cp = ch as u32;
+            let is_emoji_or_dingbat = (0x2600..=0x27BF).contains(&cp)
+                || (0x1F000..=0x1FFFF).contains(&cp)
+                || cp == 0xFE0F
+                || cp == 0x200D;
+            assert!(
+                !is_emoji_or_dingbat,
+                "floating_pill.rs must not contain Unicode Emoji/Dingbat U+{cp:04X}"
+            );
         }
     }
 

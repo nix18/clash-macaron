@@ -161,6 +161,7 @@ fn build_update_prefs_cmd(cfg: &AppConfig) -> CoreCommand {
     CoreCommand::UpdateAppPreferences {
         theme: cfg.app_theme,
         language: cfg.language,
+        silent_start: cfg.silent_start,
         use_window_frame: cfg.use_window_frame,
         show_floating_window: cfg.show_floating_window,
         spin_floating_icon: cfg.spin_floating_icon,
@@ -2223,6 +2224,7 @@ mod tests {
         };
         snap.app_config.proxy_in_tray = true;
         snap.app_config.show_current_proxy_in_tray = true;
+        snap.app_config.silent_start = true;
         snap.app_config.use_window_frame = true;
         snap.app_config.spin_floating_icon = false;
         snap.app_config.disable_animations = true;
@@ -2356,6 +2358,7 @@ mod tests {
         assert!(snapshot.read().app_config.show_floating_window);
         match cmd_rx.try_recv().expect("UpdateAppPreferences emitted") {
             CoreCommand::UpdateAppPreferences {
+                silent_start,
                 use_window_frame,
                 show_floating_window,
                 spin_floating_icon,
@@ -2364,6 +2367,7 @@ mod tests {
                 github_proxy,
                 ..
             } => {
+                assert!(silent_start);
                 assert!(use_window_frame);
                 assert!(show_floating_window);
                 assert!(!spin_floating_icon);
@@ -2576,5 +2580,25 @@ mod tests {
             .expect("decode original default tray icon");
         assert!(orig_w > 36 && orig_h > 36);
         assert_eq!(orig_rgba.len(), (orig_w * orig_h * 4) as usize);
+    }
+
+    #[test]
+    fn tray_source_has_zero_emoji_and_zero_rtl() {
+        let src = include_str!("tray.rs");
+        let needle_rtl = ["right", "to", "left"].join("_");
+        assert!(
+            !src.contains(&needle_rtl),
+            "tray.rs must not contain reverse horizontal layout"
+        );
+        for ch in src.chars() {
+            let cp = ch as u32;
+            let forbidden = (0x2190..=0x2BFF).contains(&cp)
+                || (0x1F000..=0x1FFFF).contains(&cp)
+                || (0xFE00..=0xFE0F).contains(&cp);
+            assert!(
+                !forbidden,
+                "forbidden symbol U+{cp:04X} ('{ch}') in tray.rs"
+            );
+        }
     }
 }

@@ -2266,6 +2266,7 @@ pub enum CoreCommand {
     UpdateAppPreferences {
         theme: ThemeMode,
         language: AppLanguage,
+        silent_start: bool,
         use_window_frame: bool,
         show_floating_window: bool,
         spin_floating_icon: bool,
@@ -2300,6 +2301,7 @@ pub struct UiSnapshot {
     pub release_repo: String,
     pub core_version: String,
     pub core_running: bool,
+    pub active_core_path: Option<PathBuf>,
     pub auto_launch_enabled: bool,
     pub data_dir: PathBuf,
     pub app_config: AppConfig,
@@ -2348,11 +2350,12 @@ pub struct UiSnapshot {
 impl Default for UiSnapshot {
     fn default() -> Self {
         Self {
-            display_version: "2.0.5.5".to_string(),
+            display_version: "2.0.5.6".to_string(),
             upstream_version: "2.0.5".to_string(),
             release_repo: "nix18/clash-party".to_string(),
             core_version: String::new(),
             core_running: false,
+            active_core_path: None,
             auto_launch_enabled: false,
             data_dir: PathBuf::new(),
             app_config: AppConfig::default(),

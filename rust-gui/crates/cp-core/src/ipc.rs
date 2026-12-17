@@ -26,6 +26,46 @@ pub const MAX_TRAFFIC_HISTORY_POINTS: usize = 60;
 pub const MAX_LOG_RING_ENTRIES: usize = 500;
 pub const MAX_CLOSED_CONNECTIONS: usize = 200;
 
+/// Outcome of Mihomo's built-in online core upgrade endpoint (`POST /upgrade`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreUpgradeOutcome {
+    Upgraded,
+    AlreadyLatest {
+        version: Option<String>,
+        detail: String,
+    },
+}
+
+fn is_valid_version_tail(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn extract_upgrade_version_token(detail: &str) -> Option<String> {
+    detail
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';' | ':')
+        })
+        .map(|tok| tok.trim_end_matches('.'))
+        .rev()
+        .find(|tok| {
+            let is_semver_v = tok.starts_with('v')
+                && tok.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+                && tok.contains('.')
+                && is_valid_version_tail(&tok[1..]);
+            let is_smart_v = tok.strip_prefix("smart-v").is_some_and(|rest| {
+                rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && is_valid_version_tail(rest)
+            });
+            let is_alpha = tok
+                .strip_prefix("alpha-")
+                .is_some_and(is_valid_version_tail);
+            is_semver_v || is_smart_v || is_alpha
+        })
+        .map(str::to_string)
+}
+
 /// Transport endpoint supporting Windows Named Pipe, Unix Domain Socket, and cross-platform HTTP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcEndpoint {
@@ -792,19 +832,26 @@ impl MihomoClient {
     }
 
     /// Triggers Mihomo built-in online core upgrade (`POST /upgrade`) with a 90-second timeout,
-    /// accepting HTTP `200 OK` or `204 No Content`.
-    pub async fn upgrade_core(&self) -> Result<()> {
+    /// accepting HTTP `200 OK` / `204 No Content` as upgraded and recognizing "already using latest"
+    /// responses as `CoreUpgradeOutcome::AlreadyLatest`.
+    pub async fn upgrade_core(&self) -> Result<CoreUpgradeOutcome> {
         let (status, bytes) = self
             .request_status_and_bytes(Method::POST, "/upgrade", None, Duration::from_secs(90))
             .await?;
         if status == StatusCode::OK || status == StatusCode::NO_CONTENT {
-            return Ok(());
+            return Ok(CoreUpgradeOutcome::Upgraded);
         }
         let detail = serde_json::from_slice::<Value>(&bytes)
             .ok()
             .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_else(|| String::from_utf8_lossy(&bytes).trim().to_string());
-        anyhow::bail!("Mihomo 内核在线升级失败 ({status}): {detail}");
+        let detail_lower = detail.to_ascii_lowercase();
+        if detail_lower.contains("already using latest") || detail_lower.contains("already latest")
+        {
+            let version = extract_upgrade_version_token(&detail);
+            return Ok(CoreUpgradeOutcome::AlreadyLatest { version, detail });
+        }
+        anyhow::bail!("HTTP {status}: {detail}");
     }
 }
 
@@ -1930,7 +1977,10 @@ mod tests {
             secret: None,
         });
 
-        client.upgrade_core().await.unwrap();
+        assert_eq!(
+            client.upgrade_core().await.unwrap(),
+            CoreUpgradeOutcome::Upgraded
+        );
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let cli = client.clone();
@@ -1960,5 +2010,113 @@ mod tests {
             ],
             "fast node must stream before slow node completes"
         );
+    }
+
+    #[tokio::test]
+    async fn upgrade_core_recognizes_already_latest_and_avoids_duplicate_error_prefix() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_srv = Arc::clone(&step);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let step_req = Arc::clone(&step_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let idx = step_req.fetch_add(1, Ordering::SeqCst);
+                    let (status_line, body) = match idx {
+                        0 => (
+                            "HTTP/1.1 500 Internal Server Error",
+                            r#"{"message":"update error: already using latest version v1.19.35"}"#,
+                        ),
+                        1 => (
+                            "HTTP/1.1 500 Internal Server Error",
+                            r#"{"message":"already using latest version alpha-9a8b7c6"}"#,
+                        ),
+                        2 => (
+                            "HTTP/1.1 500 Internal Server Error",
+                            r#"{"message":"already using latest version"}"#,
+                        ),
+                        3 => (
+                            "HTTP/1.1 500 Internal Server Error",
+                            r#"{"message":"network timeout"}"#,
+                        ),
+                        _ => ("HTTP/1.1 200 OK", r#"{}"#),
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = MihomoClient::new(IpcEndpoint::Http {
+            base_url: format!("http://{addr}"),
+            secret: None,
+        });
+
+        let latest_semver = client.upgrade_core().await.unwrap();
+        assert_eq!(
+            latest_semver,
+            CoreUpgradeOutcome::AlreadyLatest {
+                version: Some("v1.19.35".to_string()),
+                detail: "update error: already using latest version v1.19.35".to_string(),
+            }
+        );
+
+        let latest_alpha = client.upgrade_core().await.unwrap();
+        assert_eq!(
+            latest_alpha,
+            CoreUpgradeOutcome::AlreadyLatest {
+                version: Some("alpha-9a8b7c6".to_string()),
+                detail: "already using latest version alpha-9a8b7c6".to_string(),
+            }
+        );
+
+        let latest_no_ver = client.upgrade_core().await.unwrap();
+        assert_eq!(
+            latest_no_ver,
+            CoreUpgradeOutcome::AlreadyLatest {
+                version: None,
+                detail: "already using latest version".to_string(),
+            }
+        );
+
+        let err = client
+            .upgrade_core()
+            .await
+            .expect_err("real network timeout must fail");
+        let err_msg = format!("{err:#}");
+        assert!(err_msg.contains("HTTP 500"), "unexpected error: {err_msg}");
+        assert!(
+            err_msg.contains("network timeout"),
+            "unexpected error: {err_msg}"
+        );
+        assert!(
+            !err_msg.contains("Mihomo 内核在线升级失败"),
+            "ipc::upgrade_core must not duplicate Chinese prefix: {err_msg}"
+        );
+
+        assert_eq!(
+            client.upgrade_core().await.unwrap(),
+            CoreUpgradeOutcome::Upgraded
+        );
+
+        server.abort();
     }
 }

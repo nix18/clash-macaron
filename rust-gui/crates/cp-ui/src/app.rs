@@ -4,8 +4,8 @@ use crate::i18n::{I18n, TextKey};
 use crate::icons::{icon_ghost_button, paint_icon, ui_icon, VectorIcon};
 use crate::macaron_art::{paint_ambient_glows, paint_mascot_badge};
 use crate::theme::{
-    apply_theme, install_system_fonts, resolve_is_dark, ThemePalette, CONTROL_HEIGHT, FONT_BODY,
-    FONT_CAPTION, FONT_MICRO, FONT_TITLE,
+    apply_theme, install_system_fonts, resolve_is_dark, tint_fill, ThemePalette, CONTROL_HEIGHT,
+    FONT_BODY, FONT_CAPTION, FONT_MICRO, FONT_TITLE,
 };
 use crate::views::{
     connections::ConnectionsViewState, network::NetworkViewState, overrides::OverridesViewState,
@@ -15,15 +15,17 @@ use crate::views::{
 };
 use cp_types::{
     format_speed, AppLanguage, AppUpdateStatus, CoreCommand, NavPage, ThemeMode, ToastLevel,
-    ToastMessage, UiSnapshot, WindowController,
+    ToastMessage, TrafficSample, UiSnapshot, WindowController,
 };
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Label, LayerId,
-    Layout, Margin, Modifiers, Order, PointerButton, Rect, ResizeDirection, RichText, Sense,
-    Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, ViewportCommand, WidgetText,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Label,
+    LayerId, Layout, Margin, Modifiers, Order, PointerButton, Pos2, Rect, ResizeDirection,
+    RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder,
+    ViewportCommand, WidgetText,
 };
 use parking_lot::RwLock;
 use std::collections::HashSet;
+use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -41,6 +43,7 @@ struct LocalUiToast {
 pub struct ClashPartyNativeApp {
     snapshot: Arc<RwLock<UiSnapshot>>,
     cmd_tx: UnboundedSender<CoreCommand>,
+    #[allow(dead_code)]
     data_dir: PathBuf,
     current_page: NavPage,
     palette: ThemePalette,
@@ -298,11 +301,11 @@ impl ClashPartyNativeApp {
                     Stroke::new(1.0_f32, palette.border_subtle),
                 );
 
-                // Fixed-height bottom telemetry & core status footer (eliminates bottom_up stretching bug)
+                // Fixed-height bottom telemetry & mini live traffic chart footer
                 egui::TopBottomPanel::bottom("cp_sidebar_status_footer")
                     .resizable(false)
                     .show_separator_line(false)
-                    .exact_height(68.0)
+                    .exact_height(132.0)
                     .frame(Frame::NONE.inner_margin(Margin {
                         left: 0,
                         right: 0,
@@ -310,163 +313,9 @@ impl ClashPartyNativeApp {
                         bottom: 0,
                     }))
                     .show_inside(ui, |ui| {
-                        let (card_rect, card_resp) = ui
-                            .allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
-                        if ui.is_rect_visible(card_rect) {
-                            ui.painter().rect(
-                                card_rect,
-                                CornerRadius::same(12),
-                                palette.bg_card,
-                                Stroke::new(1.0_f32, palette.border_subtle),
-                                StrokeKind::Inside,
-                            );
-
-                            let inner = card_rect.shrink2(vec2(10.0, 8.0));
-                            let row1_rect = Rect::from_min_max(
-                                inner.min,
-                                pos2(inner.right(), inner.top() + 20.0),
-                            );
-                            let row2_rect = Rect::from_min_max(
-                                pos2(inner.left(), inner.bottom() - 20.0),
-                                inner.max,
-                            );
-
-                            // Row 1: 5.5px Macaron semantic dot + Core :port on left, mode micro-label on right
-                            let dot_col = if snap.core_running {
-                                palette.mint.ink
-                            } else {
-                                palette.sakura.ink
-                            };
-                            ui.painter().circle_filled(
-                                pos2(row1_rect.left() + 3.0, row1_rect.center().y),
-                                2.75,
-                                dot_col,
-                            );
-
-                            let mode_txt = i18n.mode_label(snap.mihomo_config.mode);
-                            let mode_galley = WidgetText::from(
-                                RichText::new(mode_txt)
-                                    .size(FONT_MICRO)
-                                    .color(palette.text_muted),
-                            )
-                            .into_galley(
-                                ui,
-                                Some(TextWrapMode::Extend),
-                                f32::INFINITY,
-                                TextStyle::Small,
-                            );
-                            let mode_w = mode_galley.size().x;
-                            ui.painter().galley(
-                                pos2(
-                                    row1_rect.right() - mode_w,
-                                    row1_rect.center().y - mode_galley.size().y * 0.5,
-                                ),
-                                mode_galley,
-                                palette.text_muted,
-                            );
-
-                            let status_txt = if snap.core_running {
-                                format!(
-                                    "{} :{}",
-                                    i18n.tr(TextKey::CoreRunning),
-                                    snap.mihomo_config.mixed_port
-                                )
-                            } else {
-                                i18n.tr(TextKey::CoreStopped).to_string()
-                            };
-                            let status_rect = Rect::from_min_max(
-                                pos2(row1_rect.left() + 11.5, row1_rect.top()),
-                                pos2(
-                                    (row1_rect.right() - mode_w - 6.0).max(row1_rect.left() + 24.0),
-                                    row1_rect.bottom(),
-                                ),
-                            );
-                            let mut status_ui = ui.new_child(
-                                UiBuilder::new()
-                                    .id_salt("cp_sidebar_core_status_lbl")
-                                    .max_rect(status_rect)
-                                    .layout(Layout::left_to_right(Align::Center)),
-                            );
-                            status_ui.add(
-                                Label::new(
-                                    RichText::new(status_txt)
-                                        .size(FONT_CAPTION)
-                                        .strong()
-                                        .color(palette.text_primary),
-                                )
-                                .truncate(),
-                            );
-
-                            // Row 2: Pure left_to_right dual-zone speed telemetry with Sky (down) & Mint (up) tones
-                            let down_txt = format_speed(snap.traffic_current.down);
-                            let up_txt = format_speed(snap.traffic_current.up);
-                            let half_gap = 4.0;
-                            let mid_x = row2_rect.center().x;
-
-                            let down_rect = Rect::from_min_max(
-                                row2_rect.min,
-                                pos2(mid_x - half_gap * 0.5, row2_rect.bottom()),
-                            );
-                            let up_rect = Rect::from_min_max(
-                                pos2(mid_x + half_gap * 0.5, row2_rect.top()),
-                                row2_rect.max,
-                            );
-
-                            let mut down_ui = ui.new_child(
-                                UiBuilder::new()
-                                    .id_salt("cp_sidebar_speed_down")
-                                    .max_rect(down_rect)
-                                    .layout(Layout::left_to_right(Align::Center)),
-                            );
-                            down_ui.spacing_mut().item_spacing.x = 3.0;
-                            ui_icon(&mut down_ui, VectorIcon::ArrowDown, 10.5, palette.sky.ink);
-                            down_ui.add(
-                                Label::new(
-                                    RichText::new(down_txt)
-                                        .size(FONT_MICRO)
-                                        .monospace()
-                                        .color(palette.sky.ink),
-                                )
-                                .truncate(),
-                            );
-
-                            let up_galley = WidgetText::from(
-                                RichText::new(&up_txt)
-                                    .size(FONT_MICRO)
-                                    .monospace()
-                                    .color(palette.mint.ink),
-                            )
-                            .into_galley(
-                                ui,
-                                Some(TextWrapMode::Extend),
-                                f32::INFINITY,
-                                TextStyle::Monospace,
-                            );
-                            let up_cluster_w = 10.5 + 3.0 + up_galley.size().x;
-                            let up_lead = (up_rect.width() - up_cluster_w).max(0.0);
-                            let mut up_ui = ui.new_child(
-                                UiBuilder::new()
-                                    .id_salt("cp_sidebar_speed_up")
-                                    .max_rect(up_rect)
-                                    .layout(Layout::left_to_right(Align::Center)),
-                            );
-                            up_ui.spacing_mut().item_spacing.x = 0.0;
-                            if up_lead > 0.0 {
-                                up_ui.add_space(up_lead);
-                            }
-                            ui_icon(&mut up_ui, VectorIcon::ArrowUp, 10.5, palette.mint.ink);
-                            up_ui.add_space(3.0);
-                            up_ui.add(
-                                Label::new(
-                                    RichText::new(up_txt)
-                                        .size(FONT_MICRO)
-                                        .monospace()
-                                        .color(palette.mint.ink),
-                                )
-                                .truncate(),
-                            );
+                        if render_sidebar_traffic_footer_card(ui, snap, &palette, i18n).clicked() {
+                            self.current_page = NavPage::TrafficLogs;
                         }
-                        card_resp.on_hover_text(format!("Data Dir: {}", self.data_dir.display()));
                     });
 
                 // Top brand header: draggable in frameless mode, Macaron mascot medallion + title + Sky version pill
@@ -510,7 +359,7 @@ impl ClashPartyNativeApp {
 
                     let raw_ver = snap.display_version.trim().trim_start_matches('v');
                     let ver_label = if raw_ver.is_empty() {
-                        "Rust v2.0.5.4".to_string()
+                        "Rust v2.0.5.6".to_string()
                     } else {
                         format!("Rust v{raw_ver}")
                     };
@@ -704,7 +553,7 @@ impl ClashPartyNativeApp {
                     .x;
                 let lang_btn_w = (22.0 + lang_txt_w).ceil().max(32.0);
 
-                // Exact right control cluster width (pure left_to_right, zero right_to_left):
+                // Exact right control cluster width (pure left_to_right, zero reverse horizontal layout):
                 // sys_label + 6 + 36(toggle) + 10 + tun_label + 6 + 36(toggle) + 10 + 1(div) + 6 + 30(theme) + 4 + lang_btn
                 // [+ frameless window controls: 8 + 1(div) + 8 + 28 + 3 + 28 + 3 + 28]
                 let win_ctrl_w = if frameless {
@@ -844,7 +693,7 @@ impl ClashPartyNativeApp {
                     }
                 }
 
-                // Right zone: Pure left_to_right control cluster (zero right_to_left)
+                // Right zone: Pure left_to_right control cluster (zero reverse horizontal layout)
                 let mut right_ui = ui.new_child(
                     UiBuilder::new()
                         .id_salt("cp_top_header_right")
@@ -1246,20 +1095,32 @@ impl ClashPartyNativeApp {
 
         egui::Area::new(Id::new("cp_toast_notification_stack"))
             .order(Order::Tooltip)
+            .movable(false)
             .anchor(Align2::RIGHT_BOTTOM, vec2(-18.0, -18.0))
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
 
                     if let Some(ref local) = self.local_toast {
-                        if render_single_toast_card(ui, ToastLevel::Success, &local.text, &palette)
-                        {
+                        if render_single_toast_card(
+                            ui,
+                            ("cp_toast_local", 0u64),
+                            ToastLevel::Success,
+                            &local.text,
+                            &palette,
+                        ) {
                             clear_local = true;
                         }
                     }
 
                     for toast in active_toasts.iter().rev().take(4) {
-                        if render_single_toast_card(ui, toast.level, &toast.text, &palette) {
+                        if render_single_toast_card(
+                            ui,
+                            ("cp_toast_snap", toast.id),
+                            toast.level,
+                            &toast.text,
+                            &palette,
+                        ) {
                             manual_dismiss.push(toast.id);
                         }
                     }
@@ -1379,6 +1240,7 @@ impl eframe::App for ClashPartyNativeApp {
             PaletteOutcome::None => {}
             PaletteOutcome::DispatchCommand(cmd) => {
                 if let CoreCommand::UpdateAppPreferences {
+                    silent_start,
                     use_window_frame,
                     show_floating_window,
                     release_window_on_close,
@@ -1386,6 +1248,7 @@ impl eframe::App for ClashPartyNativeApp {
                 } = *cmd
                 {
                     if let Some(mut w) = self.snapshot.try_write() {
+                        w.app_config.silent_start = silent_start;
                         w.app_config.use_window_frame = use_window_frame;
                         w.app_config.show_floating_window = show_floating_window;
                         w.app_config.release_window_on_close = release_window_on_close;
@@ -1804,14 +1667,396 @@ fn render_sidebar_nav_button(
     resp
 }
 
+fn color_with_alpha(base: Color32, alpha: u8) -> Color32 {
+    let [r, g, b, _] = base.to_array();
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+}
+
+fn smooth_mini_curve_points(pts: &[Pos2], min_y: f32, max_y: f32) -> Vec<Pos2> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    const SUBS: usize = 2;
+    let mut out = Vec::with_capacity((pts.len() - 1) * SUBS + 1);
+    for i in 0..pts.len() - 1 {
+        let p0 = if i == 0 { pts[0] } else { pts[i - 1] };
+        let p1 = pts[i];
+        let p2 = pts[i + 1];
+        let p3 = if i + 2 < pts.len() {
+            pts[i + 2]
+        } else {
+            pts[pts.len() - 1]
+        };
+        for s in 0..SUBS {
+            let t = s as f32 / SUBS as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let x = p1.x + (p2.x - p1.x) * t;
+            let y = 0.5
+                * ((2.0 * p1.y)
+                    + (-p0.y + p2.y) * t
+                    + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
+                    + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+            out.push(pos2(x, y.clamp(min_y, max_y)));
+        }
+    }
+    if let Some(&last) = pts.last() {
+        out.push(last);
+    }
+    out
+}
+
+fn paint_mini_curve_area(
+    painter: &egui::Painter,
+    pts: &[Pos2],
+    baseline_y: f32,
+    fill_color: Color32,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    for seg in pts.windows(2) {
+        let p0 = seg[0];
+        let p1 = seg[1];
+        if (baseline_y - p0.y) <= 0.25 && (baseline_y - p1.y) <= 0.25 {
+            continue;
+        }
+        painter.add(Shape::convex_polygon(
+            vec![p0, p1, pos2(p1.x, baseline_y), pos2(p0.x, baseline_y)],
+            fill_color,
+            Stroke::NONE,
+        ));
+    }
+}
+
+fn paint_sidebar_mini_traffic_chart(
+    ui: &Ui,
+    chart_rect: Rect,
+    snap: &UiSnapshot,
+    palette: &ThemePalette,
+) {
+    ui.painter().rect(
+        chart_rect,
+        CornerRadius::same(8),
+        palette.bg_input,
+        Stroke::new(1.0_f32, palette.border_subtle),
+        StrokeKind::Inside,
+    );
+
+    let clip_rect = chart_rect.shrink(1.0);
+    let plot = chart_rect.shrink2(vec2(3.0, 4.0));
+    if plot.width() <= 6.0 || plot.height() <= 6.0 {
+        return;
+    }
+
+    let painter = ui
+        .painter()
+        .with_clip_rect(ui.clip_rect().intersect(clip_rect));
+
+    // Subtle 50% horizontal reference hairline
+    let mid_y = plot.bottom() - plot.height() * 0.5;
+    painter.line_segment(
+        [pos2(plot.left(), mid_y), pos2(plot.right(), mid_y)],
+        Stroke::new(0.75_f32, tint_fill(palette.border_subtle, 0.72)),
+    );
+
+    const MAX_SLOTS: usize = 60;
+    let mut padded = [TrafficSample::default(); MAX_SLOTS];
+    let len = snap.traffic_history.len();
+    let take = len.min(MAX_SLOTS);
+    let skip = len.saturating_sub(take);
+    let offset = MAX_SLOTS - take;
+    for (i, sample) in snap.traffic_history.iter().skip(skip).enumerate() {
+        padded[offset + i] = *sample;
+    }
+    if take == 0 && (snap.traffic_current.down > 0 || snap.traffic_current.up > 0) {
+        padded[MAX_SLOTS - 1] = snap.traffic_current;
+    }
+
+    let max_observed = padded.iter().map(|s| s.down.max(s.up)).max().unwrap_or(0);
+
+    if max_observed == 0 {
+        // Completely idle: flat subtle baseline at bottom
+        let base_y = plot.bottom() - 0.5;
+        painter.line_segment(
+            [pos2(plot.left(), base_y), pos2(plot.right(), base_y)],
+            Stroke::new(1.0_f32, tint_fill(palette.border_strong, 0.65)),
+        );
+        return;
+    }
+
+    let peak = max_observed.max(1024);
+    let peak_f = (peak as f32) * 1.08;
+    let step_x = plot.width() / ((MAX_SLOTS - 1) as f32);
+
+    let build_pts = |extract: fn(&TrafficSample) -> u64| -> Vec<Pos2> {
+        padded
+            .iter()
+            .enumerate()
+            .map(|(slot, s)| {
+                let x = plot.left() + (slot as f32) * step_x;
+                let ratio = (extract(s) as f32 / peak_f).clamp(0.0, 1.0);
+                let y = plot.bottom() - ratio * plot.height();
+                pos2(x, y)
+            })
+            .collect()
+    };
+
+    let down_pts = build_pts(|s| s.down);
+    let up_pts = build_pts(|s| s.up);
+    let smooth_down = smooth_mini_curve_points(&down_pts, plot.top(), plot.bottom());
+    let smooth_up = smooth_mini_curve_points(&up_pts, plot.top(), plot.bottom());
+
+    let down_fill = color_with_alpha(palette.sky.ink, if palette.is_dark { 68 } else { 75 });
+    let up_fill = color_with_alpha(palette.mint.ink, if palette.is_dark { 50 } else { 55 });
+
+    paint_mini_curve_area(&painter, &smooth_down, plot.bottom(), down_fill);
+    paint_mini_curve_area(&painter, &smooth_up, plot.bottom(), up_fill);
+
+    painter.add(Shape::line(
+        smooth_down,
+        Stroke::new(1.5_f32, palette.sky.ink),
+    ));
+    painter.add(Shape::line(
+        smooth_up,
+        Stroke::new(1.25_f32, palette.mint.ink),
+    ));
+
+    // Tiny top-right peak reference scale label
+    painter.text(
+        pos2(chart_rect.right() - 4.0, chart_rect.top() + 2.0),
+        Align2::RIGHT_TOP,
+        format_speed(peak),
+        FontId::monospace(FONT_MICRO - 1.0),
+        palette.text_muted,
+    );
+}
+
+fn render_sidebar_traffic_footer_card(
+    ui: &mut Ui,
+    snap: &UiSnapshot,
+    palette: &ThemePalette,
+    i18n: I18n,
+) -> egui::Response {
+    let (card_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 122.0), Sense::hover());
+    let bg_idx = ui.painter().add(Shape::Noop);
+
+    if ui.is_rect_visible(card_rect) {
+        let inner = card_rect.shrink2(vec2(10.0, 8.0));
+        let row1_rect = Rect::from_min_max(inner.min, pos2(inner.right(), inner.top() + 20.0));
+        let chart_rect = Rect::from_min_max(
+            pos2(inner.left(), inner.top() + 29.0),
+            pos2(inner.right(), inner.top() + 77.0),
+        );
+        let row3_rect = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 20.0), inner.max);
+
+        // Row 1 (20px): 5.5px semantic dot + Core :port (non-selectable) + outbound mode micro-label
+        let dot_col = if snap.core_running {
+            palette.mint.ink
+        } else {
+            palette.sakura.ink
+        };
+        ui.painter().circle_filled(
+            pos2(row1_rect.left() + 3.0, row1_rect.center().y),
+            2.75,
+            dot_col,
+        );
+
+        let mode_txt = i18n.mode_label(snap.mihomo_config.mode);
+        let mode_galley = WidgetText::from(
+            RichText::new(mode_txt)
+                .size(FONT_MICRO)
+                .color(palette.text_muted),
+        )
+        .into_galley(
+            ui,
+            Some(TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Small,
+        );
+        let mode_w = mode_galley.size().x;
+        ui.painter().galley(
+            pos2(
+                row1_rect.right() - mode_w,
+                row1_rect.center().y - mode_galley.size().y * 0.5,
+            ),
+            mode_galley,
+            palette.text_muted,
+        );
+
+        let status_txt = if snap.core_running {
+            format!(
+                "{} :{}",
+                i18n.tr(TextKey::CoreRunning),
+                snap.mihomo_config.mixed_port
+            )
+        } else {
+            i18n.tr(TextKey::CoreStopped).to_string()
+        };
+        let status_rect = Rect::from_min_max(
+            pos2(row1_rect.left() + 11.5, row1_rect.top()),
+            pos2(
+                (row1_rect.right() - mode_w - 6.0).max(row1_rect.left() + 24.0),
+                row1_rect.bottom(),
+            ),
+        );
+        let mut status_ui = ui.new_child(
+            UiBuilder::new()
+                .id_salt("cp_sidebar_core_status_lbl")
+                .max_rect(status_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        status_ui.add(
+            Label::new(
+                RichText::new(status_txt)
+                    .size(FONT_CAPTION)
+                    .strong()
+                    .color(palette.text_primary),
+            )
+            .truncate()
+            .selectable(false),
+        );
+
+        // Row 2 (48px): Mini live dual-curve traffic chart
+        paint_sidebar_mini_traffic_chart(ui, chart_rect, snap, palette);
+
+        // Row 3 (20px): Pure left_to_right dual-zone speed telemetry (non-selectable)
+        let down_txt = format_speed(snap.traffic_current.down);
+        let up_txt = format_speed(snap.traffic_current.up);
+        let half_gap = 4.0;
+        let mid_x = row3_rect.center().x;
+
+        let down_rect = Rect::from_min_max(
+            row3_rect.min,
+            pos2(mid_x - half_gap * 0.5, row3_rect.bottom()),
+        );
+        let up_rect =
+            Rect::from_min_max(pos2(mid_x + half_gap * 0.5, row3_rect.top()), row3_rect.max);
+
+        let mut down_ui = ui.new_child(
+            UiBuilder::new()
+                .id_salt("cp_sidebar_speed_down")
+                .max_rect(down_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        down_ui.spacing_mut().item_spacing.x = 3.0;
+        ui_icon(&mut down_ui, VectorIcon::ArrowDown, 10.5, palette.sky.ink);
+        down_ui.add(
+            Label::new(
+                RichText::new(down_txt)
+                    .size(FONT_MICRO)
+                    .monospace()
+                    .color(palette.sky.ink),
+            )
+            .truncate()
+            .selectable(false),
+        );
+
+        let up_galley = WidgetText::from(
+            RichText::new(&up_txt)
+                .size(FONT_MICRO)
+                .monospace()
+                .color(palette.mint.ink),
+        )
+        .into_galley(
+            ui,
+            Some(TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Monospace,
+        );
+        let up_cluster_w = 10.5 + 3.0 + up_galley.size().x;
+        let up_lead = (up_rect.width() - up_cluster_w).max(0.0);
+        let mut up_ui = ui.new_child(
+            UiBuilder::new()
+                .id_salt("cp_sidebar_speed_up")
+                .max_rect(up_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        up_ui.spacing_mut().item_spacing.x = 0.0;
+        if up_lead > 0.0 {
+            up_ui.add_space(up_lead);
+        }
+        ui_icon(&mut up_ui, VectorIcon::ArrowUp, 10.5, palette.mint.ink);
+        up_ui.add_space(3.0);
+        up_ui.add(
+            Label::new(
+                RichText::new(up_txt)
+                    .size(FONT_MICRO)
+                    .monospace()
+                    .color(palette.mint.ink),
+            )
+            .truncate()
+            .selectable(false),
+        );
+    }
+
+    let tip = if i18n.is_zh() {
+        "点击查看详细流量与日志"
+    } else {
+        "Click to open Traffic & Logs"
+    };
+    let card_resp = ui
+        .interact(
+            card_rect,
+            Id::new("cp_sidebar_traffic_card"),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tip);
+
+    if ui.is_rect_visible(card_rect) {
+        let border_col = if card_resp.hovered() {
+            palette.border_strong
+        } else {
+            palette.border_subtle
+        };
+        ui.painter().set(
+            bg_idx,
+            Shape::Rect(egui::epaint::RectShape::new(
+                card_rect,
+                CornerRadius::same(12),
+                palette.bg_card,
+                Stroke::new(1.0_f32, border_col),
+                StrokeKind::Inside,
+            )),
+        );
+    }
+
+    card_resp
+}
+
 /// Renders a single Macaron toast card and returns `true` if the user clicked dismiss.
 fn render_single_toast_card(
     ui: &mut Ui,
+    id_salt: impl Hash,
     level: ToastLevel,
     text: &str,
     palette: &ThemePalette,
 ) -> bool {
+    render_single_toast_card_measured(ui, id_salt, level, text, palette).0
+}
+
+/// Renders a single Macaron toast card with strict fixed-budget geometry (`336px` outer width,
+/// `312px` inner width, `<= 254px` wrapped text, right-anchored `20x20` vector close button)
+/// so the dismiss button never overflows the right card border.
+fn render_single_toast_card_measured(
+    ui: &mut Ui,
+    id_salt: impl Hash,
+    level: ToastLevel,
+    text: &str,
+    palette: &ThemePalette,
+) -> (bool, Rect, Rect) {
+    const CARD_OUTER_W: f32 = 336.0;
+    const PAD_X: i8 = 12;
+    const PAD_Y: i8 = 9;
+    const ICON_SIZE: f32 = 15.0;
+    const ICON_GAP: f32 = 8.0;
+    const CLOSE_GAP: f32 = 8.0;
+    const CLOSE_SIZE: f32 = 20.0;
+    const TEXT_MAX_W: f32 = 254.0;
+
     let mut dismissed = false;
+    let mut close_rect = Rect::NOTHING;
     let triad = palette.toast_triad(level);
     let icon = match level {
         ToastLevel::Info => VectorIcon::Info,
@@ -1820,29 +2065,85 @@ fn render_single_toast_card(
         ToastLevel::Error => VectorIcon::Close,
     };
 
-    Frame::new()
+    let screen_w = ui.ctx().screen_rect().width();
+    let card_outer_w = if screen_w.is_finite() && screen_w > 0.0 {
+        (screen_w - 36.0).clamp(220.0, CARD_OUTER_W)
+    } else {
+        CARD_OUTER_W
+    };
+    let inner_w = (card_outer_w - f32::from(PAD_X) * 2.0 - 2.0).max(160.0);
+    let text_w = (inner_w - ICON_SIZE - ICON_GAP - CLOSE_GAP - CLOSE_SIZE).clamp(40.0, TEXT_MAX_W);
+
+    let base_id = ui.make_persistent_id(&id_salt);
+    let frame_resp = Frame::new()
         .fill(palette.bg_card)
         .stroke(Stroke::new(1.0_f32, triad.border))
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(12, 9))
+        .inner_margin(Margin::symmetric(PAD_X, PAD_Y))
         .show(ui, |ui| {
-            ui.set_max_width(340.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui_icon(ui, icon, 15.0, triad.ink);
-                ui.scope(|ui| {
-                    ui.set_max_width(268.0);
-                    ui.add(
-                        Label::new(
-                            RichText::new(text)
-                                .size(FONT_CAPTION)
-                                .color(palette.text_primary),
-                        )
-                        .wrap(),
-                    );
-                });
-                let (close_rect, close_resp) =
-                    ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+
+            let galley = WidgetText::from(
+                RichText::new(text)
+                    .size(FONT_CAPTION)
+                    .color(palette.text_primary),
+            )
+            .into_galley(ui, Some(TextWrapMode::Wrap), text_w, TextStyle::Body);
+
+            let text_h = galley.size().y;
+            let row_h = text_h.ceil().max(CLOSE_SIZE);
+            let (row_rect, _) = ui.allocate_exact_size(vec2(inner_w, row_h), Sense::hover());
+
+            let close_y = if galley.rows.len() <= 1 {
+                row_rect.center().y - CLOSE_SIZE * 0.5
+            } else {
+                row_rect.top()
+            };
+            close_rect = Rect::from_min_size(
+                pos2(row_rect.right() - CLOSE_SIZE, close_y),
+                vec2(CLOSE_SIZE, CLOSE_SIZE),
+            );
+
+            let close_resp = ui
+                .interact(close_rect, Id::new((base_id, "close")), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if close_resp.clicked() {
+                dismissed = true;
+            }
+
+            if ui.is_rect_visible(row_rect) {
+                let first_line_h = galley
+                    .rows
+                    .first()
+                    .map(|row| row.rect.height())
+                    .unwrap_or(ICON_SIZE);
+                let icon_cy = if galley.rows.len() <= 1 {
+                    row_rect.center().y
+                } else {
+                    row_rect.top() + (first_line_h * 0.5).max(ICON_SIZE * 0.5)
+                };
+                let icon_rect = Rect::from_center_size(
+                    pos2(row_rect.left() + ICON_SIZE * 0.5, icon_cy),
+                    vec2(ICON_SIZE, ICON_SIZE),
+                );
+                paint_icon(ui.painter(), icon_rect, icon, triad.ink);
+
+                let text_left = row_rect.left() + ICON_SIZE + ICON_GAP;
+                let text_right = (close_rect.left() - CLOSE_GAP).max(text_left + 16.0);
+                let text_y = if text_h < row_h {
+                    row_rect.center().y - text_h * 0.5
+                } else {
+                    row_rect.top()
+                };
+                let text_clip = Rect::from_min_max(
+                    pos2(text_left, row_rect.top() - 1.0),
+                    pos2(text_right, row_rect.bottom() + 1.0),
+                );
+                ui.painter()
+                    .with_clip_rect(ui.clip_rect().intersect(text_clip))
+                    .galley(pos2(text_left, text_y), galley, palette.text_primary);
+
                 if close_resp.hovered() {
                     ui.painter().rect_filled(
                         close_rect,
@@ -1860,13 +2161,10 @@ fn render_single_toast_card(
                         palette.text_muted
                     },
                 );
-                if close_resp.clicked() {
-                    dismissed = true;
-                }
-            });
+            }
         });
 
-    dismissed
+    (dismissed, frame_resp.response.rect, close_rect)
 }
 
 fn current_unix_ms() -> u64 {
@@ -2309,5 +2607,335 @@ items:
         });
         assert!(app.hidden_to_tray);
         assert_eq!(ui_hibernating.load(Ordering::Acquire), cfg!(windows));
+    }
+
+    #[test]
+    fn toast_close_button_stays_strictly_inside_card_for_long_error_messages() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx);
+
+        let long_cases = [
+            "切换 Mihomo 内核失败：未找到目标可执行文件 C:/Users/ExampleUser/AppData/Roaming/mihomo-party/cores/mihomo-specific.exe，请检查内核目录或重新下载校验安装包",
+            "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-windows-amd64-compatible-v1.19.10.zip?token=superlongunbrokenerrortokenthatmustneverpushtheclosebuttonoutsidecardbounds",
+        ];
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let palette = apply_theme(&ctx, mode);
+            for (idx, msg) in long_cases.iter().enumerate() {
+                let mut card_rect = Rect::NOTHING;
+                let mut close_rect = Rect::NOTHING;
+
+                // Run 2 frames so RIGHT_BOTTOM anchored Area settles its measured size/position
+                for _ in 0..2 {
+                    let raw_input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1080.0, 720.0))),
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(raw_input, |ctx| {
+                        egui::Area::new(Id::new(("test_toast_area", idx)))
+                            .order(Order::Tooltip)
+                            .movable(false)
+                            .anchor(Align2::RIGHT_BOTTOM, vec2(-18.0, -18.0))
+                            .show(ctx, |ui| {
+                                let (_, c_rect, x_rect) = render_single_toast_card_measured(
+                                    ui,
+                                    ("test_toast", idx),
+                                    ToastLevel::Error,
+                                    msg,
+                                    &palette,
+                                );
+                                card_rect = c_rect;
+                                close_rect = x_rect;
+                            });
+                    });
+                }
+
+                assert!(
+                    card_rect.width() <= 336.5,
+                    "toast card width {} must not exceed 336px",
+                    card_rect.width()
+                );
+                assert!(
+                    close_rect.right() <= card_rect.right() - 8.0,
+                    "close button right ({}) overflowed card right ({}) - 8px",
+                    close_rect.right(),
+                    card_rect.right()
+                );
+                assert!(close_rect.left() >= card_rect.left() + 8.0);
+                assert!(close_rect.top() >= card_rect.top());
+                assert!(close_rect.bottom() <= card_rect.bottom());
+
+                // Clicking inside close_rect must trigger dismiss
+                let click_pos = close_rect.center();
+                let mut dismissed = false;
+                for pressed in [true, false] {
+                    let click_input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1080.0, 720.0))),
+                        events: vec![
+                            egui::Event::PointerMoved(click_pos),
+                            egui::Event::PointerButton {
+                                pos: click_pos,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(click_input, |ctx| {
+                        egui::Area::new(Id::new(("test_toast_area", idx)))
+                            .order(Order::Tooltip)
+                            .movable(false)
+                            .anchor(Align2::RIGHT_BOTTOM, vec2(-18.0, -18.0))
+                            .show(ctx, |ui| {
+                                let (d, _, _) = render_single_toast_card_measured(
+                                    ui,
+                                    ("test_toast", idx),
+                                    ToastLevel::Error,
+                                    msg,
+                                    &palette,
+                                );
+                                if d {
+                                    dismissed = true;
+                                }
+                            });
+                    });
+                }
+                assert!(dismissed, "clicking toast close button must dismiss toast");
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_mini_traffic_chart_renders_with_empty_and_populated_history_and_navigates() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx);
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ui_hibernating = Arc::new(AtomicBool::new(false));
+        let win_ctrl: Arc<dyn WindowController> = Arc::new(HeadlessWinCtrl::new(true));
+
+        let mut base_snap = build_rich_test_snapshot();
+        base_snap.traffic_history.clear();
+        base_snap.traffic_current = TrafficSample { up: 0, down: 0 };
+        let snapshot = Arc::new(RwLock::new(base_snap));
+
+        let mut app = ClashPartyNativeApp {
+            snapshot: Arc::clone(&snapshot),
+            cmd_tx,
+            data_dir: PathBuf::from("."),
+            current_page: NavPage::Proxies,
+            palette: apply_theme(&ctx, ThemeMode::Light),
+            applied_theme_key: Some((ThemeMode::Light, false)),
+            last_use_window_frame: None,
+            tray_available: true,
+            hidden_to_tray: false,
+            last_wake_at: None,
+            ui_hibernating,
+            win_ctrl,
+            shutdown_dispatched: false,
+            command_palette: CommandPaletteState::default(),
+            proxies_view: ProxiesViewState::default(),
+            profiles_view: ProfilesViewState::default(),
+            overrides_view: OverridesViewState::default(),
+            connections_view: ConnectionsViewState::default(),
+            rules_view: RulesViewState::default(),
+            network_view: NetworkViewState::default(),
+            traffic_logs_view: TrafficLogsViewState::default(),
+            settings_view: SettingsViewState::default(),
+            dismissed_toast_ids: HashSet::new(),
+            local_toast: None,
+        };
+
+        fn find_rect_by_height(shape: &Shape, target_h: f32) -> Option<Rect> {
+            match shape {
+                Shape::Vec(children) => children
+                    .iter()
+                    .find_map(|c| find_rect_by_height(c, target_h)),
+                Shape::Rect(rs)
+                    if (rs.rect.height() - target_h).abs() < 1.0 && rs.rect.width() > 120.0 =>
+                {
+                    Some(rs.rect)
+                }
+                _ => None,
+            }
+        }
+        fn collect_chart_primitives(
+            shape: &Shape,
+            chart_rect: Rect,
+            paths: &mut Vec<Vec<Pos2>>,
+            polygons: &mut usize,
+            texts: &mut Vec<String>,
+        ) {
+            match shape {
+                Shape::Vec(children) => {
+                    for c in children {
+                        collect_chart_primitives(c, chart_rect, paths, polygons, texts);
+                    }
+                }
+                Shape::Path(p)
+                    if !p.points.is_empty()
+                        && p.points
+                            .iter()
+                            .all(|pt| chart_rect.expand(1.5).contains(*pt)) =>
+                {
+                    if p.closed && p.fill != Color32::TRANSPARENT {
+                        *polygons += 1;
+                    } else if !p.closed {
+                        paths.push(p.points.clone());
+                    }
+                }
+                Shape::Text(ts) if chart_rect.expand(2.0).contains(ts.pos) => {
+                    texts.push(ts.galley.text().to_string());
+                }
+                _ => {}
+            }
+        }
+
+        // 1. Empty traffic history (flat baseline, zero curves/area fills) in Light & Dark modes
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            app.palette = apply_theme(&ctx, mode);
+            let snap = snapshot.read().clone();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1080.0, 720.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.render_sidebar(ctx, &snap, I18n::new(AppLanguage::ZhCn), false);
+                },
+            );
+            let chart_rect = out
+                .shapes
+                .iter()
+                .find_map(|c| find_rect_by_height(&c.shape, 48.0))
+                .expect("48px sidebar mini traffic chart box must be rendered when empty");
+            let mut paths = Vec::new();
+            let mut polygons = 0;
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                collect_chart_primitives(
+                    &clipped.shape,
+                    chart_rect,
+                    &mut paths,
+                    &mut polygons,
+                    &mut texts,
+                );
+            }
+            assert!(
+                paths.is_empty() && polygons == 0,
+                "empty traffic history must draw only baseline without curves or area fills"
+            );
+        }
+
+        // 2. Populated traffic history (> 60 samples) + verify curves, fills, peak text & navigation
+        {
+            let mut w = snapshot.write();
+            for i in 0..70u64 {
+                w.traffic_history.push_back(TrafficSample {
+                    up: (i % 12) * 32_768,
+                    down: (i % 15) * 131_072,
+                });
+            }
+            w.traffic_current = TrafficSample {
+                up: 128 * 1024,
+                down: 1_536 * 1024,
+            };
+        }
+
+        let snap = snapshot.read().clone();
+        let out_pop = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1080.0, 720.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                app.render_sidebar(ctx, &snap, I18n::new(AppLanguage::EnUs), false);
+            },
+        );
+        let footer_card_rect = out_pop
+            .shapes
+            .iter()
+            .find_map(|c| find_rect_by_height(&c.shape, 122.0))
+            .expect("sidebar 122px mini traffic card rect must be rendered");
+        let pop_chart_rect = out_pop
+            .shapes
+            .iter()
+            .find_map(|c| find_rect_by_height(&c.shape, 48.0))
+            .expect("48px sidebar mini traffic chart box must be rendered when populated");
+        assert!(footer_card_rect.contains_rect(pop_chart_rect));
+
+        let mut pop_paths = Vec::new();
+        let mut pop_polygons = 0;
+        let mut pop_texts = Vec::new();
+        for clipped in &out_pop.shapes {
+            collect_chart_primitives(
+                &clipped.shape,
+                pop_chart_rect,
+                &mut pop_paths,
+                &mut pop_polygons,
+                &mut pop_texts,
+            );
+        }
+        assert_eq!(
+            pop_paths.len(),
+            2,
+            "populated chart must draw exactly 2 dual-series curves (down + up)"
+        );
+        assert!(
+            pop_paths.iter().all(|pts| pts.len() >= 60),
+            "each dual-series curve must cover the 60-slot rolling window"
+        );
+        assert!(
+            pop_polygons >= 20,
+            "populated chart must paint translucent area fill polygons under curves"
+        );
+        assert!(
+            pop_texts.iter().any(|t| t.contains("MB/s")),
+            "populated chart must render peak speed indicator inside chart rect, got {pop_texts:?}"
+        );
+
+        let click_pos = footer_card_rect.center();
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1080.0, 720.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.render_sidebar(ctx, &snap, I18n::new(AppLanguage::EnUs), false);
+                },
+            );
+        }
+        assert_eq!(
+            app.current_page,
+            NavPage::TrafficLogs,
+            "clicking sidebar mini traffic card must navigate to TrafficLogs"
+        );
+    }
+
+    #[test]
+    fn app_source_has_zero_emoji_and_zero_rtl() {
+        let src = include_str!("app.rs");
+        let needle_rtl = ["right", "to", "left"].join("_");
+        assert!(
+            !src.contains(&needle_rtl),
+            "app.rs must not contain reverse horizontal layout"
+        );
+        for ch in src.chars() {
+            let cp = ch as u32;
+            let forbidden = (0x2190..=0x2BFF).contains(&cp)
+                || (0x1F000..=0x1FFFF).contains(&cp)
+                || (0xFE00..=0xFE0F).contains(&cp);
+            assert!(!forbidden, "forbidden symbol U+{cp:04X} ('{ch}') in app.rs");
+        }
     }
 }

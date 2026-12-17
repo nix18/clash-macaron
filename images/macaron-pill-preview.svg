@@ -1,67 +1,107 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220" role="img" aria-label="Clash Party Rust Native — Patisserie Macaron Floating Capsule &amp; Resource Footprint">
   <defs>
     <filter id="cardDrop" x="-10%" y="-15%" width="120%" height="145%">
-      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#453D3B" flood-opacity="0.11"/>
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#453D3B" flood-opacity="0.11"/>
     </filter>
   </defs>
 
   <rect width="960" height="220" rx="22" fill="#F7F3EC" stroke="#E5DDD1" stroke-width="1.4"/>
 
-  <!-- Left Panel: Light & Dark Compact Macaron Pills -->
-  <text x="34" y="42" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#453D3B">Macaron Desktop Capsule (148 × 44 px · v2.0.5.5)</text>
-  <text x="34" y="62" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="11.5" fill="#827772">Traffic-driven rotating mascot · Single-click main window · Right-click mode menu</text>
+  <!-- Left Panel: Light & Dark 196 x 48 Macaron Pills with Proxy Status Badge -->
+  <text x="26" y="38" font-family="'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#453D3B">Macaron Desktop Capsule (196 × 48 px · v2.0.5.6)</text>
+  <text x="26" y="57" font-family="'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif" font-size="11.2" fill="#827772">Rotating mascot · Live speed · High-contrast proxy status &amp; mode badge</text>
 
-  <!-- Light Pill (Vanilla Oat Patisserie) -->
-  <g transform="translate(36, 86)" filter="url(#cardDrop)">
-    <rect width="176" height="50" rx="25" fill="#FCF9F4" stroke="#DDD2C4" stroke-width="1.6"/>
-    <circle cx="25" cy="25" r="18" fill="#7668A6"/>
-    <circle cx="25" cy="25" r="15" fill="none" stroke="#D1C7E8" stroke-width="1.2" stroke-dasharray="3 2.5"/>
-    <path d="M18.5,23.5 L19.8,17.5 L23.3,20.2 Q25,19.7 26.7,20.2 L30.2,17.5 L31.5,23.5 Q32,29.5 25,31 Q18,29.5 18.5,23.5 Z" fill="#FCF9F4"/>
-    <circle cx="22.8" cy="24.5" r="1.2" fill="#453D3B"/>
-    <circle cx="27.2" cy="24.5" r="1.2" fill="#453D3B"/>
-    <text x="53" y="21" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#3B658E">↑ 1.2 MB/s</text>
-    <text x="53" y="38" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#2E6E56">↓ 8.6 MB/s</text>
-    <circle cx="158" cy="25" r="5" fill="#ECF5F0" stroke="#2E6E56" stroke-width="1.5"/>
+  <!-- Light Pill (Vanilla Oat Patisserie · 196 x 48 · 系统代理 / 规则) -->
+  <g transform="translate(24, 78)" filter="url(#cardDrop)">
+    <rect width="196" height="48" rx="24" fill="#FCF9F4" stroke="#DDD2C4" stroke-width="1.4"/>
+    <!-- Zone 1: Mascot Medallion (cx=24, cy=24, r=17.5) -->
+    <circle cx="24" cy="24" r="17.5" fill="#7668A6"/>
+    <circle cx="24" cy="24" r="14.4" fill="none" stroke="#D1C7E8" stroke-width="1.2" stroke-dasharray="3 2.5"/>
+    <path d="M18.2,23.6 L18.1,17.5 L22.9,20.7 Q24,20.2 25.1,20.7 L29.9,17.5 L29.8,23.6 Q30.5,29.8 24,30.6 Q17.5,29.8 18.2,23.6 Z" fill="#FCF9F4"/>
+    <polygon points="19.3,22.8 19.2,19.1 21.8,20.9" fill="#BDD9CB"/>
+    <polygon points="28.7,22.8 28.8,19.1 26.2,20.9" fill="#C3D7E8"/>
+    <circle cx="21.7" cy="25.0" r="1.1" fill="#453D3B"/>
+    <circle cx="26.3" cy="25.0" r="1.1" fill="#453D3B"/>
+    <circle cx="24.0" cy="26.5" r="0.8" fill="#E7C4C9"/>
+    <!-- Zone 2: Live Dual Speeds (y=16, y=32) -->
+    <path d="M49.5,19.5 L49.5,12.5 M47.2,14.8 L49.5,12.5 L51.8,14.8" fill="none" stroke="#3B658E" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="55" y="19.5" font-family="'Consolas', monospace" font-size="10.5" font-weight="600" fill="#3B658E">1.2 MB/s</text>
+    <path d="M49.5,28.5 L49.5,35.5 M47.2,33.2 L49.5,35.5 L51.8,33.2" fill="none" stroke="#2E6E56" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="55" y="35.5" font-family="'Consolas', monospace" font-size="10.5" font-weight="700" fill="#2E6E56">8.6 MB/s</text>
+    <!-- Zone 3: Two-Row Proxy Status Badge + Outbound Mode -->
+    <rect x="121" y="7" width="66" height="18" rx="9" fill="#EEF4FA" stroke="#C3D7E8" stroke-width="1"/>
+    <text x="154" y="19.5" text-anchor="middle" font-family="'Microsoft YaHei UI', 'PingFang SC', 'Segoe UI', sans-serif" font-size="10" font-weight="600" fill="#3B658E">系统代理</text>
+    <circle cx="141.5" cy="35.5" r="2.6" fill="#3B658E"/>
+    <text x="147.5" y="38.8" font-family="'Microsoft YaHei UI', 'PingFang SC', 'Segoe UI', sans-serif" font-size="9.8" font-weight="500" fill="#6B615D">规则</text>
   </g>
 
-  <!-- Dark Pill (Midnight Cocoa) -->
-  <g transform="translate(234, 86)" filter="url(#cardDrop)">
-    <rect width="176" height="50" rx="25" fill="#2B2731" stroke="#51495B" stroke-width="1.6"/>
-    <circle cx="25" cy="25" r="18" fill="#B8ACE6"/>
-    <circle cx="25" cy="25" r="15" fill="none" stroke="#685B8E" stroke-width="1.2" stroke-dasharray="3 2.5"/>
-    <path d="M18.5,23.5 L19.8,17.5 L23.3,20.2 Q25,19.7 26.7,20.2 L30.2,17.5 L31.5,23.5 Q32,29.5 25,31 Q18,29.5 18.5,23.5 Z" fill="#221D29"/>
-    <circle cx="22.8" cy="24.5" r="1.2" fill="#EAE3DC"/>
-    <circle cx="27.2" cy="24.5" r="1.2" fill="#EAE3DC"/>
-    <text x="53" y="21" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#A6CCEA">↑ 1.2 MB/s</text>
-    <text x="53" y="38" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#98D4BA">↓ 8.6 MB/s</text>
-    <circle cx="158" cy="25" r="5" fill="#22322C" stroke="#98D4BA" stroke-width="1.5"/>
+  <!-- Dark Pill (Midnight Cocoa · 196 x 48 · 双开 / 全局) -->
+  <g transform="translate(238, 78)" filter="url(#cardDrop)">
+    <rect width="196" height="48" rx="24" fill="#2B2731" stroke="#51495B" stroke-width="1.4"/>
+    <!-- Zone 1: Mascot Medallion (cx=24, cy=24, r=17.5) -->
+    <circle cx="24" cy="24" r="17.5" fill="#B8ACE6"/>
+    <circle cx="24" cy="24" r="14.4" fill="none" stroke="#685B8E" stroke-width="1.2" stroke-dasharray="3 2.5"/>
+    <path d="M18.2,23.6 L18.1,17.5 L22.9,20.7 Q24,20.2 25.1,20.7 L29.9,17.5 L29.8,23.6 Q30.5,29.8 24,30.6 Q17.5,29.8 18.2,23.6 Z" fill="#221D29"/>
+    <polygon points="19.3,22.8 19.2,19.1 21.8,20.9" fill="#98D4BA"/>
+    <polygon points="28.7,22.8 28.8,19.1 26.2,20.9" fill="#A6CCEA"/>
+    <circle cx="21.7" cy="25.0" r="1.1" fill="#EAE3DC"/>
+    <circle cx="26.3" cy="25.0" r="1.1" fill="#EAE3DC"/>
+    <circle cx="24.0" cy="26.5" r="0.8" fill="#E6A9B2"/>
+    <!-- Zone 2: Live Dual Speeds (y=16, y=32) -->
+    <path d="M49.5,19.5 L49.5,12.5 M47.2,14.8 L49.5,12.5 L51.8,14.8" fill="none" stroke="#A6CCEA" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="55" y="19.5" font-family="'Consolas', monospace" font-size="10.5" font-weight="600" fill="#A6CCEA">1.2 MB/s</text>
+    <path d="M49.5,28.5 L49.5,35.5 M47.2,33.2 L49.5,35.5 L51.8,33.2" fill="none" stroke="#98D4BA" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="55" y="35.5" font-family="'Consolas', monospace" font-size="10.5" font-weight="700" fill="#98D4BA">8.6 MB/s</text>
+    <!-- Zone 3: Two-Row Proxy Status Badge + Outbound Mode -->
+    <rect x="121" y="7" width="66" height="18" rx="9" fill="#2E283D" stroke="#685B8E" stroke-width="1"/>
+    <text x="154" y="19.5" text-anchor="middle" font-family="'Microsoft YaHei UI', 'PingFang SC', 'Segoe UI', sans-serif" font-size="10" font-weight="600" fill="#C5B7EC">双开</text>
+    <circle cx="141.5" cy="35.5" r="2.6" fill="#C5B7EC"/>
+    <text x="147.5" y="38.8" font-family="'Microsoft YaHei UI', 'PingFang SC', 'Segoe UI', sans-serif" font-size="9.8" font-weight="500" fill="#BDB4AD">全局</text>
   </g>
 
-  <text x="124" y="162" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="600" fill="#6B615D">Vanilla Oat Patisserie (Light)</text>
-  <text x="322" y="162" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="600" fill="#6B615D">Midnight Cocoa (Dark)</text>
+  <text x="122" y="148" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="10.8" font-weight="600" fill="#6B615D">Vanilla Oat (Light) · 系统代理 / 规则</text>
+  <text x="336" y="148" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="10.8" font-weight="600" fill="#6B615D">Midnight Cocoa (Dark) · 双开 / 全局</text>
+
+  <!-- 5-State Proxy Status Badge Semantic Strip -->
+  <g transform="translate(0, 168)">
+    <rect x="60" y="0" width="66" height="18" rx="9" fill="#EEF4FA" stroke="#C3D7E8" stroke-width="1"/>
+    <text x="93" y="12.5" text-anchor="middle" font-family="'Microsoft YaHei UI', 'PingFang SC', 'Segoe UI', sans-serif" font-size="9.8" font-weight="600" fill="#3B658E">系统代理</text>
+
+    <rect x="136" y="0" width="52" height="18" rx="9" fill="#ECF5F0" stroke="#BDD9CB" stroke-width="1"/>
+    <text x="162" y="12.5" text-anchor="middle" font-family="'Microsoft YaHei UI', 'PingFang SC', 'Segoe UI', sans-serif" font-size="9.8" font-weight="600" fill="#2E6E56">TUN</text>
+
+    <rect x="198" y="0" width="56" height="18" rx="9" fill="#F2EFF9" stroke="#D1C7E8" stroke-width="1"/>
+    <text x="226" y="12.5" text-anchor="middle" font-family="'Microsoft YaHei UI', 'PingFang SC', 'Segoe UI', sans-serif" font-size="9.8" font-weight="600" fill="#655599">双开</text>
+
+    <rect x="264" y="0" width="62" height="18" rx="9" fill="#F1ECE4" stroke="#D8CFC2" stroke-width="1"/>
+    <text x="295" y="12.5" text-anchor="middle" font-family="'Microsoft YaHei UI', 'PingFang SC', 'Segoe UI', sans-serif" font-size="9.8" font-weight="600" fill="#645B56">未代理</text>
+
+    <rect x="336" y="0" width="62" height="18" rx="9" fill="#F9EEF0" stroke="#E7C4C9" stroke-width="1"/>
+    <text x="367" y="12.5" text-anchor="middle" font-family="'Microsoft YaHei UI', 'PingFang SC', 'Segoe UI', sans-serif" font-size="9.8" font-weight="600" fill="#A64856">已停止</text>
+  </g>
 
   <!-- Vertical Divider -->
-  <line x1="450" y1="28" x2="450" y2="192" stroke="#E5DDD1" stroke-width="1.4"/>
+  <line x1="456" y1="26" x2="456" y2="194" stroke="#E5DDD1" stroke-width="1.4"/>
 
   <!-- Right Panel: Resource Efficiency Bars -->
-  <text x="484" y="42" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#453D3B">Idle Tray Memory &amp; Cold Start</text>
-  <text x="484" y="62" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="11.5" fill="#827772">Post-hibernation working-set trim + zero-bloat Win32 on-demand tray HMENU</text>
+  <text x="484" y="38" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#453D3B">Idle Tray Memory &amp; Cold Start</text>
+  <text x="484" y="57" font-family="'Segoe UI', 'PingFang SC', sans-serif" font-size="11.2" fill="#827772">Post-hibernation working-set trim + zero-bloat Win32 on-demand tray HMENU</text>
 
   <!-- Bar 1: Rust Native Tray Idle -->
-  <text x="484" y="102" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#2E6E56">Rust Native (Tray Idle)</text>
-  <rect x="660" y="88" width="266" height="18" rx="9" fill="#EFE9E0"/>
-  <rect x="660" y="88" width="16" height="18" rx="9" fill="#2E6E56"/>
-  <text x="686" y="101" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#2E6E56">~4 - 6 MB</text>
+  <text x="484" y="100" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#2E6E56">Rust Native (Tray Idle)</text>
+  <rect x="660" y="86" width="266" height="18" rx="9" fill="#EFE9E0"/>
+  <rect x="660" y="86" width="16" height="18" rx="9" fill="#2E6E56"/>
+  <text x="686" y="99" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#2E6E56">~4 - 6 MB</text>
 
   <!-- Bar 2: Electron Typical Idle -->
-  <text x="484" y="138" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#6B615D">Electron GUI (Typical)</text>
-  <rect x="660" y="124" width="266" height="18" rx="9" fill="#EFE9E0"/>
-  <rect x="660" y="124" width="246" height="18" rx="9" fill="#E7C4C9"/>
-  <text x="783" y="137" text-anchor="middle" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#7B303C">~180 - 280 MB</text>
+  <text x="484" y="136" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#6B615D">Electron GUI (Typical)</text>
+  <rect x="660" y="122" width="266" height="18" rx="9" fill="#EFE9E0"/>
+  <rect x="660" y="122" width="246" height="18" rx="9" fill="#E7C4C9"/>
+  <text x="783" y="135" text-anchor="middle" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#7B303C">~180 - 280 MB</text>
 
   <!-- Bar 3: Cold Startup -->
-  <text x="484" y="174" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#3B658E">Cold Startup Time</text>
-  <rect x="660" y="160" width="266" height="18" rx="9" fill="#EFE9E0"/>
-  <rect x="660" y="160" width="44" height="18" rx="9" fill="#C3D7E8"/>
-  <text x="714" y="173" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#3B658E">~30 - 60 ms (Native Binary)</text>
+  <text x="484" y="172" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#3B658E">Cold Startup Time</text>
+  <rect x="660" y="158" width="266" height="18" rx="9" fill="#EFE9E0"/>
+  <rect x="660" y="158" width="44" height="18" rx="9" fill="#C3D7E8"/>
+  <text x="714" y="171" font-family="'Consolas', monospace" font-size="11.5" font-weight="700" fill="#3B658E">~30 - 60 ms (Native Binary)</text>
 </svg>

@@ -839,6 +839,7 @@ async fn start_core_runtime_and_command_dispatch_end_to_end() {
         .send(CoreCommand::UpdateAppPreferences {
             theme: ThemeMode::Dark,
             language: AppLanguage::EnUs,
+            silent_start: false,
             use_window_frame: false,
             show_floating_window: false,
             spin_floating_icon: true,
@@ -4522,4 +4523,184 @@ fn auto_launch_macos_plist_and_linux_desktop_builders_format_cleanly() {
         )),
         Path::new(r"\\fileserver\apps\clash-party.exe")
     );
+}
+
+#[test]
+fn resolve_active_core_dir_and_has_installed_specific_core_cover_all_locations() {
+    let tmp = TempTestDir::new("active_core_dir");
+    let exe_dir = tmp.path().join("app");
+    let sidecar_dir = exe_dir.join("resources").join("sidecar");
+    let data_dir = tmp.path().join("data");
+    let cores_dir = dirs::cores_dir(&data_dir);
+    fs::create_dir_all(&sidecar_dir).unwrap();
+    fs::create_dir_all(&cores_dir).unwrap();
+
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let search_dirs = manager::collect_sidecar_candidate_dirs(Some(&exe_dir), None, &data_dir);
+
+    // 1. Absent in both `cores/` and `sidecar/` -> falls back to `<data_dir>/cores`
+    assert!(!manager::has_installed_specific_core(&data_dir));
+    assert_eq!(
+        manager::resolve_active_core_dir_in_dirs(&data_dir, CoreVariant::Mihomo, &search_dirs),
+        cores_dir
+    );
+    assert_eq!(
+        manager::resolve_active_core_dir_in_dirs(
+            &data_dir,
+            CoreVariant::MihomoSpecific,
+            &search_dirs
+        ),
+        cores_dir
+    );
+
+    // 2. Absent in `cores/` but present in `sidecar/` -> returns `sidecar/` (never empty `cores/`)
+    fs::write(sidecar_dir.join(format!("mihomo{ext}")), b"bundled-mihomo").unwrap();
+    fs::write(
+        sidecar_dir.join(format!("mihomo-alpha{ext}")),
+        b"bundled-alpha",
+    )
+    .unwrap();
+    assert!(!manager::has_installed_specific_core(&data_dir));
+    assert_eq!(
+        manager::resolve_active_core_dir_in_dirs(&data_dir, CoreVariant::Mihomo, &search_dirs),
+        sidecar_dir
+    );
+    assert_eq!(
+        manager::resolve_active_core_dir_in_dirs(&data_dir, CoreVariant::MihomoAlpha, &search_dirs),
+        sidecar_dir
+    );
+
+    // 3. Present in `cores/mihomo-specific` -> returns `cores/` and `has_installed_specific_core` is true
+    fs::write(
+        cores_dir.join(format!("mihomo-specific{ext}")),
+        b"user-specific",
+    )
+    .unwrap();
+    assert!(manager::has_installed_specific_core(&data_dir));
+    assert_eq!(
+        manager::resolve_active_core_dir_in_dirs(
+            &data_dir,
+            CoreVariant::MihomoSpecific,
+            &search_dirs
+        ),
+        cores_dir
+    );
+    assert_eq!(
+        manager::resolve_active_core_dir(&data_dir, CoreVariant::MihomoSpecific),
+        cores_dir
+    );
+
+    // 4. Coexistence priority: when `cores/mihomo` also exists alongside `sidecar/mihomo`,
+    //    `cores/` overrides `sidecar/` for Stable while Alpha still resolves to `sidecar/`.
+    fs::write(cores_dir.join(format!("mihomo{ext}")), b"user-mihomo").unwrap();
+    assert_eq!(
+        manager::resolve_active_core_dir_in_dirs(&data_dir, CoreVariant::Mihomo, &search_dirs),
+        cores_dir
+    );
+    assert_eq!(
+        manager::resolve_active_core_dir_in_dirs(&data_dir, CoreVariant::MihomoAlpha, &search_dirs),
+        sidecar_dir
+    );
+}
+
+#[tokio::test]
+async fn update_app_preferences_persists_silent_start_and_guards_uninstalled_specific_core() {
+    use crate::{start_core_runtime, CoreHandle, CoreInitOptions};
+    use cp_types::{AppLanguage, CoreCommand, ThemeMode, ToastLevel};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempTestDir::new("silent_start_and_specific");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+    dirs::atomic_write_str(
+        &dirs::mihomo_config_path(tmp.path()),
+        "mixed-port: 0\nmode: rule\n",
+    )
+    .unwrap();
+
+    let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let opts = CoreInitOptions {
+        display_version: "2.0.5.6".to_string(),
+        upstream_version: "2.0.5".to_string(),
+        force_portable: true,
+        startup_instant: Instant::now(),
+        data_dir_override: Some(tmp.path().to_path_buf()),
+        allow_external_attach: false,
+        ..CoreInitOptions::default()
+    };
+
+    let CoreHandle {
+        cmd_tx,
+        snapshot,
+        mut shutdown_done_rx,
+        ..
+    } = start_core_runtime(opts, notify)
+        .await
+        .expect("start core runtime");
+
+    // Prevent test from mutating real OS auto-launch state if enabled on host
+    snapshot.write().auto_launch_enabled = false;
+    assert!(!snapshot.read().app_config.silent_start);
+    assert_eq!(
+        snapshot.read().active_core_path,
+        manager::locate_core_binary(tmp.path(), CoreVariant::Mihomo)
+    );
+
+    cmd_tx
+        .send(CoreCommand::UpdateAppPreferences {
+            theme: ThemeMode::System,
+            language: AppLanguage::ZhCn,
+            silent_start: true,
+            use_window_frame: false,
+            show_floating_window: false,
+            spin_floating_icon: false,
+            release_window_on_close: true,
+            hide_unavailable_proxies: false,
+            disable_animations: false,
+            auto_check_update: false,
+            github_proxy: String::new(),
+            enable_smart_override: true,
+            smart_use_light_gbm: true,
+            smart_collect_data: false,
+            smart_strategy: SmartCoreStrategy::StickySessions,
+            delay_test_url: "https://www.gstatic.com/generate_204".to_string(),
+            delay_test_timeout: 5000,
+            delay_test_concurrency: 10,
+        })
+        .unwrap();
+
+    // Without `<data_dir>/cores/mihomo-specific`, switching to MihomoSpecific must guide user without overwriting config
+    cmd_tx
+        .send(CoreCommand::SwitchCoreVariant(CoreVariant::MihomoSpecific))
+        .unwrap();
+    cmd_tx.send(CoreCommand::Shutdown).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !*shutdown_done_rx.borrow_and_update() {
+            if shutdown_done_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("shutdown_done_rx must signal true promptly");
+
+    {
+        let snap = snapshot.read();
+        assert!(snap.app_config.silent_start);
+        assert_eq!(snap.app_config.core, CoreVariant::Mihomo);
+        assert!(snap.core_update.last_error.is_none());
+        assert_eq!(
+            snap.core_update.status_message.as_deref(),
+            Some("尚未安装指定历史版本，请在下方拉取版本列表并下载安装")
+        );
+        assert!(snap
+            .toasts
+            .iter()
+            .any(|t| t.level == ToastLevel::Info && t.text.contains("尚未安装指定历史版本")));
+    }
+
+    let persisted = dirs::load_or_init_app_config(tmp.path()).expect("reload persisted config");
+    assert!(persisted.silent_start);
+    assert_eq!(persisted.core, CoreVariant::Mihomo);
 }

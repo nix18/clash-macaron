@@ -157,11 +157,12 @@ pub(crate) fn measure_macaron_pill_width(ui: &Ui, text: &str) -> f32 {
     (18.0 + galley.size().x).ceil() + 2.0
 }
 
-/// Builds `CoreCommand::UpdateAppPreferences` from an `AppConfig` snapshot (forwarding all 17 fields).
+/// Builds `CoreCommand::UpdateAppPreferences` from an `AppConfig` snapshot (forwarding all 18 fields).
 pub fn prefs_command_from_config(cfg: &AppConfig) -> CoreCommand {
     CoreCommand::UpdateAppPreferences {
         theme: cfg.app_theme,
         language: cfg.language,
+        silent_start: cfg.silent_start,
         use_window_frame: cfg.use_window_frame,
         show_floating_window: cfg.show_floating_window,
         spin_floating_icon: cfg.spin_floating_icon,
@@ -214,10 +215,11 @@ mod tests {
     use cp_types::{AppLanguage, SmartCoreStrategy, ThemeMode};
 
     #[test]
-    fn prefs_command_from_config_forwards_all_17_fields() {
+    fn prefs_command_from_config_forwards_all_18_fields() {
         let cfg = AppConfig {
             app_theme: ThemeMode::Light,
             language: AppLanguage::EnUs,
+            silent_start: true,
             use_window_frame: true,
             show_floating_window: true,
             spin_floating_icon: false,
@@ -240,6 +242,7 @@ mod tests {
             CoreCommand::UpdateAppPreferences {
                 theme,
                 language,
+                silent_start,
                 use_window_frame,
                 show_floating_window,
                 spin_floating_icon,
@@ -258,6 +261,7 @@ mod tests {
             } => {
                 assert_eq!(theme, ThemeMode::Light);
                 assert_eq!(language, AppLanguage::EnUs);
+                assert!(silent_start);
                 assert!(use_window_frame);
                 assert!(show_floating_window);
                 assert!(!spin_floating_icon);

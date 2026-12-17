@@ -136,6 +136,39 @@ pub fn locate_core_binary(data_dir: &Path, variant: CoreVariant) -> Option<PathB
     locate_core_binary_in_dirs(variant, &candidate_dirs)
 }
 
+fn parent_dir_or_cores(data_dir: &Path, bin: Option<PathBuf>) -> PathBuf {
+    bin.and_then(|p| {
+        p.parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    })
+    .unwrap_or_else(|| dirs::cores_dir(data_dir))
+}
+
+/// Pure helper resolving the active core directory from an explicit search directory list,
+/// falling back to `<data_dir>/cores` when no binary is located.
+#[cfg(test)]
+pub(crate) fn resolve_active_core_dir_in_dirs(
+    data_dir: &Path,
+    variant: CoreVariant,
+    search_dirs: &[PathBuf],
+) -> PathBuf {
+    parent_dir_or_cores(data_dir, locate_core_binary_in_dirs(variant, search_dirs))
+}
+
+/// Resolves the directory containing the currently located Mihomo core binary for `variant`,
+/// falling back to `<data_dir>/cores` when no binary is located.
+pub fn resolve_active_core_dir(data_dir: &Path, variant: CoreVariant) -> PathBuf {
+    parent_dir_or_cores(data_dir, locate_core_binary(data_dir, variant))
+}
+
+/// Returns `true` if a user-installed `mihomo-specific(.exe)` binary exists inside `<data_dir>/cores`.
+pub fn has_installed_specific_core(data_dir: &Path) -> bool {
+    dirs::cores_dir(data_dir)
+        .join(binary_filename("mihomo-specific"))
+        .is_file()
+}
+
 fn configure_hidden_command(cmd: &mut Command) {
     #[cfg(windows)]
     {
