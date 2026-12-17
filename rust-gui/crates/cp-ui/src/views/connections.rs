@@ -1,14 +1,20 @@
 use crate::i18n::{I18n, TextKey};
-use crate::theme::{tint_fill, ThemePalette};
-use crate::views::{
-    accent_button, pill_badge, search_input_capsule, stat_metric_tile, tinted_button,
+use crate::icons::{
+    compact_danger_button, compact_ghost_button, custom_icon_button, icon_danger_button,
+    icon_primary_button, icon_secondary_button, icon_title, neutral_tag, status_dot_badge, ui_icon,
+    VectorIcon,
 };
+use crate::primitives::{
+    metric_cards_grid, segmented_control, split_row, vector_search_capsule, MetricCardSpec,
+};
+use crate::theme::{tint_fill, ThemePalette, CONTROL_HEIGHT, FONT_CAPTION, FONT_MICRO, FONT_TITLE};
 use cp_types::{
     format_bytes, format_speed, ConnectionItem, CoreCommand, FindProcessMode, UiSnapshot,
 };
 use egui::{
-    vec2, Align, Color32, ComboBox, Context, CornerRadius, Id, Layout, Margin, Order, RichText,
-    ScrollArea, Sense, Stroke, Ui,
+    pos2, vec2, Align, Color32, ComboBox, Context, CornerRadius, Frame, Id, Layout, Margin, Order,
+    PopupCloseBehavior, Rect, RichText, ScrollArea, Sense, Stroke, TextStyle, TextWrapMode, Ui,
+    WidgetText,
 };
 use egui_extras::{Column, TableBuilder};
 use tokio::sync::mpsc::UnboundedSender;
@@ -27,15 +33,15 @@ impl ConnectionSortBy {
     fn label(self, i18n: I18n) -> &'static str {
         match (i18n.is_zh(), self) {
             (true, Self::DefaultTime) => "默认时间",
-            (false, Self::DefaultTime) => "Time",
-            (true, Self::DownloadSpeed) => "下载速度 ↓",
-            (false, Self::DownloadSpeed) => "Down Speed ↓",
-            (true, Self::UploadSpeed) => "上传速度 ↑",
-            (false, Self::UploadSpeed) => "Up Speed ↑",
-            (true, Self::DownloadTotal) => "累计下载 Σ↓",
-            (false, Self::DownloadTotal) => "Total Down Σ↓",
-            (true, Self::UploadTotal) => "累计上传 Σ↑",
-            (false, Self::UploadTotal) => "Total Up Σ↑",
+            (false, Self::DefaultTime) => "Default Time",
+            (true, Self::DownloadSpeed) => "下载速率",
+            (false, Self::DownloadSpeed) => "Down Speed",
+            (true, Self::UploadSpeed) => "上传速率",
+            (false, Self::UploadSpeed) => "Up Speed",
+            (true, Self::DownloadTotal) => "累计下载",
+            (false, Self::DownloadTotal) => "Total Down",
+            (true, Self::UploadTotal) => "累计上传",
+            (false, Self::UploadTotal) => "Total Up",
         }
     }
 }
@@ -108,188 +114,79 @@ impl ConnectionsViewState {
             .map(|g| g.name.as_str())
             .unwrap_or("PROXY");
 
-        // Top metrics strip
-        ui.horizontal_wrapped(|ui| {
-            stat_metric_tile(
-                ui,
-                i18n.tr(TextKey::SessionDownload),
-                &format!("↓ {}", format_bytes(snap.connections.download_total)),
-                Some(&format_speed(snap.traffic_current.down)),
-                palette.accent_cyan,
-                palette,
-                155.0,
-            );
-            stat_metric_tile(
-                ui,
-                i18n.tr(TextKey::SessionUpload),
-                &format!("↑ {}", format_bytes(snap.connections.upload_total)),
-                Some(&format_speed(snap.traffic_current.up)),
-                palette.success,
-                palette,
-                155.0,
-            );
-            let count_title = if self.show_closed {
-                if i18n.is_zh() {
-                    "已关闭连接"
+        // 1. Top 3 equal-height (68.0px) metric cards
+        let dl_total_str = format_bytes(snap.connections.download_total);
+        let dl_rate_str = format_speed(snap.traffic_current.down);
+        let ul_total_str = format_bytes(snap.connections.upload_total);
+        let ul_rate_str = format_speed(snap.traffic_current.up);
+        let count_title = if self.show_closed {
+            if i18n.is_zh() {
+                "已关闭连接"
+            } else {
+                "Closed"
+            }
+        } else {
+            i18n.tr(TextKey::ActiveConnections)
+        };
+        let denom = if self.show_closed {
+            closed_total
+        } else {
+            active_total
+        };
+        let count_val_str = if self.filter_query.trim().is_empty() {
+            format!("{denom}")
+        } else {
+            format!("{preview_filtered_cnt} / {denom}")
+        };
+        let live_sub = if self.paused {
+            if i18n.is_zh() {
+                "已暂停"
+            } else {
+                "Paused"
+            }
+        } else if i18n.is_zh() {
+            "实时"
+        } else {
+            "Live"
+        };
+
+        let specs = [
+            MetricCardSpec {
+                title: i18n.tr(TextKey::SessionDownload),
+                value: &dl_total_str,
+                subtitle: Some(&dl_rate_str),
+                hover_tooltip: None,
+                dot_color: palette.chart_down,
+            },
+            MetricCardSpec {
+                title: i18n.tr(TextKey::SessionUpload),
+                value: &ul_total_str,
+                subtitle: Some(&ul_rate_str),
+                hover_tooltip: None,
+                dot_color: palette.success,
+            },
+            MetricCardSpec {
+                title: count_title,
+                value: &count_val_str,
+                subtitle: Some(live_sub),
+                hover_tooltip: None,
+                dot_color: if self.paused {
+                    palette.warning
                 } else {
-                    "Closed Conns"
-                }
-            } else {
-                i18n.tr(TextKey::ActiveConnections)
-            };
-            let denom = if self.show_closed {
-                closed_total
-            } else {
-                active_total
-            };
-            stat_metric_tile(
-                ui,
-                count_title,
-                &format!("{preview_filtered_cnt} / {denom}"),
-                None,
-                palette.accent,
-                palette,
-                135.0,
-            );
-        });
+                    palette.accent
+                },
+            },
+        ];
+        metric_cards_grid(ui, "cp_connections_metrics", &specs, 170.0, palette);
+
+        ui.add_space(10.0);
+
+        // 2. Flat 30.0px zero-overlap pure left_to_right toolbar (single-row wide / two-row narrow)
+        self.render_toolbar(ui, snap, active_total, closed_total, palette, i18n, cmd_tx);
 
         ui.add_space(8.0);
 
-        // Toolbar: Active/Closed switcher + FindProcessMode one-click fix + 28px search capsule + Sort + Pause/CloseAll
-        palette.toolbar_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                // Active (N) / Closed (M) toggle pills
-                for (is_closed_tab, lbl) in [
-                    (
-                        false,
-                        if i18n.is_zh() {
-                            format!("活跃中 ({active_total})")
-                        } else {
-                            format!("Active ({active_total})")
-                        },
-                    ),
-                    (
-                        true,
-                        if i18n.is_zh() {
-                            format!("已关闭 ({closed_total})")
-                        } else {
-                            format!("Closed ({closed_total})")
-                        },
-                    ),
-                ] {
-                    let selected = self.show_closed == is_closed_tab;
-                    let btn = egui::Button::new(
-                        RichText::new(lbl).size(12.0).strong().color(if selected {
-                            palette.accent
-                        } else {
-                            palette.text_secondary
-                        }),
-                    )
-                    .fill(if selected {
-                        tint_fill(palette.accent, 0.20)
-                    } else {
-                        palette.bg_card
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if selected {
-                            palette.accent
-                        } else {
-                            palette.border
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(8));
-                    if ui.add(btn).clicked() {
-                        self.show_closed = is_closed_tab;
-                    }
-                }
-
-                // One-click Process Identification enabler when find_process_mode != Always
-                if snap.mihomo_config.find_process_mode != FindProcessMode::Always {
-                    let fix_lbl = if i18n.is_zh() {
-                        "⚙ 开启全量进程识别"
-                    } else {
-                        "⚙ Enable Process Lookup"
-                    };
-                    if tinted_button(ui, fix_lbl, palette.warning, palette)
-                        .on_hover_text(if i18n.is_zh() {
-                            "当前 find-process-mode 未设为 always，点击一键热开启全量连接进程名识别"
-                        } else {
-                            "Set find-process-mode to 'always' to identify process names for all connections"
-                        })
-                        .clicked()
-                    {
-                        let _ = cmd_tx.send(CoreCommand::SetFindProcessMode(
-                            FindProcessMode::Always,
-                        ));
-                    }
-                }
-
-                let search_w = (ui.available_width() - 340.0).clamp(150.0, 290.0);
-                search_input_capsule(
-                    ui,
-                    &mut self.filter_query,
-                    i18n.tr(TextKey::ConnFilterHint),
-                    search_w,
-                    palette,
-                );
-
-                ComboBox::from_id_salt("cp_connections_sort_combo")
-                    .width(108.0)
-                    .selected_text(self.sort_by.label(i18n))
-                    .show_ui(ui, |ui| {
-                        for opt in [
-                            ConnectionSortBy::DefaultTime,
-                            ConnectionSortBy::DownloadSpeed,
-                            ConnectionSortBy::UploadSpeed,
-                            ConnectionSortBy::DownloadTotal,
-                            ConnectionSortBy::UploadTotal,
-                        ] {
-                            ui.selectable_value(&mut self.sort_by, opt, opt.label(i18n));
-                        }
-                    });
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !self.show_closed
-                        && tinted_button(
-                            ui,
-                            i18n.tr(TextKey::CloseAllConnections),
-                            palette.danger,
-                            palette,
-                        )
-                        .clicked()
-                    {
-                        let _ = cmd_tx.send(CoreCommand::CloseAllConnections);
-                        if self.paused {
-                            self.frozen_active.clear();
-                        }
-                    }
-
-                    let pause_label = if self.paused {
-                        i18n.tr(TextKey::ResumeRefresh)
-                    } else {
-                        i18n.tr(TextKey::PauseRefresh)
-                    };
-                    let pause_tone = if self.paused {
-                        palette.warning
-                    } else {
-                        palette.accent
-                    };
-                    if tinted_button(ui, pause_label, pause_tone, palette).clicked() {
-                        self.paused = !self.paused;
-                        if self.paused {
-                            self.frozen_active = snap.connections.connections.clone();
-                            self.frozen_closed =
-                                snap.closed_connections.iter().cloned().collect();
-                        }
-                    }
-                });
-            });
-        });
-
-        ui.add_space(8.0);
-
+        // 3. Filter & sort connections
         let query_lower = self.filter_query.trim().to_lowercase();
         let mut filtered: Vec<&ConnectionItem> = if !self.show_closed {
             let src: &[ConnectionItem] = if self.paused {
@@ -331,246 +228,267 @@ impl ConnectionsViewState {
         let is_active_view = !self.show_closed;
         let mut clicked_detail: Option<(ConnectionItem, bool)> = None;
 
-        // Pixel-aligned virtual-scrolling table (per-column resize, fixed scrollbar, <730px non-remainder sum)
-        palette.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let avail_h = ui.available_height().max(180.0);
-            ui.set_min_height(avail_h);
+        // 4. High signal-to-noise virtual table
+        Frame::new()
+            .fill(palette.bg_card)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let avail_h = ui.available_height().max(180.0);
+                ui.set_min_height(avail_h);
+                ui.spacing_mut().item_spacing.x = 6.0;
 
-            TableBuilder::new(ui)
-                .id_salt("cp_connections_table_v2")
-                .striped(true)
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .cell_layout(Layout::left_to_right(Align::Center))
-                .column(
-                    Column::initial(176.0)
-                        .at_least(120.0)
-                        .clip(true)
-                        .resizable(true),
-                )
-                .column(
-                    Column::initial(96.0)
-                        .at_least(70.0)
-                        .clip(true)
-                        .resizable(true),
-                )
-                .column(
-                    Column::initial(126.0)
-                        .at_least(85.0)
-                        .clip(true)
-                        .resizable(true),
-                )
-                .column(
-                    Column::remainder()
-                        .at_least(100.0)
-                        .clip(true)
-                        .resizable(false),
-                )
-                .column(Column::exact(140.0).clip(true))
-                .column(Column::exact(122.0))
-                .header(26.0, |mut header| {
-                    for key in [
-                        TextKey::ColTarget,
-                        TextKey::ColProcess,
-                        TextKey::ColRule,
-                        TextKey::ColChain,
-                        TextKey::ColTraffic,
-                        TextKey::ColActions,
-                    ] {
-                        header.col(|ui| {
-                            ui.label(
-                                RichText::new(i18n.tr(key))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(palette.text_secondary),
-                            );
-                        });
-                    }
-                })
-                .body(|body| {
-                    body.rows(36.0, filtered.len(), |mut row| {
-                        let conn = filtered[row.index()];
-                        let target_str = conn.metadata.display_target();
+                let table_left = ui.cursor().min.x;
+                let table_right = table_left + ui.available_width();
+                let action_col_w = if is_active_view { 108.0 } else { 80.0 };
 
-                        // Col 0: Target Host (clickable to open detail modal)
-                        row.col(|ui| {
-                            let net = if conn.metadata.network.is_empty() {
-                                "TCP"
-                            } else {
-                                conn.metadata.network.as_str()
-                            };
-                            pill_badge(
-                                ui,
-                                &net.to_uppercase(),
-                                palette.accent_cyan,
-                                tint_fill(palette.accent_cyan, 0.14),
-                            );
-                            let resp = ui
-                                .add(
+                TableBuilder::new(ui)
+                    .id_salt("cp_connections_table_v3")
+                    .striped(false)
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .cell_layout(Layout::left_to_right(Align::Center))
+                    .column(Column::remainder().at_least(108.0).clip(true))
+                    .column(
+                        Column::initial(78.0)
+                            .at_least(54.0)
+                            .clip(true)
+                            .resizable(true),
+                    )
+                    .column(
+                        Column::initial(92.0)
+                            .at_least(64.0)
+                            .clip(true)
+                            .resizable(true),
+                    )
+                    .column(Column::remainder().at_least(68.0).clip(true))
+                    .column(Column::exact(106.0).clip(true))
+                    .column(Column::exact(action_col_w))
+                    .header(28.0, |mut header| {
+                        let cols = [
+                            TextKey::ColTarget,
+                            TextKey::ColProcess,
+                            TextKey::ColRule,
+                            TextKey::ColChain,
+                            TextKey::ColTraffic,
+                            TextKey::ColActions,
+                        ];
+                        for (c_idx, key) in cols.into_iter().enumerate() {
+                            header.col(|ui| {
+                                if c_idx == 0 {
+                                    let clip = Rect::from_min_max(
+                                        pos2(table_left, ui.clip_rect().top()),
+                                        pos2(table_right, ui.clip_rect().bottom() + 2.0),
+                                    );
+                                    let y = ui.max_rect().bottom();
+                                    ui.painter().with_clip_rect(clip).line_segment(
+                                        [pos2(table_left, y), pos2(table_right, y)],
+                                        Stroke::new(1.0_f32, palette.border),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(i18n.tr(key))
+                                        .size(FONT_MICRO)
+                                        .strong()
+                                        .color(palette.text_muted),
+                                );
+                            });
+                        }
+                    })
+                    .body(|body| {
+                        body.rows(36.0, filtered.len(), |mut row| {
+                            let conn = filtered[row.index()];
+                            let target_str = conn.metadata.display_target();
+
+                            // Col 0: Target Host + neutral TCP/UDP micro-tag
+                            row.col(|ui| {
+                                let line_clip = Rect::from_min_max(
+                                    pos2(table_left, ui.clip_rect().top()),
+                                    pos2(table_right, ui.clip_rect().bottom()),
+                                );
+                                let y = ui.max_rect().bottom();
+                                ui.painter().with_clip_rect(line_clip).line_segment(
+                                    [pos2(table_left, y), pos2(table_right, y)],
+                                    Stroke::new(1.0_f32, palette.border_subtle),
+                                );
+
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let net = if conn.metadata.network.is_empty() {
+                                    "TCP"
+                                } else {
+                                    conn.metadata.network.as_str()
+                                };
+                                neutral_tag(ui, None, &net.to_ascii_uppercase(), palette);
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(&target_str)
+                                                .size(FONT_CAPTION)
+                                                .monospace()
+                                                .color(palette.text_primary),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{target_str}\n{} -> {}",
+                                        conn.metadata.source_ip, conn.metadata.destination_ip
+                                    ));
+                                if resp.clicked() {
+                                    clicked_detail = Some(((*conn).clone(), is_active_view));
+                                }
+                            });
+
+                            // Col 1: Process
+                            row.col(|ui| {
+                                let proc_name = conn.metadata.display_process();
+                                let hover_path = if !conn.metadata.process_path.trim().is_empty() {
+                                    conn.metadata.process_path.as_str()
+                                } else {
+                                    proc_name
+                                };
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(proc_name).size(FONT_CAPTION).color(
+                                                if proc_name == "-" {
+                                                    palette.text_muted
+                                                } else {
+                                                    palette.text_primary
+                                                },
+                                            ),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text(hover_path);
+                                if resp.clicked() {
+                                    clicked_detail = Some(((*conn).clone(), is_active_view));
+                                }
+                            });
+
+                            // Col 2: Matched Rule
+                            row.col(|ui| {
+                                let rule_txt = if conn.rule_payload.is_empty() {
+                                    conn.rule.clone()
+                                } else {
+                                    format!("{}({})", conn.rule, conn.rule_payload)
+                                };
+                                ui.add(
                                     egui::Label::new(
-                                        RichText::new(&target_str)
-                                            .size(12.0)
+                                        RichText::new(&rule_txt)
+                                            .size(FONT_MICRO)
                                             .monospace()
-                                            .color(palette.text_primary),
+                                            .color(palette.text_secondary),
                                     )
-                                    .truncate()
-                                    .sense(Sense::click()),
+                                    .truncate(),
                                 )
-                                .on_hover_text(format!(
-                                    "{target_str}\n{} → {}",
-                                    conn.metadata.source_ip, conn.metadata.destination_ip
-                                ));
-                            if resp.clicked() {
-                                clicked_detail = Some(((*conn).clone(), is_active_view));
-                            }
-                        });
+                                .on_hover_text(rule_txt);
+                            });
 
-                        // Col 1: Process (with basename fallback from process_path)
-                        row.col(|ui| {
-                            let proc_name = conn.metadata.display_process();
-                            let hover_path = if !conn.metadata.process_path.trim().is_empty() {
-                                conn.metadata.process_path.as_str()
-                            } else {
-                                proc_name
-                            };
-                            let resp = ui
-                                .add(
-                                    egui::Label::new(RichText::new(proc_name).size(12.0).color(
-                                        if proc_name == "-" {
-                                            palette.text_muted
+                            // Col 3: Proxy Chain (clean text_secondary, zero garish blue column)
+                            row.col(|ui| {
+                                let chain_txt = format_chain(&conn.chains);
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(&chain_txt)
+                                                .size(FONT_CAPTION)
+                                                .color(palette.text_secondary),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text(&chain_txt);
+                                if resp.clicked() {
+                                    clicked_detail = Some(((*conn).clone(), is_active_view));
+                                }
+                            });
+
+                            // Col 4: Two-line Live Speed & Cumulative Traffic
+                            row.col(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    vec2(ui.available_width(), 30.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        if is_active_view {
+                                            let active_spd =
+                                                conn.download_speed > 0 || conn.upload_speed > 0;
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{} / {}",
+                                                        format_speed(conn.download_speed),
+                                                        format_speed(conn.upload_speed)
+                                                    ))
+                                                    .size(FONT_MICRO)
+                                                    .monospace()
+                                                    .color(if active_spd {
+                                                        palette.text_primary
+                                                    } else {
+                                                        palette.text_muted
+                                                    }),
+                                                )
+                                                .truncate(),
+                                            );
                                         } else {
-                                            palette.text_primary
-                                        },
-                                    ))
-                                    .truncate()
-                                    .sense(Sense::click()),
-                                )
-                                .on_hover_text(hover_path);
-                            if resp.clicked() {
-                                clicked_detail = Some(((*conn).clone(), is_active_view));
-                            }
-                        });
-
-                        // Col 2: Matched Rule
-                        row.col(|ui| {
-                            let rule_txt = if conn.rule_payload.is_empty() {
-                                conn.rule.clone()
-                            } else {
-                                format!("{}({})", conn.rule, conn.rule_payload)
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&rule_txt)
-                                        .size(11.5)
-                                        .monospace()
-                                        .color(palette.text_secondary),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(rule_txt);
-                        });
-
-                        // Col 3: Proxy Chain (remainder elastic width)
-                        row.col(|ui| {
-                            let chain_txt = format_chain(&conn.chains);
-                            let resp = ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(&chain_txt).size(12.0).color(palette.accent),
-                                    )
-                                    .truncate()
-                                    .sense(Sense::click()),
-                                )
-                                .on_hover_text(&chain_txt);
-                            if resp.clicked() {
-                                clicked_detail = Some(((*conn).clone(), is_active_view));
-                            }
-                        });
-
-                        // Col 4: Two-line Live Speed & Cumulative Traffic
-                        row.col(|ui| {
-                            ui.allocate_ui_with_layout(
-                                vec2(ui.available_width(), 32.0),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    if is_active_view {
-                                        let active_spd =
-                                            conn.download_speed > 0 || conn.upload_speed > 0;
+                                            ui.label(
+                                                RichText::new(if i18n.is_zh() {
+                                                    "已关闭"
+                                                } else {
+                                                    "Closed"
+                                                })
+                                                .size(FONT_MICRO)
+                                                .color(palette.text_muted),
+                                            );
+                                        }
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(format!(
-                                                    "↓{} ↑{}",
-                                                    format_speed(conn.download_speed),
-                                                    format_speed(conn.upload_speed)
+                                                    "{} / {}",
+                                                    format_bytes(conn.download),
+                                                    format_bytes(conn.upload)
                                                 ))
-                                                .size(10.8)
+                                                .size(FONT_MICRO)
                                                 .monospace()
-                                                .color(if active_spd {
-                                                    palette.accent_cyan
-                                                } else {
-                                                    palette.text_secondary
-                                                }),
+                                                .color(palette.text_muted),
                                             )
                                             .truncate(),
                                         );
-                                    } else {
-                                        ui.label(
-                                            RichText::new(if i18n.is_zh() {
-                                                "已关闭连接"
-                                            } else {
-                                                "Closed"
-                                            })
-                                            .size(10.5)
-                                            .color(palette.text_muted),
-                                        );
-                                    }
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!(
-                                                "Σ ↓{} / ↑{}",
-                                                format_bytes(conn.download),
-                                                format_bytes(conn.upload)
-                                            ))
-                                            .size(10.5)
-                                            .monospace()
-                                            .color(palette.text_muted),
-                                        )
-                                        .truncate(),
-                                    );
-                                },
-                            );
-                        });
+                                    },
+                                );
+                            });
 
-                        // Col 5: Compact Actions (22x22 scoped interact_size)
-                        row.col(|ui| {
-                            ui.scope(|ui| {
-                                ui.spacing_mut().interact_size = vec2(22.0, 22.0);
-                                ui.spacing_mut().button_padding = vec2(5.0, 2.0);
-                                ui.spacing_mut().item_spacing.x = 3.5;
+                            // Col 5: Compact Actions
+                            row.col(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
 
                                 let detail_lbl = if i18n.is_zh() { "详情" } else { "Info" };
-                                if ui
-                                    .button(
-                                        RichText::new(detail_lbl)
-                                            .size(11.0)
-                                            .color(palette.text_primary),
-                                    )
-                                    .clicked()
-                                {
+                                if compact_ghost_button(ui, None, detail_lbl, palette).clicked() {
                                     clicked_detail = Some(((*conn).clone(), is_active_view));
                                 }
 
-                                let rule_btn_lbl =
-                                    if i18n.is_zh() { "⚡规则" } else { "⚡Rule" };
-                                let (rule_type, payload) = derive_quick_rule_subject(conn);
-                                ui.menu_button(
-                                    RichText::new(rule_btn_lbl).size(11.0).color(palette.accent),
+                                let rule_lbl = i18n.tr(TextKey::QuickRuleMenu);
+                                let rule_resp = compact_ghost_button(ui, None, rule_lbl, palette);
+                                let popup_id =
+                                    ui.make_persistent_id(("cp_conn_rule_popup", &conn.id));
+                                if rule_resp.clicked() {
+                                    ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+                                }
+                                egui::popup::popup_below_widget(
+                                    ui,
+                                    popup_id,
+                                    &rule_resp,
+                                    PopupCloseBehavior::CloseOnClick,
                                     |ui| {
+                                        ui.set_min_width(184.0);
+                                        let (rule_type, payload) = derive_quick_rule_subject(conn);
                                         ui.label(
                                             RichText::new(format!("{rule_type},{payload}"))
-                                                .size(11.0)
+                                                .size(FONT_MICRO)
                                                 .monospace()
                                                 .color(palette.text_muted),
                                         );
@@ -581,7 +499,6 @@ impl ConnectionsViewState {
                                                 payload: payload.clone(),
                                                 target: "DIRECT".to_string(),
                                             });
-                                            ui.close_menu();
                                         }
                                         if ui.button(i18n.tr(TextKey::QuickRuleProxy)).clicked() {
                                             let _ = cmd_tx.send(CoreCommand::AddQuickRule {
@@ -589,23 +506,31 @@ impl ConnectionsViewState {
                                                 payload: payload.clone(),
                                                 target: primary_proxy_target.to_string(),
                                             });
-                                            ui.close_menu();
                                         }
                                         if ui.button(i18n.tr(TextKey::QuickRuleReject)).clicked() {
                                             let _ = cmd_tx.send(CoreCommand::AddQuickRule {
-                                                rule_type: rule_type.clone(),
-                                                payload: payload.clone(),
+                                                rule_type,
+                                                payload,
                                                 target: "REJECT".to_string(),
                                             });
-                                            ui.close_menu();
                                         }
                                     },
                                 );
 
                                 if is_active_view
-                                    && ui
-                                        .button(RichText::new("✕").size(11.0).color(palette.danger))
-                                        .clicked()
+                                    && compact_danger_button(
+                                        ui,
+                                        Some(VectorIcon::Close),
+                                        "",
+                                        false,
+                                        palette,
+                                    )
+                                    .on_hover_text(if i18n.is_zh() {
+                                        "断开连接"
+                                    } else {
+                                        "Close connection"
+                                    })
+                                    .clicked()
                                 {
                                     let _ =
                                         cmd_tx.send(CoreCommand::CloseConnection(conn.id.clone()));
@@ -613,14 +538,205 @@ impl ConnectionsViewState {
                             });
                         });
                     });
-                });
-        });
+            });
 
         if let Some(pair) = clicked_detail {
             self.detail_modal_conn = Some(pair);
         }
 
         self.render_connection_detail_modal(ctx, primary_proxy_target, palette, i18n, cmd_tx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_toolbar(
+        &mut self,
+        ui: &mut Ui,
+        snap: &UiSnapshot,
+        active_total: usize,
+        closed_total: usize,
+        palette: &ThemePalette,
+        i18n: I18n,
+        cmd_tx: &UnboundedSender<CoreCommand>,
+    ) {
+        let active_lbl = if i18n.is_zh() {
+            format!("活跃 ({active_total})")
+        } else {
+            format!("Active ({active_total})")
+        };
+        let closed_lbl = if i18n.is_zh() {
+            format!("已关闭 ({closed_total})")
+        } else {
+            format!("Closed ({closed_total})")
+        };
+        let tab_opts = [(false, active_lbl.as_str()), (true, closed_lbl.as_str())];
+
+        let needs_proc_btn = snap.mihomo_config.find_process_mode != FindProcessMode::Always;
+        let proc_lbl = if i18n.is_zh() {
+            "开启进程识别"
+        } else {
+            "Process Lookup"
+        };
+        let pause_lbl = if self.paused {
+            i18n.tr(TextKey::ResumeRefresh)
+        } else {
+            i18n.tr(TextKey::PauseRefresh)
+        };
+        let close_all_lbl = i18n.tr(TextKey::CloseAllConnections);
+
+        let seg_w = measure_segmented_width(ui, self.show_closed, &tab_opts);
+        let proc_w = if needs_proc_btn {
+            8.0 + measure_icon_btn_width(ui, true, proc_lbl, false)
+        } else {
+            0.0
+        };
+        let left_w = seg_w + proc_w;
+
+        let combo_w = 118.0;
+        let pause_w = measure_icon_btn_width(ui, true, pause_lbl, false);
+        let close_w = if !self.show_closed {
+            8.0 + measure_icon_btn_width(ui, true, close_all_lbl, false)
+        } else {
+            0.0
+        };
+        // Exact width required by [ComboBox] + 8px + [Pause/Resume] + optional (8px + [Close All])
+        let right_controls_w = combo_w + 8.0 + pause_w + close_w + 2.0;
+        let single_row_min_w = left_w + 8.0 + 170.0 + 8.0 + right_controls_w;
+        let total_avail_w = ui.available_width();
+
+        if total_avail_w >= single_row_min_w {
+            ui.allocate_ui_with_layout(
+                vec2(total_avail_w, CONTROL_HEIGHT),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if let Some(next_closed) =
+                        segmented_control(ui, self.show_closed, &tab_opts, palette)
+                    {
+                        self.show_closed = next_closed;
+                    }
+                    if needs_proc_btn {
+                        render_enable_process_button(ui, proc_lbl, palette, i18n, cmd_tx);
+                    }
+
+                    let search_w = (ui.available_width() - right_controls_w - 8.0).max(170.0);
+                    vector_search_capsule(
+                        ui,
+                        &mut self.filter_query,
+                        i18n.tr(TextKey::ConnFilterHint),
+                        search_w,
+                        palette,
+                    );
+
+                    self.render_right_toolbar_controls(
+                        ui,
+                        snap,
+                        pause_lbl,
+                        close_all_lbl,
+                        palette,
+                        i18n,
+                        cmd_tx,
+                    );
+                },
+            );
+        } else {
+            // Narrow window: Two clean pure left_to_right rows (0% chance of overlap)
+            ui.allocate_ui_with_layout(
+                vec2(total_avail_w, CONTROL_HEIGHT),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if let Some(next_closed) =
+                        segmented_control(ui, self.show_closed, &tab_opts, palette)
+                    {
+                        self.show_closed = next_closed;
+                    }
+                    if needs_proc_btn && ui.available_width() > 280.0 {
+                        render_enable_process_button(ui, proc_lbl, palette, i18n, cmd_tx);
+                    }
+                    let search_w = ui.available_width().max(116.0);
+                    vector_search_capsule(
+                        ui,
+                        &mut self.filter_query,
+                        i18n.tr(TextKey::ConnFilterHint),
+                        search_w,
+                        palette,
+                    );
+                },
+            );
+
+            ui.add_space(6.0);
+
+            ui.allocate_ui_with_layout(
+                vec2(total_avail_w, CONTROL_HEIGHT),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if needs_proc_btn && total_avail_w - seg_w - 8.0 <= 280.0 {
+                        render_enable_process_button(ui, proc_lbl, palette, i18n, cmd_tx);
+                    }
+                    self.render_right_toolbar_controls(
+                        ui,
+                        snap,
+                        pause_lbl,
+                        close_all_lbl,
+                        palette,
+                        i18n,
+                        cmd_tx,
+                    );
+                },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_right_toolbar_controls(
+        &mut self,
+        ui: &mut Ui,
+        snap: &UiSnapshot,
+        pause_lbl: &str,
+        close_all_lbl: &str,
+        palette: &ThemePalette,
+        i18n: I18n,
+        cmd_tx: &UnboundedSender<CoreCommand>,
+    ) {
+        ComboBox::from_id_salt("cp_connections_sort_combo")
+            .width(118.0)
+            .truncate()
+            .selected_text(self.sort_by.label(i18n))
+            .show_ui(ui, |ui| {
+                for opt in [
+                    ConnectionSortBy::DefaultTime,
+                    ConnectionSortBy::DownloadSpeed,
+                    ConnectionSortBy::UploadSpeed,
+                    ConnectionSortBy::DownloadTotal,
+                    ConnectionSortBy::UploadTotal,
+                ] {
+                    ui.selectable_value(&mut self.sort_by, opt, opt.label(i18n));
+                }
+            });
+
+        let pause_icon = if self.paused {
+            VectorIcon::Play
+        } else {
+            VectorIcon::Pause
+        };
+        if icon_secondary_button(ui, Some(pause_icon), pause_lbl, palette).clicked() {
+            self.paused = !self.paused;
+            if self.paused {
+                self.frozen_active = snap.connections.connections.clone();
+                self.frozen_closed = snap.closed_connections.iter().cloned().collect();
+            }
+        }
+
+        if !self.show_closed
+            && icon_danger_button(ui, Some(VectorIcon::Trash), close_all_lbl, false, palette)
+                .clicked()
+        {
+            let _ = cmd_tx.send(CoreCommand::CloseAllConnections);
+            if self.paused {
+                self.frozen_active.clear();
+            }
+        }
     }
 
     fn render_connection_detail_modal(
@@ -653,9 +769,9 @@ impl ConnectionsViewState {
                 }
             });
 
-        let modal_w = (screen.width() - 80.0).clamp(420.0, 680.0);
-        let modal_h = (screen.height() - 90.0).clamp(340.0, 540.0);
-        let pos = egui::pos2(
+        let modal_w = (screen.width() - 80.0).clamp(440.0, 680.0);
+        let modal_h = (screen.height() - 90.0).clamp(360.0, 560.0);
+        let pos = pos2(
             screen.center().x - modal_w * 0.5,
             screen.center().y - modal_h * 0.5,
         );
@@ -665,39 +781,57 @@ impl ConnectionsViewState {
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 palette.modal_frame().show(ui, |ui| {
-                    ui.set_width(modal_w - 32.0);
+                    ui.set_width(modal_w - 36.0);
 
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if i18n.is_zh() {
-                                "🔎 连接完整元数据详情"
+                    // Modal Header (pure left_to_right split_row)
+                    split_row(
+                        ui,
+                        "cp_conn_modal_header",
+                        28.0,
+                        28.0,
+                        260.0,
+                        |ui, _| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            icon_title(
+                                ui,
+                                VectorIcon::Info,
+                                palette.text_secondary,
+                                if i18n.is_zh() {
+                                    "连接元数据详情"
+                                } else {
+                                    "Connection Details"
+                                },
+                                FONT_TITLE,
+                                palette.text_primary,
+                            );
+                            let (st_txt, st_col) = if is_active {
+                                (
+                                    if i18n.is_zh() { "活跃" } else { "ACTIVE" },
+                                    palette.success,
+                                )
                             } else {
-                                "🔎 Connection Metadata Inspector"
-                            })
-                            .size(15.5)
-                            .strong()
-                            .color(palette.text_primary),
-                        );
+                                (
+                                    if i18n.is_zh() { "已关闭" } else { "CLOSED" },
+                                    palette.text_muted,
+                                )
+                            };
+                            status_dot_badge(ui, st_txt, st_col, palette);
+                        },
+                        |ui| {
+                            if compact_ghost_button(ui, Some(VectorIcon::Close), "", palette)
+                                .clicked()
+                            {
+                                should_close = true;
+                            }
+                        },
+                    );
 
-                        let (st_txt, st_col) = if is_active {
-                            (
-                                if i18n.is_zh() { "活跃中" } else { "ACTIVE" },
-                                palette.success,
-                            )
-                        } else {
-                            (
-                                if i18n.is_zh() { "已关闭" } else { "CLOSED" },
-                                palette.text_muted,
-                            )
-                        };
-                        pill_badge(ui, st_txt, st_col, tint_fill(st_col, 0.18));
-                    });
-
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
 
                     ScrollArea::vertical()
                         .id_salt("cp_conn_detail_scroll")
-                        .max_height(modal_h - 125.0)
+                        .drag_to_scroll(false)
+                        .max_height(modal_h - 155.0)
                         .show(ui, |ui| {
                             let md = &conn.metadata;
                             let proto_in = format!(
@@ -775,21 +909,31 @@ impl ConnectionsViewState {
                                 (
                                     "流量与实时吞吐",
                                     "Traffic & Speed",
-                                    format!(
-                                        "Σ ↓ {} / ↑ {}   (⚡ ↓ {} / ↑ {})",
-                                        format_bytes(conn.download),
-                                        format_bytes(conn.upload),
-                                        format_speed(conn.download_speed),
-                                        format_speed(conn.upload_speed)
-                                    ),
+                                    if i18n.is_zh() {
+                                        format!(
+                                            "下行 {} / 上行 {}   ({} / {})",
+                                            format_bytes(conn.download),
+                                            format_bytes(conn.upload),
+                                            format_speed(conn.download_speed),
+                                            format_speed(conn.upload_speed)
+                                        )
+                                    } else {
+                                        format!(
+                                            "DL {} / UL {}   ({} / {})",
+                                            format_bytes(conn.download),
+                                            format_bytes(conn.upload),
+                                            format_speed(conn.download_speed),
+                                            format_speed(conn.upload_speed)
+                                        )
+                                    },
                                 ),
                             ];
 
                             for (zh_k, en_k, val) in rows {
-                                egui::Frame::new()
+                                Frame::new()
                                     .fill(palette.bg_panel)
                                     .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                                    .corner_radius(CornerRadius::same(7))
+                                    .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::symmetric(10, 6))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
@@ -800,13 +944,13 @@ impl ConnectionsViewState {
                                                 } else {
                                                     *en_k
                                                 })
-                                                .size(11.5)
+                                                .size(FONT_MICRO)
                                                 .strong()
                                                 .color(palette.text_muted),
                                             );
                                             ui.label(
                                                 RichText::new(val)
-                                                    .size(12.0)
+                                                    .size(FONT_CAPTION)
                                                     .monospace()
                                                     .color(palette.text_primary),
                                             );
@@ -815,7 +959,7 @@ impl ConnectionsViewState {
                                 ui.add_space(4.0);
                             }
 
-                            // Outbound Chain visual pills
+                            // Outbound Chain visual badges with VectorIcon::ChevronRight
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(if i18n.is_zh() {
@@ -823,121 +967,114 @@ impl ConnectionsViewState {
                                 } else {
                                     "Outbound Proxy Chain"
                                 })
-                                .size(12.0)
+                                .size(FONT_CAPTION)
                                 .strong()
                                 .color(palette.text_secondary),
                             );
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
                                 if conn.chains.is_empty() {
-                                    pill_badge(
-                                        ui,
-                                        "DIRECT",
-                                        palette.success,
-                                        tint_fill(palette.success, 0.18),
-                                    );
+                                    status_dot_badge(ui, "DIRECT", palette.success, palette);
                                 } else {
                                     for (idx, hop) in conn.chains.iter().rev().enumerate() {
                                         if idx > 0 {
-                                            ui.label(
-                                                RichText::new("➔")
-                                                    .size(12.5)
-                                                    .color(palette.text_muted),
+                                            ui_icon(
+                                                ui,
+                                                VectorIcon::ChevronRight,
+                                                12.0,
+                                                palette.text_muted,
                                             );
                                         }
                                         let is_last = idx + 1 == conn.chains.len();
-                                        let col = if is_last {
+                                        let dot_col = if is_last {
                                             palette.success
                                         } else {
-                                            palette.accent_cyan
+                                            palette.accent
                                         };
-                                        pill_badge(ui, hop, col, tint_fill(col, 0.16));
+                                        status_dot_badge(ui, hop, dot_col, palette);
                                     }
                                 }
                             });
                         });
 
                     ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(8.0);
+                    let sep_y = ui.cursor().min.y;
+                    let sep_left = ui.cursor().min.x;
+                    let sep_right = sep_left + ui.available_width();
+                    ui.painter().line_segment(
+                        [pos2(sep_left, sep_y), pos2(sep_right, sep_y)],
+                        Stroke::new(1.0_f32, palette.border_subtle),
+                    );
+                    ui.add_space(10.0);
 
-                    // Quick Copy & Quick Rule footer
-                    ui.horizontal_wrapped(|ui| {
-                        let host_copy = if !conn.metadata.host.is_empty() {
-                            conn.metadata.host.clone()
-                        } else {
-                            conn.metadata.display_target()
-                        };
-                        if ui
-                            .button(if i18n.is_zh() {
-                                "📋 复制主机"
-                            } else {
-                                "📋 Copy Host"
-                            })
+                    // Pure left_to_right 2-row modal footer (VectorIcon::Copy / DotFilled / Close)
+                    let host_copy = if !conn.metadata.host.is_empty() {
+                        conn.metadata.host.clone()
+                    } else {
+                        conn.metadata.display_target()
+                    };
+                    let proc_disp = conn.metadata.display_process().to_string();
+
+                    // Footer Row 1: Copy actions + optional Disconnect
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), CONTROL_HEIGHT),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if icon_secondary_button(
+                                ui,
+                                Some(VectorIcon::Copy),
+                                if i18n.is_zh() {
+                                    "复制主机"
+                                } else {
+                                    "Copy Host"
+                                },
+                                palette,
+                            )
                             .clicked()
-                        {
-                            ctx.copy_text(host_copy);
-                        }
-                        if !conn.metadata.destination_ip.is_empty()
-                            && ui
-                                .button(if i18n.is_zh() {
-                                    "📋 复制 IP"
-                                } else {
-                                    "📋 Copy IP"
-                                })
-                                .clicked()
-                        {
-                            ctx.copy_text(conn.metadata.destination_ip.clone());
-                        }
-                        let proc_disp = conn.metadata.display_process().to_string();
-                        if proc_disp != "-"
-                            && ui
-                                .button(if i18n.is_zh() {
-                                    "📋 复制进程"
-                                } else {
-                                    "📋 Copy Process"
-                                })
-                                .clicked()
-                        {
-                            ctx.copy_text(proc_disp);
-                        }
-
-                        let (rule_type, payload) = derive_quick_rule_subject(&conn);
-                        for (lbl_zh, lbl_en, target, col) in [
-                            ("🟢 直连规则", "🟢 Direct", "DIRECT", palette.success),
-                            (
-                                "🔵 代理规则",
-                                "🔵 Proxy",
-                                primary_proxy_target,
-                                palette.accent,
-                            ),
-                            ("🔴 拦截规则", "🔴 Reject", "REJECT", palette.danger),
-                        ] {
-                            let lbl = if i18n.is_zh() { lbl_zh } else { lbl_en };
-                            if tinted_button(ui, lbl, col, palette).clicked() {
-                                let _ = cmd_tx.send(CoreCommand::AddQuickRule {
-                                    rule_type: rule_type.clone(),
-                                    payload: payload.clone(),
-                                    target: target.to_string(),
-                                });
-                                should_close = true;
+                            {
+                                ctx.copy_text(host_copy);
                             }
-                        }
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let close_lbl = if i18n.is_zh() { "关闭" } else { "Close" };
-                            if accent_button(ui, close_lbl, palette).clicked() {
-                                should_close = true;
-                            }
-                            if is_active
-                                && tinted_button(
+                            if !conn.metadata.destination_ip.is_empty()
+                                && icon_secondary_button(
                                     ui,
+                                    Some(VectorIcon::Copy),
+                                    if i18n.is_zh() { "复制 IP" } else { "Copy IP" },
+                                    palette,
+                                )
+                                .clicked()
+                            {
+                                ctx.copy_text(conn.metadata.destination_ip.clone());
+                            }
+
+                            if proc_disp != "-"
+                                && icon_secondary_button(
+                                    ui,
+                                    Some(VectorIcon::Copy),
                                     if i18n.is_zh() {
-                                        "✕ 断开连接"
+                                        "复制进程"
                                     } else {
-                                        "✕ Disconnect"
+                                        "Copy Process"
                                     },
-                                    palette.danger,
+                                    palette,
+                                )
+                                .clicked()
+                            {
+                                ctx.copy_text(proc_disp);
+                            }
+
+                            if is_active
+                                && icon_danger_button(
+                                    ui,
+                                    Some(VectorIcon::Close),
+                                    if i18n.is_zh() {
+                                        "断开连接"
+                                    } else {
+                                        "Disconnect"
+                                    },
+                                    false,
                                     palette,
                                 )
                                 .clicked()
@@ -945,8 +1082,56 @@ impl ConnectionsViewState {
                                 let _ = cmd_tx.send(CoreCommand::CloseConnection(conn.id.clone()));
                                 should_close = true;
                             }
-                        });
-                    });
+                        },
+                    );
+
+                    ui.add_space(8.0);
+
+                    // Footer Row 2: Quick Rule buttons (VectorIcon::DotFilled) + Primary Close
+                    let close_lbl = if i18n.is_zh() { "关闭" } else { "Close" };
+                    let close_btn_w = measure_icon_btn_width(ui, false, close_lbl, true) + 2.0;
+                    let (rule_type, payload) = derive_quick_rule_subject(&conn);
+                    let mut close_from_rule = false;
+                    let mut close_from_btn = false;
+
+                    split_row(
+                        ui,
+                        "cp_conn_modal_footer_row2",
+                        CONTROL_HEIGHT,
+                        close_btn_w,
+                        380.0,
+                        |ui, _| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            for (lbl_zh, lbl_en, target, dot_col) in [
+                                ("直连规则", "Direct Rule", "DIRECT", palette.success),
+                                (
+                                    "代理规则",
+                                    "Proxy Rule",
+                                    primary_proxy_target,
+                                    palette.accent,
+                                ),
+                                ("拦截规则", "Reject Rule", "REJECT", palette.danger),
+                            ] {
+                                let lbl = if i18n.is_zh() { lbl_zh } else { lbl_en };
+                                if dot_action_button(ui, lbl, dot_col, palette).clicked() {
+                                    let _ = cmd_tx.send(CoreCommand::AddQuickRule {
+                                        rule_type: rule_type.clone(),
+                                        payload: payload.clone(),
+                                        target: target.to_string(),
+                                    });
+                                    close_from_rule = true;
+                                }
+                            }
+                        },
+                        |ui| {
+                            if icon_primary_button(ui, None, close_lbl, palette).clicked() {
+                                close_from_btn = true;
+                            }
+                        },
+                    );
+                    if close_from_rule || close_from_btn {
+                        should_close = true;
+                    }
                 });
             });
 
@@ -956,11 +1141,101 @@ impl ConnectionsViewState {
     }
 }
 
+fn render_enable_process_button(
+    ui: &mut Ui,
+    label: &str,
+    palette: &ThemePalette,
+    i18n: I18n,
+    cmd_tx: &UnboundedSender<CoreCommand>,
+) {
+    if icon_secondary_button(ui, Some(VectorIcon::Sliders), label, palette)
+        .on_hover_text(if i18n.is_zh() {
+            "当前进程识别未设为开启 (always)，点击一键启用全量连接进程识别"
+        } else {
+            "Set find-process-mode to 'always' to resolve process names for all connections"
+        })
+        .clicked()
+    {
+        let _ = cmd_tx.send(CoreCommand::SetFindProcessMode(FindProcessMode::Always));
+    }
+}
+
+fn dot_action_button(
+    ui: &mut Ui,
+    label: &str,
+    dot_color: Color32,
+    palette: &ThemePalette,
+) -> egui::Response {
+    custom_icon_button(
+        ui,
+        Some(VectorIcon::DotFilled),
+        label,
+        FONT_CAPTION,
+        false,
+        palette.text_primary,
+        dot_color,
+        palette.bg_control,
+        Stroke::new(1.0_f32, palette.border),
+        tint_fill(dot_color, if palette.is_dark { 0.14 } else { 0.08 }),
+        Stroke::new(1.0_f32, tint_fill(dot_color, 0.45)),
+        CONTROL_HEIGHT,
+    )
+}
+
+fn measure_icon_btn_width(ui: &Ui, has_icon: bool, label: &str, strong: bool) -> f32 {
+    let rt = if strong {
+        RichText::new(label).size(FONT_CAPTION).strong()
+    } else {
+        RichText::new(label).size(FONT_CAPTION)
+    };
+    let galley = WidgetText::from(rt).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Button,
+    );
+    let icon_sz = (FONT_CAPTION + 1.5).clamp(12.0, 14.5);
+    let icon_w = if has_icon {
+        icon_sz + if label.is_empty() { 0.0 } else { 5.5 }
+    } else {
+        0.0
+    };
+    let pad_x = if label.is_empty() { 0.0 } else { 11.0 };
+    let text_w = if label.is_empty() {
+        0.0
+    } else {
+        galley.size().x
+    };
+    (pad_x * 2.0 + icon_w + text_w).ceil().max(32.0)
+}
+
+fn measure_segmented_width<T: Copy + PartialEq>(ui: &Ui, current: T, options: &[(T, &str)]) -> f32 {
+    let mut total = 6.0_f32;
+    for (idx, &(val, label)) in options.iter().enumerate() {
+        if idx > 0 {
+            total += 2.0;
+        }
+        let rt = if current == val {
+            RichText::new(label).size(FONT_CAPTION).strong()
+        } else {
+            RichText::new(label).size(FONT_CAPTION)
+        };
+        let galley = WidgetText::from(rt).into_galley(
+            ui,
+            Some(TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Button,
+        );
+        total += (galley.size().x + 20.0).ceil().max(48.0);
+    }
+    total
+}
+
 fn format_chain(chains: &[String]) -> String {
     if chains.is_empty() {
         "DIRECT".to_string()
     } else {
-        chains.iter().rev().cloned().collect::<Vec<_>>().join(" → ")
+        chains.iter().rev().cloned().collect::<Vec<_>>().join(" > ")
     }
 }
 
@@ -1019,4 +1294,87 @@ fn derive_quick_rule_subject(conn: &ConnectionItem) -> (String, String) {
         return ("IP-CIDR".to_string(), format!("{ip}/32"));
     }
     ("DOMAIN-KEYWORD".to_string(), "example.com".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cp_types::{AppLanguage, ConnectionMetadata};
+    use std::sync::Arc;
+
+    #[test]
+    fn connections_source_contains_zero_emoji_or_dingbat_glyphs_and_no_rtl() {
+        let src = include_str!("connections.rs");
+        let rtl = ["right", "to", "left"].join("_");
+        assert!(!src.contains(&rtl));
+        for ch in src.chars() {
+            let cp = ch as u32;
+            let forbidden = (0x2190..=0x2BFF).contains(&cp)
+                || (0x1F000..=0x1FFFF).contains(&cp)
+                || (0xFE00..=0xFE0F).contains(&cp);
+            assert!(
+                !forbidden,
+                "forbidden symbol U+{cp:04X} ('{ch}') in connections.rs"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_egui_renders_connections_narrow_and_wide_with_modal() {
+        let ctx = egui::Context::default();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut snap = UiSnapshot::default();
+        let sample = ConnectionItem {
+            id: "conn-1".to_string(),
+            metadata: ConnectionMetadata {
+                network: "tcp".to_string(),
+                conn_type: "HTTPS".to_string(),
+                source_ip: "127.0.0.1".to_string(),
+                destination_ip: "142.250.190.36".to_string(),
+                source_port: "52100".to_string(),
+                destination_port: "443".to_string(),
+                host: "www.google.com".to_string(),
+                process: "chrome.exe".to_string(),
+                process_path: "C:/Program Files/Google/Chrome/Application/chrome.exe".to_string(),
+                sniff_host: "www.google.com".to_string(),
+                inbound_name: "mixed-in".to_string(),
+                destination_geo_ip: vec!["US".to_string()],
+                destination_ip_asn: "AS15169 Google LLC".to_string(),
+                ..Default::default()
+            },
+            upload: 16_384,
+            download: 1_048_576,
+            start: "2026-01-01T00:00:00Z".to_string(),
+            chains: vec!["HK-01".to_string(), "Proxy".to_string()],
+            rule: "DOMAIN-SUFFIX".to_string(),
+            rule_payload: "google.com".to_string(),
+            upload_speed: 2048,
+            download_speed: 65_536,
+        };
+        Arc::make_mut(&mut snap.connections).connections = vec![sample.clone()];
+
+        let mut view = ConnectionsViewState {
+            detail_modal_conn: Some((sample, true)),
+            ..Default::default()
+        };
+
+        for width in [580.0_f32, 1020.0_f32] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 640.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    view.show(
+                        ctx,
+                        ui,
+                        &snap,
+                        &ThemePalette::obsidian_dark(),
+                        I18n::new(AppLanguage::ZhCn),
+                        &cmd_tx,
+                    );
+                });
+            });
+        }
+    }
 }

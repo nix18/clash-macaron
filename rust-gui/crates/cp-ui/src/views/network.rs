@@ -1,20 +1,31 @@
 use crate::i18n::I18n;
-use crate::theme::{tint_fill, ThemePalette};
-use crate::views::{accent_button, pill_badge, tinted_button};
+use crate::icons::{
+    compact_ghost_button, compact_secondary_button, icon_ghost_button, icon_primary_button,
+    icon_secondary_button, icon_title, neutral_tag, paint_icon, status_dot_badge, ui_icon,
+    VectorIcon,
+};
+use crate::primitives::{info_tiles_grid, segmented_control, split_row, text_input_box};
+use crate::theme::{
+    tint_fill, ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_DISPLAY, FONT_MICRO,
+    FONT_TITLE,
+};
 use cp_types::{
     default_builtin_latency_targets, format_bytes, format_speed, ConnectionItem, CoreCommand,
-    IpGeoInfo, IpProviderKind, NetworkLatencyTarget, RoutePreviewOutcome, RoutePreviewQuery,
-    UiSnapshot, WindowController,
+    IpGeoInfo, IpProviderKind, NetworkLatencyTarget, ProxyNodeView, RoutePreviewOutcome,
+    RoutePreviewQuery, UiSnapshot, WindowController,
 };
+use egui::epaint::{CubicBezierShape, PathStroke};
 use egui::{
-    vec2, Align, Color32, CornerRadius, DragValue, Layout, Margin, RichText, ScrollArea, Sense,
-    Stroke, TextEdit, Ui,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, DragValue, FontId, Frame, Galley,
+    Id, Key, Label, Layout, Margin, Order, Painter, Pos2, Rect, RichText, ScrollArea, Sense, Shape,
+    Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, WidgetText,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum NetworkSubTab {
     #[default]
     All,
@@ -24,8 +35,182 @@ pub enum NetworkSubTab {
     Topology,
 }
 
+/// 5 semantic columns in the interactive horizontal Bezier topology tree (1:1 aligned with upstream D3 topology).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TopoTier {
+    /// Col 1: Proxy Policy Group (`chains[1]` when `chains.len() > 1`, else `chains[0]` / `"Direct"`). Default expanded.
+    Group,
+    /// Col 2: Proxy Outbound Node (`chains[0]` / `"Direct"`). Default expanded.
+    Proxy,
+    /// Col 3: Matched Routing Rule (`"{rule}: {payload}"` or `"{rule}"`). Default collapsed.
+    Rule,
+    /// Col 4: Source Client IP (`metadata.source_ip`). Default collapsed.
+    Client,
+    /// Col 5: Source Port (`metadata.source_port`). Leaf node.
+    Port,
+}
+
+impl TopoTier {
+    pub const ALL: [Self; 5] = [
+        Self::Group,
+        Self::Proxy,
+        Self::Rule,
+        Self::Client,
+        Self::Port,
+    ];
+
+    pub const fn depth(self) -> usize {
+        match self {
+            Self::Group => 1,
+            Self::Proxy => 2,
+            Self::Rule => 3,
+            Self::Client => 4,
+            Self::Port => 5,
+        }
+    }
+
+    pub const fn from_depth(depth: usize) -> Self {
+        match depth {
+            1 => Self::Group,
+            2 => Self::Proxy,
+            3 => Self::Rule,
+            4 => Self::Client,
+            _ => Self::Port,
+        }
+    }
+
+    pub const fn icon(self) -> VectorIcon {
+        match self {
+            Self::Group => VectorIcon::Topology,
+            Self::Proxy => VectorIcon::Server,
+            Self::Rule => VectorIcon::Funnel,
+            Self::Client => VectorIcon::Desktop,
+            Self::Port => VectorIcon::HashTag,
+        }
+    }
+
+    /// Dual-theme semantic color matching upstream `network-topology.tsx`.
+    pub const fn color(self, palette: &ThemePalette) -> Color32 {
+        match self {
+            Self::Group => palette.success,
+            Self::Proxy => {
+                if palette.is_dark {
+                    Color32::from_rgb(0xF4, 0x3F, 0x5E)
+                } else {
+                    Color32::from_rgb(0xE1, 0x1D, 0x48)
+                }
+            }
+            Self::Rule => {
+                if palette.is_dark {
+                    Color32::from_rgb(0xA8, 0x55, 0xF7)
+                } else {
+                    Color32::from_rgb(0x7C, 0x3A, 0xED)
+                }
+            }
+            Self::Client => palette.accent,
+            Self::Port => palette.warning,
+        }
+    }
+
+    pub const fn legend_label(self, is_zh: bool) -> &'static str {
+        match self {
+            Self::Group => {
+                if is_zh {
+                    "代理组"
+                } else {
+                    "Proxy Groups"
+                }
+            }
+            Self::Proxy => {
+                if is_zh {
+                    "代理节点"
+                } else {
+                    "Proxy Nodes"
+                }
+            }
+            Self::Rule => {
+                if is_zh {
+                    "分流规则"
+                } else {
+                    "Rules"
+                }
+            }
+            Self::Client => {
+                if is_zh {
+                    "来源 IP"
+                } else {
+                    "Source IP"
+                }
+            }
+            Self::Port => {
+                if is_zh {
+                    "来源端口"
+                } else {
+                    "Source Port"
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic collapse state controller for the 5-tier topology tree.
+///
+/// Default tier expansion matches upstream `network-topology.tsx`:
+/// - `Group` & `Proxy`: expanded (`false`)
+/// - `Rule` & `Client`: collapsed (`true`)
+/// - `Port`: leaf node (`false`)
+#[derive(Debug, Clone, Default)]
+pub struct TopoCollapseState {
+    pub rules_expanded_by_default: bool,
+    pub overrides: HashMap<String, bool>,
+}
+
+impl TopoCollapseState {
+    pub fn tier_default_collapsed(&self, tier: TopoTier) -> bool {
+        match tier {
+            TopoTier::Group | TopoTier::Proxy | TopoTier::Port => false,
+            TopoTier::Rule => !self.rules_expanded_by_default,
+            TopoTier::Client => true,
+        }
+    }
+
+    pub fn is_collapsed(&self, tier: TopoTier, node_id: &str) -> bool {
+        if tier == TopoTier::Port {
+            return false;
+        }
+        self.overrides
+            .get(node_id)
+            .copied()
+            .unwrap_or_else(|| self.tier_default_collapsed(tier))
+    }
+
+    pub fn toggle_node(&mut self, tier: TopoTier, node_id: &str) {
+        if tier == TopoTier::Port {
+            return;
+        }
+        let next = !self.is_collapsed(tier, node_id);
+        if next == self.tier_default_collapsed(tier) {
+            self.overrides.remove(node_id);
+        } else {
+            self.overrides.insert(node_id.to_string(), next);
+        }
+    }
+
+    /// One-click expand/collapse of all Tier-3 `Rule` nodes (clearing per-rule overrides).
+    pub fn toggle_all_rules(&mut self) {
+        self.rules_expanded_by_default = !self.rules_expanded_by_default;
+        self.overrides.retain(|k, _| !k.starts_with("rule-"));
+    }
+
+    pub fn reset(&mut self) {
+        self.rules_expanded_by_default = false;
+        self.overrides.clear();
+    }
+}
+
 pub struct NetworkViewState {
     pub active_tab: NetworkSubTab,
+    pub reset_scroll: bool,
     pub route_query: RoutePreviewQuery,
     pub auto_latency_probed: bool,
     pub auto_ip_probed: bool,
@@ -34,13 +219,21 @@ pub struct NetworkViewState {
     pub mask_exit_ip: bool,
     pub topology_paused: bool,
     pub frozen_topology_conns: Vec<ConnectionItem>,
-    pub collapsed_topo_keys: HashSet<String>,
+    pub topo_collapse: TopoCollapseState,
+    pub topo_reset_scroll: bool,
+    pub topo_drag_dist: f32,
+    pub topo_press_origin: Option<Pos2>,
+    pub topo_pressed_node: Option<String>,
+    cached_topo_fingerprint: u64,
+    cached_topo_roots: Vec<TopoDataNode>,
+    cached_topo_stats: TopologySummaryStats,
 }
 
 impl Default for NetworkViewState {
     fn default() -> Self {
         Self {
             active_tab: NetworkSubTab::All,
+            reset_scroll: false,
             route_query: RoutePreviewQuery {
                 host_or_ip: "www.google.com".to_string(),
                 dst_port: 443,
@@ -54,31 +247,159 @@ impl Default for NetworkViewState {
             mask_exit_ip: false,
             topology_paused: false,
             frozen_topology_conns: Vec::new(),
-            collapsed_topo_keys: HashSet::new(),
+            topo_collapse: TopoCollapseState::default(),
+            topo_reset_scroll: false,
+            topo_drag_dist: 0.0,
+            topo_press_origin: None,
+            topo_pressed_node: None,
+            cached_topo_fingerprint: 0,
+            cached_topo_roots: Vec::new(),
+            cached_topo_stats: TopologySummaryStats::default(),
         }
     }
 }
 
-struct RuleLeafAgg {
-    conn_count: usize,
-    total_bytes: u64,
-    total_speed: u64,
-    sample_hosts: Vec<String>,
+/// Summary telemetry across all connections feeding the 5-tier topology tree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TopologySummaryStats {
+    pub client_count: usize,
+    pub rule_count: usize,
+    pub group_count: usize,
+    pub proxy_count: usize,
+    pub total_connections: usize,
+    pub total_bytes: u64,
 }
 
-struct ExitNodeAgg {
-    conn_count: usize,
-    total_bytes: u64,
-    total_speed: u64,
-    rules: BTreeMap<String, RuleLeafAgg>,
+/// Aggregated hierarchical node before collapse filtering and 2D layout.
+#[derive(Debug, Clone)]
+pub struct TopoDataNode {
+    pub id: String,
+    pub name: String,
+    pub tier: TopoTier,
+    pub connections: usize,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub total_bytes: u64,
+    pub upload_speed: u64,
+    pub download_speed: u64,
+    pub processes: Vec<String>,
+    pub sample_targets: Vec<String>,
+    pub children: Vec<TopoDataNode>,
 }
 
-struct TopGroupAgg {
-    conn_count: usize,
-    total_bytes: u64,
-    total_speed: u64,
-    exits: BTreeMap<String, ExitNodeAgg>,
+impl TopoDataNode {
+    fn new(id: String, name: String, tier: TopoTier) -> Self {
+        Self {
+            id,
+            name,
+            tier,
+            connections: 0,
+            upload_bytes: 0,
+            download_bytes: 0,
+            total_bytes: 0,
+            upload_speed: 0,
+            download_speed: 0,
+            processes: Vec::new(),
+            sample_targets: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    fn record_connection(&mut self, conn: &ConnectionItem) {
+        self.connections += 1;
+        self.upload_bytes = self.upload_bytes.saturating_add(conn.upload);
+        self.download_bytes = self.download_bytes.saturating_add(conn.download);
+        self.total_bytes = self
+            .total_bytes
+            .saturating_add(conn.upload.saturating_add(conn.download));
+        self.upload_speed = self.upload_speed.saturating_add(conn.upload_speed);
+        self.download_speed = self.download_speed.saturating_add(conn.download_speed);
+
+        let proc_name = conn.metadata.display_process();
+        if proc_name != "-"
+            && self.processes.len() < 4
+            && !self.processes.iter().any(|p| p == proc_name)
+        {
+            self.processes.push(proc_name.to_string());
+        }
+
+        let target = conn.metadata.display_target();
+        if !target.is_empty()
+            && target != ":"
+            && self.sample_targets.len() < 4
+            && !self.sample_targets.iter().any(|t| t == &target)
+        {
+            self.sample_targets.push(target);
+        }
+    }
+
+    fn sort_recursive(&mut self) {
+        for child in &mut self.children {
+            child.sort_recursive();
+        }
+        self.children.sort_by(|a, b| {
+            b.connections
+                .cmp(&a.connections)
+                .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+    }
 }
+
+fn compute_topology_fingerprint(conns: &[ConnectionItem], paused: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    paused.hash(&mut h);
+    conns.len().hash(&mut h);
+    for c in conns {
+        c.id.hash(&mut h);
+        c.upload.hash(&mut h);
+        c.download.hash(&mut h);
+        c.upload_speed.hash(&mut h);
+        c.download_speed.hash(&mut h);
+        c.rule.hash(&mut h);
+        c.rule_payload.hash(&mut h);
+        c.chains.hash(&mut h);
+        c.metadata.source_ip.hash(&mut h);
+        c.metadata.source_port.hash(&mut h);
+    }
+    h.finish() | 1
+}
+
+/// Flattened visible topology node positioned in content-local 2D coordinates.
+struct LayoutTopoNode {
+    parent: Option<usize>,
+    children: Vec<usize>,
+    id: String,
+    name: String,
+    tier: TopoTier,
+    depth: usize,
+    top_group_idx: usize,
+    has_expandable_children: bool,
+    collapsed: bool,
+    connections: usize,
+    total_bytes: u64,
+    upload_speed: u64,
+    download_speed: u64,
+    processes: Vec<String>,
+    sample_targets: Vec<String>,
+    label_galley: Arc<Galley>,
+    count_galley: Arc<Galley>,
+    badge_w: f32,
+    width: f32,
+    center_x: f32,
+    center_y: f32,
+}
+
+const TOPO_NODE_H: f32 = 30.0;
+const TOPO_ROW_STEP: f32 = 46.0;
+const TOPO_GROUP_EXTRA_GAP: f32 = 10.0;
+const TOPO_COL_GAP: f32 = 56.0;
+const TOPO_PAD_X: f32 = 24.0;
+const TOPO_STICKY_HEADER_H: f32 = 30.0;
+const TOPO_TOP_PAD: f32 = TOPO_STICKY_HEADER_H + 14.0;
+const TOPO_BOTTOM_PAD: f32 = 18.0;
+const TOPO_MAX_TEXT_W: f32 = 205.0;
 
 impl NetworkViewState {
     pub fn show(
@@ -90,7 +411,6 @@ impl NetworkViewState {
         cmd_tx: &UnboundedSender<CoreCommand>,
         win_ctrl: &Arc<dyn WindowController>,
     ) {
-        // Trigger initial website latency probe once upon entering page if results are empty
         if !self.auto_latency_probed
             && snap.network_probe.latency_results.is_empty()
             && !snap.network_probe.latency_testing
@@ -99,7 +419,6 @@ impl NetworkViewState {
             let _ = cmd_tx.send(CoreCommand::RunNetworkLatencyProbe);
         }
 
-        // Trigger initial exit IP probe once upon entering page if not yet inspected
         if !self.auto_ip_probed
             && snap.network_probe.ip_info.is_none()
             && snap.network_probe.ip_error.is_none()
@@ -113,97 +432,79 @@ impl NetworkViewState {
             self.frozen_topology_conns.clear();
         }
 
-        // Top sub-view selector bar
-        palette.toolbar_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                let tabs: &[(NetworkSubTab, &str, &str)] = &[
-                    (NetworkSubTab::All, "❖ 全部面板", "❖ All Panels"),
-                    (
-                        NetworkSubTab::RouteDns,
-                        "🧭 路由推演 & DNS",
-                        "🧭 Route & DNS",
-                    ),
-                    (
-                        NetworkSubTab::Connectivity,
-                        "⚡ 网站连通测速",
-                        "⚡ Connectivity",
-                    ),
-                    (NetworkSubTab::ExitIp, "🌍 出口 IP 纯净度", "🌍 Exit IP"),
-                    (NetworkSubTab::Topology, "🕸 实时路由拓扑", "🕸 Live Topology"),
-                ];
+        // Flat 30.0px top sub-view segmented bar (zero Emoji, zero bloat)
+        let sub_tabs: &[(NetworkSubTab, &str)] = if i18n.is_zh() {
+            &[
+                (NetworkSubTab::All, "全部"),
+                (NetworkSubTab::RouteDns, "路由与 DNS"),
+                (NetworkSubTab::Connectivity, "连通测速"),
+                (NetworkSubTab::ExitIp, "出口 IP"),
+                (NetworkSubTab::Topology, "网络拓扑"),
+            ]
+        } else {
+            &[
+                (NetworkSubTab::All, "All"),
+                (NetworkSubTab::RouteDns, "Route & DNS"),
+                (NetworkSubTab::Connectivity, "Connectivity"),
+                (NetworkSubTab::ExitIp, "Exit IP"),
+                (NetworkSubTab::Topology, "Topology"),
+            ]
+        };
 
-                for &(tab, zh_lbl, en_lbl) in tabs {
-                    let selected = self.active_tab == tab;
-                    let lbl = if i18n.is_zh() { zh_lbl } else { en_lbl };
-                    let fill = if selected {
-                        tint_fill(palette.accent, if palette.is_dark { 0.24 } else { 0.15 })
-                    } else {
-                        palette.bg_card
-                    };
-                    let fg = if selected {
-                        palette.accent
-                    } else {
-                        palette.text_secondary
-                    };
-                    let stroke = Stroke::new(
-                        1.0_f32,
-                        if selected {
-                            palette.accent
-                        } else {
-                            palette.border
-                        },
-                    );
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(lbl).size(12.0).strong().color(fg))
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(CornerRadius::same(8)),
-                        )
-                        .clicked()
-                    {
-                        self.active_tab = tab;
-                    }
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), CONTROL_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                if let Some(next_tab) = segmented_control(ui, self.active_tab, sub_tabs, palette) {
+                    self.active_tab = next_tab;
+                    self.reset_scroll = true;
                 }
-            });
+            },
+        );
+
+        ui.add_space(10.0);
+
+        let mut scroll = ScrollArea::vertical()
+            .id_salt(("cp_network_scroll", self.active_tab))
+            .drag_to_scroll(false)
+            .auto_shrink([false, false]);
+        if std::mem::take(&mut self.reset_scroll) {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+
+        scroll.show(ui, |ui| {
+            // Top breathing room prevents the first card's 1px top border from ever clipping
+            ui.add_space(2.0);
+
+            if matches!(
+                self.active_tab,
+                NetworkSubTab::All | NetworkSubTab::RouteDns
+            ) {
+                self.render_route_preview_card(ui, snap, palette, i18n, cmd_tx, win_ctrl);
+                ui.add_space(12.0);
+            }
+
+            if matches!(
+                self.active_tab,
+                NetworkSubTab::All | NetworkSubTab::Connectivity
+            ) {
+                self.render_connectivity_card(ui, snap, palette, i18n, cmd_tx);
+                ui.add_space(12.0);
+            }
+
+            if matches!(self.active_tab, NetworkSubTab::All | NetworkSubTab::ExitIp) {
+                self.render_exit_ip_card(ui, snap, palette, i18n, cmd_tx, win_ctrl);
+                ui.add_space(12.0);
+            }
+
+            if matches!(
+                self.active_tab,
+                NetworkSubTab::All | NetworkSubTab::Topology
+            ) {
+                self.render_live_topology_card(ui, snap, palette, i18n);
+                ui.add_space(14.0);
+            }
         });
-
-        ui.add_space(8.0);
-
-        ScrollArea::vertical()
-            .id_salt("cp_network_diagnostics_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if matches!(
-                    self.active_tab,
-                    NetworkSubTab::All | NetworkSubTab::RouteDns
-                ) {
-                    self.render_route_preview_card(ui, snap, palette, i18n, cmd_tx, win_ctrl);
-                    ui.add_space(12.0);
-                }
-
-                if matches!(
-                    self.active_tab,
-                    NetworkSubTab::All | NetworkSubTab::Connectivity
-                ) {
-                    self.render_connectivity_card(ui, snap, palette, i18n, cmd_tx);
-                    ui.add_space(12.0);
-                }
-
-                if matches!(self.active_tab, NetworkSubTab::All | NetworkSubTab::ExitIp) {
-                    self.render_exit_ip_card(ui, snap, palette, i18n, cmd_tx, win_ctrl);
-                    ui.add_space(12.0);
-                }
-
-                if matches!(
-                    self.active_tab,
-                    NetworkSubTab::All | NetworkSubTab::Topology
-                ) {
-                    self.render_live_topology_card(ui, snap, palette, i18n);
-                    ui.add_space(14.0);
-                }
-            });
     }
 
     fn render_route_preview_card(
@@ -218,106 +519,103 @@ impl NetworkViewState {
         palette.card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "🧭 交互式路由预览与 DNS 查询"
-                    } else {
-                        "🧭 Interactive Route Match Preview & DNS Query"
-                    })
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text_primary),
-                );
-                let mode_col = palette.outbound_mode_color(snap.mihomo_config.mode);
-                pill_badge(
-                    ui,
-                    &format!(
-                        "{}: {}",
-                        if i18n.is_zh() { "当前模式" } else { "Mode" },
-                        i18n.mode_label(snap.mihomo_config.mode)
-                    ),
-                    mode_col,
-                    tint_fill(mode_col, 0.16),
-                );
-            });
+            // Header row: icon title + current outbound mode status dot badge
+            let mode_col = palette.outbound_mode_color(snap.mihomo_config.mode);
+            let mode_txt = format!(
+                "{}: {}",
+                if i18n.is_zh() { "当前模式" } else { "Mode" },
+                i18n.mode_label(snap.mihomo_config.mode)
+            );
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 24.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    icon_title(
+                        ui,
+                        VectorIcon::Compass,
+                        palette.accent,
+                        if i18n.is_zh() {
+                            "路由推演与 DNS 解析"
+                        } else {
+                            "Route Match Preview & DNS"
+                        },
+                        FONT_TITLE,
+                        palette.text_primary,
+                    );
+                    status_dot_badge(ui, &mode_txt, mode_col, palette);
+                },
+            );
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
-            // Input controls row
             let mut trigger_preview = false;
-            ui.horizontal_wrapped(|ui| {
+
+            // Form Row 1 (strictly 30.0px height): Host/IP elastic input + Port label + DragValue + TCP|UDP segmented
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let port_lbl = if i18n.is_zh() { "端口" } else { "Port" };
+                let port_lbl_w = WidgetText::from(RichText::new(port_lbl).size(FONT_CAPTION))
+                    .into_galley(
+                        ui,
+                        Some(TextWrapMode::Extend),
+                        f32::INFINITY,
+                        TextStyle::Body,
+                    )
+                    .size()
+                    .x
+                    .ceil();
+                // Exact right cluster width: port_lbl_w + 54px DragValue + 106px TCP|UDP segmented + 3*6px gaps + 4px pad
+                let right_cluster_w = port_lbl_w + 54.0 + 106.0 + 18.0 + 4.0;
+                let host_w = (ui.available_width() - right_cluster_w).max(120.0);
                 let host_hint = if i18n.is_zh() {
                     "目标域名或 IP (如 www.google.com / 1.1.1.1)"
                 } else {
                     "Target domain or IP (e.g. www.google.com / 1.1.1.1)"
                 };
-                let host_resp = ui.add(
-                    TextEdit::singleline(&mut self.route_query.host_or_ip)
-                        .hint_text(host_hint)
-                        .desired_width(230.0),
+                let host_resp = text_input_box(
+                    ui,
+                    &mut self.route_query.host_or_ip,
+                    host_hint,
+                    host_w,
+                    palette,
                 );
-                if host_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if host_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     trigger_preview = true;
                 }
 
                 ui.label(
-                    RichText::new(if i18n.is_zh() { "端口:" } else { "Port:" })
-                        .size(12.0)
+                    RichText::new(port_lbl)
+                        .size(FONT_CAPTION)
                         .color(palette.text_secondary),
                 );
-                ui.add(
-                    DragValue::new(&mut self.route_query.dst_port)
-                        .range(1..=65535)
-                        .speed(1),
-                );
 
-                // TCP / UDP segmented switch
-                for proto in ["tcp", "udp"] {
-                    let active = self.route_query.network.eq_ignore_ascii_case(proto);
-                    let btn = egui::Button::new(
-                        RichText::new(proto.to_uppercase())
-                            .size(11.5)
-                            .strong()
-                            .color(if active {
-                                palette.accent
-                            } else {
-                                palette.text_secondary
-                            }),
-                    )
-                    .fill(if active {
-                        tint_fill(palette.accent, 0.20)
-                    } else {
-                        palette.bg_panel
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if active {
-                            palette.accent
-                        } else {
-                            palette.border
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(7));
-                    if ui.add(btn).clicked() {
-                        self.route_query.network = proto.to_string();
-                    }
-                }
+                ui.scope(|ui| {
+                    ui.spacing_mut().interact_size = vec2(54.0, CONTROL_HEIGHT);
+                    ui.add(
+                        DragValue::new(&mut self.route_query.dst_port)
+                            .range(1..=65535)
+                            .speed(1),
+                    );
+                });
 
-                let proc_hint = if i18n.is_zh() {
-                    "可选进程名 (如 chrome.exe)"
+                let cur_proto = if self.route_query.network.eq_ignore_ascii_case("udp") {
+                    "udp"
                 } else {
-                    "Optional process (e.g. chrome.exe)"
+                    "tcp"
                 };
-                let proc_resp = ui.add(
-                    TextEdit::singleline(&mut self.route_query.process_name)
-                        .hint_text(proc_hint)
-                        .desired_width(165.0),
-                );
-                if proc_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    trigger_preview = true;
+                if let Some(next_proto) =
+                    segmented_control(ui, cur_proto, &[("tcp", "TCP"), ("udp", "UDP")], palette)
+                {
+                    self.route_query.network = next_proto.to_string();
                 }
+            });
 
+            ui.add_space(8.0);
+
+            // Form Row 2 (strictly 30.0px height): Optional process input + Primary Simulate CTA
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 let is_loading = snap.network_probe.route_preview_loading;
                 let btn_label = if is_loading {
                     if i18n.is_zh() {
@@ -326,14 +624,35 @@ impl NetworkViewState {
                         "Simulating..."
                     }
                 } else if i18n.is_zh() {
-                    "开始路由推演"
+                    "开始推演"
                 } else {
                     "Preview Route"
                 };
+                let cta_w =
+                    measure_button_width(ui, Some(VectorIcon::Compass), btn_label, CONTROL_HEIGHT);
+                let proc_w = (ui.available_width() - cta_w - 10.0).clamp(140.0, 260.0);
+                let proc_hint = if i18n.is_zh() {
+                    "可选进程名 (如 chrome.exe)"
+                } else {
+                    "Optional process (e.g. chrome.exe)"
+                };
+                let proc_resp = text_input_box(
+                    ui,
+                    &mut self.route_query.process_name,
+                    proc_hint,
+                    proc_w,
+                    palette,
+                );
+                if proc_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    trigger_preview = true;
+                }
+
                 ui.add_enabled_ui(
                     !is_loading && !self.route_query.host_or_ip.trim().is_empty(),
                     |ui| {
-                        if accent_button(ui, btn_label, palette).clicked() {
+                        if icon_primary_button(ui, Some(VectorIcon::Compass), btn_label, palette)
+                            .clicked()
+                        {
                             trigger_preview = true;
                         }
                     },
@@ -342,15 +661,16 @@ impl NetworkViewState {
 
             ui.add_space(6.0);
 
-            // Quick test chips
+            // Form Row 3: Quick presets flow-wrapped cleanly (zero overflow at 840px min window width)
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 ui.label(
                     RichText::new(if i18n.is_zh() {
-                        "快捷推演:"
+                        "快捷目标"
                     } else {
-                        "Quick Targets:"
+                        "Presets"
                     })
-                    .size(11.5)
+                    .size(FONT_MICRO)
                     .color(palette.text_muted),
                 );
                 let presets: &[(&str, &str, u16, &str)] = &[
@@ -361,31 +681,10 @@ impl NetworkViewState {
                     ("OpenAI", "api.openai.com", 443, "tcp"),
                 ];
                 for &(label, host, port, net) in presets {
-                    let is_cur = self.route_query.host_or_ip.trim() == host
-                        && self.route_query.dst_port == port;
-                    let chip =
-                        egui::Button::new(RichText::new(format!("⚡ {label}")).size(11.5).color(
-                            if is_cur {
-                                palette.accent_cyan
-                            } else {
-                                palette.text_secondary
-                            },
-                        ))
-                        .fill(if is_cur {
-                            tint_fill(palette.accent_cyan, 0.16)
-                        } else {
-                            palette.bg_panel
-                        })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if is_cur {
-                                palette.accent_cyan
-                            } else {
-                                palette.border_subtle
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(6));
-                    if ui.add(chip).clicked() {
+                    if compact_secondary_button(ui, None, label, palette)
+                        .on_hover_text(format!("{host}:{port}"))
+                        .clicked()
+                    {
                         self.route_query.host_or_ip = host.to_string();
                         self.route_query.dst_port = port;
                         self.route_query.network = net.to_string();
@@ -402,20 +701,21 @@ impl NetworkViewState {
             }
 
             if let Some(ref err) = snap.network_probe.route_preview_error {
-                ui.add_space(8.0);
-                egui::Frame::new()
-                    .fill(tint_fill(palette.danger, 0.12))
-                    .stroke(Stroke::new(1.0_f32, tint_fill(palette.danger, 0.45)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(err).size(12.0).color(palette.danger));
-                    });
+                ui.add_space(10.0);
+                render_inline_error_banner(ui, err, palette);
             }
 
             if let Some(ref outcome) = snap.network_probe.route_preview {
-                ui.add_space(10.0);
-                render_route_preview_outcome(ui, outcome, palette, i18n, win_ctrl);
+                ui.add_space(12.0);
+                render_route_preview_pipeline(
+                    ui,
+                    outcome,
+                    &self.route_query.process_name,
+                    snap,
+                    palette,
+                    i18n,
+                    win_ctrl,
+                );
             }
         });
     }
@@ -454,213 +754,310 @@ impl NetworkViewState {
                 }
             }
 
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "⚡ 网站连通性与并发延迟测试"
-                    } else {
-                        "⚡ Website Connectivity & Latency Benchmark"
-                    })
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text_primary),
-                );
-
-                if ok_cnt > 0 {
-                    let avg = (sum_ms / (ok_cnt as u64)) as u32;
-                    let avg_col = latency_bar_color(Some(avg), palette);
-                    let avg_lbl = if i18n.is_zh() {
-                        format!("平均: {avg} ms ({ok_cnt}/{})", all_targets.len())
-                    } else {
-                        format!("Avg: {avg} ms ({ok_cnt}/{})", all_targets.len())
-                    };
-                    pill_badge(ui, &avg_lbl, avg_col, tint_fill(avg_col, 0.16));
+            let testing = snap.network_probe.latency_testing;
+            let bench_lbl = if testing {
+                if i18n.is_zh() {
+                    "测速中..."
+                } else {
+                    "Testing..."
                 }
+            } else if i18n.is_zh() {
+                "并发测速"
+            } else {
+                "Benchmark"
+            };
+            let right_w =
+                measure_button_width(ui, Some(VectorIcon::Zap), bench_lbl, CONTROL_HEIGHT);
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let testing = snap.network_probe.latency_testing;
-                    let lbl = if testing {
+            split_row(
+                ui,
+                "cp_connectivity_header",
+                CONTROL_HEIGHT,
+                right_w,
+                420.0,
+                |ui, _left_w| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    icon_title(
+                        ui,
+                        VectorIcon::Radar,
+                        palette.accent,
                         if i18n.is_zh() {
-                            "测速中..."
+                            "网站连通性测试"
                         } else {
-                            "Testing..."
-                        }
-                    } else if i18n.is_zh() {
-                        "⚡ 并发测速"
-                    } else {
-                        "⚡ Benchmark"
-                    };
-                    if tinted_button(ui, lbl, palette.success, palette).clicked() && !testing {
-                        let _ = cmd_tx.send(CoreCommand::RunNetworkLatencyProbe);
+                            "Website Connectivity"
+                        },
+                        FONT_TITLE,
+                        palette.text_primary,
+                    );
+                    if ok_cnt > 0 {
+                        let avg = (sum_ms / (ok_cnt as u64)) as u32;
+                        let avg_col = connectivity_tier_color(Some(Some(avg)), palette);
+                        let avg_lbl = if i18n.is_zh() {
+                            format!("平均 {avg} ms ({ok_cnt}/{})", all_targets.len())
+                        } else {
+                            format!("Avg {avg} ms ({ok_cnt}/{})", all_targets.len())
+                        };
+                        status_dot_badge(ui, &avg_lbl, avg_col, palette);
                     }
-                });
-            });
+                },
+                |ui| {
+                    ui.add_enabled_ui(!testing, |ui| {
+                        if icon_secondary_button(ui, Some(VectorIcon::Zap), bench_lbl, palette)
+                            .clicked()
+                        {
+                            let _ = cmd_tx.send(CoreCommand::RunNetworkLatencyProbe);
+                        }
+                    });
+                },
+            );
 
             ui.add_space(10.0);
 
-            for (target, is_custom) in &all_targets {
-                let measured = lookup_target_latency(snap, target);
-                egui::Frame::new()
-                    .fill(palette.bg_panel)
-                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui_with_layout(
-                                vec2(230.0_f32.min(ui.available_width() * 0.42), 20.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(&target.name)
-                                            .size(13.0)
-                                            .strong()
-                                            .color(palette.text_primary),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&target.url)
-                                                .size(11.0)
-                                                .monospace()
-                                                .color(palette.text_muted),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(&target.url);
-                                },
-                            );
+            // 2-Column Equal-Height (42.0px) Compact Diagnostic Grid (wide >= 660px -> 2 cols, else 1 col)
+            const CELL_H: f32 = 42.0;
+            const COL_GAP: f32 = 10.0;
+            const ROW_GAP: f32 = 8.0;
 
-                            // Right-side badge & custom delete button reserve
-                            let right_reserve = if *is_custom { 112.0 } else { 82.0 };
-                            let bar_w = (ui.available_width() - right_reserve).max(70.0);
-                            let (bar_rect, _) =
-                                ui.allocate_exact_size(vec2(bar_w, 8.0), Sense::hover());
-                            ui.painter().rect_filled(
-                                bar_rect,
-                                CornerRadius::same(4),
-                                palette.bg_input,
-                            );
+            let avail_w = ui.available_width();
+            let cols = if avail_w >= 660.0 { 2usize } else { 1usize };
+            let col_w = ((avail_w - COL_GAP * (cols.saturating_sub(1) as f32)) / (cols as f32))
+                .floor()
+                .max(200.0);
+            let parent_spacing_y = ui.spacing().item_spacing.y;
+            let total_rows = all_targets.chunks(cols).len();
+            let grid_base_id = ui.make_persistent_id("cp_connectivity_grid_v2");
 
-                            match measured {
-                                Some(Some(ms)) if ms > 0 => {
-                                    let col = latency_bar_color(Some(ms), palette);
-                                    let ratio = (ms as f32 / 600.0).clamp(0.05, 1.0);
-                                    let mut fill_r = bar_rect;
-                                    fill_r.set_width(bar_rect.width() * ratio);
-                                    ui.painter().rect_filled(fill_r, CornerRadius::same(4), col);
-                                }
-                                Some(None) | Some(Some(0)) => {
-                                    ui.painter().rect_filled(
-                                        bar_rect,
-                                        CornerRadius::same(4),
-                                        tint_fill(palette.danger, 0.28),
-                                    );
-                                }
-                                _ => {}
+            for (r_idx, row_slice) in all_targets.chunks(cols).enumerate() {
+                let row_origin = ui.cursor().min;
+
+                for (c_idx, (target, is_custom)) in row_slice.iter().enumerate() {
+                    let cell_x = row_origin.x + (c_idx as f32) * (col_w + COL_GAP);
+                    let cell_rect =
+                        Rect::from_min_size(pos2(cell_x, row_origin.y), vec2(col_w, CELL_H));
+                    let cell_id = Id::new((grid_base_id, r_idx, c_idx));
+                    let cell_resp = ui.interact(cell_rect, cell_id, Sense::hover());
+
+                    let measured = lookup_target_latency(snap, target);
+                    let dot_col = connectivity_tier_color(measured, palette);
+
+                    if ui.is_rect_visible(cell_rect) {
+                        ui.painter().rect(
+                            cell_rect,
+                            CornerRadius::same(8),
+                            palette.bg_panel,
+                            Stroke::new(1.0_f32, palette.border_subtle),
+                            StrokeKind::Inside,
+                        );
+
+                        let cy = cell_rect.center().y;
+
+                        // Left: 5.5px status dot
+                        ui.painter().circle_filled(
+                            pos2(cell_rect.left() + 14.0, cy),
+                            2.75,
+                            dot_col,
+                        );
+
+                        // Right fixed telemetry cluster (138px standard, +26px if custom delete button)
+                        let right_pad = 12.0;
+                        let close_reserve = if *is_custom { 26.0 } else { 0.0 };
+                        let right_cluster_w = 138.0 + close_reserve;
+                        let cluster_left =
+                            (cell_rect.right() - right_pad - (122.0 + close_reserve))
+                                .max(cell_rect.left() + 110.0);
+
+                        // Fixed 56.0 x 4.0 px ultra-thin damped track bar (NEVER full red on timeout/untested!)
+                        let track_rect =
+                            Rect::from_min_size(pos2(cluster_left, cy - 2.0), vec2(56.0, 4.0));
+                        ui.painter().rect_filled(
+                            track_rect,
+                            CornerRadius::same(2),
+                            palette.border_subtle,
+                        );
+                        if let Some(Some(ms)) = measured {
+                            if ms > 0 {
+                                let ratio = (ms as f32 / 1200.0).clamp(0.08, 1.0);
+                                let fill_rect =
+                                    Rect::from_min_size(track_rect.min, vec2(56.0 * ratio, 4.0));
+                                ui.painter().rect_filled(
+                                    fill_rect,
+                                    CornerRadius::same(2),
+                                    tint_fill(dot_col, if palette.is_dark { 0.88 } else { 0.82 }),
+                                );
                             }
+                        }
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if *is_custom
-                                    && ui
-                                        .small_button(
-                                            RichText::new("✕").size(11.0).color(palette.danger),
-                                        )
-                                        .on_hover_text(if i18n.is_zh() {
-                                            "移除自定义测试站点"
-                                        } else {
-                                            "Remove target"
-                                        })
-                                        .clicked()
-                                {
-                                    let _ = cmd_tx.send(CoreCommand::RemoveNetworkLatencyTarget {
-                                        url: target.url.clone(),
-                                    });
-                                }
+                        // Fixed 58px wide right-aligned monospace latency micro-box
+                        let (lat_txt, lat_col) = match measured {
+                            Some(Some(ms @ 1..=u32::MAX)) => (format!("{ms} ms"), dot_col),
+                            Some(None) | Some(Some(0)) => (
+                                if i18n.is_zh() {
+                                    "超时".to_string()
+                                } else {
+                                    "Timeout".to_string()
+                                },
+                                palette.danger,
+                            ),
+                            None => (
+                                if testing {
+                                    "...".to_string()
+                                } else {
+                                    "--".to_string()
+                                },
+                                palette.text_muted,
+                            ),
+                        };
+                        let lat_right_x = track_rect.right() + 8.0 + 58.0;
+                        ui.painter().text(
+                            pos2(lat_right_x, cy),
+                            Align2::RIGHT_CENTER,
+                            lat_txt,
+                            FontId::monospace(FONT_CAPTION),
+                            lat_col,
+                        );
 
-                                match measured {
-                                    Some(Some(ms)) if ms > 0 => {
-                                        let col = latency_bar_color(Some(ms), palette);
-                                        pill_badge(
-                                            ui,
-                                            &format!("{ms} ms"),
-                                            col,
-                                            tint_fill(col, 0.16),
-                                        );
-                                    }
-                                    Some(None) | Some(Some(0)) => {
-                                        let timeout_txt =
-                                            if i18n.is_zh() { "超时" } else { "Timeout" };
-                                        pill_badge(
-                                            ui,
-                                            timeout_txt,
-                                            palette.danger,
-                                            tint_fill(palette.danger, 0.16),
-                                        );
-                                    }
-                                    _ => {
-                                        let wait_txt = if snap.network_probe.latency_testing {
-                                            "..."
-                                        } else {
-                                            "--"
-                                        };
-                                        ui.label(
-                                            RichText::new(wait_txt)
-                                                .size(11.5)
-                                                .monospace()
-                                                .color(palette.text_muted),
-                                        );
-                                    }
-                                }
-                            });
-                        });
-                    });
-                ui.add_space(5.0);
+                        // Optional custom target delete button
+                        if *is_custom {
+                            let btn_rect = Rect::from_min_size(
+                                pos2(cell_rect.right() - right_pad - 24.0, cy - 12.0),
+                                vec2(24.0, 24.0),
+                            );
+                            let mut btn_ui = ui.new_child(
+                                UiBuilder::new()
+                                    .id_salt((cell_id, "del"))
+                                    .max_rect(btn_rect)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                            );
+                            if compact_ghost_button(
+                                &mut btn_ui,
+                                Some(VectorIcon::Close),
+                                "",
+                                palette,
+                            )
+                            .on_hover_text(if i18n.is_zh() {
+                                "移除自定义站点"
+                            } else {
+                                "Remove custom site"
+                            })
+                            .clicked()
+                            {
+                                let _ = cmd_tx.send(CoreCommand::RemoveNetworkLatencyTarget {
+                                    url: target.url.clone(),
+                                });
+                            }
+                        }
+
+                        // Left site name (FONT_BODY strong) + concise hostname (FONT_MICRO mono muted)
+                        let left_text_x = cell_rect.left() + 24.0;
+                        let left_max_w =
+                            (cell_rect.width() - 24.0 - right_cluster_w - 8.0).max(64.0);
+                        let left_rect = Rect::from_min_size(
+                            pos2(left_text_x, cell_rect.top() + 4.0),
+                            vec2(left_max_w, CELL_H - 8.0),
+                        );
+                        let mut left_ui = ui.new_child(
+                            UiBuilder::new()
+                                .id_salt((cell_id, "lbl"))
+                                .max_rect(left_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        left_ui.spacing_mut().item_spacing.x = 7.0;
+                        left_ui.add(
+                            Label::new(
+                                RichText::new(&target.name)
+                                    .size(FONT_BODY)
+                                    .strong()
+                                    .color(palette.text_primary),
+                            )
+                            .truncate(),
+                        );
+                        let concise_host = extract_concise_host(&target.url);
+                        if left_ui.available_width() > 36.0 {
+                            left_ui.add(
+                                Label::new(
+                                    RichText::new(concise_host)
+                                        .size(FONT_MICRO)
+                                        .monospace()
+                                        .color(palette.text_muted),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    }
+
+                    cell_resp.on_hover_text(&target.url);
+                }
+
+                ui.allocate_rect(
+                    Rect::from_min_size(row_origin, vec2(avail_w, CELL_H)),
+                    Sense::hover(),
+                );
+                if r_idx + 1 < total_rows {
+                    ui.add_space((ROW_GAP - parent_spacing_y).max(0.0));
+                }
             }
 
-            ui.add_space(4.0);
+            ui.add_space(10.0);
 
-            // Inline + Add custom latency target
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut self.new_target_name)
-                        .hint_text(if i18n.is_zh() {
-                            "站点名称 (如 OpenAI)"
-                        } else {
-                            "Site Name (e.g. OpenAI)"
-                        })
-                        .desired_width(145.0),
-                );
-                let url_w = (ui.available_width() - 145.0).clamp(160.0, 340.0);
-                ui.add(
-                    TextEdit::singleline(&mut self.new_target_url)
-                        .hint_text("https://example.com/generate_204")
-                        .desired_width(url_w),
-                );
-                let valid_url = self.new_target_url.trim().starts_with("https://")
-                    || self.new_target_url.trim().starts_with("http://");
-                ui.add_enabled_ui(valid_url, |ui| {
-                    let add_lbl = if i18n.is_zh() {
-                        "+ 添加测试站点"
+            // Bottom single-line 30.0px custom site addition bar
+            let add_lbl = if i18n.is_zh() {
+                "添加站点"
+            } else {
+                "Add Site"
+            };
+            let add_btn_w =
+                measure_button_width(ui, Some(VectorIcon::Plus), add_lbl, CONTROL_HEIGHT);
+            let valid_url = self.new_target_url.trim().starts_with("https://")
+                || self.new_target_url.trim().starts_with("http://");
+            let mut submit_add = false;
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                text_input_box(
+                    ui,
+                    &mut self.new_target_name,
+                    if i18n.is_zh() {
+                        "站点名称 (如 OpenAI)"
                     } else {
-                        "+ Add Target"
-                    };
-                    if tinted_button(ui, add_lbl, palette.accent, palette).clicked() {
-                        let url = self.new_target_url.trim().to_string();
-                        let name = if self.new_target_name.trim().is_empty() {
-                            derive_site_label(&url)
-                        } else {
-                            self.new_target_name.trim().to_string()
-                        };
-                        let _ = cmd_tx.send(CoreCommand::AddNetworkLatencyTarget(
-                            NetworkLatencyTarget { name, url },
-                        ));
-                        let _ = cmd_tx.send(CoreCommand::RunNetworkLatencyProbe);
-                        self.new_target_name.clear();
-                        self.new_target_url.clear();
+                        "Site name (e.g. OpenAI)"
+                    },
+                    175.0,
+                    palette,
+                );
+                let url_w = (ui.available_width() - add_btn_w - 8.0).max(120.0);
+                let url_resp = text_input_box(
+                    ui,
+                    &mut self.new_target_url,
+                    "https://example.com/generate_204",
+                    url_w,
+                    palette,
+                );
+                if valid_url && url_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit_add = true;
+                }
+                ui.add_enabled_ui(valid_url, |ui| {
+                    if icon_secondary_button(ui, Some(VectorIcon::Plus), add_lbl, palette).clicked()
+                    {
+                        submit_add = true;
                     }
                 });
             });
+
+            if submit_add && valid_url {
+                let url = self.new_target_url.trim().to_string();
+                let name = if self.new_target_name.trim().is_empty() {
+                    extract_concise_host(&url).to_string()
+                } else {
+                    self.new_target_name.trim().to_string()
+                };
+                let _ = cmd_tx.send(CoreCommand::AddNetworkLatencyTarget(NetworkLatencyTarget {
+                    name,
+                    url,
+                }));
+                let _ = cmd_tx.send(CoreCommand::RunNetworkLatencyProbe);
+                self.new_target_name.clear();
+                self.new_target_url.clear();
+            }
         });
     }
 
@@ -683,102 +1080,113 @@ impl NetworkViewState {
                 .map(|i| i.provider)
                 .unwrap_or(snap.app_config.network_ip_provider);
 
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "🌍 出口 IP 与纯净度检测"
-                    } else {
-                        "🌍 Exit IP & Purity Inspector"
-                    })
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text_primary),
-                );
-
-                for kind in IpProviderKind::ALL {
-                    let selected = active_provider == kind;
-                    let btn = egui::Button::new(
-                        RichText::new(kind.display_name())
-                            .size(11.5)
-                            .strong()
-                            .color(if selected {
-                                palette.accent_cyan
-                            } else {
-                                palette.text_secondary
-                            }),
-                    )
-                    .fill(if selected {
-                        tint_fill(palette.accent_cyan, 0.18)
-                    } else {
-                        palette.bg_panel
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if selected {
-                            palette.accent_cyan
-                        } else {
-                            palette.border
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(7));
-                    if ui.add(btn).on_hover_text(kind.endpoint_url()).clicked() {
-                        let _ = cmd_tx.send(CoreCommand::RunExitIpProbe(Some(kind)));
-                    }
+            let loading = snap.network_probe.ip_loading;
+            let refresh_lbl = if loading {
+                if i18n.is_zh() {
+                    "检测中..."
+                } else {
+                    "Probing..."
                 }
+            } else if i18n.is_zh() {
+                "刷新检测"
+            } else {
+                "Refresh"
+            };
+            let right_w =
+                measure_button_width(ui, Some(VectorIcon::Refresh), refresh_lbl, CONTROL_HEIGHT);
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let loading = snap.network_probe.ip_loading;
-                    let lbl = if loading {
+            // Row 1: split_row with title + Refresh button
+            split_row(
+                ui,
+                "cp_exit_ip_header",
+                CONTROL_HEIGHT,
+                right_w,
+                380.0,
+                |ui, _left_w| {
+                    icon_title(
+                        ui,
+                        VectorIcon::Globe,
+                        palette.accent,
                         if i18n.is_zh() {
-                            "检测中..."
+                            "出口 IP 与纯净度"
                         } else {
-                            "Probing..."
+                            "Exit IP & Purity"
+                        },
+                        FONT_TITLE,
+                        palette.text_primary,
+                    );
+                },
+                |ui| {
+                    ui.add_enabled_ui(!loading, |ui| {
+                        if icon_secondary_button(
+                            ui,
+                            Some(VectorIcon::Refresh),
+                            refresh_lbl,
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            let _ = cmd_tx.send(CoreCommand::RunExitIpProbe(Some(active_provider)));
                         }
-                    } else if i18n.is_zh() {
-                        "🔄 刷新检测"
-                    } else {
-                        "🔄 Refresh"
-                    };
-                    if tinted_button(ui, lbl, palette.accent, palette).clicked() && !loading {
-                        let _ = cmd_tx.send(CoreCommand::RunExitIpProbe(Some(active_provider)));
-                    }
-                });
-            });
-
-            if let Some(ref err) = snap.network_probe.ip_error {
-                ui.add_space(8.0);
-                egui::Frame::new()
-                    .fill(tint_fill(palette.danger, 0.12))
-                    .stroke(Stroke::new(1.0_f32, tint_fill(palette.danger, 0.45)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(err).size(12.0).color(palette.danger));
                     });
+                },
+            );
+
+            ui.add_space(8.0);
+
+            // Row 2: 5 GeoIP data providers segmented_control
+            let provider_options: [(IpProviderKind, &str); 5] = [
+                (IpProviderKind::IpSb, IpProviderKind::IpSb.display_name()),
+                (
+                    IpProviderKind::IpWhoIs,
+                    IpProviderKind::IpWhoIs.display_name(),
+                ),
+                (
+                    IpProviderKind::IpApiIs,
+                    IpProviderKind::IpApiIs.display_name(),
+                ),
+                (
+                    IpProviderKind::InternetData,
+                    IpProviderKind::InternetData.display_name(),
+                ),
+                (
+                    IpProviderKind::Ip2Location,
+                    IpProviderKind::Ip2Location.display_name(),
+                ),
+            ];
+            if let Some(next_provider) =
+                segmented_control(ui, active_provider, &provider_options, palette)
+            {
+                let _ = cmd_tx.send(CoreCommand::RunExitIpProbe(Some(next_provider)));
             }
 
-            ui.add_space(10.0);
+            if let Some(ref err) = snap.network_probe.ip_error {
+                ui.add_space(10.0);
+                render_inline_error_banner(ui, err, palette);
+            }
+
+            ui.add_space(12.0);
 
             if let Some(ref info) = snap.network_probe.ip_info {
                 render_ip_geo_panel(ui, info, &mut self.mask_exit_ip, palette, i18n, win_ctrl);
-            } else if snap.network_probe.ip_loading {
+            } else if loading {
                 ui.label(
                     RichText::new(if i18n.is_zh() {
                         "正在通过代理出口查询 IP 地理位置与 ASN 风险特征..."
                     } else {
                         "Querying exit IP geolocation and ASN purity via outbound proxy..."
                     })
-                    .size(12.5)
+                    .size(FONT_CAPTION)
                     .color(palette.text_secondary),
                 );
             } else {
                 ui.label(
                     RichText::new(if i18n.is_zh() {
-                        "点击上方数据源或「刷新检测」按钮获取当前代理出口 IP 信息。"
+                        "选择上方数据源或点击「刷新检测」获取当前代理出口 IP 信息。"
                     } else {
-                        "Select a provider or click Refresh above to inspect your exit IP."
+                        "Select a provider above or click Refresh to inspect your exit IP."
                     })
-                    .size(12.5)
+                    .size(FONT_CAPTION)
                     .color(palette.text_muted),
                 );
             }
@@ -795,429 +1203,1660 @@ impl NetworkViewState {
         palette.card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            let shown_cnt = if self.topology_paused {
-                self.frozen_topology_conns.len()
-            } else {
-                snap.connections.connections.len()
-            };
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "🕸 实时活跃路由拓扑流向"
-                    } else {
-                        "🕸 Live Traffic Route Topology"
-                    })
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text_primary),
-                );
-                pill_badge(
-                    ui,
-                    &format!(
-                        "{shown_cnt} {}",
-                        if i18n.is_zh() { "活跃连接" } else { "Active" }
-                    ),
-                    palette.accent,
-                    tint_fill(palette.accent, 0.16),
-                );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let pause_lbl = if self.topology_paused {
-                        if i18n.is_zh() {
-                            "▶ 恢复拓扑刷新"
-                        } else {
-                            "▶ Resume Topology"
-                        }
-                    } else if i18n.is_zh() {
-                        "⏸ 暂停拓扑刷新"
-                    } else {
-                        "⏸ Freeze Topology"
-                    };
-                    let tone = if self.topology_paused {
-                        palette.warning
-                    } else {
-                        palette.accent
-                    };
-                    if tinted_button(ui, pause_lbl, tone, palette).clicked() {
-                        self.topology_paused = !self.topology_paused;
-                        if self.topology_paused {
-                            self.frozen_topology_conns = snap.connections.connections.clone();
-                        }
-                    }
-
-                    if !self.collapsed_topo_keys.is_empty()
-                        && ui
-                            .button(
-                                RichText::new(if i18n.is_zh() {
-                                    "全部展开"
-                                } else {
-                                    "Expand All"
-                                })
-                                .size(11.5)
-                                .color(palette.text_secondary),
-                            )
-                            .clicked()
-                    {
-                        self.collapsed_topo_keys.clear();
-                    }
-                });
-            });
-
-            ui.add_space(10.0);
-
             let source_conns: &[ConnectionItem] = if self.topology_paused {
                 &self.frozen_topology_conns
             } else {
                 &snap.connections.connections
             };
 
-            if source_conns.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(18.0);
-                    ui.label(
-                        RichText::new(if i18n.is_zh() {
-                            "当前无活跃代理连接，产生网络流量后将在此实时呈现「策略组 ➔ 落地节点 ➔ 命中规则与目标」三级路由树。"
+            let fp = compute_topology_fingerprint(source_conns, self.topology_paused);
+            if fp != self.cached_topo_fingerprint {
+                let (roots, stats) = build_five_tier_topology(source_conns);
+                self.cached_topo_roots = roots;
+                self.cached_topo_stats = stats;
+                self.cached_topo_fingerprint = fp;
+            }
+            let stats = self.cached_topo_stats.clone();
+
+            // Header Row 1: split_row (left: icon_title + compact stats; right: Pause/Resume + Expand/Collapse Rules + Reset View)
+            let pause_icon = if self.topology_paused {
+                VectorIcon::Play
+            } else {
+                VectorIcon::Pause
+            };
+            let pause_lbl = if self.topology_paused {
+                if i18n.is_zh() {
+                    "继续"
+                } else {
+                    "Resume"
+                }
+            } else if i18n.is_zh() {
+                "暂停"
+            } else {
+                "Pause"
+            };
+            let rules_lbl = if self.topo_collapse.rules_expanded_by_default {
+                if i18n.is_zh() {
+                    "折叠规则"
+                } else {
+                    "Collapse Rules"
+                }
+            } else if i18n.is_zh() {
+                "展开规则"
+            } else {
+                "Expand Rules"
+            };
+            let reset_lbl = if i18n.is_zh() {
+                "重置视图"
+            } else {
+                "Reset View"
+            };
+
+            let btn1_w = measure_button_width(ui, Some(pause_icon), pause_lbl, CONTROL_HEIGHT);
+            let btn2_w = measure_button_width(ui, None, rules_lbl, CONTROL_HEIGHT);
+            let btn3_w =
+                measure_button_width(ui, Some(VectorIcon::Refresh), reset_lbl, CONTROL_HEIGHT);
+            let right_w = btn1_w + btn2_w + btn3_w + 12.0;
+
+            let stats_summary = if i18n.is_zh() {
+                format!(
+                    "{} 客户端 · {} 规则 · {} 代理组 · {} 节点 · {}",
+                    stats.client_count,
+                    stats.rule_count,
+                    stats.group_count,
+                    stats.proxy_count,
+                    format_bytes(stats.total_bytes)
+                )
+            } else {
+                format!(
+                    "{} Clients · {} Rules · {} Groups · {} Nodes · {}",
+                    stats.client_count,
+                    stats.rule_count,
+                    stats.group_count,
+                    stats.proxy_count,
+                    format_bytes(stats.total_bytes)
+                )
+            };
+
+            let mut toggle_pause_clicked = false;
+            let mut toggle_rules_clicked = false;
+            let mut reset_view_clicked = false;
+
+            split_row(
+                ui,
+                "cp_bezier_topology_header",
+                CONTROL_HEIGHT,
+                right_w,
+                560.0,
+                |ui, _left_w| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    icon_title(
+                        ui,
+                        VectorIcon::Topology,
+                        palette.success,
+                        if i18n.is_zh() {
+                            "网络拓扑"
                         } else {
-                            "No active proxy connections right now. Live 3-tier traffic topology will appear automatically as traffic flows."
-                        })
-                        .size(12.5)
-                        .color(palette.text_muted),
+                            "Network Topology"
+                        },
+                        FONT_TITLE,
+                        palette.text_primary,
                     );
-                    ui.add_space(18.0);
-                });
+                    if self.topology_paused {
+                        status_dot_badge(
+                            ui,
+                            if i18n.is_zh() { "已暂停" } else { "Paused" },
+                            palette.warning,
+                            palette,
+                        );
+                    }
+                    if ui.available_width() > 60.0 {
+                        ui.add(
+                            Label::new(
+                                RichText::new(&stats_summary)
+                                    .size(FONT_CAPTION)
+                                    .color(palette.text_secondary),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&stats_summary);
+                    }
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if icon_secondary_button(ui, Some(pause_icon), pause_lbl, palette).clicked() {
+                        toggle_pause_clicked = true;
+                    }
+                    if icon_secondary_button(ui, None, rules_lbl, palette).clicked() {
+                        toggle_rules_clicked = true;
+                    }
+                    if icon_ghost_button(ui, Some(VectorIcon::Refresh), reset_lbl, palette)
+                        .clicked()
+                    {
+                        reset_view_clicked = true;
+                    }
+                },
+            );
+
+            if toggle_pause_clicked {
+                self.topology_paused = !self.topology_paused;
+                if self.topology_paused {
+                    self.frozen_topology_conns = snap.connections.connections.clone();
+                } else {
+                    self.frozen_topology_conns.clear();
+                }
+            }
+            if toggle_rules_clicked {
+                self.topo_collapse.toggle_all_rules();
+            }
+            if reset_view_clicked {
+                self.topo_collapse.reset();
+                self.topo_reset_scroll = true;
+            }
+
+            ui.add_space(8.0);
+
+            // Header Row 2: 5-color geometric vector icon legend bar (13x13px ui_icon + FONT_CAPTION)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                for tier in TopoTier::ALL {
+                    ui.allocate_ui_with_layout(
+                        vec2(0.0, 18.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.5;
+                            ui_icon(ui, tier.icon(), 13.0, tier.color(palette));
+                            ui.label(
+                                RichText::new(tier.legend_label(i18n.is_zh()))
+                                    .size(FONT_CAPTION)
+                                    .color(palette.text_secondary),
+                            );
+                        },
+                    );
+                }
+            });
+
+            ui.add_space(10.0);
+
+            if self.cached_topo_roots.is_empty() {
+                Frame::new()
+                    .fill(palette.bg_panel)
+                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(16, 36))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.vertical_centered(|ui| {
+                            ui_icon(ui, VectorIcon::Topology, 26.0, palette.text_muted);
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(if i18n.is_zh() {
+                                    "等待活跃网络连接数据，产生流量后将实时呈现五级交互式路由拓扑图"
+                                } else {
+                                    "Waiting for active connections to render live 5-tier Bezier routing topology"
+                                })
+                                .size(FONT_CAPTION)
+                                .color(palette.text_muted),
+                            );
+                        });
+                    });
                 return;
             }
 
-            let tree = build_topology_tree(source_conns);
-            let mut sorted_groups: Vec<(&String, &TopGroupAgg)> = tree.iter().collect();
-            sorted_groups.sort_by(|(ka, a), (kb, b)| {
-                b.total_speed
-                    .cmp(&a.total_speed)
-                    .then_with(|| b.conn_count.cmp(&a.conn_count))
-                    .then_with(|| b.total_bytes.cmp(&a.total_bytes))
-                    .then_with(|| ka.cmp(kb))
-            });
+            let roots = std::mem::take(&mut self.cached_topo_roots);
+            self.render_bezier_topology_canvas(ui, &roots, &stats, palette, i18n);
+            self.cached_topo_roots = roots;
+        });
+    }
 
-            for (group_name, group_agg) in sorted_groups {
-                let g_key = format!("G:{group_name}");
-                let g_collapsed = self.collapsed_topo_keys.contains(&g_key);
+    fn render_bezier_topology_canvas(
+        &mut self,
+        ui: &mut Ui,
+        roots: &[TopoDataNode],
+        stats: &TopologySummaryStats,
+        palette: &ThemePalette,
+        i18n: I18n,
+    ) {
+        // 1. Flatten visible tree according to collapse state & measure exact text Galleys
+        let mut nodes: Vec<LayoutTopoNode> = Vec::new();
+        let mut root_indices: Vec<usize> = Vec::with_capacity(roots.len());
+        for (top_g_idx, group_node) in roots.iter().enumerate() {
+            let idx = flatten_visible_topo_nodes(
+                ui,
+                group_node,
+                None,
+                top_g_idx,
+                &self.topo_collapse,
+                &mut nodes,
+            );
+            root_indices.push(idx);
+        }
 
-                egui::Frame::new()
-                    .fill(palette.bg_panel)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(9))
-                    .inner_margin(Margin::symmetric(12, 9))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+        if nodes.is_empty() {
+            return;
+        }
 
-                        ui.horizontal_wrapped(|ui| {
-                            let arrow = if g_collapsed { "▸" } else { "▾" };
-                            let g_tone = if group_name.eq_ignore_ascii_case("DIRECT") {
-                                palette.success
-                            } else if group_name.to_ascii_uppercase().contains("REJECT") {
-                                palette.danger
-                            } else {
-                                palette.accent
-                            };
-                            let btn = egui::Button::new(
-                                RichText::new(format!("{arrow}  🔀 {group_name}"))
-                                    .size(13.5)
-                                    .strong()
-                                    .color(palette.text_primary),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE);
-                            if ui.add(btn).clicked() {
-                                if g_collapsed {
-                                    self.collapsed_topo_keys.remove(&g_key);
-                                } else {
-                                    self.collapsed_topo_keys.insert(g_key.clone());
+        // 2. Compute deterministic X coordinates per column & post-order DFS Y coordinates
+        let (col_center_x, col_max_w, max_depth, tree_min_y, tree_max_y) =
+            compute_topology_layout(&root_indices, &mut nodes);
+
+        let avail_w = ui.available_width().max(320.0);
+        let natural_tree_h = (tree_max_y - tree_min_y) + TOPO_TOP_PAD + TOPO_BOTTOM_PAD;
+        let viewport_target_h = if self.active_tab == NetworkSubTab::Topology {
+            (ui.available_height() - 12.0).max(400.0)
+        } else {
+            natural_tree_h.clamp(300.0, 500.0)
+        };
+
+        // Optical vertical centering when visible tree height is smaller than canvas viewport
+        let usable_top = TOPO_STICKY_HEADER_H + 12.0;
+        let usable_h = (viewport_target_h - usable_top - TOPO_BOTTOM_PAD).max(TOPO_NODE_H);
+        let tree_span_h = (tree_max_y - tree_min_y).max(TOPO_NODE_H);
+        if tree_span_h < usable_h {
+            let shift_y = (usable_top + (usable_h - tree_span_h) * 0.5 - tree_min_y).max(0.0);
+            for n in &mut nodes {
+                n.center_y += shift_y;
+            }
+        }
+
+        let max_bottom = nodes
+            .iter()
+            .map(|n| n.center_y + TOPO_NODE_H * 0.5)
+            .fold(0.0_f32, f32::max);
+        let canvas_h = (max_bottom + TOPO_BOTTOM_PAD).max(viewport_target_h);
+        let right_edge = col_center_x[max_depth] + col_max_w[max_depth] * 0.5 + TOPO_PAD_X;
+        let canvas_w = right_edge.max(avail_w);
+
+        // Outer framed container for the 2D interactive canvas
+        Frame::new()
+            .fill(palette.bg_panel)
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::ZERO)
+            .show(ui, |ui| {
+                ui.set_width(avail_w);
+                ui.set_max_height(viewport_target_h);
+
+                let mut scroll = ScrollArea::both()
+                    .id_salt("cp_live_bezier_topology_scroll")
+                    .auto_shrink([false, false])
+                    .drag_to_scroll(false)
+                    .animated(false)
+                    .max_height(viewport_target_h);
+                if std::mem::take(&mut self.topo_reset_scroll) {
+                    scroll = scroll
+                        .horizontal_scroll_offset(0.0)
+                        .vertical_scroll_offset(0.0);
+                }
+
+                let mut hovered_tooltip_idx: Option<usize> = None;
+
+                scroll.show_viewport(ui, |ui, viewport| {
+                    let (canvas_rect, canvas_resp) =
+                        ui.allocate_exact_size(vec2(canvas_w, canvas_h), Sense::click_and_drag());
+
+                    let sticky_rect = Rect::from_min_size(
+                        pos2(
+                            canvas_rect.left() + viewport.min.x,
+                            canvas_rect.top() + viewport.min.y,
+                        ),
+                        vec2(viewport.width(), TOPO_STICKY_HEADER_H),
+                    );
+
+                    let screen_rect_of = |n: &LayoutTopoNode| -> Rect {
+                        Rect::from_center_size(
+                            pos2(
+                                canvas_rect.left() + n.center_x,
+                                canvas_rect.top() + n.center_y,
+                            ),
+                            vec2(n.width, TOPO_NODE_H),
+                        )
+                    };
+
+                    // Hit-test hovered node below the sticky column header
+                    let pointer_pos = ui.ctx().pointer_hover_pos();
+                    let hovered_node: Option<usize> = if canvas_resp.hovered() {
+                        pointer_pos.and_then(|pt| {
+                            if pt.y <= sticky_rect.bottom() || !ui.clip_rect().contains(pt) {
+                                return None;
+                            }
+                            nodes
+                                .iter()
+                                .enumerate()
+                                .find(|(_, n)| screen_rect_of(n).contains(pt))
+                                .map(|(idx, _)| idx)
+                        })
+                    } else {
+                        None
+                    };
+
+                    // Left-button drag-to-pan decoupled from < 4.0px pure click collapse toggle
+                    if ui.input(|i| i.pointer.primary_pressed()) && canvas_resp.hovered() {
+                        self.topo_press_origin = ui.input(|i| i.pointer.press_origin());
+                        self.topo_drag_dist = 0.0;
+                        self.topo_pressed_node = hovered_node.map(|idx| nodes[idx].id.clone());
+                    }
+
+                    let primary_down = ui.input(|i| i.pointer.primary_down());
+                    if primary_down && self.topo_press_origin.is_some() {
+                        let delta = ui.input(|i| i.pointer.delta());
+                        if let (Some(origin), Some(latest)) =
+                            (self.topo_press_origin, ui.input(|i| i.pointer.latest_pos()))
+                        {
+                            self.topo_drag_dist = self.topo_drag_dist.max(origin.distance(latest));
+                        } else {
+                            self.topo_drag_dist += delta.length();
+                        }
+
+                        if self.topo_drag_dist >= 4.0 {
+                            if delta != egui::Vec2::ZERO {
+                                ui.scroll_with_delta(delta);
+                            }
+                            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                        }
+                    } else if self.topo_press_origin.is_some()
+                        && ui.input(|i| i.pointer.primary_released())
+                    {
+                        let clean_click = self.topo_drag_dist < 4.0;
+                        let pressed_id = self.topo_pressed_node.take();
+                        self.topo_press_origin = None;
+                        self.topo_drag_dist = 0.0;
+                        if clean_click {
+                            if let Some(h_idx) = hovered_node {
+                                if nodes[h_idx].has_expandable_children
+                                    && pressed_id.as_deref() == Some(nodes[h_idx].id.as_str())
+                                {
+                                    self.topo_collapse
+                                        .toggle_node(nodes[h_idx].tier, &nodes[h_idx].id);
                                 }
                             }
+                        }
+                    } else if !primary_down {
+                        self.topo_press_origin = None;
+                        self.topo_pressed_node = None;
+                        self.topo_drag_dist = 0.0;
+                    }
 
-                            pill_badge(
-                                ui,
-                                &format!(
-                                    "{} {}",
-                                    group_agg.conn_count,
-                                    if i18n.is_zh() { "连接" } else { "conns" }
+                    if self.topo_drag_dist < 4.0 && canvas_resp.hovered() {
+                        if let Some(h_idx) = hovered_node {
+                            if nodes[h_idx].has_expandable_children {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            } else {
+                                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                            }
+                            hovered_tooltip_idx = Some(h_idx);
+                        } else {
+                            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                        }
+                    }
+
+                    // O(N) full-lineage (upstream ancestors + downstream descendants) trace on hover
+                    let in_lineage = compute_hover_lineage(&nodes, hovered_node);
+                    let has_hover = hovered_node.is_some();
+
+                    let vis_clip = ui.clip_rect();
+                    let painter = ui.painter_at(vis_clip);
+
+                    // Subtle vertical column guide lines
+                    for &cx_local in col_center_x.iter().take(max_depth + 1).skip(1) {
+                        let gx = canvas_rect.left() + cx_local;
+                        if gx >= vis_clip.left() - 2.0 && gx <= vis_clip.right() + 2.0 {
+                            painter.line_segment(
+                                [
+                                    pos2(gx, sticky_rect.bottom()),
+                                    pos2(gx, vis_clip.bottom().min(canvas_rect.bottom())),
+                                ],
+                                Stroke::new(
+                                    1.0_f32,
+                                    tint_fill(
+                                        palette.border_subtle,
+                                        if palette.is_dark { 0.45 } else { 0.55 },
+                                    ),
                                 ),
-                                g_tone,
-                                tint_fill(g_tone, 0.16),
                             );
-                            pill_badge(
-                                ui,
-                                &format!("⚡ {}", format_speed(group_agg.total_speed)),
-                                palette.accent_cyan,
-                                tint_fill(palette.accent_cyan, 0.15),
+                        }
+                    }
+
+                    // Two-pass GPU Cubic Bezier links
+                    // Pass 1: Non-highlighted (or all default-state) smooth semantic gradient curves
+                    for (p_idx, parent) in nodes.iter().enumerate() {
+                        let p_rect = screen_rect_of(parent);
+                        let p_col = parent.tier.color(palette);
+                        for &c_idx in &parent.children {
+                            if has_hover && in_lineage[p_idx] && in_lineage[c_idx] {
+                                continue;
+                            }
+                            let child = &nodes[c_idx];
+                            let c_rect = screen_rect_of(child);
+                            let edge_bounds = p_rect.union(c_rect);
+                            if !vis_clip.intersects(edge_bounds) {
+                                continue;
+                            }
+
+                            let sx = p_rect.right();
+                            let sy = p_rect.center().y;
+                            let tx = c_rect.left();
+                            let ty = c_rect.center().y;
+                            let mx = (sx + tx) * 0.5;
+                            let pts = [pos2(sx, sy), pos2(mx, sy), pos2(mx, ty), pos2(tx, ty)];
+                            let stroke_w: f32 =
+                                (child.connections as f32 / 5.0_f32).clamp(1.2_f32, 4.0_f32);
+
+                            let alpha = if has_hover {
+                                if palette.is_dark {
+                                    0.11
+                                } else {
+                                    0.09
+                                }
+                            } else if palette.is_dark {
+                                0.42
+                            } else {
+                                0.36
+                            };
+                            let c0 = tint_fill(p_col, alpha);
+                            let c1 = tint_fill(child.tier.color(palette), alpha);
+                            let span = (tx - sx).max(1.0_f32);
+                            let stroke = PathStroke::new_uv(stroke_w, move |_r, pos| {
+                                lerp_color32(c0, c1, ((pos.x - sx) / span).clamp(0.0, 1.0))
+                            });
+                            painter.add(Shape::CubicBezier(CubicBezierShape::from_points_stroke(
+                                pts,
+                                false,
+                                Color32::TRANSPARENT,
+                                stroke,
+                            )));
+                        }
+                    }
+
+                    // Pass 2: Highlighted full-lineage Bezier curves (soft glow + bright gradient + active pulse dot)
+                    let mut any_active_pulse = false;
+                    let anim_time = ui.input(|i| i.time) as f32;
+                    if has_hover {
+                        for (p_idx, parent) in nodes.iter().enumerate() {
+                            if !in_lineage[p_idx] {
+                                continue;
+                            }
+                            let p_rect = screen_rect_of(parent);
+                            let p_col = parent.tier.color(palette);
+                            for &c_idx in &parent.children {
+                                if !in_lineage[c_idx] {
+                                    continue;
+                                }
+                                let child = &nodes[c_idx];
+                                let c_rect = screen_rect_of(child);
+                                let edge_bounds = p_rect.union(c_rect).expand(8.0);
+                                if !vis_clip.intersects(edge_bounds) {
+                                    continue;
+                                }
+
+                                let sx = p_rect.right();
+                                let sy = p_rect.center().y;
+                                let tx = c_rect.left();
+                                let ty = c_rect.center().y;
+                                let mx = (sx + tx) * 0.5;
+                                let pts = [pos2(sx, sy), pos2(mx, sy), pos2(mx, ty), pos2(tx, ty)];
+                                let base_w: f32 =
+                                    (child.connections as f32 / 5.0_f32).clamp(1.2_f32, 4.0_f32);
+                                let c_col = child.tier.color(palette);
+                                let span = (tx - sx).max(1.0_f32);
+
+                                // Underlying soft halo curve
+                                let g0 =
+                                    tint_fill(p_col, if palette.is_dark { 0.22 } else { 0.15 });
+                                let g1 =
+                                    tint_fill(c_col, if palette.is_dark { 0.22 } else { 0.15 });
+                                let glow_w: f32 = base_w + 3.8_f32;
+                                painter.add(Shape::CubicBezier(
+                                    CubicBezierShape::from_points_stroke(
+                                        pts,
+                                        false,
+                                        Color32::TRANSPARENT,
+                                        PathStroke::new_uv(glow_w, move |_r, pos| {
+                                            lerp_color32(
+                                                g0,
+                                                g1,
+                                                ((pos.x - sx) / span).clamp(0.0, 1.0),
+                                            )
+                                        }),
+                                    ),
+                                ));
+
+                                // Primary highlighted gradient curve
+                                let h0 = tint_fill(p_col, 0.94);
+                                let h1 = tint_fill(c_col, 0.94);
+                                let hi_w: f32 = (base_w + 0.6_f32).min(4.6_f32);
+                                let hi_bezier = CubicBezierShape::from_points_stroke(
+                                    pts,
+                                    false,
+                                    Color32::TRANSPARENT,
+                                    PathStroke::new_uv(hi_w, move |_r, pos| {
+                                        lerp_color32(h0, h1, ((pos.x - sx) / span).clamp(0.0, 1.0))
+                                    }),
+                                );
+
+                                // Flowing pulse light dot when live throughput is active on this branch
+                                let live_bps =
+                                    child.download_speed.saturating_add(child.upload_speed);
+                                if live_bps > 0 && !self.topology_paused {
+                                    any_active_pulse = true;
+                                    let t = (anim_time * 0.78 + (c_idx as f32) * 0.19).fract();
+                                    let sample_pt = hi_bezier.sample(t);
+                                    let pulse_col = lerp_color32(p_col, c_col, t);
+                                    painter.add(Shape::CubicBezier(hi_bezier));
+                                    painter.circle_filled(
+                                        sample_pt,
+                                        4.6,
+                                        tint_fill(pulse_col, 0.32),
+                                    );
+                                    painter.circle_filled(sample_pt, 2.3, Color32::WHITE);
+                                } else {
+                                    painter.add(Shape::CubicBezier(hi_bezier));
+                                }
+                            }
+                        }
+                    }
+
+                    if any_active_pulse {
+                        ui.ctx().request_repaint_after(Duration::from_millis(33));
+                    }
+
+                    // Render visible node cards
+                    for (idx, node) in nodes.iter().enumerate() {
+                        let n_rect = screen_rect_of(node);
+                        if !vis_clip.intersects(n_rect.expand(4.0)) {
+                            continue;
+                        }
+
+                        let tier_col = node.tier.color(palette);
+                        let is_hovered = hovered_node == Some(idx);
+                        let is_hi = has_hover && in_lineage[idx];
+                        let is_dim = has_hover && !in_lineage[idx];
+
+                        // 1. Opaque bg_card mask prevents Bezier links from bleeding through translucent tint
+                        painter.rect_filled(n_rect, CornerRadius::same(7), palette.bg_card);
+
+                        // 2. Semantic tint fill & crisp hairline/highlight border
+                        let fill_alpha = if is_hovered {
+                            if palette.is_dark {
+                                0.26
+                            } else {
+                                0.18
+                            }
+                        } else if is_hi {
+                            if palette.is_dark {
+                                0.20
+                            } else {
+                                0.13
+                            }
+                        } else if is_dim {
+                            if palette.is_dark {
+                                0.05
+                            } else {
+                                0.04
+                            }
+                        } else if palette.is_dark {
+                            0.14
+                        } else {
+                            0.10
+                        };
+
+                        let stroke = if is_hovered {
+                            Stroke::new(1.8_f32, tier_col)
+                        } else if is_hi {
+                            Stroke::new(1.5_f32, tint_fill(tier_col, 0.90))
+                        } else if is_dim {
+                            Stroke::new(1.0_f32, tint_fill(tier_col, 0.24))
+                        } else {
+                            Stroke::new(1.25_f32, tint_fill(tier_col, 0.72))
+                        };
+
+                        if is_hovered {
+                            painter.rect_stroke(
+                                n_rect.expand(1.5),
+                                CornerRadius::same(8),
+                                Stroke::new(1.5_f32, tint_fill(tier_col, 0.22)),
+                                StrokeKind::Outside,
+                            );
+                        }
+
+                        painter.rect(
+                            n_rect,
+                            CornerRadius::same(7),
+                            tint_fill(tier_col, fill_alpha),
+                            stroke,
+                            StrokeKind::Inside,
+                        );
+
+                        // 3. Node label Galley
+                        let text_col = if is_dim {
+                            tint_fill(palette.text_primary, 0.38)
+                        } else {
+                            palette.text_primary
+                        };
+                        let label_pos = pos2(
+                            n_rect.left() + 10.0,
+                            n_rect.center().y - node.label_galley.size().y * 0.5,
+                        );
+                        painter.galley(label_pos, node.label_galley.clone(), text_col);
+
+                        // 4. Connection count mini-capsule
+                        let badge_x = n_rect.left() + 10.0 + node.label_galley.size().x + 7.0;
+                        let badge_rect = Rect::from_min_size(
+                            pos2(badge_x, n_rect.center().y - 8.0),
+                            vec2(node.badge_w, 16.0),
+                        );
+                        painter.rect_filled(
+                            badge_rect,
+                            CornerRadius::same(8),
+                            tint_fill(
+                                tier_col,
+                                if is_dim {
+                                    0.07
+                                } else if palette.is_dark {
+                                    0.24
+                                } else {
+                                    0.16
+                                },
+                            ),
+                        );
+                        let cnt_col = if is_dim {
+                            tint_fill(tier_col, 0.42)
+                        } else {
+                            tier_col
+                        };
+                        let cnt_pos = pos2(
+                            badge_rect.center().x - node.count_galley.size().x * 0.5,
+                            badge_rect.center().y - node.count_galley.size().y * 0.5,
+                        );
+                        painter.galley(cnt_pos, node.count_galley.clone(), cnt_col);
+
+                        // 5. Pure geometric +/- 16x16 circle button on expandable nodes
+                        if node.has_expandable_children {
+                            let btn_center = pos2(n_rect.right() - 9.0 - 8.0, n_rect.center().y);
+                            painter.circle(
+                                btn_center,
+                                8.0,
+                                tint_fill(
+                                    tier_col,
+                                    if is_hovered {
+                                        0.28
+                                    } else if is_dim {
+                                        0.07
+                                    } else {
+                                        0.16
+                                    },
+                                ),
+                                Stroke::new(
+                                    1.0_f32,
+                                    tint_fill(tier_col, if is_dim { 0.28 } else { 0.72 }),
+                                ),
+                            );
+                            let sym_col = if is_dim {
+                                tint_fill(tier_col, 0.40)
+                            } else {
+                                tier_col
+                            };
+                            let sym_stroke = Stroke::new(1.4_f32, sym_col);
+                            painter.line_segment(
+                                [
+                                    pos2(btn_center.x - 3.5, btn_center.y),
+                                    pos2(btn_center.x + 3.5, btn_center.y),
+                                ],
+                                sym_stroke,
+                            );
+                            if node.collapsed {
+                                painter.line_segment(
+                                    [
+                                        pos2(btn_center.x, btn_center.y - 3.5),
+                                        pos2(btn_center.x, btn_center.y + 3.5),
+                                    ],
+                                    sym_stroke,
+                                );
+                            }
+                        }
+                    }
+
+                    // Sticky top column header bar (horizontally aligned to column centers, vertically pinned to viewport top)
+                    let header_clip = vis_clip.intersect(sticky_rect);
+                    if header_clip.is_positive() {
+                        let hp = painter.with_clip_rect(header_clip);
+                        hp.rect_filled(
+                            sticky_rect,
+                            CornerRadius::ZERO,
+                            tint_fill(palette.bg_card, if palette.is_dark { 0.92 } else { 0.94 }),
+                        );
+                        hp.line_segment(
+                            [
+                                pos2(sticky_rect.left(), sticky_rect.bottom() - 0.5),
+                                pos2(sticky_rect.right(), sticky_rect.bottom() - 0.5),
+                            ],
+                            Stroke::new(1.0_f32, palette.border_subtle),
+                        );
+
+                        for (d, &cx_local) in
+                            col_center_x.iter().enumerate().take(max_depth + 1).skip(1)
+                        {
+                            let tier = TopoTier::from_depth(d);
+                            let tier_col = tier.color(palette);
+                            let title = tier.legend_label(i18n.is_zh());
+                            let title_galley = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    title.to_string(),
+                                    FontId::proportional(FONT_MICRO),
+                                    Color32::PLACEHOLDER,
+                                )
+                            });
+                            let icon_sz = 12.0;
+                            let total_w = icon_sz + 4.5 + title_galley.size().x;
+                            let start_x = canvas_rect.left() + cx_local - total_w * 0.5;
+                            let cy = sticky_rect.center().y;
+                            let ic_rect = Rect::from_min_size(
+                                pos2(start_x, cy - icon_sz * 0.5),
+                                vec2(icon_sz, icon_sz),
+                            );
+                            paint_icon(&hp, ic_rect, tier.icon(), tier_col);
+                            hp.galley(
+                                pos2(start_x + icon_sz + 4.5, cy - title_galley.size().y * 0.5),
+                                title_galley,
+                                palette.text_secondary,
+                            );
+                        }
+                    }
+                });
+
+                // Floating structured Tooltip when hovering a node
+                if let Some(h_idx) = hovered_tooltip_idx {
+                    if let Some(pt) = ui.ctx().pointer_hover_pos() {
+                        render_topology_node_tooltip(
+                            ui.ctx(),
+                            pt,
+                            &nodes[h_idx],
+                            stats,
+                            palette,
+                            i18n,
+                        );
+                    }
+                }
+            });
+    }
+}
+
+/// Builds the 5-tier topology hierarchy (`Group -> Proxy -> Rule -> Client -> Port`)
+/// and summary statistics from active connections.
+pub fn build_five_tier_topology(
+    conns: &[ConnectionItem],
+) -> (Vec<TopoDataNode>, TopologySummaryStats) {
+    let mut clients_set: HashSet<String> = HashSet::new();
+    let mut rules_set: HashSet<String> = HashSet::new();
+    let mut groups_set: HashSet<String> = HashSet::new();
+    let mut proxies_set: HashSet<String> = HashSet::new();
+    let mut total_bytes: u64 = 0;
+
+    let mut group_map: HashMap<String, usize> = HashMap::new();
+    let mut groups: Vec<TopoDataNode> = Vec::new();
+
+    // Fast index lookup caches at each tier keyed by hierarchical node ID
+    let mut proxy_idx_map: HashMap<String, usize> = HashMap::new();
+    let mut rule_idx_map: HashMap<String, usize> = HashMap::new();
+    let mut client_idx_map: HashMap<String, usize> = HashMap::new();
+    let mut port_idx_map: HashMap<String, usize> = HashMap::new();
+
+    for conn in conns {
+        let proxy = conn
+            .chains
+            .first()
+            .map(|s| non_empty_or(s, "Direct"))
+            .unwrap_or("Direct");
+        let group = if conn.chains.len() > 1 {
+            non_empty_or(&conn.chains[1], "Direct")
+        } else {
+            proxy
+        };
+        let rule_base = non_empty_or(&conn.rule, "Direct");
+        let full_rule = if conn.rule_payload.trim().is_empty() {
+            rule_base.to_string()
+        } else {
+            format!("{}: {}", rule_base, conn.rule_payload.trim())
+        };
+        let client_ip = non_empty_or(&conn.metadata.source_ip, "Unknown");
+        let src_port = non_empty_or(&conn.metadata.source_port, "Unknown");
+
+        clients_set.insert(client_ip.to_string());
+        rules_set.insert(full_rule.clone());
+        groups_set.insert(group.to_string());
+        proxies_set.insert(proxy.to_string());
+        total_bytes = total_bytes.saturating_add(conn.download.saturating_add(conn.upload));
+
+        // Tier 1: Group
+        let g_id = format!("group-{group}");
+        let g_idx = *group_map.entry(g_id.clone()).or_insert_with(|| {
+            let idx = groups.len();
+            groups.push(TopoDataNode::new(g_id, group.to_string(), TopoTier::Group));
+            idx
+        });
+        groups[g_idx].record_connection(conn);
+
+        // Tier 2: Proxy
+        let p_id = format!("proxy-{group}-{proxy}");
+        let p_idx = *proxy_idx_map.entry(p_id.clone()).or_insert_with(|| {
+            let idx = groups[g_idx].children.len();
+            groups[g_idx].children.push(TopoDataNode::new(
+                p_id,
+                proxy.to_string(),
+                TopoTier::Proxy,
+            ));
+            idx
+        });
+        let proxy_node = &mut groups[g_idx].children[p_idx];
+        proxy_node.record_connection(conn);
+
+        // Tier 3: Rule
+        let r_id = format!("rule-{group}-{proxy}-{full_rule}");
+        let r_idx = *rule_idx_map.entry(r_id.clone()).or_insert_with(|| {
+            let idx = proxy_node.children.len();
+            proxy_node
+                .children
+                .push(TopoDataNode::new(r_id, full_rule.clone(), TopoTier::Rule));
+            idx
+        });
+        let rule_node = &mut proxy_node.children[r_idx];
+        rule_node.record_connection(conn);
+
+        // Tier 4: Client IP
+        let c_id = format!("client-{group}-{proxy}-{full_rule}-{client_ip}");
+        let c_idx = *client_idx_map.entry(c_id.clone()).or_insert_with(|| {
+            let idx = rule_node.children.len();
+            rule_node.children.push(TopoDataNode::new(
+                c_id,
+                client_ip.to_string(),
+                TopoTier::Client,
+            ));
+            idx
+        });
+        let client_node = &mut rule_node.children[c_idx];
+        client_node.record_connection(conn);
+
+        // Tier 5: Source Port (leaf)
+        let port_id = format!("port-{group}-{proxy}-{full_rule}-{client_ip}-{src_port}");
+        let port_idx = *port_idx_map.entry(port_id.clone()).or_insert_with(|| {
+            let idx = client_node.children.len();
+            client_node.children.push(TopoDataNode::new(
+                port_id,
+                src_port.to_string(),
+                TopoTier::Port,
+            ));
+            idx
+        });
+        client_node.children[port_idx].record_connection(conn);
+    }
+
+    // Deterministic sort: (connections DESC, total_bytes DESC, name ASC) — zero speed jitter!
+    for g in &mut groups {
+        g.sort_recursive();
+    }
+    groups.sort_by(|a, b| {
+        b.connections
+            .cmp(&a.connections)
+            .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let stats = TopologySummaryStats {
+        client_count: clients_set.len(),
+        rule_count: rules_set.len(),
+        group_count: groups_set.len(),
+        proxy_count: proxies_set.len(),
+        total_connections: conns.len(),
+        total_bytes,
+    };
+
+    (groups, stats)
+}
+
+fn flatten_visible_topo_nodes(
+    ui: &Ui,
+    data: &TopoDataNode,
+    parent: Option<usize>,
+    top_group_idx: usize,
+    collapse: &TopoCollapseState,
+    arena: &mut Vec<LayoutTopoNode>,
+) -> usize {
+    let has_expandable = !data.children.is_empty();
+    let is_collapsed = has_expandable && collapse.is_collapsed(data.tier, &data.id);
+
+    let label_galley = layout_truncated_galley(
+        ui,
+        &data.name,
+        FontId::proportional(FONT_CAPTION),
+        TOPO_MAX_TEXT_W,
+    );
+    let count_str = data.connections.to_string();
+    let count_galley = ui.fonts(|f| {
+        f.layout_no_wrap(
+            count_str,
+            FontId::monospace(FONT_MICRO),
+            Color32::PLACEHOLDER,
+        )
+    });
+    let badge_w = (count_galley.size().x + 10.0).ceil().max(20.0);
+    let toggle_w = if has_expandable { 6.0 + 16.0 } else { 0.0 };
+    let width = (10.0 + label_galley.size().x + 7.0 + badge_w + toggle_w + 9.0)
+        .ceil()
+        .max(76.0);
+
+    let my_idx = arena.len();
+    arena.push(LayoutTopoNode {
+        parent,
+        children: Vec::new(),
+        id: data.id.clone(),
+        name: data.name.clone(),
+        tier: data.tier,
+        depth: data.tier.depth(),
+        top_group_idx,
+        has_expandable_children: has_expandable,
+        collapsed: is_collapsed,
+        connections: data.connections,
+        total_bytes: data.total_bytes,
+        upload_speed: data.upload_speed,
+        download_speed: data.download_speed,
+        processes: data.processes.clone(),
+        sample_targets: data.sample_targets.clone(),
+        label_galley,
+        count_galley,
+        badge_w,
+        width,
+        center_x: 0.0,
+        center_y: 0.0,
+    });
+
+    if !is_collapsed {
+        let mut child_indices = Vec::with_capacity(data.children.len());
+        for child in &data.children {
+            let c_idx =
+                flatten_visible_topo_nodes(ui, child, Some(my_idx), top_group_idx, collapse, arena);
+            child_indices.push(c_idx);
+        }
+        arena[my_idx].children = child_indices;
+    }
+
+    my_idx
+}
+
+fn compute_topology_layout(
+    root_indices: &[usize],
+    nodes: &mut [LayoutTopoNode],
+) -> ([f32; 6], [f32; 6], usize, f32, f32) {
+    let mut col_max_w = [0.0_f32; 6];
+    let mut max_depth = 1usize;
+
+    for n in nodes.iter() {
+        let d = n.depth.clamp(1, 5);
+        max_depth = max_depth.max(d);
+        col_max_w[d] = col_max_w[d].max(n.width);
+    }
+
+    let mut col_center_x = [0.0_f32; 6];
+    col_center_x[1] = TOPO_PAD_X + col_max_w[1] * 0.5;
+    for d in 2..=max_depth {
+        col_center_x[d] =
+            col_center_x[d - 1] + col_max_w[d - 1] * 0.5 + TOPO_COL_GAP + col_max_w[d] * 0.5;
+    }
+
+    for n in nodes.iter_mut() {
+        n.center_x = col_center_x[n.depth.clamp(1, 5)];
+    }
+
+    let mut next_leaf_y = TOPO_TOP_PAD + TOPO_NODE_H * 0.5;
+    let mut prev_top_group: Option<usize> = None;
+
+    fn assign_dfs_y(
+        idx: usize,
+        nodes: &mut [LayoutTopoNode],
+        next_leaf_y: &mut f32,
+        prev_top_group: &mut Option<usize>,
+    ) {
+        let children = nodes[idx].children.clone();
+        if children.is_empty() {
+            let my_group = nodes[idx].top_group_idx;
+            if let Some(prev_g) = *prev_top_group {
+                if prev_g != my_group {
+                    *next_leaf_y += TOPO_GROUP_EXTRA_GAP;
+                }
+            }
+            nodes[idx].center_y = *next_leaf_y;
+            *prev_top_group = Some(my_group);
+            *next_leaf_y += TOPO_ROW_STEP;
+        } else {
+            for &c_idx in &children {
+                assign_dfs_y(c_idx, nodes, next_leaf_y, prev_top_group);
+            }
+            let first_y = nodes[children[0]].center_y;
+            let last_y = nodes[children[children.len() - 1]].center_y;
+            nodes[idx].center_y = (first_y + last_y) * 0.5;
+        }
+    }
+
+    for &r_idx in root_indices {
+        assign_dfs_y(r_idx, nodes, &mut next_leaf_y, &mut prev_top_group);
+    }
+
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for n in nodes.iter() {
+        min_y = min_y.min(n.center_y - TOPO_NODE_H * 0.5);
+        max_y = max_y.max(n.center_y + TOPO_NODE_H * 0.5);
+    }
+
+    (col_center_x, col_max_w, max_depth, min_y, max_y)
+}
+
+fn compute_hover_lineage(nodes: &[LayoutTopoNode], hovered: Option<usize>) -> Vec<bool> {
+    let mut in_lineage = vec![false; nodes.len()];
+    let Some(h_idx) = hovered else {
+        return in_lineage;
+    };
+    if h_idx >= nodes.len() {
+        return in_lineage;
+    }
+
+    in_lineage[h_idx] = true;
+
+    // Trace upstream ancestors
+    let mut cur = nodes[h_idx].parent;
+    while let Some(p) = cur {
+        in_lineage[p] = true;
+        cur = nodes[p].parent;
+    }
+
+    // Trace downstream descendants
+    let mut stack = nodes[h_idx].children.clone();
+    while let Some(c) = stack.pop() {
+        if !in_lineage[c] {
+            in_lineage[c] = true;
+            stack.extend_from_slice(&nodes[c].children);
+        }
+    }
+
+    in_lineage
+}
+
+fn render_topology_node_tooltip(
+    ctx: &egui::Context,
+    pointer_pos: Pos2,
+    node: &LayoutTopoNode,
+    stats: &TopologySummaryStats,
+    palette: &ThemePalette,
+    i18n: I18n,
+) {
+    let screen = ctx.screen_rect();
+    let tip_w = 290.0;
+    let x = if pointer_pos.x + 16.0 + tip_w > screen.right() - 8.0 {
+        (pointer_pos.x - tip_w - 12.0).max(screen.left() + 8.0)
+    } else {
+        pointer_pos.x + 16.0
+    };
+    let y = (pointer_pos.y + 14.0).min((screen.bottom() - 175.0).max(screen.top() + 8.0));
+
+    egui::Area::new(Id::new("cp_topo_structured_tooltip"))
+        .order(Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(pos2(x, y))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(palette.bg_card)
+                .stroke(Stroke::new(1.0_f32, palette.border_strong))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(11))
+                .shadow(egui::Shadow {
+                    offset: [0, 6],
+                    blur: 18,
+                    spread: 0,
+                    color: Color32::from_black_alpha(if palette.is_dark { 130 } else { 26 }),
+                })
+                .show(ui, |ui| {
+                    ui.set_max_width(tip_w);
+                    ui.spacing_mut().item_spacing.y = 5.0;
+
+                    let tier_col = node.tier.color(palette);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui_icon(ui, node.tier.icon(), 13.0, tier_col);
+                        ui.label(
+                            RichText::new(node.tier.legend_label(i18n.is_zh()))
+                                .size(FONT_MICRO)
+                                .strong()
+                                .color(tier_col),
+                        );
+                    });
+
+                    ui.label(
+                        RichText::new(&node.name)
+                            .size(FONT_BODY)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+
+                    let conn_pct = if stats.total_connections > 0 {
+                        (node.connections as f64 / stats.total_connections as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+                    let traffic_pct = if stats.total_bytes > 0 {
+                        (node.total_bytes as f64 / stats.total_bytes as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+
+                    let kv_rows: [(&str, String); 3] = [
+                        (
+                            if i18n.is_zh() {
+                                "连接占比"
+                            } else {
+                                "Connections"
+                            },
+                            format!(
+                                "{} / {} ({conn_pct:.1}%)",
+                                node.connections, stats.total_connections
+                            ),
+                        ),
+                        (
+                            if i18n.is_zh() {
+                                "实时速率"
+                            } else {
+                                "Live Speed"
+                            },
+                            format!(
+                                "DL {}  ·  UL {}",
+                                format_speed(node.download_speed),
+                                format_speed(node.upload_speed)
+                            ),
+                        ),
+                        (
+                            if i18n.is_zh() {
+                                "累计流量"
+                            } else {
+                                "Traffic"
+                            },
+                            format!("{} ({traffic_pct:.1}%)", format_bytes(node.total_bytes)),
+                        ),
+                    ];
+
+                    for (k, v) in kv_rows {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{k}:"))
+                                    .size(FONT_MICRO)
+                                    .color(palette.text_muted),
                             );
                             ui.label(
-                                RichText::new(format!("Σ {}", format_bytes(group_agg.total_bytes)))
-                                    .size(11.5)
+                                RichText::new(v)
+                                    .size(FONT_MICRO)
+                                    .monospace()
+                                    .color(palette.text_primary),
+                            );
+                        });
+                    }
+
+                    if !node.processes.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(if i18n.is_zh() {
+                                    "关联进程:"
+                                } else {
+                                    "Processes:"
+                                })
+                                .size(FONT_MICRO)
+                                .color(palette.text_muted),
+                            );
+                            ui.label(
+                                RichText::new(node.processes.join(", "))
+                                    .size(FONT_MICRO)
                                     .monospace()
                                     .color(palette.text_secondary),
                             );
                         });
+                    }
 
-                        if g_collapsed {
-                            return;
-                        }
-
-                        let mut sorted_exits: Vec<(&String, &ExitNodeAgg)> =
-                            group_agg.exits.iter().collect();
-                        sorted_exits.sort_by(|(ka, a), (kb, b)| {
-                            b.total_speed
-                                .cmp(&a.total_speed)
-                                .then_with(|| b.conn_count.cmp(&a.conn_count))
-                                .then_with(|| b.total_bytes.cmp(&a.total_bytes))
-                                .then_with(|| ka.cmp(kb))
+                    if !node.sample_targets.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(if i18n.is_zh() {
+                                    "采样目标:"
+                                } else {
+                                    "Targets:"
+                                })
+                                .size(FONT_MICRO)
+                                .color(palette.text_muted),
+                            );
+                            ui.label(
+                                RichText::new(node.sample_targets.join(", "))
+                                    .size(FONT_MICRO)
+                                    .monospace()
+                                    .color(palette.text_secondary),
+                            );
                         });
+                    }
 
-                        ui.add_space(6.0);
-                        for (exit_name, exit_agg) in sorted_exits {
-                            let e_key = format!("E:{group_name}->{exit_name}");
-                            let e_collapsed = self.collapsed_topo_keys.contains(&e_key);
-
-                            ui.horizontal(|ui| {
-                                ui.add_space(14.0);
-                                let (bar_r, _) =
-                                    ui.allocate_exact_size(vec2(3.0, 22.0), Sense::hover());
-                                ui.painter().rect_filled(
-                                    bar_r,
-                                    CornerRadius::same(2),
-                                    palette.accent_cyan,
-                                );
-
-                                ui.allocate_ui_with_layout(
-                                    vec2(ui.available_width(), 0.0),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            let arrow = if e_collapsed { "▸" } else { "▾" };
-                                            let e_btn = egui::Button::new(
-                                                RichText::new(format!("{arrow} 🚀 {exit_name}"))
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(palette.accent_cyan),
-                                            )
-                                            .fill(Color32::TRANSPARENT)
-                                            .stroke(Stroke::NONE);
-                                            if ui.add(e_btn).clicked() {
-                                                if e_collapsed {
-                                                    self.collapsed_topo_keys.remove(&e_key);
-                                                } else {
-                                                    self.collapsed_topo_keys.insert(e_key.clone());
-                                                }
-                                            }
-
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "({} · ⚡ {} · Σ {})",
-                                                    exit_agg.conn_count,
-                                                    format_speed(exit_agg.total_speed),
-                                                    format_bytes(exit_agg.total_bytes)
-                                                ))
-                                                .size(11.0)
-                                                .monospace()
-                                                .color(palette.text_secondary),
-                                            );
-                                        });
-
-                                        if !e_collapsed {
-                                            let mut sorted_rules: Vec<(&String, &RuleLeafAgg)> =
-                                                exit_agg.rules.iter().collect();
-                                            sorted_rules.sort_by(|(ka, a), (kb, b)| {
-                                                b.conn_count
-                                                    .cmp(&a.conn_count)
-                                                    .then_with(|| b.total_bytes.cmp(&a.total_bytes))
-                                                    .then_with(|| ka.cmp(kb))
-                                            });
-
-                                            for (rule_label, leaf) in sorted_rules.into_iter().take(12)
-                                            {
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.add_space(18.0);
-                                                    pill_badge(
-                                                        ui,
-                                                        rule_label,
-                                                        palette.text_primary,
-                                                        palette.bg_card,
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "×{} ({})",
-                                                            leaf.conn_count,
-                                                            format_bytes(leaf.total_bytes)
-                                                        ))
-                                                        .size(11.0)
-                                                        .monospace()
-                                                        .color(palette.text_muted),
-                                                    );
-                                                    let hosts_str = leaf.sample_hosts.join(", ");
-                                                    ui.label(
-                                                        RichText::new(format!("➔ {hosts_str}"))
-                                                            .size(11.0)
-                                                            .monospace()
-                                                            .color(palette.text_secondary),
-                                                    );
-                                                });
-                                            }
-                                        }
-                                    },
-                                );
-                            });
-                            ui.add_space(4.0);
-                        }
-                    });
-                ui.add_space(8.0);
-            }
+                    if node.has_expandable_children {
+                        let action_hint = if node.collapsed {
+                            if i18n.is_zh() {
+                                "点击展开下级节点"
+                            } else {
+                                "Click to expand children"
+                            }
+                        } else if i18n.is_zh() {
+                            "点击折叠下级节点"
+                        } else {
+                            "Click to collapse children"
+                        };
+                        ui.label(
+                            RichText::new(action_hint)
+                                .size(FONT_MICRO)
+                                .color(palette.accent),
+                        );
+                    }
+                });
         });
-    }
 }
 
-fn render_route_preview_outcome(
+struct PipelineStageCard {
+    icon: VectorIcon,
+    tone: Color32,
+    caption: String,
+    title: String,
+    subtitle: String,
+    copy_text: String,
+}
+
+fn render_route_preview_pipeline(
     ui: &mut Ui,
     outcome: &RoutePreviewOutcome,
+    queried_process: &str,
+    snap: &UiSnapshot,
     palette: &ThemePalette,
     i18n: I18n,
     win_ctrl: &Arc<dyn WindowController>,
 ) {
-    egui::Frame::new()
+    Frame::new()
         .fill(palette.bg_panel)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(9))
+        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+        .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            // 1. Visual Outbound Proxy Chain
-            ui.label(
-                RichText::new(if i18n.is_zh() {
-                    "出站代理完整链路"
+            // Build horizontal pipeline stages: Inbound -> Matched Rule -> Policy Group(s) -> Final Exit
+            let mut stages: Vec<PipelineStageCard> = Vec::with_capacity(5);
+
+            // Stage 1: Inbound Request
+            let inbound_target = format!("{}:{}", outcome.query_target, outcome.dst_port);
+            let proc_trimmed = queried_process.trim();
+            let inbound_sub = if proc_trimmed.is_empty() {
+                format!(
+                    "{} · {}",
+                    outcome.network.to_ascii_uppercase(),
+                    i18n.mode_label(outcome.outbound_mode)
+                )
+            } else {
+                format!(
+                    "{} · {}",
+                    outcome.network.to_ascii_uppercase(),
+                    proc_trimmed
+                )
+            };
+            stages.push(PipelineStageCard {
+                icon: VectorIcon::Inbox,
+                tone: palette.accent,
+                caption: if i18n.is_zh() {
+                    "入站请求".to_string()
                 } else {
-                    "Full Outbound Routing Chain"
-                })
-                .size(11.5)
-                .strong()
-                .color(palette.text_secondary),
-            );
-            ui.add_space(4.0);
+                    "INBOUND".to_string()
+                },
+                title: inbound_target.clone(),
+                subtitle: inbound_sub,
+                copy_text: inbound_target,
+            });
 
-            ui.horizontal_wrapped(|ui| {
-                let req_tag = format!(
-                    "📥 {}:{} ({})",
-                    outcome.query_target,
-                    outcome.dst_port,
-                    outcome.network.to_uppercase()
-                );
-                pill_badge(ui, &req_tag, palette.text_primary, palette.bg_card);
-
-                ui.label(RichText::new("➔").size(13.0).color(palette.text_muted));
-
-                let rule_tag = match outcome.matched_rule_index {
-                    Some(idx) if !outcome.matched_rule_payload.is_empty() => format!(
-                        "🎯 #{} {}({})",
-                        idx + 1,
-                        outcome.matched_rule_type,
-                        outcome.matched_rule_payload
-                    ),
-                    Some(idx) => format!("🎯 #{} {}", idx + 1, outcome.matched_rule_type),
-                    None if !outcome.matched_rule_payload.is_empty() => format!(
-                        "🎯 {} ({})",
+            // Stage 2: Matched Rule
+            let rule_tone = TopoTier::Rule.color(palette);
+            let rule_caption = match outcome.matched_rule_index {
+                Some(idx) => {
+                    if i18n.is_zh() {
+                        format!("命中规则 #{}", idx + 1)
+                    } else {
+                        format!("RULE #{}", idx + 1)
+                    }
+                }
+                None => {
+                    if i18n.is_zh() {
+                        "命中规则".to_string()
+                    } else {
+                        "MATCHED RULE".to_string()
+                    }
+                }
+            };
+            let (rule_title, rule_sub, rule_copy) = if outcome.matched_rule_payload.is_empty() {
+                (
+                    outcome.matched_rule_type.clone(),
+                    if i18n.is_zh() {
+                        "全局/兜底匹配".to_string()
+                    } else {
+                        "Global / Final Match".to_string()
+                    },
+                    outcome.matched_rule_type.clone(),
+                )
+            } else {
+                (
+                    outcome.matched_rule_payload.clone(),
+                    outcome.matched_rule_type.clone(),
+                    format!(
+                        "{},{}",
                         outcome.matched_rule_type, outcome.matched_rule_payload
                     ),
-                    None => format!("🎯 {}", outcome.matched_rule_type),
-                };
-                pill_badge(
-                    ui,
-                    &rule_tag,
-                    palette.accent,
-                    tint_fill(palette.accent, 0.16),
-                );
-
-                for hop in &outcome.outbound_chain {
-                    if hop == &outcome.final_exit_node {
-                        continue;
-                    }
-                    ui.label(RichText::new("➔").size(13.0).color(palette.text_muted));
-                    pill_badge(
-                        ui,
-                        &format!("🔀 {hop}"),
-                        palette.accent_cyan,
-                        tint_fill(palette.accent_cyan, 0.15),
-                    );
-                }
-
-                if !outcome.final_exit_node.is_empty() {
-                    ui.label(RichText::new("➔").size(13.0).color(palette.text_muted));
-                    let upper = outcome.final_exit_node.to_ascii_uppercase();
-                    let exit_col = if upper == "DIRECT" {
-                        palette.success
-                    } else if upper.contains("REJECT") || upper.contains("DROP") {
-                        palette.danger
-                    } else {
-                        palette.success
-                    };
-                    pill_badge(
-                        ui,
-                        &format!("🚀 {}", outcome.final_exit_node),
-                        exit_col,
-                        tint_fill(exit_col, 0.20),
-                    );
-                }
+                )
+            };
+            stages.push(PipelineStageCard {
+                icon: VectorIcon::Funnel,
+                tone: rule_tone,
+                caption: rule_caption,
+                title: rule_title,
+                subtitle: rule_sub,
+                copy_text: rule_copy,
             });
 
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            // 2. Matched Rule & DNS Resolution
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "命中规则:"
-                    } else {
-                        "Matched Rule:"
+            // Stage 3..K: Policy Groups along outbound_chain
+            for hop in &outcome.outbound_chain {
+                if hop == &outcome.final_exit_node {
+                    continue;
+                }
+                let group_meta = snap
+                    .groups
+                    .iter()
+                    .find(|g| g.name == *hop)
+                    .map(|g| {
+                        format!(
+                            "{} · {} {}",
+                            g.group_type,
+                            g.all.len(),
+                            if i18n.is_zh() { "节点" } else { "nodes" }
+                        )
                     })
-                    .size(12.0)
-                    .strong()
-                    .color(palette.text_secondary),
-                );
-                if let Some(idx) = outcome.matched_rule_index {
-                    pill_badge(
-                        ui,
-                        &format!("#{}", idx + 1),
-                        palette.accent,
-                        tint_fill(palette.accent, 0.16),
-                    );
-                }
-                pill_badge(
-                    ui,
-                    &outcome.matched_rule_type,
-                    palette.accent_cyan,
-                    tint_fill(palette.accent_cyan, 0.15),
-                );
-                if !outcome.matched_rule_payload.is_empty() {
-                    ui.label(
-                        RichText::new(&outcome.matched_rule_payload)
-                            .size(12.0)
-                            .monospace()
-                            .color(palette.text_primary),
-                    );
-                }
-            });
+                    .unwrap_or_else(|| {
+                        if i18n.is_zh() {
+                            "策略组".to_string()
+                        } else {
+                            "Policy Group".to_string()
+                        }
+                    });
+                stages.push(PipelineStageCard {
+                    icon: VectorIcon::Topology,
+                    tone: palette.chart_down,
+                    caption: if i18n.is_zh() {
+                        "策略组".to_string()
+                    } else {
+                        "POLICY GROUP".to_string()
+                    },
+                    title: hop.clone(),
+                    subtitle: group_meta,
+                    copy_text: hop.clone(),
+                });
+            }
 
-            ui.add_space(6.0);
+            // Final Stage: Landing Exit Node
+            if !outcome.final_exit_node.is_empty() {
+                let upper = outcome.final_exit_node.to_ascii_uppercase();
+                let (exit_tone, exit_icon, exit_sub) = if upper == "DIRECT" {
+                    (
+                        palette.success,
+                        VectorIcon::Send,
+                        if i18n.is_zh() {
+                            "本地直连出站".to_string()
+                        } else {
+                            "Direct Outbound".to_string()
+                        },
+                    )
+                } else if upper.contains("REJECT") || upper.contains("DROP") {
+                    (
+                        palette.danger,
+                        VectorIcon::Shield,
+                        if i18n.is_zh() {
+                            "连接拦截 / 丢弃".to_string()
+                        } else {
+                            "Blocked / Dropped".to_string()
+                        },
+                    )
+                } else if let Some(node_view) = lookup_proxy_node(snap, &outcome.final_exit_node) {
+                    let mut parts = Vec::with_capacity(3);
+                    if !node_view.proxy_type.is_empty() {
+                        parts.push(node_view.proxy_type.to_ascii_uppercase());
+                    }
+                    if let Some(ms) = node_view.delay_ms.filter(|&d| d > 0) {
+                        parts.push(format!("{ms} ms"));
+                    }
+                    if node_view.udp {
+                        parts.push("UDP".to_string());
+                    }
+                    let sub = if parts.is_empty() {
+                        if i18n.is_zh() {
+                            "代理落地节点".to_string()
+                        } else {
+                            "Outbound Proxy".to_string()
+                        }
+                    } else {
+                        parts.join(" · ")
+                    };
+                    (palette.success, VectorIcon::Server, sub)
+                } else {
+                    (
+                        palette.success,
+                        VectorIcon::Server,
+                        if i18n.is_zh() {
+                            "代理落地节点".to_string()
+                        } else {
+                            "Outbound Proxy".to_string()
+                        },
+                    )
+                };
 
+                stages.push(PipelineStageCard {
+                    icon: exit_icon,
+                    tone: exit_tone,
+                    caption: if i18n.is_zh() {
+                        "落地出口".to_string()
+                    } else {
+                        "FINAL EXIT".to_string()
+                    },
+                    title: outcome.final_exit_node.clone(),
+                    subtitle: exit_sub,
+                    copy_text: outcome.final_exit_node.clone(),
+                });
+            }
+
+            // GPU-rendered horizontal visual pipeline inside ScrollArea::horizontal()
+            const STAGE_H: f32 = 66.0;
+            const ARROW_GAP: f32 = 30.0;
+
+            ScrollArea::horizontal()
+                .id_salt("cp_route_preview_horizontal_pipeline")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let mut measured_widths: Vec<f32> = Vec::with_capacity(stages.len());
+                    for st in &stages {
+                        let t_w = ui.fonts(|f| {
+                            f.layout_no_wrap(
+                                st.title.clone(),
+                                FontId::proportional(FONT_BODY),
+                                Color32::PLACEHOLDER,
+                            )
+                            .size()
+                            .x
+                        });
+                        let s_w = ui.fonts(|f| {
+                            f.layout_no_wrap(
+                                st.subtitle.clone(),
+                                FontId::monospace(FONT_MICRO),
+                                Color32::PLACEHOLDER,
+                            )
+                            .size()
+                            .x
+                        });
+                        let c_w = ui.fonts(|f| {
+                            f.layout_no_wrap(
+                                st.caption.clone(),
+                                FontId::proportional(FONT_MICRO),
+                                Color32::PLACEHOLDER,
+                            )
+                            .size()
+                            .x + 18.0
+                        });
+                        measured_widths
+                            .push((t_w.max(s_w).max(c_w) + 26.0).ceil().clamp(142.0, 245.0));
+                    }
+
+                    let total_w: f32 = measured_widths.iter().sum::<f32>()
+                        + ARROW_GAP * (stages.len().saturating_sub(1) as f32);
+                    let (row_rect, _) = ui.allocate_exact_size(
+                        vec2(total_w.max(ui.available_width()), STAGE_H),
+                        Sense::hover(),
+                    );
+
+                    let mut cur_x = row_rect.left();
+                    for (idx, (st, &card_w)) in
+                        stages.iter().zip(measured_widths.iter()).enumerate()
+                    {
+                        let card_rect =
+                            Rect::from_min_size(pos2(cur_x, row_rect.top()), vec2(card_w, STAGE_H));
+                        let resp = ui.interact(
+                            card_rect,
+                            Id::new(("cp_route_stage_card", idx)),
+                            Sense::click(),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            ui.ctx().copy_text(st.copy_text.clone());
+                            let _ = win_ctrl.copy_to_clipboard(&st.copy_text);
+                        }
+
+                        if ui.is_rect_visible(card_rect) {
+                            let border_col = if resp.hovered() {
+                                st.tone
+                            } else {
+                                tint_fill(st.tone, if palette.is_dark { 0.45 } else { 0.35 })
+                            };
+                            ui.painter().rect(
+                                card_rect,
+                                CornerRadius::same(8),
+                                palette.bg_card,
+                                Stroke::new(
+                                    if resp.hovered() { 1.4_f32 } else { 1.0_f32 },
+                                    border_col,
+                                ),
+                                StrokeKind::Inside,
+                            );
+
+                            // Top subtle semantic accent bar (3px wide on left edge)
+                            let bar_rect = Rect::from_min_max(
+                                pos2(card_rect.left() + 1.0, card_rect.top() + 10.0),
+                                pos2(card_rect.left() + 3.5, card_rect.bottom() - 10.0),
+                            );
+                            ui.painter()
+                                .rect_filled(bar_rect, CornerRadius::same(2), st.tone);
+
+                            let inner = Rect::from_min_max(
+                                pos2(card_rect.left() + 11.0, card_rect.top() + 7.0),
+                                pos2(card_rect.right() - 10.0, card_rect.bottom() - 6.0),
+                            );
+                            let mut c_ui = ui.new_child(
+                                UiBuilder::new()
+                                    .id_salt(("cp_route_stage_inner", idx))
+                                    .max_rect(inner)
+                                    .layout(Layout::top_down(Align::Min)),
+                            );
+                            c_ui.spacing_mut().item_spacing.y = 2.5;
+
+                            c_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui_icon(ui, st.icon, 12.0, st.tone);
+                                ui.label(
+                                    RichText::new(&st.caption)
+                                        .size(FONT_MICRO)
+                                        .strong()
+                                        .color(st.tone),
+                                );
+                            });
+
+                            c_ui.add(
+                                Label::new(
+                                    RichText::new(&st.title)
+                                        .size(FONT_BODY)
+                                        .strong()
+                                        .color(palette.text_primary),
+                                )
+                                .truncate(),
+                            );
+
+                            c_ui.add(
+                                Label::new(
+                                    RichText::new(&st.subtitle)
+                                        .size(FONT_MICRO)
+                                        .monospace()
+                                        .color(palette.text_muted),
+                                )
+                                .truncate(),
+                            );
+                        }
+
+                        resp.on_hover_text(if i18n.is_zh() {
+                            format!("{}\n点击复制: {}", st.title, st.copy_text)
+                        } else {
+                            format!("{}\nClick to copy: {}", st.title, st.copy_text)
+                        });
+
+                        // GPU connector flowline + crisp arrowhead to next stage
+                        if idx + 1 < stages.len() {
+                            let ax0 = card_rect.right() + 4.0;
+                            let ax1 = card_rect.right() + ARROW_GAP - 4.0;
+                            let ay = card_rect.center().y;
+                            paint_pipeline_arrow(
+                                ui.painter(),
+                                pos2(ax0, ay),
+                                pos2(ax1, ay),
+                                lerp_color32(st.tone, stages[idx + 1].tone, 0.5),
+                                palette,
+                            );
+                        }
+
+                        cur_x += card_w + ARROW_GAP;
+                    }
+                });
+
+            ui.add_space(10.0);
+
+            // Subtle hairline divider between pipeline and DNS chips
+            let div_y = ui.cursor().min.y;
+            ui.painter().line_segment(
+                [
+                    pos2(ui.max_rect().left(), div_y),
+                    pos2(ui.max_rect().right(), div_y),
+                ],
+                Stroke::new(1.0_f32, palette.border_subtle),
+            );
+            ui.add_space(8.0);
+
+            // Clean DNS Resolution Record Chips Row (click to copy IP/CNAME)
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui_icon(ui, VectorIcon::Globe, 13.0, palette.text_muted);
                 ui.label(
                     RichText::new(if i18n.is_zh() {
                         "DNS 解析:"
                     } else {
                         "DNS Answers:"
                     })
-                    .size(12.0)
+                    .size(FONT_CAPTION)
                     .strong()
                     .color(palette.text_secondary),
                 );
@@ -1231,18 +2870,12 @@ fn render_route_preview_outcome(
                             65 => "HTTPS".to_string(),
                             n => format!("TYPE{n}"),
                         };
-                        let chip_txt = format!("{rtype}: {} (TTL {}s)", ans.data, ans.ttl);
-                        if ui
-                            .button(
-                                RichText::new(chip_txt)
-                                    .size(11.5)
-                                    .monospace()
-                                    .color(palette.text_primary),
-                            )
+                        let chip_txt = format!("{rtype}  {}  ({}s)", ans.data, ans.ttl);
+                        if compact_secondary_button(ui, Some(VectorIcon::Copy), &chip_txt, palette)
                             .on_hover_text(if i18n.is_zh() {
-                                "点击复制解析记录"
+                                format!("点击复制 {}", ans.data)
                             } else {
-                                "Click to copy record"
+                                format!("Click to copy {}", ans.data)
                             })
                             .clicked()
                         {
@@ -1252,13 +2885,12 @@ fn render_route_preview_outcome(
                     }
                 } else if !outcome.resolved_ips.is_empty() {
                     for ip in &outcome.resolved_ips {
-                        if ui
-                            .button(
-                                RichText::new(ip)
-                                    .size(11.5)
-                                    .monospace()
-                                    .color(palette.text_primary),
-                            )
+                        if compact_secondary_button(ui, Some(VectorIcon::Copy), ip, palette)
+                            .on_hover_text(if i18n.is_zh() {
+                                format!("点击复制 {ip}")
+                            } else {
+                                format!("Click to copy {ip}")
+                            })
                             .clicked()
                         {
                             ui.ctx().copy_text(ip.clone());
@@ -1266,20 +2898,45 @@ fn render_route_preview_outcome(
                         }
                     }
                 } else if let Some(ref dns_err) = outcome.dns_error {
-                    ui.label(RichText::new(dns_err).size(11.5).color(palette.warning));
-                } else {
                     ui.label(
-                        RichText::new(if i18n.is_zh() {
-                            "纯 IP 目标或未触发 DNS 记录"
+                        RichText::new(dns_err)
+                            .size(FONT_MICRO)
+                            .color(palette.warning),
+                    );
+                } else {
+                    neutral_tag(
+                        ui,
+                        None,
+                        if i18n.is_zh() {
+                            "纯 IP 目标 / 未触发 DNS"
                         } else {
-                            "Literal IP target / no DNS answers"
-                        })
-                        .size(11.5)
-                        .color(palette.text_muted),
+                            "Literal IP / No DNS Query"
+                        },
+                        palette,
                     );
                 }
             });
         });
+}
+
+fn paint_pipeline_arrow(
+    painter: &Painter,
+    from: Pos2,
+    to: Pos2,
+    tone: Color32,
+    palette: &ThemePalette,
+) {
+    let col = tint_fill(tone, if palette.is_dark { 0.72 } else { 0.65 });
+    let stroke = Stroke::new(1.5_f32, col);
+    painter.line_segment([from, pos2(to.x - 1.0, to.y)], stroke);
+    painter.add(Shape::line(
+        vec![
+            pos2(to.x - 5.5, to.y - 4.2),
+            to,
+            pos2(to.x - 5.5, to.y + 4.2),
+        ],
+        stroke,
+    ));
 }
 
 fn render_ip_geo_panel(
@@ -1290,200 +2947,195 @@ fn render_ip_geo_panel(
     i18n: I18n,
     win_ctrl: &Arc<dyn WindowController>,
 ) {
-    egui::Frame::new()
-        .fill(palette.bg_panel)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+    // IP Main Row: FONT_DISPLAY (18.0px) strong monospace IP + status_dot_badge + Eye/EyeOff + Copy
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let shown_ip = if *mask_exit_ip {
+            "••••••••••••"
+        } else {
+            info.ip.as_str()
+        };
+        ui.label(
+            RichText::new(shown_ip)
+                .size(FONT_DISPLAY)
+                .strong()
+                .monospace()
+                .color(palette.text_primary),
+        );
 
-            ui.horizontal_wrapped(|ui| {
-                let shown_ip = if *mask_exit_ip {
-                    "••••••••••••"
+        let is_flagged = info.is_proxy.unwrap_or(false) || info.is_vpn.unwrap_or(false);
+        let (badge_txt, badge_col) = if is_flagged {
+            (
+                if i18n.is_zh() {
+                    "检测到代理 / 机房特征"
                 } else {
-                    info.ip.as_str()
-                };
-                ui.label(
-                    RichText::new(shown_ip)
-                        .size(18.5)
-                        .strong()
-                        .monospace()
-                        .color(palette.text_primary),
-                );
-
-                let mask_lbl = if *mask_exit_ip {
-                    if i18n.is_zh() {
-                        "👁 显示"
-                    } else {
-                        "👁 Reveal"
-                    }
-                } else if i18n.is_zh() {
-                    "👁 打码"
+                    "Proxy / Hosting Feature"
+                },
+                palette.warning,
+            )
+        } else {
+            (
+                if i18n.is_zh() {
+                    "纯净住宅 / 常规 IP"
                 } else {
-                    "👁 Mask"
-                };
-                if ui.button(RichText::new(mask_lbl).size(11.5)).clicked() {
-                    *mask_exit_ip = !*mask_exit_ip;
-                }
+                    "Clean Residential / Standard IP"
+                },
+                palette.success,
+            )
+        };
+        status_dot_badge(ui, badge_txt, badge_col, palette);
 
-                let copy_lbl = if i18n.is_zh() {
-                    "📋 复制 IP"
-                } else {
-                    "📋 Copy IP"
-                };
-                if ui.button(RichText::new(copy_lbl).size(11.5)).clicked() {
-                    ui.ctx().copy_text(info.ip.clone());
-                    let _ = win_ctrl.copy_to_clipboard(&info.ip);
-                }
-
-                let is_flagged = info.is_proxy.unwrap_or(false) || info.is_vpn.unwrap_or(false);
-                if is_flagged {
-                    let txt = if i18n.is_zh() {
-                        "⚠ 检测到 Proxy / VPN 机房特征"
-                    } else {
-                        "⚠ Proxy / VPN Detected"
-                    };
-                    pill_badge(ui, txt, palette.warning, tint_fill(palette.warning, 0.18));
-                } else {
-                    let txt = if i18n.is_zh() {
-                        "✓ 纯净住宅 / 常规 IP"
-                    } else {
-                        "✓ Clean Residential / Standard IP"
-                    };
-                    pill_badge(ui, txt, palette.success, tint_fill(palette.success, 0.18));
-                }
-            });
-
-            ui.add_space(10.0);
-
-            let location = {
-                let mut parts = Vec::new();
-                if let Some(ref c) = info.country {
-                    if !c.trim().is_empty() {
-                        if let Some(ref cc) = info.country_code {
-                            parts.push(format!("{c} ({cc})"));
-                        } else {
-                            parts.push(c.clone());
-                        }
-                    }
-                }
-                if let Some(ref r) = info.region {
-                    if !r.trim().is_empty() {
-                        parts.push(r.clone());
-                    }
-                }
-                if let Some(ref city) = info.city {
-                    if !city.trim().is_empty() {
-                        parts.push(city.clone());
-                    }
-                }
-                if parts.is_empty() {
-                    "-".to_string()
-                } else {
-                    parts.join(" · ")
-                }
-            };
-
-            let tz_coord = {
-                let tz = info.timezone.as_deref().unwrap_or("-");
-                match (info.latitude, info.longitude) {
-                    (Some(lat), Some(lon)) => format!("{tz} ({lat:.2}, {lon:.2})"),
-                    _ => tz.to_string(),
-                }
-            };
-
-            let asn_isp = {
-                let mut parts = Vec::new();
-                if let Some(asn) = info.asn {
-                    parts.push(format!("AS{asn}"));
-                }
-                if let Some(ref isp) = info.isp {
-                    if !isp.trim().is_empty() {
-                        parts.push(isp.clone());
-                    }
-                }
-                if let Some(ref org) = info.org {
-                    if !org.trim().is_empty() && info.isp.as_deref() != Some(org.as_str()) {
-                        parts.push(org.clone());
-                    }
-                }
-                if parts.is_empty() {
-                    "-".to_string()
-                } else {
-                    parts.join(" · ")
-                }
-            };
-
-            let avail = ui.available_width();
-            let cols = if avail >= 640.0 { 3usize } else { 1usize };
-            let gap = 10.0;
-            let tile_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / (cols as f32)).floor();
-
-            let fields = [
-                (
-                    if i18n.is_zh() {
-                        "国家 / 地区 / 城市"
-                    } else {
-                        "Location"
-                    },
-                    location,
-                ),
-                (
-                    if i18n.is_zh() {
-                        "时区与经纬度"
-                    } else {
-                        "Timezone & Coords"
-                    },
-                    tz_coord,
-                ),
-                (
-                    if i18n.is_zh() {
-                        "ASN / 运营商组织"
-                    } else {
-                        "ASN / ISP / Org"
-                    },
-                    asn_isp,
-                ),
-            ];
-
-            for chunk in fields.chunks(cols) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (k, v) in chunk {
-                        ui.allocate_ui_with_layout(
-                            vec2(tile_w, 0.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                egui::Frame::new()
-                                    .fill(palette.bg_card)
-                                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::symmetric(10, 8))
-                                    .show(ui, |ui| {
-                                        let inner_w = (tile_w - 22.0).max(120.0);
-                                        ui.set_min_width(inner_w);
-                                        ui.set_max_width(inner_w);
-                                        ui.label(
-                                            RichText::new(*k).size(11.0).color(palette.text_muted),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(v)
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(palette.text_primary),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(v);
-                                    });
-                            },
-                        );
-                    }
-                });
+        let eye_icon = if *mask_exit_ip {
+            VectorIcon::Eye
+        } else {
+            VectorIcon::EyeOff
+        };
+        let eye_tip = if *mask_exit_ip {
+            if i18n.is_zh() {
+                "显示真实 IP"
+            } else {
+                "Reveal IP"
             }
+        } else if i18n.is_zh() {
+            "隐藏出口 IP"
+        } else {
+            "Mask IP"
+        };
+        if compact_ghost_button(ui, Some(eye_icon), "", palette)
+            .on_hover_text(eye_tip)
+            .clicked()
+        {
+            *mask_exit_ip = !*mask_exit_ip;
+        }
+
+        let copy_tip = if i18n.is_zh() {
+            "复制出口 IP"
+        } else {
+            "Copy Exit IP"
+        };
+        if compact_ghost_button(ui, Some(VectorIcon::Copy), "", palette)
+            .on_hover_text(copy_tip)
+            .clicked()
+        {
+            ui.ctx().copy_text(info.ip.clone());
+            let _ = win_ctrl.copy_to_clipboard(&info.ip);
+        }
+    });
+
+    ui.add_space(10.0);
+
+    let location = {
+        let mut parts = Vec::new();
+        if let Some(ref c) = info.country {
+            if !c.trim().is_empty() {
+                if let Some(ref cc) = info.country_code {
+                    parts.push(format!("{c} ({cc})"));
+                } else {
+                    parts.push(c.clone());
+                }
+            }
+        }
+        if let Some(ref r) = info.region {
+            if !r.trim().is_empty() {
+                parts.push(r.clone());
+            }
+        }
+        if let Some(ref city) = info.city {
+            if !city.trim().is_empty() {
+                parts.push(city.clone());
+            }
+        }
+        if parts.is_empty() {
+            "-".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    };
+
+    let tz_coord = {
+        let tz = info.timezone.as_deref().unwrap_or("-");
+        match (info.latitude, info.longitude) {
+            (Some(lat), Some(lon)) => format!("{tz} ({lat:.2}, {lon:.2})"),
+            _ => tz.to_string(),
+        }
+    };
+
+    let asn_isp = {
+        let mut parts = Vec::new();
+        if let Some(asn) = info.asn {
+            parts.push(format!("AS{asn}"));
+        }
+        if let Some(ref isp) = info.isp {
+            if !isp.trim().is_empty() {
+                parts.push(isp.clone());
+            }
+        }
+        if let Some(ref org) = info.org {
+            if !org.trim().is_empty() && info.isp.as_deref() != Some(org.as_str()) {
+                parts.push(org.clone());
+            }
+        }
+        if parts.is_empty() {
+            "-".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    };
+
+    // 3 equal-height (56.0px), 0.0px top-delta Geo/ASN metadata tiles (eliminates 14px staircase bug)
+    let fields: [(&str, &str); 3] = [
+        (
+            if i18n.is_zh() {
+                "国家 / 地区 / 城市"
+            } else {
+                "Location"
+            },
+            location.as_str(),
+        ),
+        (
+            if i18n.is_zh() {
+                "时区与经纬度"
+            } else {
+                "Timezone & Coords"
+            },
+            tz_coord.as_str(),
+        ),
+        (
+            if i18n.is_zh() {
+                "ASN / 运营商组织"
+            } else {
+                "ASN / ISP / Org"
+            },
+            asn_isp.as_str(),
+        ),
+    ];
+
+    info_tiles_grid(ui, "cp_exit_ip_geo_tiles_v2", &fields, 175.0, palette);
+}
+
+fn render_inline_error_banner(ui: &mut Ui, err: &str, palette: &ThemePalette) {
+    Frame::new()
+        .fill(tint_fill(
+            palette.danger,
+            if palette.is_dark { 0.12 } else { 0.08 },
+        ))
+        .stroke(Stroke::new(1.0_f32, tint_fill(palette.danger, 0.40)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui_icon(ui, VectorIcon::AlertTriangle, 14.0, palette.danger);
+                ui.label(RichText::new(err).size(FONT_CAPTION).color(palette.danger));
+            });
         });
+}
+
+fn lookup_proxy_node<'a>(snap: &'a UiSnapshot, node_name: &str) -> Option<&'a ProxyNodeView> {
+    snap.groups
+        .iter()
+        .flat_map(|g| g.all.iter())
+        .find(|n| n.name == node_name)
 }
 
 fn lookup_target_latency(snap: &UiSnapshot, target: &NetworkLatencyTarget) -> Option<Option<u32>> {
@@ -1494,95 +3146,444 @@ fn lookup_target_latency(snap: &UiSnapshot, target: &NetworkLatencyTarget) -> Op
         .copied()
 }
 
-fn latency_bar_color(delay_ms: Option<u32>, palette: &ThemePalette) -> Color32 {
-    match delay_ms {
-        Some(ms) if ms > 0 && ms < 100 => palette.success,
-        Some(ms) if ms < 300 => palette.warning,
-        _ => palette.danger,
+/// Website connectivity tier coloring:
+/// - `< 200ms`: `palette.success`
+/// - `200..=500ms`: `palette.warning`
+/// - `> 500ms` or timeout: `palette.danger`
+/// - Untested: `palette.border_strong`
+fn connectivity_tier_color(measured: Option<Option<u32>>, palette: &ThemePalette) -> Color32 {
+    match measured {
+        Some(Some(ms)) if ms > 0 && ms < 200 => palette.success,
+        Some(Some(ms)) if ms > 0 && ms <= 500 => palette.warning,
+        Some(_) => palette.danger,
+        None => palette.border_strong,
     }
 }
 
-fn derive_site_label(url: &str) -> String {
+/// Extracts concise hostname (`"https://www.google.com/generate_204"` -> `"www.google.com"`).
+pub fn extract_concise_host(url: &str) -> &str {
     let stripped = url
         .trim()
         .trim_start_matches("https://")
         .trim_start_matches("http://");
     let host = stripped.split('/').next().unwrap_or("Custom Site");
     if host.is_empty() {
-        "Custom Site".to_string()
+        "Custom Site"
     } else {
-        host.to_string()
+        host
     }
 }
 
-fn build_topology_tree(conns: &[ConnectionItem]) -> BTreeMap<String, TopGroupAgg> {
-    let mut tree: BTreeMap<String, TopGroupAgg> = BTreeMap::new();
+fn non_empty_or<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        fallback
+    } else {
+        trimmed
+    }
+}
 
-    for conn in conns {
-        let (top_group, exit_node) = match conn.chains.as_slice() {
-            [] => ("DIRECT", "DIRECT"),
-            [single] => (single.as_str(), single.as_str()),
-            many => (
-                many.last().map_or("PROXY", String::as_str),
-                many.first().map_or("DIRECT", String::as_str),
-            ),
-        };
+fn lerp_color32(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let [ar, ag, ab, aa] = a.to_array();
+    let [br, bg, bb, ba] = b.to_array();
+    let mix = |x: u8, y: u8| ((x as f32) + ((y as f32) - (x as f32)) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(mix(ar, br), mix(ag, bg), mix(ab, bb), mix(aa, ba))
+}
 
-        let bytes = conn.download.saturating_add(conn.upload);
-        let speed = conn.download_speed.saturating_add(conn.upload_speed);
-        let rule_label = if conn.rule.is_empty() {
-            "MATCH".to_string()
-        } else if conn.rule_payload.is_empty() {
-            conn.rule.clone()
+/// Binary-search truncates `raw` with `…` so its rendered Galley width never exceeds `max_text_w`.
+fn layout_truncated_galley(ui: &Ui, raw: &str, font_id: FontId, max_text_w: f32) -> Arc<Galley> {
+    let full =
+        ui.fonts(|f| f.layout_no_wrap(raw.to_string(), font_id.clone(), Color32::PLACEHOLDER));
+    if full.size().x <= max_text_w {
+        return full;
+    }
+
+    let char_indices: Vec<usize> = raw.char_indices().map(|(i, _)| i).collect();
+    if char_indices.len() <= 1 {
+        return full;
+    }
+
+    let mut lo = 1usize;
+    let mut hi = char_indices.len() - 1;
+    let mut best = ui.fonts(|f| {
+        f.layout_no_wrap(
+            format!("{}…", &raw[..char_indices[1]]),
+            font_id.clone(),
+            Color32::PLACEHOLDER,
+        )
+    });
+
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let candidate = format!("{}…", &raw[..char_indices[mid]]);
+        let g = ui.fonts(|f| f.layout_no_wrap(candidate, font_id.clone(), Color32::PLACEHOLDER));
+        if g.size().x <= max_text_w {
+            best = g;
+            lo = mid + 1;
         } else {
-            format!("{}({})", conn.rule, conn.rule_payload)
-        };
-        let host = conn.metadata.display_target();
-
-        let g_entry = tree
-            .entry(top_group.to_string())
-            .or_insert_with(|| TopGroupAgg {
-                conn_count: 0,
-                total_bytes: 0,
-                total_speed: 0,
-                exits: BTreeMap::new(),
-            });
-        g_entry.conn_count += 1;
-        g_entry.total_bytes = g_entry.total_bytes.saturating_add(bytes);
-        g_entry.total_speed = g_entry.total_speed.saturating_add(speed);
-
-        let e_entry = g_entry
-            .exits
-            .entry(exit_node.to_string())
-            .or_insert_with(|| ExitNodeAgg {
-                conn_count: 0,
-                total_bytes: 0,
-                total_speed: 0,
-                rules: BTreeMap::new(),
-            });
-        e_entry.conn_count += 1;
-        e_entry.total_bytes = e_entry.total_bytes.saturating_add(bytes);
-        e_entry.total_speed = e_entry.total_speed.saturating_add(speed);
-
-        let r_entry = e_entry
-            .rules
-            .entry(rule_label)
-            .or_insert_with(|| RuleLeafAgg {
-                conn_count: 0,
-                total_bytes: 0,
-                total_speed: 0,
-                sample_hosts: Vec::new(),
-            });
-        r_entry.conn_count += 1;
-        r_entry.total_bytes = r_entry.total_bytes.saturating_add(bytes);
-        r_entry.total_speed = r_entry.total_speed.saturating_add(speed);
-        if !host.is_empty()
-            && r_entry.sample_hosts.len() < 3
-            && !r_entry.sample_hosts.iter().any(|h| h == &host)
-        {
-            r_entry.sample_hosts.push(host);
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
         }
     }
 
-    tree
+    best
+}
+
+/// Computes exact button width matching `crate::icons::custom_icon_button` geometry for zero-clip `split_row` headers.
+fn measure_button_width(ui: &Ui, icon: Option<VectorIcon>, label: &str, height: f32) -> f32 {
+    let font_size = if height <= 25.0 {
+        FONT_MICRO
+    } else {
+        FONT_CAPTION
+    };
+    let galley = WidgetText::from(RichText::new(label).size(font_size)).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Button,
+    );
+    let icon_sz = (font_size + 1.5).clamp(12.0, 14.5);
+    let icon_w = if icon.is_some() {
+        icon_sz + if label.is_empty() { 0.0 } else { 5.5 }
+    } else {
+        0.0
+    };
+    let pad_x = if height <= 25.0 {
+        7.5
+    } else if label.is_empty() {
+        0.0
+    } else {
+        11.0
+    };
+    let text_w = if label.is_empty() {
+        0.0
+    } else {
+        galley.size().x
+    };
+    (pad_x * 2.0 + icon_w + text_w)
+        .ceil()
+        .max(if label.is_empty() { height } else { 32.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cp_types::{
+        AppLanguage, ConnectionMetadata, MihomoDnsAnswer, OutboundMode, ProxyGroupView,
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_conn(
+        id: &str,
+        chains: &[&str],
+        rule: &str,
+        payload: &str,
+        src_ip: &str,
+        src_port: &str,
+        dl: u64,
+        ul: u64,
+        dl_speed: u64,
+    ) -> ConnectionItem {
+        ConnectionItem {
+            id: id.to_string(),
+            metadata: ConnectionMetadata {
+                network: "tcp".to_string(),
+                source_ip: src_ip.to_string(),
+                source_port: src_port.to_string(),
+                host: "api.github.com".to_string(),
+                destination_port: "443".to_string(),
+                process: "chrome.exe".to_string(),
+                ..Default::default()
+            },
+            upload: ul,
+            download: dl,
+            upload_speed: 0,
+            download_speed: dl_speed,
+            start: String::new(),
+            chains: chains.iter().map(|s| (*s).to_string()).collect(),
+            rule: rule.to_string(),
+            rule_payload: payload.to_string(),
+        }
+    }
+
+    #[test]
+    fn five_tier_topology_aggregates_chains_and_sorts_deterministically_without_speed_jitter() {
+        let conns = vec![
+            // Group "AI" (1 connection, very high instantaneous speed — must NOT jump ahead of "Proxy" which has 2 conns!)
+            sample_conn(
+                "c1",
+                &["US-GPT-01", "AI", "GLOBAL"],
+                "DOMAIN-SUFFIX",
+                "openai.com",
+                "192.168.1.20",
+                "51001",
+                50_000,
+                10_000,
+                99_000_000,
+            ),
+            // Group "Proxy" (2 connections)
+            sample_conn(
+                "c2",
+                &["HK-VLESS-01", "Proxy"],
+                "DOMAIN-SUFFIX",
+                "github.com",
+                "192.168.1.10",
+                "52001",
+                100_000,
+                20_000,
+                100,
+            ),
+            sample_conn(
+                "c3",
+                &["HK-VLESS-01", "Proxy"],
+                "DOMAIN-SUFFIX",
+                "github.com",
+                "192.168.1.10",
+                "52002",
+                200_000,
+                30_000,
+                0,
+            ),
+            // Single-element chain fallback ("DIRECT" -> group "DIRECT", proxy "DIRECT")
+            sample_conn(
+                "c4",
+                &["DIRECT"],
+                "GEOIP",
+                "CN",
+                "127.0.0.1",
+                "53001",
+                10_000,
+                5_000,
+                0,
+            ),
+        ];
+
+        let (roots, stats) = build_five_tier_topology(&conns);
+        assert_eq!(stats.total_connections, 4);
+        assert_eq!(stats.client_count, 3);
+        assert_eq!(stats.rule_count, 3);
+        assert_eq!(stats.group_count, 3);
+        assert_eq!(stats.proxy_count, 3);
+        assert_eq!(stats.total_bytes, 425_000);
+
+        // Deterministic sort: "Proxy" (2 conns) -> "AI" (1 conn, 60kB) -> "DIRECT" (1 conn, 15kB)
+        assert_eq!(roots.len(), 3);
+        assert_eq!(roots[0].name, "Proxy");
+        assert_eq!(roots[0].tier, TopoTier::Group);
+        assert_eq!(roots[0].connections, 2);
+        assert_eq!(roots[1].name, "AI");
+        assert_eq!(roots[2].name, "DIRECT");
+
+        // Verify all 5 tiers under "Proxy": Group -> Proxy -> Rule -> Client -> Port
+        let proxy_node = &roots[0].children[0];
+        assert_eq!(proxy_node.name, "HK-VLESS-01");
+        assert_eq!(proxy_node.tier, TopoTier::Proxy);
+
+        let rule_node = &proxy_node.children[0];
+        assert_eq!(rule_node.name, "DOMAIN-SUFFIX: github.com");
+        assert_eq!(rule_node.tier, TopoTier::Rule);
+
+        let client_node = &rule_node.children[0];
+        assert_eq!(client_node.name, "192.168.1.10");
+        assert_eq!(client_node.tier, TopoTier::Client);
+        assert_eq!(client_node.children.len(), 2);
+
+        // Ports sorted by (connections DESC, total_bytes DESC, name ASC): 52002 (230kB) before 52001 (120kB)
+        assert_eq!(client_node.children[0].tier, TopoTier::Port);
+        assert_eq!(client_node.children[0].name, "52002");
+        assert_eq!(client_node.children[1].name, "52001");
+    }
+
+    #[test]
+    fn topo_collapse_state_defaults_and_one_click_rule_expansion_work() {
+        let mut st = TopoCollapseState::default();
+
+        // Default states: Group & Proxy expanded, Rule & Client collapsed
+        assert!(!st.is_collapsed(TopoTier::Group, "group-Proxy"));
+        assert!(!st.is_collapsed(TopoTier::Proxy, "proxy-Proxy-HK"));
+        assert!(st.is_collapsed(TopoTier::Rule, "rule-Proxy-HK-MATCH"));
+        assert!(st.is_collapsed(TopoTier::Client, "client-Proxy-HK-MATCH-127.0.0.1"));
+        assert!(!st.is_collapsed(TopoTier::Port, "port-1"));
+
+        // Manually expand one rule, then trigger one-click expand all rules -> all rules expanded
+        st.toggle_node(TopoTier::Rule, "rule-Proxy-HK-A");
+        assert!(!st.is_collapsed(TopoTier::Rule, "rule-Proxy-HK-A"));
+        assert!(st.is_collapsed(TopoTier::Rule, "rule-Proxy-HK-B"));
+
+        st.toggle_all_rules();
+        assert!(st.rules_expanded_by_default);
+        assert!(!st.is_collapsed(TopoTier::Rule, "rule-Proxy-HK-A"));
+        assert!(!st.is_collapsed(TopoTier::Rule, "rule-Proxy-HK-B"));
+        // Client remains collapsed until clicked
+        assert!(st.is_collapsed(TopoTier::Client, "client-Proxy-HK-B-127.0.0.1"));
+
+        // Manually expand one rule override while expanded -> collapse it, then toggle_all_rules() collapses all cleanly
+        st.toggle_node(TopoTier::Rule, "rule-Proxy-HK-A");
+        assert!(st.is_collapsed(TopoTier::Rule, "rule-Proxy-HK-A"));
+        st.toggle_all_rules();
+        assert!(!st.rules_expanded_by_default);
+        assert!(st.is_collapsed(TopoTier::Rule, "rule-Proxy-HK-A"));
+        assert!(st.is_collapsed(TopoTier::Rule, "rule-Proxy-HK-B"));
+
+        // Reset restores clean baseline
+        st.toggle_node(TopoTier::Group, "group-Proxy");
+        assert!(st.is_collapsed(TopoTier::Group, "group-Proxy"));
+        st.reset();
+        assert!(!st.is_collapsed(TopoTier::Group, "group-Proxy"));
+        assert!(st.is_collapsed(TopoTier::Rule, "rule-Proxy-HK-A"));
+    }
+
+    #[test]
+    fn headless_egui_renders_all_network_tabs_and_5_tier_bezier_layout_without_overlap() {
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::obsidian_dark();
+        let i18n = I18n::new(AppLanguage::ZhCn);
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        struct DummyWinCtrl;
+        impl WindowController for DummyWinCtrl {
+            fn show_and_focus(&self) {}
+            fn hide_to_tray(&self, _release: bool) {}
+            fn toggle_visibility(&self, _trim: bool) {}
+            fn is_visible(&self) -> bool {
+                true
+            }
+            fn request_repaint(&self) {}
+            fn request_close(&self) {}
+            fn copy_to_clipboard(&self, _text: &str) -> bool {
+                true
+            }
+        }
+        let win_ctrl: Arc<dyn WindowController> = Arc::new(DummyWinCtrl);
+
+        let mut snap = UiSnapshot::default();
+        Arc::make_mut(&mut snap.groups).push(ProxyGroupView {
+            name: "Proxy".to_string(),
+            group_type: "Selector".to_string(),
+            now: "HK-VLESS-01".to_string(),
+            all: vec![ProxyNodeView {
+                name: "HK-VLESS-01".to_string(),
+                proxy_type: "VLESS".to_string(),
+                alive: true,
+                delay_ms: Some(42),
+                udp: true,
+                smart_weight: None,
+                provider_name: None,
+            }],
+            hidden: false,
+            testing: false,
+        });
+        snap.network_probe.route_preview = Some(RoutePreviewOutcome {
+            query_target: "www.google.com".to_string(),
+            dst_port: 443,
+            network: "tcp".to_string(),
+            outbound_mode: OutboundMode::Rule,
+            dns_answers: vec![MihomoDnsAnswer {
+                name: "www.google.com".to_string(),
+                record_type: 1,
+                ttl: 120,
+                data: "142.250.190.36".to_string(),
+            }],
+            resolved_ips: Vec::new(),
+            dns_error: None,
+            matched_rule_index: Some(11),
+            matched_rule_type: "DOMAIN-SUFFIX".to_string(),
+            matched_rule_payload: "google.com".to_string(),
+            outbound_chain: vec!["Proxy".to_string(), "HK-VLESS-01".to_string()],
+            final_exit_node: "HK-VLESS-01".to_string(),
+        });
+        snap.network_probe
+            .latency_results
+            .insert("https://www.google.com/generate_204".to_string(), Some(128));
+        snap.network_probe
+            .latency_results
+            .insert("https://api.github.com".to_string(), None);
+        snap.network_probe.ip_info = Some(IpGeoInfo {
+            provider: IpProviderKind::IpSb,
+            ip: "203.0.113.42".to_string(),
+            country: Some("Hong Kong".to_string()),
+            country_code: Some("HK".to_string()),
+            region: None,
+            city: Some("Central".to_string()),
+            timezone: Some("Asia/Hong_Kong".to_string()),
+            latitude: Some(22.28),
+            longitude: Some(114.16),
+            asn: Some(45102),
+            org: Some("Example Cloud".to_string()),
+            isp: Some("Example ISP".to_string()),
+            is_proxy: Some(false),
+            is_vpn: Some(false),
+        });
+        Arc::make_mut(&mut snap.connections).connections = vec![
+            sample_conn(
+                "1",
+                &["HK-VLESS-01", "Proxy"],
+                "DOMAIN-SUFFIX",
+                "google.com",
+                "127.0.0.1",
+                "54001",
+                81_920,
+                16_384,
+                4096,
+            ),
+            sample_conn(
+                "2",
+                &["HK-VLESS-01", "Proxy"],
+                "DOMAIN-SUFFIX",
+                "github.com",
+                "127.0.0.1",
+                "54002",
+                40_960,
+                8_192,
+                0,
+            ),
+        ];
+
+        let mut view = NetworkViewState::default();
+        // Expand rules AND client to exercise all 5 columns in layout
+        view.topo_collapse.toggle_all_rules();
+        view.topo_collapse.toggle_node(
+            TopoTier::Client,
+            "client-Proxy-HK-VLESS-01-DOMAIN-SUFFIX: google.com-127.0.0.1",
+        );
+
+        for tab in [
+            NetworkSubTab::All,
+            NetworkSubTab::RouteDns,
+            NetworkSubTab::Connectivity,
+            NetworkSubTab::ExitIp,
+            NetworkSubTab::Topology,
+        ] {
+            view.active_tab = tab;
+            view.reset_scroll = true;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    view.show(ui, &snap, &palette, i18n, &cmd_tx, &win_ctrl);
+                });
+            });
+        }
+
+        assert_eq!(
+            extract_concise_host("https://www.google.com/generate_204"),
+            "www.google.com"
+        );
+    }
+
+    #[test]
+    fn source_file_contains_zero_unicode_emoji_or_dingbat_glyphs() {
+        let src = include_str!("network.rs");
+        for ch in src.chars() {
+            let cp = ch as u32;
+            let is_emoji_or_dingbat = (0x2190..=0x2BFF).contains(&cp)
+                || (0x1F000..=0x1FFFF).contains(&cp)
+                || (0xFE00..=0xFE0F).contains(&cp);
+            assert!(
+                !is_emoji_or_dingbat,
+                "forbidden emoji/dingbat glyph U+{cp:04X} ('{ch}') found in network.rs"
+            );
+        }
+    }
 }

@@ -1,13 +1,21 @@
 use crate::i18n::{I18n, TextKey};
-use crate::theme::{tint_fill, ThemePalette};
-use crate::views::{accent_button, pill_badge, tinted_button, toggle_switch};
+use crate::icons::{
+    compact_danger_button, compact_ghost_button, compact_secondary_button, icon_ghost_button,
+    icon_primary_button, icon_secondary_button, icon_title, neutral_tag, status_dot_badge,
+    VectorIcon,
+};
+use crate::primitives::{
+    equal_height_card_grid, segmented_control, split_row, text_input_box, GridCardSurface,
+};
+use crate::theme::{ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_MICRO, FONT_TITLE};
+use crate::views::toggle_switch;
 use chrono::{Local, TimeZone};
 use cp_types::{
     format_bytes, CoreCommand, ProfileCustomRules, ProfileInterval, ProfileItem, UiSnapshot,
 };
 use egui::{
-    vec2, Align, Color32, ComboBox, Context, CornerRadius, Id, Layout, Margin, Order, RichText,
-    ScrollArea, Sense, Stroke, TextEdit, Ui,
+    pos2, vec2, Align, Color32, ComboBox, Context, CornerRadius, FontId, Id, Label, Layout, Margin,
+    Order, RichText, ScrollArea, Sense, Stroke, TextEdit, TextStyle, TextWrapMode, Ui, WidgetText,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -110,7 +118,6 @@ impl ProfilesViewState {
         }
 
         // Sync incoming custom rules payload from cp-core into rules_draft
-        // Only synchronize once LoadProfileCustomRules finishes and advances custom_rules_revision past rules_open_base_rev
         if let Some(ref open_rules_id) = self.rules_profile_id {
             if !snap.custom_rules_loading
                 && snap.custom_rules_profile_id.as_deref() == Some(open_rules_id.as_str())
@@ -122,96 +129,10 @@ impl ProfilesViewState {
             }
         }
 
-        // Top import & runtime YAML preview bar
-        palette.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut self.input_name)
-                        .hint_text(i18n.tr(TextKey::ProfileNameHint))
-                        .desired_width(135.0),
-                );
+        // Top import & merged config preview card (crisp two-row 30.0px structure, zero truncation)
+        self.render_import_card(ui, palette, i18n, cmd_tx);
 
-                let url_w = (ui.available_width() - 485.0).max(170.0);
-                ui.add(
-                    TextEdit::singleline(&mut self.input_url)
-                        .hint_text(i18n.tr(TextKey::ProfileUrlHint))
-                        .desired_width(url_w),
-                );
-
-                if accent_button(ui, i18n.tr(TextKey::ImportRemoteProfile), palette).clicked() {
-                    let url = self.input_url.trim().to_string();
-                    if !url.is_empty() {
-                        let name = if self.input_name.trim().is_empty() {
-                            derive_name_from_url(&url)
-                        } else {
-                            self.input_name.trim().to_string()
-                        };
-                        let _ = cmd_tx.send(CoreCommand::AddRemoteProfile { name, url });
-                        self.input_name.clear();
-                        self.input_url.clear();
-                    }
-                }
-
-                if tinted_button(
-                    ui,
-                    i18n.tr(TextKey::ImportLocalYaml),
-                    palette.accent_cyan,
-                    palette,
-                )
-                .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Clash / Mihomo YAML", &["yaml", "yml"])
-                        .pick_file()
-                    {
-                        let name = if !self.input_name.trim().is_empty() {
-                            self.input_name.trim().to_string()
-                        } else {
-                            path.file_stem()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("Local Profile")
-                                .to_string()
-                        };
-                        let _ = cmd_tx.send(CoreCommand::ImportLocalProfile {
-                            name,
-                            source_path: path,
-                        });
-                        self.input_name.clear();
-                    }
-                }
-
-                if tinted_button(
-                    ui,
-                    i18n.tr(TextKey::UpdateAllProfiles),
-                    palette.success,
-                    palette,
-                )
-                .clicked()
-                {
-                    let _ = cmd_tx.send(CoreCommand::UpdateAllProfiles);
-                }
-
-                let preview_lbl = if i18n.is_zh() {
-                    "👁 预览合成配置"
-                } else {
-                    "👁 Runtime YAML"
-                };
-                if tinted_button(ui, preview_lbl, palette.accent, palette)
-                    .on_hover_text(if i18n.is_zh() {
-                        "查看最终生效的 work/config.yaml 合成配置"
-                    } else {
-                        "Inspect final synthesized work/config.yaml"
-                    })
-                    .clicked()
-                {
-                    self.runtime_preview_open = true;
-                    let _ = cmd_tx.send(CoreCommand::LoadRuntimeConfigYaml);
-                }
-            });
-        });
-
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         if snap.profiles.items.is_empty() {
             palette.card_frame().show(ui, |ui| {
@@ -220,7 +141,7 @@ impl ProfilesViewState {
                     ui.add_space(36.0);
                     ui.label(
                         RichText::new(i18n.tr(TextKey::NoProfiles))
-                            .size(14.0)
+                            .size(FONT_BODY)
                             .color(palette.text_secondary),
                     );
                     ui.add_space(36.0);
@@ -229,37 +150,29 @@ impl ProfilesViewState {
         } else {
             ScrollArea::vertical()
                 .id_salt("cp_profiles_scroll")
+                .drag_to_scroll(false)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let avail = ui.available_width();
-                    let gap = 12.0;
-                    let cols = if avail >= 740.0 { 2usize } else { 1usize };
-                    let card_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / (cols as f32))
-                        .floor()
-                        .max(260.0);
-
-                    for row_items in snap.profiles.items.chunks(cols) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for item in row_items {
-                                let is_current =
-                                    snap.profiles.current.as_deref() == Some(item.id.as_str());
-                                // CRITICAL: Reset child layout back to top_down inside horizontal row
-                                // so internal widgets stack vertically and never overflow rightwards!
-                                ui.allocate_ui_with_layout(
-                                    vec2(card_w, 0.0),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        self.render_profile_card(
-                                            ui, item, is_current, card_w, snap, palette, i18n,
-                                            cmd_tx,
-                                        );
-                                    },
-                                );
-                            }
-                        });
-                        ui.add_space(10.0);
-                    }
+                    ui.add_space(2.0);
+                    equal_height_card_grid(
+                        ui,
+                        "cp_profiles_equal_grid",
+                        &snap.profiles.items,
+                        340.0,
+                        2,
+                        12.0,
+                        12.0,
+                        vec2(16.0, 14.0),
+                        |cell_ui, _idx, item, inner_w| {
+                            let is_current =
+                                snap.profiles.current.as_deref() == Some(item.id.as_str());
+                            self.render_profile_card_body(
+                                cell_ui, item, is_current, inner_w, snap, palette, i18n, cmd_tx,
+                            );
+                            GridCardSurface::standard(palette, is_current)
+                        },
+                    );
+                    ui.add_space(12.0);
                 });
         }
 
@@ -270,311 +183,578 @@ impl ProfilesViewState {
         self.render_custom_rules_modal(ctx, snap, palette, i18n, cmd_tx);
     }
 
+    fn render_import_card(
+        &mut self,
+        ui: &mut Ui,
+        palette: &ThemePalette,
+        i18n: I18n,
+        cmd_tx: &UnboundedSender<CoreCommand>,
+    ) {
+        palette.card_frame().show(ui, |ui| {
+            let full_w = ui.available_width();
+            ui.set_width(full_w);
+
+            // Row 1: Name (170.0px) + Subscription URL (elastic remaining full width)
+            let mut submit_remote = false;
+            ui.allocate_ui_with_layout(
+                vec2(full_w, CONTROL_HEIGHT),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    text_input_box(
+                        ui,
+                        &mut self.input_name,
+                        i18n.tr(TextKey::ProfileNameHint),
+                        170.0,
+                        palette,
+                    );
+
+                    let url_w = ui.available_width().max(120.0);
+                    let url_resp = text_input_box(
+                        ui,
+                        &mut self.input_url,
+                        i18n.tr(TextKey::ProfileUrlHint),
+                        url_w,
+                        palette,
+                    );
+                    if url_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_remote = true;
+                    }
+                },
+            );
+
+            ui.add_space(2.0);
+
+            // Row 2: split_row — Primary Import URL + Secondary Import File + Update All | Ghost Merged Config
+            let preview_lbl = if i18n.is_zh() {
+                "合成预览"
+            } else {
+                "Merged Config"
+            };
+            let right_w =
+                measure_icon_btn_width(ui, true, preview_lbl, FONT_CAPTION, false, CONTROL_HEIGHT)
+                    + 2.0;
+
+            split_row(
+                ui,
+                "cp_profiles_import_actions",
+                CONTROL_HEIGHT,
+                right_w,
+                540.0,
+                |ui, _left_w| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    if icon_primary_button(
+                        ui,
+                        Some(VectorIcon::Plus),
+                        i18n.tr(TextKey::ImportRemoteProfile),
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        submit_remote = true;
+                    }
+
+                    if icon_secondary_button(
+                        ui,
+                        Some(VectorIcon::Folder),
+                        i18n.tr(TextKey::ImportLocalYaml),
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Clash / Mihomo YAML", &["yaml", "yml"])
+                            .pick_file()
+                        {
+                            let name = if !self.input_name.trim().is_empty() {
+                                self.input_name.trim().to_string()
+                            } else {
+                                path.file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Local Profile")
+                                    .to_string()
+                            };
+                            let _ = cmd_tx.send(CoreCommand::ImportLocalProfile {
+                                name,
+                                source_path: path,
+                            });
+                            self.input_name.clear();
+                        }
+                    }
+
+                    if icon_secondary_button(
+                        ui,
+                        Some(VectorIcon::Refresh),
+                        i18n.tr(TextKey::UpdateAllProfiles),
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        let _ = cmd_tx.send(CoreCommand::UpdateAllProfiles);
+                    }
+                },
+                |ui| {
+                    if icon_ghost_button(ui, Some(VectorIcon::Eye), preview_lbl, palette)
+                        .on_hover_text(if i18n.is_zh() {
+                            "查看最终生效的 work/config.yaml 合成配置"
+                        } else {
+                            "Inspect final synthesized work/config.yaml"
+                        })
+                        .clicked()
+                    {
+                        self.runtime_preview_open = true;
+                        let _ = cmd_tx.send(CoreCommand::LoadRuntimeConfigYaml);
+                    }
+                },
+            );
+
+            if submit_remote {
+                let url = self.input_url.trim().to_string();
+                if !url.is_empty() {
+                    let name = if self.input_name.trim().is_empty() {
+                        derive_name_from_url(&url)
+                    } else {
+                        self.input_name.trim().to_string()
+                    };
+                    let _ = cmd_tx.send(CoreCommand::AddRemoteProfile { name, url });
+                    self.input_name.clear();
+                    self.input_url.clear();
+                }
+            }
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn render_profile_card(
+    fn render_profile_card_body(
         &mut self,
         ui: &mut Ui,
         item: &ProfileItem,
         is_current: bool,
-        card_w: f32,
+        inner_w: f32,
         snap: &UiSnapshot,
         palette: &ThemePalette,
         i18n: I18n,
         cmd_tx: &UnboundedSender<CoreCommand>,
     ) {
-        let border = if is_current {
-            Stroke::new(1.6_f32, palette.accent)
-        } else {
-            Stroke::new(1.0_f32, palette.border)
-        };
-        let fill = if is_current {
-            palette.accent_soft_bg
-        } else {
-            palette.bg_card
-        };
+        ui.spacing_mut().item_spacing.y = 6.0;
 
-        egui::Frame::new()
-            .fill(fill)
-            .stroke(border)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(14))
-            .show(ui, |ui| {
-                let inner_w = (card_w - 30.0).max(220.0);
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
+        let is_remote = item.profile_type.eq_ignore_ascii_case("remote")
+            || item.url.as_deref().is_some_and(|u| !u.is_empty());
+        let kind_tag = if is_remote { "REMOTE" } else { "LOCAL" };
 
-                // Title & type/active badges (strictly bounded so long names truncate cleanly)
-                ui.horizontal(|ui| {
-                    let badge_reserve = if is_current { 146.0 } else { 76.0 };
-                    let title_max_w = (inner_w - badge_reserve).max(75.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(title_max_w, 20.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&item.name)
-                                        .size(15.0)
-                                        .strong()
-                                        .color(palette.text_primary),
-                                )
-                                .truncate(),
+        // 1. Top Row: Subscription Name (truncated) on left; Active dot badge + REMOTE/LOCAL tag on right
+        let kind_tag_w = measure_neutral_tag_width(ui, false, kind_tag);
+        let active_badge_w = if is_current {
+            measure_status_dot_badge_width(ui, i18n.tr(TextKey::ProfileActiveBadge)) + 6.0
+        } else {
+            0.0
+        };
+        let top_right_w = active_badge_w + kind_tag_w;
+        let title_max_w = (inner_w - top_right_w - 8.0).max(60.0);
+
+        ui.allocate_ui_with_layout(
+            vec2(inner_w, 22.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                ui.allocate_ui_with_layout(
+                    vec2(title_max_w, 22.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new(&item.name)
+                                    .size(FONT_TITLE)
+                                    .strong()
+                                    .color(palette.text_primary),
                             )
-                            .on_hover_text(&item.name);
-                        },
+                            .truncate(),
+                        )
+                        .on_hover_text(&item.name);
+                    },
+                );
+
+                let rem = (ui.available_width() - top_right_w).max(0.0);
+                if rem > 0.0 {
+                    ui.add_space(rem);
+                }
+
+                if is_current {
+                    status_dot_badge(
+                        ui,
+                        i18n.tr(TextKey::ProfileActiveBadge),
+                        palette.success,
+                        palette,
                     );
+                }
+                neutral_tag(ui, None, kind_tag, palette);
+            },
+        );
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if is_current {
-                            pill_badge(
-                                ui,
-                                i18n.tr(TextKey::ProfileActiveBadge),
-                                palette.success,
-                                tint_fill(palette.success, 0.18),
-                            );
-                        }
-                        pill_badge(
-                            ui,
-                            &item.profile_type.to_uppercase(),
-                            palette.accent_cyan,
-                            tint_fill(palette.accent_cyan, 0.15),
-                        );
-                    });
-                });
+        // 2. Middle Zone — Row 1: Domain/Filename + Updated At + Optional AutoUpdate & Override neutral_tags
+        let auto_tag_txt = item.auto_update_enabled().then(|| match &item.interval {
+            Some(ProfileInterval::Minutes(m)) => format!("{m}m"),
+            Some(ProfileInterval::Cron(c)) => c.clone(),
+            None => "Auto".to_string(),
+        });
+        let ov_tag_txt = (!item.overrides.is_empty()).then(|| {
+            if i18n.is_zh() {
+                format!("覆写×{}", item.overrides.len())
+            } else {
+                format!("Ov×{}", item.overrides.len())
+            }
+        });
 
-                ui.add_space(4.0);
+        let mut meta_tags_w = 0.0;
+        if let Some(ref iv) = auto_tag_txt {
+            meta_tags_w += measure_neutral_tag_width(ui, true, iv) + 6.0;
+        }
+        if let Some(ref ov) = ov_tag_txt {
+            meta_tags_w += measure_neutral_tag_width(ui, true, ov) + 6.0;
+        }
 
-                // URL + Updated timestamp + AutoUpdate / Override tags
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(ref url) = item.url {
-                        if !url.is_empty() {
-                            ui.label(
-                                RichText::new(shorten_url(url))
-                                    .size(11.0)
+        let source_str = match item.url.as_deref() {
+            Some(u) if !u.trim().is_empty() => extract_domain_or_short(u),
+            _ => format!("{}.yaml", item.id),
+        };
+        let meta_line = match item.updated.and_then(format_epoch_ts) {
+            Some(fmt_ts) => format!("{source_str} · {} {fmt_ts}", i18n.tr(TextKey::UpdatedAt)),
+            None => source_str,
+        };
+        let full_hover_source = match item.url.as_deref() {
+            Some(u) if !u.trim().is_empty() => format!("{u}\n{meta_line}"),
+            _ => meta_line.clone(),
+        };
+
+        ui.allocate_ui_with_layout(
+            vec2(inner_w, 20.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let text_max_w = (inner_w - meta_tags_w).max(56.0);
+                ui.allocate_ui_with_layout(
+                    vec2(text_max_w, 20.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new(&meta_line)
+                                    .size(FONT_CAPTION)
                                     .monospace()
                                     .color(palette.text_muted),
                             )
-                            .on_hover_text(url);
-                        }
-                    }
-                    if let Some(ts) = item.updated {
-                        if let Some(fmt_ts) = format_epoch_ts(ts) {
-                            ui.label(
-                                RichText::new(format!(
-                                    "· {} {fmt_ts}",
-                                    i18n.tr(TextKey::UpdatedAt)
-                                ))
-                                .size(11.0)
-                                .color(palette.text_secondary),
+                            .truncate(),
+                        )
+                        .on_hover_text(full_hover_source);
+                    },
+                );
+
+                if let Some(ref iv) = auto_tag_txt {
+                    neutral_tag(ui, Some(VectorIcon::Clock), iv, palette);
+                }
+                if let Some(ref ov) = ov_tag_txt {
+                    neutral_tag(ui, Some(VectorIcon::Layers), ov, palette);
+                }
+            },
+        );
+
+        // 2. Middle Zone — Row 2 + Fixed-Height 4.0px Quota Slot (keeps horizontal divider aligned across cards!)
+        if let Some(sub) = item.effective_sub_info() {
+            let used = sub.upload.saturating_add(sub.download);
+            let ratio = if sub.total > 0 {
+                (used as f32 / sub.total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let bar_color = if ratio > 0.92 {
+                palette.danger
+            } else if ratio > 0.80 {
+                palette.warning
+            } else {
+                palette.accent
+            };
+
+            let usage_txt = if sub.total > 0 {
+                if i18n.is_zh() {
+                    format!(
+                        "已用 {} / {} ({:.0}%)",
+                        format_bytes(used),
+                        format_bytes(sub.total),
+                        ratio * 100.0
+                    )
+                } else {
+                    format!(
+                        "Used {} / {} ({:.0}%)",
+                        format_bytes(used),
+                        format_bytes(sub.total),
+                        ratio * 100.0
+                    )
+                }
+            } else {
+                format!(
+                    "{}: UL {} / DL {}",
+                    i18n.tr(TextKey::TrafficUsed),
+                    format_bytes(sub.upload),
+                    format_bytes(sub.download)
+                )
+            };
+
+            let exp_opt = sub
+                .expire
+                .and_then(format_epoch_date)
+                .map(|d| format!("{} {d}", i18n.tr(TextKey::ExpiresAt)));
+            let exp_w = exp_opt
+                .as_deref()
+                .map(|s| measure_text_width(ui, s, FONT_MICRO, false) + 6.0)
+                .unwrap_or(0.0);
+
+            ui.allocate_ui_with_layout(
+                vec2(inner_w, 18.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let usage_max_w = (inner_w - exp_w).max(60.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(usage_max_w, 18.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(&usage_txt)
+                                        .size(FONT_MICRO)
+                                        .monospace()
+                                        .color(palette.text_secondary),
+                                )
+                                .truncate(),
                             );
+                        },
+                    );
+
+                    if let Some(ref exp_txt) = exp_opt {
+                        let rem = (ui.available_width() - (exp_w - 6.0)).max(0.0);
+                        if rem > 0.0 {
+                            ui.add_space(rem);
                         }
-                    }
-                    if item.auto_update_enabled() {
-                        let iv_txt = match &item.interval {
-                            Some(ProfileInterval::Minutes(m)) => format!("⏰ {m}m"),
-                            Some(ProfileInterval::Cron(c)) => format!("⏰ {c}"),
-                            None => "⏰ Auto".to_string(),
-                        };
-                        pill_badge(ui, &iv_txt, palette.accent, tint_fill(palette.accent, 0.14));
-                    }
-                    if !item.overrides.is_empty() {
-                        let ov_lbl = if i18n.is_zh() {
-                            format!("🧩 覆写×{}", item.overrides.len())
-                        } else {
-                            format!("🧩 Ov×{}", item.overrides.len())
-                        };
-                        pill_badge(
-                            ui,
-                            &ov_lbl,
-                            palette.accent_cyan,
-                            tint_fill(palette.accent_cyan, 0.14),
-                        );
-                    }
-                });
-
-                // Subscription traffic progress bar
-                if let Some(sub) = item.effective_sub_info() {
-                    ui.add_space(8.0);
-                    let used = sub.upload.saturating_add(sub.download);
-                    let ratio = if sub.total > 0 {
-                        (used as f32 / sub.total as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let bar_color = if ratio > 0.90 {
-                        palette.danger
-                    } else if ratio > 0.75 {
-                        palette.warning
-                    } else {
-                        palette.accent
-                    };
-
-                    ui.horizontal_wrapped(|ui| {
-                        let usage_txt = if sub.total > 0 {
-                            format!(
-                                "{}: {} / {} ({:.1}%)",
-                                i18n.tr(TextKey::TrafficUsed),
-                                format_bytes(used),
-                                format_bytes(sub.total),
-                                ratio * 100.0
-                            )
-                        } else {
-                            format!(
-                                "{}: ↑ {} / ↓ {}",
-                                i18n.tr(TextKey::TrafficUsed),
-                                format_bytes(sub.upload),
-                                format_bytes(sub.download)
-                            )
-                        };
                         ui.label(
-                            RichText::new(usage_txt)
-                                .size(11.5)
-                                .monospace()
-                                .color(palette.text_secondary),
+                            RichText::new(exp_txt)
+                                .size(FONT_MICRO)
+                                .color(palette.text_muted),
                         );
-
-                        if let Some(exp) = sub.expire {
-                            if let Some(exp_str) = format_epoch_date(exp) {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "· {}: {exp_str}",
-                                        i18n.tr(TextKey::ExpiresAt)
-                                    ))
-                                    .size(11.0)
-                                    .color(palette.text_muted),
-                                );
-                            }
-                        }
-                    });
-
-                    ui.add_space(3.0);
-                    let (bar_rect, _) = ui.allocate_exact_size(vec2(inner_w, 6.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(bar_rect, CornerRadius::same(3), palette.bg_input);
-                    if ratio > 0.0 {
-                        let mut fill_rect = bar_rect;
-                        fill_rect.set_width((bar_rect.width() * ratio).max(4.0));
-                        ui.painter()
-                            .rect_filled(fill_rect, CornerRadius::same(3), bar_color);
                     }
+                },
+            );
+
+            let (bar_rect, _) = ui.allocate_exact_size(vec2(inner_w, 4.0), Sense::hover());
+            ui.painter()
+                .rect_filled(bar_rect, CornerRadius::same(2), palette.bg_panel);
+            if ratio > 0.0 {
+                let mut fill_rect = bar_rect;
+                fill_rect.set_width((bar_rect.width() * ratio).max(4.0));
+                ui.painter()
+                    .rect_filled(fill_rect, CornerRadius::same(2), bar_color);
+            }
+        } else {
+            let static_lbl = if is_remote {
+                if i18n.is_zh() {
+                    "远程订阅配置"
+                } else {
+                    "Remote subscription"
+                }
+            } else if i18n.is_zh() {
+                "本地静态配置"
+            } else {
+                "Local static config"
+            };
+            ui.allocate_ui_with_layout(
+                vec2(inner_w, 18.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new(static_lbl)
+                            .size(FONT_MICRO)
+                            .color(palette.text_muted),
+                    );
+                },
+            );
+            let (bar_rect, _) = ui.allocate_exact_size(vec2(inner_w, 4.0), Sense::hover());
+            ui.painter()
+                .rect_filled(bar_rect, CornerRadius::same(2), palette.bg_panel);
+        }
+
+        ui.add_space(2.0);
+
+        // 3. Footer: 1px border_subtle horizontal hairline + restrained compact action row
+        paint_hairline_divider(ui, inner_w, palette.border_subtle);
+
+        ui.add_space(2.0);
+
+        let act_lbl = i18n.tr(TextKey::ActivateProfile);
+        let upd_lbl = i18n.tr(TextKey::UpdateProfile);
+        let edit_lbl = i18n.tr(TextKey::EditYaml);
+        let rules_lbl = if i18n.is_zh() { "规则" } else { "Rules" };
+        let settings_lbl = if i18n.is_zh() { "设置" } else { "Settings" };
+
+        let confirming = self.pending_delete_id.as_deref() == Some(item.id.as_str());
+        let del_full_lbl = if confirming {
+            i18n.tr(TextKey::ConfirmDelete)
+        } else {
+            i18n.tr(TextKey::DeleteProfile)
+        };
+
+        let btn_gap = 4.0;
+        let mut primary_left_w = 0.0;
+        let mut primary_cnt = 0usize;
+        if !is_current {
+            primary_left_w += measure_icon_btn_width(ui, true, act_lbl, FONT_MICRO, false, 24.0);
+            primary_cnt += 1;
+        }
+        if is_remote {
+            primary_left_w += measure_icon_btn_width(ui, true, upd_lbl, FONT_MICRO, false, 24.0);
+            primary_cnt += 1;
+        }
+        let ghost_full_w = measure_icon_btn_width(ui, true, edit_lbl, FONT_MICRO, false, 24.0)
+            + measure_icon_btn_width(ui, true, rules_lbl, FONT_MICRO, false, 24.0)
+            + measure_icon_btn_width(ui, true, settings_lbl, FONT_MICRO, false, 24.0);
+        let left_total_cnt = primary_cnt + 3;
+        let left_gaps = (left_total_cnt.saturating_sub(1) as f32) * btn_gap;
+        let left_full_w = primary_left_w + ghost_full_w + left_gaps;
+
+        let del_full_w =
+            measure_icon_btn_width(ui, true, del_full_lbl, FONT_MICRO, confirming, 24.0);
+        let del_icon_only = !confirming && (left_full_w + 8.0 + del_full_w > inner_w);
+        let eff_del_lbl = if del_icon_only { "" } else { del_full_lbl };
+        let eff_del_w = if del_icon_only { 24.0 } else { del_full_w };
+
+        let compact_ghost_icons_only = left_full_w + 8.0 + eff_del_w > inner_w;
+        let eff_edit_lbl = if compact_ghost_icons_only {
+            ""
+        } else {
+            edit_lbl
+        };
+        let eff_rules_lbl = if compact_ghost_icons_only {
+            ""
+        } else {
+            rules_lbl
+        };
+        let eff_settings_lbl = if compact_ghost_icons_only {
+            ""
+        } else {
+            settings_lbl
+        };
+
+        ui.allocate_ui_with_layout(
+            vec2(inner_w, 24.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = btn_gap;
+
+                if !is_current
+                    && compact_secondary_button(ui, Some(VectorIcon::Check), act_lbl, palette)
+                        .clicked()
+                {
+                    let _ = cmd_tx.send(CoreCommand::ActivateProfile {
+                        id: item.id.clone(),
+                    });
                 }
 
-                ui.add_space(10.0);
-
-                // Action buttons row (pure horizontal_wrapped so buttons wrap cleanly without overlapping)
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-
-                    if !is_current
-                        && tinted_button(
-                            ui,
-                            i18n.tr(TextKey::ActivateProfile),
-                            palette.accent,
-                            palette,
-                        )
+                if is_remote
+                    && compact_secondary_button(ui, Some(VectorIcon::Refresh), upd_lbl, palette)
                         .clicked()
-                    {
-                        let _ = cmd_tx.send(CoreCommand::ActivateProfile {
-                            id: item.id.clone(),
-                        });
-                    }
+                {
+                    let _ = cmd_tx.send(CoreCommand::UpdateProfile {
+                        id: item.id.clone(),
+                    });
+                }
 
-                    let is_remote = item.profile_type.eq_ignore_ascii_case("remote")
-                        || item.url.as_deref().is_some_and(|u| !u.is_empty());
-                    if is_remote
-                        && tinted_button(
-                            ui,
-                            i18n.tr(TextKey::UpdateProfile),
-                            palette.success,
-                            palette,
-                        )
-                        .clicked()
-                    {
-                        let _ = cmd_tx.send(CoreCommand::UpdateProfile {
-                            id: item.id.clone(),
-                        });
-                    }
+                let edit_resp =
+                    compact_ghost_button(ui, Some(VectorIcon::Edit), eff_edit_lbl, palette);
+                let edit_clicked = if compact_ghost_icons_only {
+                    edit_resp.on_hover_text(edit_lbl).clicked()
+                } else {
+                    edit_resp.clicked()
+                };
+                if edit_clicked {
+                    self.editor_profile_id = Some(item.id.clone());
+                    self.editor_profile_name = item.name.clone();
+                    self.editor_yaml_draft.clear();
+                    self.last_synced_revision = None;
+                    self.pending_save_base_rev = None;
+                    let _ = cmd_tx.send(CoreCommand::LoadProfileRawYaml {
+                        id: item.id.clone(),
+                    });
+                }
 
-                    if ui
-                        .button(
-                            RichText::new(i18n.tr(TextKey::EditYaml))
-                                .size(12.0)
-                                .color(palette.text_primary),
-                        )
-                        .clicked()
-                    {
-                        self.editor_profile_id = Some(item.id.clone());
-                        self.editor_profile_name = item.name.clone();
-                        self.editor_yaml_draft.clear();
-                        self.last_synced_revision = None;
-                        self.pending_save_base_rev = None;
-                        let _ = cmd_tx.send(CoreCommand::LoadProfileRawYaml {
-                            id: item.id.clone(),
-                        });
-                    }
+                let rules_resp =
+                    compact_ghost_button(ui, Some(VectorIcon::GitBranch), eff_rules_lbl, palette);
+                let rules_clicked = if compact_ghost_icons_only {
+                    rules_resp.on_hover_text(rules_lbl).clicked()
+                } else {
+                    rules_resp.clicked()
+                };
+                if rules_clicked {
+                    self.rules_profile_id = Some(item.id.clone());
+                    self.rules_profile_name = item.name.clone();
+                    self.rules_draft = ProfileCustomRules::default();
+                    self.rules_open_base_rev = Some(snap.custom_rules_revision);
+                    self.rules_last_synced_rev = None;
+                    let _ = cmd_tx.send(CoreCommand::LoadProfileCustomRules {
+                        id: item.id.clone(),
+                    });
+                }
 
-                    let settings_lbl = if i18n.is_zh() { "设置" } else { "Settings" };
-                    if ui
-                        .button(
-                            RichText::new(settings_lbl)
-                                .size(12.0)
-                                .color(palette.text_primary),
-                        )
-                        .clicked()
-                    {
-                        self.meta_profile_id = Some(item.id.clone());
-                        self.meta_name = item.name.clone();
-                        self.meta_url = item.url.clone().unwrap_or_default();
-                        self.meta_auto_update = item.auto_update_enabled();
-                        self.meta_interval_raw = match &item.interval {
-                            Some(ProfileInterval::Minutes(m)) => m.to_string(),
-                            Some(ProfileInterval::Cron(c)) => c.clone(),
-                            None => String::new(),
-                        };
-                        self.meta_overrides = item.overrides.clone();
-                    }
-
-                    let rules_lbl = if i18n.is_zh() {
-                        "自定义规则"
-                    } else {
-                        "Custom Rules"
+                let set_resp =
+                    compact_ghost_button(ui, Some(VectorIcon::Sliders), eff_settings_lbl, palette);
+                let set_clicked = if compact_ghost_icons_only {
+                    set_resp.on_hover_text(settings_lbl).clicked()
+                } else {
+                    set_resp.clicked()
+                };
+                if set_clicked {
+                    self.meta_profile_id = Some(item.id.clone());
+                    self.meta_name = item.name.clone();
+                    self.meta_url = item.url.clone().unwrap_or_default();
+                    self.meta_auto_update = item.auto_update_enabled();
+                    self.meta_interval_raw = match &item.interval {
+                        Some(ProfileInterval::Minutes(m)) => m.to_string(),
+                        Some(ProfileInterval::Cron(c)) => c.clone(),
+                        None => String::new(),
                     };
-                    if ui
-                        .button(
-                            RichText::new(rules_lbl)
-                                .size(12.0)
-                                .color(palette.text_primary),
-                        )
+                    self.meta_overrides = item.overrides.clone();
+                }
+
+                let spacer = (ui.available_width() - eff_del_w - btn_gap).max(0.0);
+                if spacer > 0.0 {
+                    ui.add_space(spacer);
+                }
+
+                let del_resp = compact_danger_button(
+                    ui,
+                    Some(VectorIcon::Trash),
+                    eff_del_lbl,
+                    confirming,
+                    palette,
+                );
+                let del_clicked = if del_icon_only {
+                    del_resp
+                        .on_hover_text(i18n.tr(TextKey::DeleteProfile))
                         .clicked()
-                    {
-                        self.rules_profile_id = Some(item.id.clone());
-                        self.rules_profile_name = item.name.clone();
-                        self.rules_draft = ProfileCustomRules::default();
-                        self.rules_open_base_rev = Some(snap.custom_rules_revision);
-                        self.rules_last_synced_rev = None;
-                        let _ = cmd_tx.send(CoreCommand::LoadProfileCustomRules {
+                } else {
+                    del_resp.clicked()
+                };
+                if del_clicked {
+                    if confirming {
+                        let _ = cmd_tx.send(CoreCommand::DeleteProfile {
                             id: item.id.clone(),
                         });
-                    }
-
-                    let confirming = self.pending_delete_id.as_deref() == Some(item.id.as_str());
-                    let del_label = if confirming {
-                        i18n.tr(TextKey::ConfirmDelete)
+                        self.pending_delete_id = None;
                     } else {
-                        i18n.tr(TextKey::DeleteProfile)
-                    };
-                    if tinted_button(ui, del_label, palette.danger, palette).clicked() {
-                        if confirming {
-                            let _ = cmd_tx.send(CoreCommand::DeleteProfile {
-                                id: item.id.clone(),
-                            });
-                            self.pending_delete_id = None;
-                        } else {
-                            self.pending_delete_id = Some(item.id.clone());
-                        }
+                        self.pending_delete_id = Some(item.id.clone());
                     }
-                });
-            });
+                }
+            },
+        );
     }
 
     fn render_runtime_yaml_modal(
@@ -608,7 +788,7 @@ impl ProfilesViewState {
 
         let modal_w = (screen.width() - 80.0).clamp(440.0, 860.0);
         let modal_h = (screen.height() - 90.0).clamp(320.0, 600.0);
-        let pos = egui::pos2(
+        let pos = pos2(
             screen.center().x - modal_w * 0.5,
             screen.center().y - modal_h * 0.5,
         );
@@ -618,49 +798,52 @@ impl ProfilesViewState {
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 palette.modal_frame().show(ui, |ui| {
-                    ui.set_width(modal_w - 32.0);
+                    let body_w = modal_w - 36.0;
+                    ui.set_width(body_w);
 
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if i18n.is_zh() {
-                                "最终生效合成配置预览 (work/config.yaml — 只读)"
-                            } else {
-                                "Synthesized Runtime Configuration Preview (work/config.yaml)"
-                            })
-                            .size(15.5)
-                            .strong()
-                            .color(palette.text_primary),
-                        );
+                    let badge_txt = if snap.runtime_config_loading {
+                        if i18n.is_zh() {
+                            "合成中"
+                        } else {
+                            "LOADING"
+                        }
+                    } else {
+                        "READ-ONLY"
+                    };
+                    let hdr_right_w = measure_neutral_tag_width(ui, false, badge_txt) + 2.0;
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if snap.runtime_config_loading {
-                                pill_badge(
-                                    ui,
-                                    if i18n.is_zh() {
-                                        "正在合成..."
-                                    } else {
-                                        "Synthesizing..."
-                                    },
-                                    palette.accent_cyan,
-                                    tint_fill(palette.accent_cyan, 0.16),
-                                );
-                            } else {
-                                pill_badge(
-                                    ui,
-                                    "READ-ONLY",
-                                    palette.success,
-                                    tint_fill(palette.success, 0.16),
-                                );
-                            }
-                        });
-                    });
+                    split_row(
+                        ui,
+                        "cp_runtime_yaml_hdr",
+                        26.0,
+                        hdr_right_w,
+                        320.0,
+                        |ui, _w| {
+                            icon_title(
+                                ui,
+                                VectorIcon::Eye,
+                                palette.accent,
+                                if i18n.is_zh() {
+                                    "合成配置预览 (work/config.yaml)"
+                                } else {
+                                    "Merged Runtime Config (work/config.yaml)"
+                                },
+                                FONT_TITLE,
+                                palette.text_primary,
+                            );
+                        },
+                        |ui| {
+                            neutral_tag(ui, None, badge_txt, palette);
+                        },
+                    );
 
                     ui.add_space(8.0);
 
                     let raw_text: &str = snap.runtime_config_yaml.as_str();
                     ScrollArea::vertical()
                         .id_salt("cp_runtime_yaml_scroll")
-                        .max_height(modal_h - 115.0)
+                        .drag_to_scroll(false)
+                        .max_height(modal_h - 120.0)
                         .show(ui, |ui| {
                             let mut readonly_view: &str = raw_text;
                             ui.add(
@@ -673,35 +856,53 @@ impl ProfilesViewState {
 
                     ui.add_space(10.0);
 
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                !raw_text.is_empty(),
-                                egui::Button::new(i18n.tr(TextKey::CopyText)),
-                            )
-                            .clicked()
-                        {
-                            ctx.copy_text(raw_text.to_string());
-                        }
+                    let close_lbl = if i18n.is_zh() { "关闭" } else { "Close" };
+                    let ftr_right_w = measure_icon_btn_width(
+                        ui,
+                        false,
+                        close_lbl,
+                        FONT_CAPTION,
+                        true,
+                        CONTROL_HEIGHT,
+                    ) + 2.0;
 
-                        ui.label(
-                            RichText::new(format!(
-                                "{} lines · {}",
-                                raw_text.lines().count(),
-                                format_bytes(raw_text.len() as u64)
-                            ))
-                            .size(11.5)
-                            .monospace()
-                            .color(palette.text_muted),
-                        );
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let close_lbl = if i18n.is_zh() { "关闭" } else { "Close" };
-                            if accent_button(ui, close_lbl, palette).clicked() {
+                    split_row(
+                        ui,
+                        "cp_runtime_yaml_ftr",
+                        CONTROL_HEIGHT,
+                        ftr_right_w,
+                        300.0,
+                        |ui, _w| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.add_enabled_ui(!raw_text.is_empty(), |ui| {
+                                if icon_secondary_button(
+                                    ui,
+                                    Some(VectorIcon::Copy),
+                                    i18n.tr(TextKey::CopyText),
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    ctx.copy_text(raw_text.to_string());
+                                }
+                            });
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} lines · {}",
+                                    raw_text.lines().count(),
+                                    format_bytes(raw_text.len() as u64)
+                                ))
+                                .size(FONT_MICRO)
+                                .monospace()
+                                .color(palette.text_muted),
+                            );
+                        },
+                        |ui| {
+                            if icon_primary_button(ui, None, close_lbl, palette).clicked() {
                                 should_close = true;
                             }
-                        });
-                    });
+                        },
+                    );
                 });
             });
 
@@ -741,8 +942,8 @@ impl ProfilesViewState {
             });
 
         let modal_w = (screen.width() - 80.0).clamp(380.0, 560.0);
-        let modal_h = (screen.height() - 100.0).clamp(300.0, 480.0);
-        let pos = egui::pos2(
+        let modal_h = (screen.height() - 100.0).clamp(320.0, 500.0);
+        let pos = pos2(
             screen.center().x - modal_w * 0.5,
             screen.center().y - modal_h * 0.5,
         );
@@ -754,17 +955,20 @@ impl ProfilesViewState {
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 palette.modal_frame().show(ui, |ui| {
-                    ui.set_width(modal_w - 32.0);
+                    let body_w = modal_w - 36.0;
+                    ui.set_width(body_w);
 
-                    ui.label(
-                        RichText::new(if i18n.is_zh() {
-                            "⚙ 编辑订阅元信息与局部覆写绑定"
+                    icon_title(
+                        ui,
+                        VectorIcon::Sliders,
+                        palette.accent,
+                        if i18n.is_zh() {
+                            "订阅设置与局部覆写"
                         } else {
-                            "⚙ Edit Subscription Metadata & Bound Overrides"
-                        })
-                        .size(15.5)
-                        .strong()
-                        .color(palette.text_primary),
+                            "Profile Settings & Overrides"
+                        },
+                        FONT_TITLE,
+                        palette.text_primary,
                     );
 
                     ui.add_space(10.0);
@@ -775,81 +979,80 @@ impl ProfilesViewState {
                         } else {
                             "Profile Name"
                         })
-                        .size(12.0)
+                        .size(FONT_CAPTION)
                         .color(palette.text_secondary),
                     );
-                    ui.add(
-                        TextEdit::singleline(&mut self.meta_name)
-                            .desired_width(f32::INFINITY),
-                    );
+                    text_input_box(ui, &mut self.meta_name, "", body_w, palette);
 
                     ui.add_space(6.0);
 
                     ui.label(
                         RichText::new(if i18n.is_zh() {
-                            "远程订阅链接 (本地订阅可留空)"
+                            "远程订阅链接（本地配置可留空）"
                         } else {
-                            "Remote Subscription URL (leave empty for local)"
+                            "Remote URL (leave empty for local)"
                         })
-                        .size(12.0)
+                        .size(FONT_CAPTION)
                         .color(palette.text_secondary),
                     );
-                    ui.add(
-                        TextEdit::singleline(&mut self.meta_url)
-                            .hint_text("https://...")
-                            .desired_width(f32::INFINITY),
-                    );
+                    text_input_box(ui, &mut self.meta_url, "https://...", body_w, palette);
 
                     ui.add_space(8.0);
 
-                    ui.horizontal(|ui| {
-                        toggle_switch(ui, &mut self.meta_auto_update, palette);
-                        ui.label(
-                            RichText::new(if i18n.is_zh() {
-                                "开启定时自动更新 (autoUpdate)"
-                            } else {
-                                "Enable Scheduled Auto-Update"
-                            })
-                            .size(12.5)
-                            .strong()
-                            .color(palette.text_primary),
-                        );
-                    });
+                    ui.allocate_ui_with_layout(
+                        vec2(body_w, CONTROL_HEIGHT),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            toggle_switch(ui, &mut self.meta_auto_update, palette);
+                            ui.label(
+                                RichText::new(if i18n.is_zh() {
+                                    "定时自动更新"
+                                } else {
+                                    "Scheduled Auto-Update"
+                                })
+                                .size(FONT_BODY)
+                                .color(palette.text_primary),
+                            );
 
-                    ui.add_space(6.0);
-
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if i18n.is_zh() {
-                                "更新周期 (分钟数 或 5字段 Cron):"
-                            } else {
-                                "Interval (minutes or 5-field Cron):"
-                            })
-                            .size(12.0)
-                            .color(palette.text_secondary),
-                        );
-                        ui.add(
-                            TextEdit::singleline(&mut self.meta_interval_raw)
-                                .hint_text("120 / 0 */6 * * *")
-                                .desired_width(180.0),
-                        );
-                    });
+                            let iv_w = 185.0;
+                            let rem = (ui.available_width() - iv_w - 8.0).max(0.0);
+                            if rem > 0.0 {
+                                ui.add_space(rem);
+                            }
+                            text_input_box(
+                                ui,
+                                &mut self.meta_interval_raw,
+                                if i18n.is_zh() {
+                                    "分钟数 或 Cron (如 60)"
+                                } else {
+                                    "Minutes or Cron (e.g. 60)"
+                                },
+                                iv_w,
+                                palette,
+                            );
+                        },
+                    );
 
                     if let Err(err_hint) = &parsed_interval {
-                        ui.label(RichText::new(*err_hint).size(11.0).color(palette.danger));
+                        ui.label(
+                            RichText::new(*err_hint)
+                                .size(FONT_MICRO)
+                                .color(palette.danger),
+                        );
                     }
 
                     ui.add_space(8.0);
-                    ui.separator();
+                    paint_hairline_divider(ui, body_w, palette.border_subtle);
                     ui.add_space(6.0);
 
                     ui.label(
                         RichText::new(if i18n.is_zh() {
-                            "绑定局部覆写规则 (仅对当前订阅生效):"
+                            "局部覆写绑定"
                         } else {
-                            "Bind Per-Profile Overrides:"
+                            "Bound Overrides"
                         })
-                        .size(12.0)
+                        .size(FONT_CAPTION)
                         .strong()
                         .color(palette.text_secondary),
                     );
@@ -857,6 +1060,7 @@ impl ProfilesViewState {
 
                     ScrollArea::vertical()
                         .id_salt("cp_meta_overrides_scroll")
+                        .drag_to_scroll(false)
                         .max_height(130.0)
                         .show(ui, |ui| {
                             if snap.overrides.items.is_empty() {
@@ -864,9 +1068,9 @@ impl ProfilesViewState {
                                     RichText::new(if i18n.is_zh() {
                                         "暂无可选覆写，可在「覆写与资源」页新建。"
                                     } else {
-                                        "No overrides available. Create one in Overrides & Providers."
+                                        "No overrides available yet."
                                     })
-                                    .size(11.5)
+                                    .size(FONT_CAPTION)
                                     .color(palette.text_muted),
                                 );
                             } else {
@@ -874,7 +1078,7 @@ impl ProfilesViewState {
                                     let mut checked =
                                         self.meta_overrides.iter().any(|id| id == &ov.id);
                                     let label = if ov.global {
-                                        format!("{}  [GLOBAL]", ov.name)
+                                        format!("{} (GLOBAL)", ov.name)
                                     } else {
                                         ov.name.clone()
                                     };
@@ -893,17 +1097,61 @@ impl ProfilesViewState {
 
                     ui.add_space(10.0);
 
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let can_save =
-                                !self.meta_name.trim().is_empty() && parsed_interval.is_ok();
-                            let save_lbl = if i18n.is_zh() {
-                                "保存元信息"
-                            } else {
-                                "Save Metadata"
-                            };
+                    let cancel_lbl = i18n.tr(TextKey::Cancel);
+                    let save_lbl = if i18n.is_zh() { "保存" } else { "Save" };
+                    let ftr_right_w = measure_icon_btn_width(
+                        ui,
+                        false,
+                        cancel_lbl,
+                        FONT_CAPTION,
+                        false,
+                        CONTROL_HEIGHT,
+                    ) + 8.0
+                        + measure_icon_btn_width(
+                            ui,
+                            true,
+                            save_lbl,
+                            FONT_CAPTION,
+                            true,
+                            CONTROL_HEIGHT,
+                        )
+                        + 2.0;
+                    let can_save = !self.meta_name.trim().is_empty() && parsed_interval.is_ok();
+
+                    split_row(
+                        ui,
+                        "cp_profile_meta_ftr",
+                        CONTROL_HEIGHT,
+                        ftr_right_w,
+                        280.0,
+                        |ui, _w| {
+                            let bound_cnt = self.meta_overrides.len();
+                            if bound_cnt > 0 {
+                                ui.label(
+                                    RichText::new(if i18n.is_zh() {
+                                        format!("已勾选 {bound_cnt} 项覆写")
+                                    } else {
+                                        format!("{bound_cnt} overrides bound")
+                                    })
+                                    .size(FONT_MICRO)
+                                    .color(palette.text_muted),
+                                );
+                            }
+                        },
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if icon_ghost_button(ui, None, cancel_lbl, palette).clicked() {
+                                should_close = true;
+                            }
                             ui.add_enabled_ui(can_save, |ui| {
-                                if accent_button(ui, save_lbl, palette).clicked() {
+                                if icon_primary_button(
+                                    ui,
+                                    Some(VectorIcon::Check),
+                                    save_lbl,
+                                    palette,
+                                )
+                                .clicked()
+                                {
                                     let clean_url = self.meta_url.trim().to_string();
                                     let _ = cmd_tx.send(CoreCommand::UpdateProfileMeta {
                                         id: profile_id.clone(),
@@ -916,12 +1164,8 @@ impl ProfilesViewState {
                                     should_close = true;
                                 }
                             });
-
-                            if ui.button(i18n.tr(TextKey::Cancel)).clicked() {
-                                should_close = true;
-                            }
-                        });
-                    });
+                        },
+                    );
                 });
             });
 
@@ -960,9 +1204,9 @@ impl ProfilesViewState {
                 }
             });
 
-        let modal_w = (screen.width() - 80.0).clamp(440.0, 740.0);
+        let modal_w = (screen.width() - 80.0).clamp(480.0, 740.0);
         let modal_h = (screen.height() - 90.0).clamp(340.0, 540.0);
-        let pos = egui::pos2(
+        let pos = pos2(
             screen.center().x - modal_w * 0.5,
             screen.center().y - modal_h * 0.5,
         );
@@ -974,169 +1218,178 @@ impl ProfilesViewState {
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 palette.modal_frame().show(ui, |ui| {
-                    ui.set_width(modal_w - 32.0);
+                    let body_w = modal_w - 36.0;
+                    ui.set_width(body_w);
 
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
+                    let prepend_lbl = if i18n.is_zh() {
+                        format!("前置 ({})", self.rules_draft.prepend.len())
+                    } else {
+                        format!("Prepend ({})", self.rules_draft.prepend.len())
+                    };
+                    let append_lbl = if i18n.is_zh() {
+                        format!("后置 ({})", self.rules_draft.append.len())
+                    } else {
+                        format!("Append ({})", self.rules_draft.append.len())
+                    };
+                    let tab_options = [(false, prepend_lbl.as_str()), (true, append_lbl.as_str())];
+                    let seg_w =
+                        measure_segmented_width(ui, self.rules_tab_append, &tab_options) + 2.0;
+
+                    split_row(
+                        ui,
+                        "cp_custom_rules_hdr",
+                        CONTROL_HEIGHT,
+                        seg_w,
+                        420.0,
+                        |ui, _w| {
+                            let hdr_txt = format!(
                                 "{} — {}",
                                 if i18n.is_zh() {
-                                    "自定义分流规则 (rules/{id}.yaml)"
+                                    "自定义分流规则"
                                 } else {
-                                    "Profile Custom Rules"
+                                    "Custom Rules"
                                 },
                                 self.rules_profile_name
-                            ))
-                            .size(15.5)
-                            .strong()
-                            .color(palette.text_primary),
-                        );
-
-                        if is_loading {
-                            pill_badge(
-                                ui,
-                                if i18n.is_zh() {
-                                    "正在加载规则..."
-                                } else {
-                                    "Loading rules..."
-                                },
-                                palette.accent_cyan,
-                                tint_fill(palette.accent_cyan, 0.16),
                             );
-                        }
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            for (is_app, lbl) in [
-                                (
-                                    true,
-                                    if i18n.is_zh() {
-                                        format!("后置规则 Append ({})", self.rules_draft.append.len())
-                                    } else {
-                                        format!("Append ({})", self.rules_draft.append.len())
-                                    },
-                                ),
-                                (
-                                    false,
-                                    if i18n.is_zh() {
-                                        format!(
-                                            "前置高优 Prepend ({})",
-                                            self.rules_draft.prepend.len()
-                                        )
-                                    } else {
-                                        format!("Prepend ({})", self.rules_draft.prepend.len())
-                                    },
-                                ),
-                            ] {
-                                let selected = self.rules_tab_append == is_app;
-                                let btn = egui::Button::new(
-                                    RichText::new(lbl).size(11.5).strong().color(if selected {
-                                        palette.accent
-                                    } else {
-                                        palette.text_secondary
-                                    }),
-                                )
-                                .fill(if selected {
-                                    tint_fill(palette.accent, 0.20)
-                                } else {
-                                    palette.bg_panel
-                                })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if selected {
-                                        palette.accent
-                                    } else {
-                                        palette.border
-                                    },
-                                ))
-                                .corner_radius(CornerRadius::same(7));
-                                if ui.add(btn).clicked() {
-                                    self.rules_tab_append = is_app;
-                                }
+                            icon_title(
+                                ui,
+                                VectorIcon::GitBranch,
+                                palette.accent,
+                                &hdr_txt,
+                                FONT_TITLE,
+                                palette.text_primary,
+                            );
+                        },
+                        |ui| {
+                            if let Some(next_tab) =
+                                segmented_control(ui, self.rules_tab_append, &tab_options, palette)
+                            {
+                                self.rules_tab_append = next_tab;
                             }
-                        });
-                    });
+                        },
+                    );
 
                     ui.add_space(8.0);
 
-                    // Quick add bar (disabled while custom rules are loading from disk)
+                    // Pure left_to_right quick-add bar (zero ComboBox/TextEdit in right_to_left!)
+                    let add_lbl = if i18n.is_zh() { "添加" } else { "Add" };
+                    let add_btn_w = measure_icon_btn_width(
+                        ui,
+                        true,
+                        add_lbl,
+                        FONT_CAPTION,
+                        false,
+                        CONTROL_HEIGHT,
+                    );
+
                     ui.add_enabled_ui(!is_loading, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ComboBox::from_id_salt("cp_prof_custom_rule_type")
-                                .width(135.0)
-                                .selected_text(&self.new_rule_type)
-                                .show_ui(ui, |ui| {
-                                    for rt in [
-                                        "DOMAIN-SUFFIX",
-                                        "DOMAIN",
-                                        "DOMAIN-KEYWORD",
-                                        "IP-CIDR",
-                                        "IP-CIDR6",
-                                        "PROCESS-NAME",
-                                        "GEOIP",
-                                        "GEOSITE",
-                                    ] {
-                                        ui.selectable_value(
-                                            &mut self.new_rule_type,
-                                            rt.to_string(),
-                                            rt,
-                                        );
-                                    }
-                                });
+                        ui.allocate_ui_with_layout(
+                            vec2(body_w, CONTROL_HEIGHT),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
 
-                            let pw = (ui.available_width() - 255.0).max(120.0);
-                            ui.add(
-                                TextEdit::singleline(&mut self.new_rule_payload)
-                                    .hint_text("example.com / 1.1.1.0/24")
-                                    .desired_width(pw),
-                            );
-
-                            ComboBox::from_id_salt("cp_prof_custom_rule_target")
-                                .width(135.0)
-                                .selected_text(&self.new_rule_target)
-                                .show_ui(ui, |ui| {
-                                    for builtin in ["DIRECT", "PROXY", "REJECT"] {
-                                        ui.selectable_value(
-                                            &mut self.new_rule_target,
-                                            builtin.to_string(),
-                                            builtin,
-                                        );
-                                    }
-                                    for g in snap.groups.iter() {
-                                        if !g.hidden {
+                                ComboBox::from_id_salt("cp_prof_custom_rule_type")
+                                    .width(136.0)
+                                    .selected_text(&self.new_rule_type)
+                                    .show_ui(ui, |ui| {
+                                        for rt in [
+                                            "DOMAIN-SUFFIX",
+                                            "DOMAIN",
+                                            "DOMAIN-KEYWORD",
+                                            "IP-CIDR",
+                                            "IP-CIDR6",
+                                            "PROCESS-NAME",
+                                            "GEOIP",
+                                            "GEOSITE",
+                                        ] {
                                             ui.selectable_value(
-                                                &mut self.new_rule_target,
-                                                g.name.clone(),
-                                                &g.name,
+                                                &mut self.new_rule_type,
+                                                rt.to_string(),
+                                                rt,
                                             );
                                         }
-                                    }
-                                });
+                                    });
 
-                            let add_lbl = if i18n.is_zh() { "+ 添加" } else { "+ Add" };
-                            if tinted_button(ui, add_lbl, palette.accent, palette).clicked() {
-                                let raw = self.new_rule_payload.trim();
-                                if !raw.is_empty() {
-                                    let formatted = if raw.split(',').count() >= 3 {
-                                        raw.to_string()
-                                    } else {
-                                        format!(
-                                            "{},{raw},{}",
-                                            self.new_rule_type, self.new_rule_target
-                                        )
-                                    };
-                                    if self.rules_tab_append {
-                                        self.rules_draft.append.push(formatted);
-                                    } else {
-                                        self.rules_draft.prepend.insert(0, formatted);
-                                    }
-                                    self.new_rule_payload.clear();
+                                let target_combo_w = 132.0;
+                                let payload_w = (ui.available_width()
+                                    - target_combo_w
+                                    - add_btn_w
+                                    - 16.0
+                                    - 2.0)
+                                    .max(96.0);
+                                let mut submit_rule = false;
+                                let payload_resp = text_input_box(
+                                    ui,
+                                    &mut self.new_rule_payload,
+                                    "example.com / 1.1.1.0/24",
+                                    payload_w,
+                                    palette,
+                                );
+                                if payload_resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    submit_rule = true;
                                 }
-                            }
-                        });
+
+                                ComboBox::from_id_salt("cp_prof_custom_rule_target")
+                                    .width(target_combo_w)
+                                    .selected_text(&self.new_rule_target)
+                                    .show_ui(ui, |ui| {
+                                        for builtin in ["DIRECT", "PROXY", "REJECT"] {
+                                            ui.selectable_value(
+                                                &mut self.new_rule_target,
+                                                builtin.to_string(),
+                                                builtin,
+                                            );
+                                        }
+                                        for g in snap.groups.iter() {
+                                            if !g.hidden {
+                                                ui.selectable_value(
+                                                    &mut self.new_rule_target,
+                                                    g.name.clone(),
+                                                    &g.name,
+                                                );
+                                            }
+                                        }
+                                    });
+
+                                if icon_secondary_button(
+                                    ui,
+                                    Some(VectorIcon::Plus),
+                                    add_lbl,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    submit_rule = true;
+                                }
+
+                                if submit_rule {
+                                    let raw = self.new_rule_payload.trim();
+                                    if !raw.is_empty() {
+                                        let formatted = if raw.split(',').count() >= 3 {
+                                            raw.to_string()
+                                        } else {
+                                            format!(
+                                                "{},{raw},{}",
+                                                self.new_rule_type, self.new_rule_target
+                                            )
+                                        };
+                                        if self.rules_tab_append {
+                                            self.rules_draft.append.push(formatted);
+                                        } else {
+                                            self.rules_draft.prepend.insert(0, formatted);
+                                        }
+                                        self.new_rule_payload.clear();
+                                    }
+                                }
+                            },
+                        );
                     });
 
                     ui.add_space(8.0);
-                    ui.separator();
+                    paint_hairline_divider(ui, body_w, palette.border_subtle);
                     ui.add_space(6.0);
 
                     let active_vec = if self.rules_tab_append {
@@ -1148,19 +1401,20 @@ impl ProfilesViewState {
                     let mut remove_idx: Option<usize> = None;
                     ScrollArea::vertical()
                         .id_salt("cp_custom_rules_list_scroll")
-                        .max_height(modal_h - 165.0)
+                        .drag_to_scroll(false)
+                        .max_height(modal_h - 175.0)
                         .show(ui, |ui| {
                             if is_loading {
                                 ui.vertical_centered(|ui| {
                                     ui.add_space(28.0);
                                     ui.label(
                                         RichText::new(if i18n.is_zh() {
-                                            "正在读取该订阅的自定义规则文件..."
+                                            "正在读取规则..."
                                         } else {
-                                            "Loading custom rules from disk..."
+                                            "Loading custom rules..."
                                         })
-                                        .size(12.5)
-                                        .color(palette.accent_cyan),
+                                        .size(FONT_CAPTION)
+                                        .color(palette.text_secondary),
                                     );
                                     ui.add_space(28.0);
                                 });
@@ -1169,58 +1423,76 @@ impl ProfilesViewState {
                                     ui.add_space(24.0);
                                     ui.label(
                                         RichText::new(if i18n.is_zh() {
-                                            "当前列表暂无规则，可在上方输入域名/IP/进程并点击「+ 添加」。"
+                                            "当前列表暂无自定义规则。"
                                         } else {
-                                            "No custom rules in this list yet. Add entries above."
+                                            "No custom rules in this list."
                                         })
-                                        .size(12.5)
+                                        .size(FONT_CAPTION)
                                         .color(palette.text_muted),
                                     );
                                     ui.add_space(24.0);
                                 });
                             } else {
-                                ui.add_enabled_ui(!is_loading, |ui| {
-                                    for (idx, line) in active_vec.iter().enumerate() {
-                                        egui::Frame::new()
-                                            .fill(palette.bg_panel)
-                                            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                                            .corner_radius(CornerRadius::same(7))
-                                            .inner_margin(Margin::symmetric(10, 5))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.horizontal(|ui| {
+                                for (idx, line) in active_vec.iter().enumerate() {
+                                    egui::Frame::new()
+                                        .fill(palette.bg_panel)
+                                        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(10, 4))
+                                        .show(ui, |ui| {
+                                            let row_w = ui.available_width();
+                                            ui.set_width(row_w);
+                                            split_row(
+                                                ui,
+                                                ("cp_custom_rule_row", idx),
+                                                24.0,
+                                                26.0,
+                                                0.0,
+                                                |ui, left_w| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
                                                     ui.label(
                                                         RichText::new(format!("#{}", idx + 1))
-                                                            .size(11.0)
+                                                            .size(FONT_MICRO)
                                                             .monospace()
                                                             .color(palette.text_muted),
                                                     );
-                                                    ui.label(
-                                                        RichText::new(line)
-                                                            .size(12.0)
-                                                            .monospace()
-                                                            .color(palette.text_primary),
-                                                    );
-                                                    ui.with_layout(
-                                                        Layout::right_to_left(Align::Center),
+                                                    let line_w = (left_w - 38.0).max(60.0);
+                                                    ui.allocate_ui_with_layout(
+                                                        vec2(line_w, 20.0),
+                                                        Layout::left_to_right(Align::Center),
                                                         |ui| {
-                                                            if ui
-                                                                .small_button(
-                                                                    RichText::new("✕")
-                                                                        .size(11.0)
-                                                                        .color(palette.danger),
+                                                            ui.add(
+                                                                Label::new(
+                                                                    RichText::new(line)
+                                                                        .size(FONT_CAPTION)
+                                                                        .monospace()
+                                                                        .color(
+                                                                            palette.text_primary,
+                                                                        ),
                                                                 )
-                                                                .clicked()
-                                                            {
-                                                                remove_idx = Some(idx);
-                                                            }
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(line);
                                                         },
                                                     );
-                                                });
-                                            });
-                                        ui.add_space(4.0);
-                                    }
-                                });
+                                                },
+                                                |ui| {
+                                                    if compact_danger_button(
+                                                        ui,
+                                                        Some(VectorIcon::Close),
+                                                        "",
+                                                        false,
+                                                        palette,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        remove_idx = Some(idx);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    ui.add_space(4.0);
+                                }
                             }
                         });
 
@@ -1234,15 +1506,59 @@ impl ProfilesViewState {
 
                     ui.add_space(10.0);
 
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let save_lbl = if i18n.is_zh() {
-                                "保存并热重载规则"
-                            } else {
-                                "Save Custom Rules"
-                            };
+                    let cancel_lbl = i18n.tr(TextKey::Cancel);
+                    let save_lbl = i18n.tr(TextKey::SaveAndReload);
+                    let ftr_right_w = measure_icon_btn_width(
+                        ui,
+                        false,
+                        cancel_lbl,
+                        FONT_CAPTION,
+                        false,
+                        CONTROL_HEIGHT,
+                    ) + 8.0
+                        + measure_icon_btn_width(
+                            ui,
+                            true,
+                            save_lbl,
+                            FONT_CAPTION,
+                            true,
+                            CONTROL_HEIGHT,
+                        )
+                        + 2.0;
+
+                    split_row(
+                        ui,
+                        "cp_custom_rules_ftr",
+                        CONTROL_HEIGHT,
+                        ftr_right_w,
+                        300.0,
+                        |ui, _w| {
+                            let total_rules =
+                                self.rules_draft.prepend.len() + self.rules_draft.append.len();
+                            ui.label(
+                                RichText::new(if i18n.is_zh() {
+                                    format!("共 {total_rules} 条自定义规则")
+                                } else {
+                                    format!("{total_rules} custom rules total")
+                                })
+                                .size(FONT_MICRO)
+                                .color(palette.text_muted),
+                            );
+                        },
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if icon_ghost_button(ui, None, cancel_lbl, palette).clicked() {
+                                should_close = true;
+                            }
                             ui.add_enabled_ui(!is_loading, |ui| {
-                                if accent_button(ui, save_lbl, palette).clicked() {
+                                if icon_primary_button(
+                                    ui,
+                                    Some(VectorIcon::Check),
+                                    save_lbl,
+                                    palette,
+                                )
+                                .clicked()
+                                {
                                     let _ = cmd_tx.send(CoreCommand::SaveProfileCustomRules {
                                         id: profile_id.clone(),
                                         rules: self.rules_draft.clone(),
@@ -1250,12 +1566,8 @@ impl ProfilesViewState {
                                     should_close = true;
                                 }
                             });
-
-                            if ui.button(i18n.tr(TextKey::Cancel)).clicked() {
-                                should_close = true;
-                            }
-                        });
-                    });
+                        },
+                    );
                 });
             });
 
@@ -1299,7 +1611,7 @@ impl ProfilesViewState {
 
         let modal_w = (screen.width() - 80.0).clamp(420.0, 820.0);
         let modal_h = (screen.height() - 90.0).clamp(320.0, 580.0);
-        let pos = egui::pos2(
+        let pos = pos2(
             screen.center().x - modal_w * 0.5,
             screen.center().y - modal_h * 0.5,
         );
@@ -1313,70 +1625,66 @@ impl ProfilesViewState {
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 palette.modal_frame().show(ui, |ui| {
-                    ui.set_width(modal_w - 32.0);
+                    let body_w = modal_w - 36.0;
+                    ui.set_width(body_w);
 
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
+                    let (status_txt, status_col) = if is_loading {
+                        (
+                            if i18n.is_zh() { "加载中" } else { "Loading" },
+                            palette.accent,
+                        )
+                    } else if is_valid_mapping {
+                        (i18n.tr(TextKey::YamlValid), palette.success)
+                    } else {
+                        (i18n.tr(TextKey::YamlInvalid), palette.danger)
+                    };
+                    let hdr_right_w = measure_status_dot_badge_width(ui, status_txt) + 2.0;
+
+                    split_row(
+                        ui,
+                        "cp_yaml_editor_hdr",
+                        26.0,
+                        hdr_right_w,
+                        360.0,
+                        |ui, _w| {
+                            let title = format!(
                                 "{} — {}",
                                 i18n.tr(TextKey::YamlEditorTitle),
                                 self.editor_profile_name
-                            ))
-                            .size(15.5)
-                            .strong()
-                            .color(palette.text_primary),
-                        );
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if is_loading {
-                                let loading_txt = if i18n.is_zh() {
-                                    "正在加载配置..."
-                                } else {
-                                    "Loading configuration..."
-                                };
-                                pill_badge(
-                                    ui,
-                                    loading_txt,
-                                    palette.accent_cyan,
-                                    tint_fill(palette.accent_cyan, 0.16),
-                                );
-                            } else if is_valid_mapping {
-                                pill_badge(
-                                    ui,
-                                    i18n.tr(TextKey::YamlValid),
-                                    palette.success,
-                                    tint_fill(palette.success, 0.16),
-                                );
-                            } else {
-                                pill_badge(
-                                    ui,
-                                    i18n.tr(TextKey::YamlInvalid),
-                                    palette.danger,
-                                    tint_fill(palette.danger, 0.16),
-                                );
-                            }
-                        });
-                    });
+                            );
+                            icon_title(
+                                ui,
+                                VectorIcon::Edit,
+                                palette.accent,
+                                &title,
+                                FONT_TITLE,
+                                palette.text_primary,
+                            );
+                        },
+                        |ui| {
+                            status_dot_badge(ui, status_txt, status_col, palette);
+                        },
+                    );
 
                     if !is_loading {
                         if let Err(ref err) = yaml_check {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(err.to_string())
-                                    .size(11.5)
+                                    .size(FONT_MICRO)
                                     .monospace()
                                     .color(palette.danger),
                             );
                         } else if !is_valid_mapping {
                             ui.add_space(4.0);
                             let msg = if i18n.is_zh() {
-                                "配置根节点必须为非空 YAML 映射 (Mapping)，禁止提交空文件或纯注释"
+                                "配置根节点必须为非空 YAML 映射 (Mapping)"
                             } else {
                                 "Root YAML document must be a non-empty mapping"
                             };
                             ui.label(
                                 RichText::new(msg)
-                                    .size(11.5)
+                                    .size(FONT_MICRO)
                                     .monospace()
                                     .color(palette.warning),
                             );
@@ -1387,7 +1695,8 @@ impl ProfilesViewState {
 
                     ScrollArea::vertical()
                         .id_salt("cp_yaml_editor_scroll")
-                        .max_height(modal_h - 125.0)
+                        .drag_to_scroll(false)
+                        .max_height(modal_h - 130.0)
                         .show(ui, |ui| {
                             let hint = if is_loading {
                                 if i18n.is_zh() {
@@ -1410,45 +1719,86 @@ impl ProfilesViewState {
 
                     ui.add_space(10.0);
 
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                !is_loading && !snap.editing_profile_saving,
-                                egui::Button::new(i18n.tr(TextKey::CopyText)),
-                            )
-                            .clicked()
-                        {
-                            ctx.copy_text(self.editor_yaml_draft.clone());
+                    let is_saving = snap.editing_profile_saving;
+                    let can_save = !snap.editing_profile_loading
+                        && !is_saving
+                        && self.last_synced_revision.is_some()
+                        && is_valid_mapping;
+                    let cancel_lbl = i18n.tr(TextKey::Cancel);
+                    let save_label = if is_saving {
+                        if i18n.is_zh() {
+                            "保存中..."
+                        } else {
+                            "Saving..."
                         }
+                    } else {
+                        i18n.tr(TextKey::SaveAndReload)
+                    };
+                    let ftr_right_w = measure_icon_btn_width(
+                        ui,
+                        false,
+                        cancel_lbl,
+                        FONT_CAPTION,
+                        false,
+                        CONTROL_HEIGHT,
+                    ) + 8.0
+                        + measure_icon_btn_width(
+                            ui,
+                            true,
+                            save_label,
+                            FONT_CAPTION,
+                            true,
+                            CONTROL_HEIGHT,
+                        )
+                        + 2.0;
 
-                        ui.label(
-                            RichText::new(format!(
-                                "{} lines · {}",
-                                self.editor_yaml_draft.lines().count(),
-                                format_bytes(self.editor_yaml_draft.len() as u64)
-                            ))
-                            .size(11.5)
-                            .monospace()
-                            .color(palette.text_muted),
-                        );
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let is_saving = snap.editing_profile_saving;
-                            let can_save = !snap.editing_profile_loading
-                                && !is_saving
-                                && self.last_synced_revision.is_some()
-                                && matches!(yaml_check, Ok(ref v) if v.is_mapping());
-                            let save_label = if is_saving {
-                                if i18n.is_zh() {
-                                    "校验保存中..."
-                                } else {
-                                    "Validating..."
+                    split_row(
+                        ui,
+                        "cp_yaml_editor_ftr",
+                        CONTROL_HEIGHT,
+                        ftr_right_w,
+                        360.0,
+                        |ui, _w| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.add_enabled_ui(!is_loading && !is_saving, |ui| {
+                                if icon_secondary_button(
+                                    ui,
+                                    Some(VectorIcon::Copy),
+                                    i18n.tr(TextKey::CopyText),
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    ctx.copy_text(self.editor_yaml_draft.clone());
                                 }
-                            } else {
-                                i18n.tr(TextKey::SaveAndReload)
-                            };
+                            });
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} lines · {}",
+                                    self.editor_yaml_draft.lines().count(),
+                                    format_bytes(self.editor_yaml_draft.len() as u64)
+                                ))
+                                .size(FONT_MICRO)
+                                .monospace()
+                                .color(palette.text_muted),
+                            );
+                        },
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add_enabled_ui(!is_saving, |ui| {
+                                if icon_ghost_button(ui, None, cancel_lbl, palette).clicked() {
+                                    should_close = true;
+                                }
+                            });
                             ui.add_enabled_ui(can_save, |ui| {
-                                if accent_button(ui, save_label, palette).clicked() {
+                                if icon_primary_button(
+                                    ui,
+                                    Some(VectorIcon::Check),
+                                    save_label,
+                                    palette,
+                                )
+                                .clicked()
+                                {
                                     self.pending_save_base_rev =
                                         Some(snap.editing_profile_revision);
                                     let _ = cmd_tx.send(CoreCommand::SaveProfileRawYaml {
@@ -1457,18 +1807,8 @@ impl ProfilesViewState {
                                     });
                                 }
                             });
-
-                            if ui
-                                .add_enabled(
-                                    !is_saving,
-                                    egui::Button::new(i18n.tr(TextKey::Cancel)),
-                                )
-                                .clicked()
-                            {
-                                should_close = true;
-                            }
-                        });
-                    });
+                        },
+                    );
                 });
             });
 
@@ -1478,6 +1818,121 @@ impl ProfilesViewState {
             self.pending_save_base_rev = None;
         }
     }
+}
+
+fn paint_hairline_divider(ui: &mut Ui, width: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().line_segment(
+            [
+                pos2(rect.left(), rect.center().y),
+                pos2(rect.right(), rect.center().y),
+            ],
+            Stroke::new(1.0_f32, color),
+        );
+    }
+}
+
+fn measure_text_width(ui: &Ui, text: &str, font_size: f32, strong: bool) -> f32 {
+    let rt = if strong {
+        RichText::new(text).size(font_size).strong()
+    } else {
+        RichText::new(text).size(font_size)
+    };
+    WidgetText::from(rt)
+        .into_galley(
+            ui,
+            Some(TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Body,
+        )
+        .size()
+        .x
+        .ceil()
+}
+
+fn measure_neutral_tag_width(ui: &Ui, has_icon: bool, text: &str) -> f32 {
+    let text_w = ui.fonts(|f| {
+        f.layout_no_wrap(
+            text.to_string(),
+            FontId::monospace(FONT_MICRO),
+            Color32::WHITE,
+        )
+        .size()
+        .x
+        .ceil()
+    });
+    let icon_w = if has_icon { 11.0 + 3.5 } else { 0.0 };
+    14.0 + icon_w + text_w + 2.0
+}
+
+fn measure_status_dot_badge_width(ui: &Ui, text: &str) -> f32 {
+    let text_w = measure_text_width(ui, text, FONT_MICRO, false);
+    14.0 + 6.0 + 4.5 + text_w + 2.0
+}
+
+fn measure_segmented_width<T: Copy + PartialEq>(ui: &Ui, current: T, options: &[(T, &str)]) -> f32 {
+    let segs_w: f32 = options
+        .iter()
+        .map(|&(val, label)| {
+            let rt = if current == val {
+                RichText::new(label).size(FONT_CAPTION).strong()
+            } else {
+                RichText::new(label).size(FONT_CAPTION)
+            };
+            let g = WidgetText::from(rt).into_galley(
+                ui,
+                Some(TextWrapMode::Extend),
+                f32::INFINITY,
+                TextStyle::Button,
+            );
+            (g.size().x + 20.0).ceil().max(48.0)
+        })
+        .sum();
+    let gaps = (options.len().saturating_sub(1) as f32) * 2.0;
+    segs_w + gaps + 6.0
+}
+
+fn measure_icon_btn_width(
+    ui: &Ui,
+    has_icon: bool,
+    label: &str,
+    font_size: f32,
+    strong: bool,
+    height: f32,
+) -> f32 {
+    let rt = if strong {
+        RichText::new(label).size(font_size).strong()
+    } else {
+        RichText::new(label).size(font_size)
+    };
+    let galley = WidgetText::from(rt).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Button,
+    );
+    let icon_sz = (font_size + 1.5).clamp(12.0, 14.5);
+    let icon_w = if has_icon {
+        icon_sz + if label.is_empty() { 0.0 } else { 5.5 }
+    } else {
+        0.0
+    };
+    let pad_x = if height <= 25.0 {
+        7.5
+    } else if label.is_empty() {
+        0.0
+    } else {
+        11.0
+    };
+    let text_w = if label.is_empty() {
+        0.0
+    } else {
+        galley.size().x
+    };
+    (pad_x * 2.0 + icon_w + text_w)
+        .ceil()
+        .max(if label.is_empty() { height } else { 32.0 })
 }
 
 fn parse_interval_input(raw: &str) -> Result<Option<ProfileInterval>, &'static str> {
@@ -1510,11 +1965,19 @@ fn derive_name_from_url(url: &str) -> String {
     }
 }
 
-fn shorten_url(url: &str) -> String {
-    if url.chars().count() <= 40 {
-        return url.to_string();
+fn extract_domain_or_short(url: &str) -> String {
+    let stripped = url
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let host = stripped.split('/').next().unwrap_or(stripped);
+    if !host.is_empty() && host.chars().count() <= 34 {
+        return host.to_string();
     }
-    let prefix: String = url.chars().take(37).collect();
+    if stripped.chars().count() <= 34 {
+        return stripped.to_string();
+    }
+    let prefix: String = stripped.chars().take(33).collect();
     format!("{prefix}…")
 }
 
@@ -1541,4 +2004,110 @@ fn format_epoch_date(raw_ts: u64) -> Option<String> {
         .timestamp_opt(secs, 0)
         .single()
         .map(|dt| dt.format("%Y-%m-%d").to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemePalette;
+    use cp_types::{AppLanguage, SubscriptionUserInfo};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn profiles_source_contains_zero_emoji_or_rtl_layout() {
+        let src = include_str!("profiles.rs");
+        let code_body = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !code_body.contains("Layout::right_to_left"),
+            "profiles.rs must not use Layout::right_to_left"
+        );
+        for forbidden in [
+            '⚡', '🧩', '⏰', '👁', '📦', '🌍', '🔄', '🟢', '🔵', '🔴', '⚙', '▸', '▾', '▴', '✓',
+            '⚠', '✕', '●', '□',
+        ] {
+            assert!(
+                !code_body.contains(forbidden),
+                "forbidden symbol {forbidden:?} found in profiles.rs"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_egui_renders_equal_height_profiles_and_modals_without_panic() {
+        let mut snap = UiSnapshot::default();
+        let mut unknown = BTreeMap::new();
+        unknown.insert("autoUpdate".to_string(), serde_yaml_ng::Value::Bool(true));
+
+        snap.profiles.current = Some("remote-1".to_string());
+        snap.profiles.items = vec![
+            ProfileItem {
+                id: "remote-1".to_string(),
+                name: "主力远程订阅机场 Very Long Subscription Title".to_string(),
+                profile_type: "remote".to_string(),
+                url: Some("https://sub.example.com/api/v1/client/subscribe?token=abc".to_string()),
+                interval: Some(ProfileInterval::Minutes(60)),
+                updated: Some(1_735_000_000),
+                extra_info: None,
+                sub_info: Some(SubscriptionUserInfo {
+                    upload: 10 * 1024 * 1024 * 1024,
+                    download: 42 * 1024 * 1024 * 1024,
+                    total: 200 * 1024 * 1024 * 1024,
+                    expire: Some(1_799_000_000),
+                }),
+                overrides: vec!["ov-1".to_string()],
+                unknown,
+            },
+            ProfileItem {
+                id: "local-2".to_string(),
+                name: "本地静态开发配置".to_string(),
+                profile_type: "local".to_string(),
+                url: None,
+                interval: None,
+                updated: Some(1_735_000_000),
+                extra_info: None,
+                sub_info: None,
+                overrides: Vec::new(),
+                unknown: BTreeMap::new(),
+            },
+        ];
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let palette = ThemePalette::obsidian_dark();
+        let mut state = ProfilesViewState {
+            runtime_preview_open: true,
+            editor_profile_id: Some("remote-1".to_string()),
+            editor_profile_name: "主力远程订阅".to_string(),
+            editor_yaml_draft: "mixed-port: 7890\n".to_string(),
+            last_synced_revision: Some(1),
+            meta_profile_id: Some("remote-1".to_string()),
+            meta_name: "主力远程订阅".to_string(),
+            rules_profile_id: Some("remote-1".to_string()),
+            rules_profile_name: "主力远程订阅".to_string(),
+            rules_last_synced_rev: Some(1),
+            ..Default::default()
+        };
+        state
+            .rules_draft
+            .prepend
+            .push("DOMAIN-SUFFIX,openai.com,PROXY".to_string());
+
+        let ctx = egui::Context::default();
+        for (width, lang) in [
+            (960.0_f32, AppLanguage::ZhCn),
+            (720.0_f32, AppLanguage::EnUs),
+        ] {
+            let mut raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(width, 760.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw_input.take(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    state.show(ctx, ui, &snap, &palette, I18n::new(lang), &tx);
+                });
+            });
+        }
+    }
 }

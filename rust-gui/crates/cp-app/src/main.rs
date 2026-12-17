@@ -8,9 +8,9 @@ use cp_types::{CoreCommand, WindowController, WindowSavedState};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DISPLAY_VERSION: &str = env!("CP_DISPLAY_VERSION");
 const UPSTREAM_VERSION: &str = env!("CP_UPSTREAM_VERSION");
@@ -28,14 +28,14 @@ struct CliOptions {
 
 fn print_version() {
     println!(
-        "Clash Party Rust Native v{} (upstream {})",
+        "Clash Party v{} (upstream {})",
         DISPLAY_VERSION, UPSTREAM_VERSION
     );
 }
 
 fn print_help() {
     println!(
-        "Clash Party Rust Native v{} (upstream {})\n\
+        "Clash Party v{} (upstream {})\n\
          Repository: https://github.com/{}\n\n\
          USAGE:\n\
          \x20   clash-party [OPTIONS] [DEEP_LINK_URL]\n\n\
@@ -367,35 +367,11 @@ fn load_fallback_embedded_icon() -> Option<(Vec<u8>, u32, u32)> {
     Some((img.into_raw(), width, height))
 }
 
-#[cfg(target_os = "linux")]
-fn ensure_linux_gtk_and_indicator_ready() -> Result<()> {
-    const CANDIDATES: &[&str] = &[
-        "libayatana-appindicator3.so.1",
-        "libappindicator3.so.1",
-        "libayatana-appindicator3.so",
-        "libappindicator3.so",
-    ];
-
-    let mut indicator_loaded = false;
-    for candidate in CANDIDATES {
-        // SAFETY: Pre-probes whether an AppIndicator shared library is installed on the host
-        // before `libappindicator-sys`'s `Lazy::new` attempts initialization (which otherwise
-        // panics/aborts when missing). `mem::forget` keeps GType registrations resident.
-        if let Ok(lib) = unsafe { libloading::Library::new(candidate) } {
-            std::mem::forget(lib);
-            indicator_loaded = true;
-            break;
-        }
-    }
-
-    if !indicator_loaded {
-        anyhow::bail!(
-            "missing libayatana-appindicator3 / libappindicator3 shared library for Linux system tray"
-        );
-    }
-
-    gtk::init().context("gtk::init() failed on Linux display")?;
-    Ok(())
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Thread-safe native OS window & clipboard bridge solving Win32 hidden-window `WM_PAINT`
@@ -404,6 +380,7 @@ struct NativeWindowWaker {
     hwnd_raw: AtomicIsize,
     egui_ctx: Mutex<Option<egui::Context>>,
     visible_flag: AtomicBool,
+    last_show_ms: AtomicU64,
     ui_hibernating: Arc<AtomicBool>,
     snapshot: cp_ui::tray::SharedUiSnapshot,
 }
@@ -418,6 +395,7 @@ impl NativeWindowWaker {
             hwnd_raw: AtomicIsize::new(0),
             egui_ctx: Mutex::new(None),
             visible_flag: AtomicBool::new(initial_visible),
+            last_show_ms: AtomicU64::new(if initial_visible { now_unix_ms() } else { 0 }),
             ui_hibernating,
             snapshot,
         }
@@ -451,25 +429,46 @@ impl WindowController for NativeWindowWaker {
     fn show_and_focus(&self) {
         self.ui_hibernating.store(false, Ordering::Release);
         self.visible_flag.store(true, Ordering::Release);
-        self.snapshot.write().show_window_requested = true;
+        self.last_show_ms.store(now_unix_ms(), Ordering::Release);
+        {
+            let mut w = self.snapshot.write();
+            w.hide_window_requested = false;
+            w.show_window_requested = true;
+        }
 
         #[cfg(windows)]
         {
             let raw = self.hwnd_raw.load(Ordering::Acquire);
             if raw != 0 {
                 let hwnd = raw as windows_sys::Win32::Foundation::HWND;
-                // SAFETY: Restores `WS_VISIBLE` asynchronously via Win32 `ShowWindowAsync` before
-                // `ctx.request_repaint()` so Windows immediately delivers `WM_PAINT` to `winit`.
+                // SAFETY: On the owning UI thread, restores `WS_VISIBLE` synchronously via
+                // `ShowWindow` and brings `hwnd` to the foreground. Across threads (e.g. from
+                // `cp-win32-tray` or `cp-floating-capsule`), grants foreground activation rights
+                // via `AllowSetForegroundWindow` and posts `ShowWindowAsync` without any blocking
+                // cross-thread `SendMessage`.
                 unsafe {
-                    use windows_sys::Win32::UI::WindowsAndMessaging::{
-                        IsIconic, SetForegroundWindow, ShowWindowAsync, SW_RESTORE, SW_SHOW,
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentProcessId, GetCurrentThreadId,
                     };
-                    if IsIconic(hwnd) != 0 {
-                        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        AllowSetForegroundWindow, BringWindowToTop, GetWindowThreadProcessId,
+                        IsIconic, SetForegroundWindow, ShowWindow, ShowWindowAsync, SW_RESTORE,
+                        SW_SHOW,
+                    };
+                    let cmd = if IsIconic(hwnd) != 0 {
+                        SW_RESTORE
                     } else {
-                        let _ = ShowWindowAsync(hwnd, SW_SHOW);
+                        SW_SHOW
+                    };
+                    let owner_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+                    if owner_tid != 0 && owner_tid == GetCurrentThreadId() {
+                        let _ = ShowWindow(hwnd, cmd);
+                        let _ = BringWindowToTop(hwnd);
+                        let _ = SetForegroundWindow(hwnd);
+                    } else {
+                        let _ = AllowSetForegroundWindow(GetCurrentProcessId());
+                        let _ = ShowWindowAsync(hwnd, cmd);
                     }
-                    let _ = SetForegroundWindow(hwnd);
                 }
             }
         }
@@ -486,42 +485,40 @@ impl WindowController for NativeWindowWaker {
 
     fn hide_to_tray(&self, trim_working_set: bool) {
         self.visible_flag.store(false, Ordering::Release);
+        self.last_show_ms.store(0, Ordering::Release);
         self.ui_hibernating.store(true, Ordering::Release);
+        {
+            let mut w = self.snapshot.write();
+            w.show_window_requested = false;
+            w.open_command_palette_requested = false;
+            w.hide_window_requested = true;
+        }
 
         #[cfg(windows)]
         {
             let raw = self.hwnd_raw.load(Ordering::Acquire);
             if raw != 0 {
                 let hwnd = raw as windows_sys::Win32::Foundation::HWND;
-                // SAFETY: Asynchronously clears `WS_VISIBLE` (`SW_HIDE`) without blocking WndProc.
+                // SAFETY: Asynchronously clears `WS_VISIBLE` (`SW_HIDE`) without re-entrant WndProc recursion.
                 unsafe {
                     use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE};
                     let _ = ShowWindowAsync(hwnd, SW_HIDE);
                 }
-            } else if let Ok(guard) = self.egui_ctx.lock() {
-                if let Some(ctx) = guard.as_ref() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                    ctx.request_repaint();
-                }
-            }
-
-            if trim_working_set {
-                cp_core::platform::trim_current_process_working_set();
             }
         }
 
         #[cfg(not(windows))]
-        {
-            let _ = &self.hwnd_raw;
-            if let Ok(guard) = self.egui_ctx.lock() {
-                if let Some(ctx) = guard.as_ref() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                    ctx.request_repaint();
-                }
+        let _ = &self.hwnd_raw;
+
+        if let Ok(guard) = self.egui_ctx.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                ctx.request_repaint();
             }
-            if trim_working_set {
-                cp_core::platform::trim_current_process_working_set();
-            }
+        }
+
+        if trim_working_set {
+            cp_core::platform::trim_current_process_working_set();
         }
     }
 
@@ -534,31 +531,45 @@ impl WindowController for NativeWindowWaker {
     }
 
     fn is_visible(&self) -> bool {
+        if !self.visible_flag.load(Ordering::Acquire) {
+            return false;
+        }
         #[cfg(windows)]
         {
             let raw = self.hwnd_raw.load(Ordering::Acquire);
             if raw != 0 {
+                let since_show =
+                    now_unix_ms().saturating_sub(self.last_show_ms.load(Ordering::Acquire));
+                if since_show < 500 {
+                    return true;
+                }
                 let hwnd = raw as windows_sys::Win32::Foundation::HWND;
                 // SAFETY: Thread-safe read-only query of Win32 visibility and iconic flags.
-                let vis = unsafe {
+                return unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) != 0
                         && windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd) == 0
                 };
-                return vis;
             }
         }
-        self.visible_flag.load(Ordering::Acquire)
+        true
     }
 
     fn request_repaint(&self) {
-        let should_force_wake = {
+        let (should_force_wake, needs_fallback_pill) = {
             let s = self.snapshot.read();
-            s.show_window_requested || s.open_command_palette_requested || s.quit_requested
+            (
+                s.show_window_requested
+                    || s.hide_window_requested
+                    || s.open_command_palette_requested
+                    || s.quit_requested,
+                !cfg!(windows) && s.app_config.show_floating_window,
+            )
         };
         if should_force_wake {
             self.ui_hibernating.store(false, Ordering::Release);
         }
-        if should_force_wake || !self.ui_hibernating.load(Ordering::Acquire) {
+        if should_force_wake || needs_fallback_pill || !self.ui_hibernating.load(Ordering::Acquire)
+        {
             if let Ok(guard) = self.egui_ctx.lock() {
                 if let Some(ctx) = guard.as_ref() {
                     ctx.request_repaint();
@@ -729,9 +740,9 @@ impl WindowController for NativeWindowWaker {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 type ShellTraySlot = Arc<Mutex<Option<cp_ui::tray::SystemTrayController>>>;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 type ShellTraySlot = Option<cp_ui::tray::SystemTrayController>;
 
 /// Lightweight root `eframe::App` shell bridging `ClashPartyNativeApp`, `SystemTrayController`,
@@ -785,19 +796,14 @@ impl ClashPartyAppShell {
     }
 
     fn drop_tray(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Ok(mut guard) = self.tray.lock() {
             *guard = None;
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             self.tray = None;
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn has_tray(&self) -> bool {
-        self.tray.is_some()
     }
 
     fn perform_shutdown(&mut self) {
@@ -830,13 +836,6 @@ impl Drop for ClashPartyAppShell {
 
 impl eframe::App for ClashPartyAppShell {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        #[cfg(target_os = "linux")]
-        if self.has_tray() && gtk::is_initialized_main_thread() {
-            while gtk::events_pending() {
-                let _ = gtk::main_iteration_do(false);
-            }
-        }
-
         eframe::App::update(&mut self.inner, ctx, frame);
 
         if !self.ui_hibernating.load(Ordering::Acquire) {
@@ -845,13 +844,13 @@ impl eframe::App for ClashPartyAppShell {
 
         let (quit_requested, show_floating, theme_mode, wake_pending, release_on_close) = {
             let snap = self.core.snapshot.read();
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if let Ok(mut guard) = self.tray.lock() {
                 if let Some(tray) = guard.as_mut() {
                     tray.sync_from_snapshot(&snap);
                 }
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             if let Some(tray) = self.tray.as_mut() {
                 tray.sync_from_snapshot(&snap);
             }
@@ -884,11 +883,6 @@ impl eframe::App for ClashPartyAppShell {
         if quit_requested && !self.quit_dispatched {
             self.quit_dispatched = true;
             self.win_ctrl.request_close();
-        }
-
-        #[cfg(target_os = "linux")]
-        if self.has_tray() && !self.quit_dispatched {
-            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 
@@ -1018,17 +1012,17 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         Arc::clone(&win_ctrl_dyn),
     );
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let shared_tray_slot: ShellTraySlot = Arc::new(Mutex::new(None));
 
-    // Unified background state synchronizer: drives floating capsule, Windows tray icon/menus,
+    // Unified background state synchronizer: drives floating capsule, dedicated tray threads,
     // and main window wakeup/close even while `eframe::App::update` is completely hibernated.
     let background_sync: Arc<dyn Fn() + Send + Sync> = {
         let snap_ref = Arc::clone(&core.snapshot);
         let waker_ref = Arc::clone(&win_waker);
         let hibernating_ref = Arc::clone(&ui_hibernating);
         let capsule_ref = floating_capsule.clone();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let tray_slot_ref = Arc::clone(&shared_tray_slot);
 
         Arc::new(move || {
@@ -1048,7 +1042,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
             let mut cap = capsule_ref.clone();
             cap.sync(show_floating, is_dark);
 
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if let Ok(guard) = tray_slot_ref.lock() {
                 if let Some(tray) = guard.as_ref() {
                     tray.notify_background_sync();
@@ -1157,7 +1151,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     let win_ctrl_for_creator = Arc::clone(&win_ctrl_dyn);
     let hibernating_for_creator = Arc::clone(&ui_hibernating);
     let mut capsule_for_creator = floating_capsule;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let tray_slot_for_creator = Arc::clone(&shared_tray_slot);
 
     let run_res = eframe::run_native(
@@ -1170,57 +1164,29 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
 
             let mut initial_hidden = !initial_visible;
 
-            #[cfg(target_os = "linux")]
-            let can_init_tray = if !disable_tray {
-                match ensure_linux_gtk_and_indicator_ready() {
-                    Ok(()) => true,
+            let tray_opt = if !disable_tray {
+                match cp_ui::tray::init_system_tray(
+                    core.snapshot.clone(),
+                    core.cmd_tx.clone(),
+                    Arc::clone(&win_ctrl_for_creator),
+                ) {
+                    Ok(mut controller) => {
+                        let snap = core.snapshot.read();
+                        controller.sync_from_snapshot(&snap);
+                        Some(controller)
+                    }
                     Err(err) => {
                         tracing::warn!(
                             error = %err,
-                            "Linux GTK / AppIndicator initialization unavailable; continuing in window-only mode"
+                            "system tray initialization failed; continuing without tray"
                         );
-                        false
-                    }
-                }
-            } else {
-                false
-            };
-
-            #[cfg(not(target_os = "linux"))]
-            let can_init_tray = !disable_tray;
-
-            let tray_opt = if !disable_tray {
-                if can_init_tray {
-                    match cp_ui::tray::init_system_tray(
-                        core.snapshot.clone(),
-                        core.cmd_tx.clone(),
-                        Arc::clone(&win_ctrl_for_creator),
-                    ) {
-                        Ok(mut controller) => {
-                            let snap = core.snapshot.read();
-                            controller.sync_from_snapshot(&snap);
-                            Some(controller)
+                        if !initial_visible {
+                            initial_hidden = false;
+                            hibernating_for_creator.store(false, Ordering::Release);
+                            win_ctrl_for_creator.show_and_focus();
                         }
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "system tray initialization failed; continuing without tray"
-                            );
-                            if !initial_visible {
-                                initial_hidden = false;
-                                hibernating_for_creator.store(false, Ordering::Release);
-                                win_ctrl_for_creator.show_and_focus();
-                            }
-                            None
-                        }
+                        None
                     }
-                } else {
-                    if !initial_visible {
-                        initial_hidden = false;
-                        hibernating_for_creator.store(false, Ordering::Release);
-                        win_ctrl_for_creator.show_and_focus();
-                    }
-                    None
                 }
             } else {
                 None
@@ -1237,18 +1203,17 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 let s = core.snapshot.read();
                 (s.app_config.show_floating_window, s.app_config.app_theme)
             };
-            let init_dark =
-                cp_ui::theme::resolve_is_dark(init_theme, cc.egui_ctx.system_theme());
+            let init_dark = cp_ui::theme::resolve_is_dark(init_theme, cc.egui_ctx.system_theme());
             capsule_for_creator.sync(init_floating, init_dark);
 
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             let shell_tray = {
                 if let Ok(mut guard) = tray_slot_for_creator.lock() {
                     *guard = tray_opt;
                 }
                 tray_slot_for_creator
             };
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             let shell_tray = tray_opt;
 
             let inner = cp_ui::ClashPartyNativeApp::new(
@@ -1410,5 +1375,145 @@ mod tests {
         assert!(!detect_disable_app_log_in_yaml(
             "# disableAppLog: true\ndisableAppLog: false\n"
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_native_window_waker_show_hide_and_cross_thread_toggle_round_trip() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IsWindowVisible,
+            PeekMessageW, RegisterClassExW, TranslateMessage, MSG, PM_REMOVE, WNDCLASSEXW,
+            WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        unsafe extern "system" fn test_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe fn pump_pending_win32_messages() {
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+
+        let class_name: Vec<u16> = "ClashPartyWakerTestWnd\0".encode_utf16().collect();
+        let hwnd = unsafe {
+            let hinst = GetModuleHandleW(null());
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(test_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: null_mut(),
+                hCursor: null_mut(),
+                hbrBackground: null_mut(),
+                lpszMenuName: null(),
+                lpszClassName: class_name.as_ptr(),
+                hIconSm: null_mut(),
+            };
+            let _ = RegisterClassExW(&wc);
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_name.as_ptr(),
+                null(),
+                WS_POPUP,
+                -24_000,
+                -24_000,
+                320,
+                200,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            )
+        };
+        assert!(
+            !hwnd.is_null(),
+            "offscreen Win32 test window must be created"
+        );
+
+        let snap = cp_ui::tray::SharedUiSnapshot::default();
+        let hib = Arc::new(AtomicBool::new(true));
+        let waker = Arc::new(NativeWindowWaker::new(
+            false,
+            Arc::clone(&hib),
+            Arc::clone(&snap),
+        ));
+        waker.set_hwnd(hwnd as isize);
+
+        // 1. Starts hidden
+        assert!(!waker.is_visible());
+        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+
+        // 2. Cross-thread `show_and_focus` (simulating `cp-win32-tray` / `cp-floating-capsule` right-click Show)
+        {
+            let w_bg = Arc::clone(&waker);
+            std::thread::spawn(move || {
+                w_bg.show_and_focus();
+            })
+            .join()
+            .expect("tray thread show_and_focus");
+        }
+        // `is_visible()` must immediately report `true` even BEFORE Win32 message pump drains `ShowWindowAsync`!
+        assert!(waker.is_visible());
+        assert!(snap.read().show_window_requested);
+        assert!(!snap.read().hide_window_requested);
+        assert!(!hib.load(Ordering::Acquire));
+
+        unsafe {
+            pump_pending_win32_messages();
+            assert_ne!(
+                IsWindowVisible(hwnd),
+                0,
+                "Win32 HWND must become WS_VISIBLE"
+            );
+        }
+
+        // 3. Cross-thread `hide_to_tray` (simulating right-click Hide Main Window)
+        {
+            let w_bg = Arc::clone(&waker);
+            std::thread::spawn(move || {
+                w_bg.hide_to_tray(false);
+            })
+            .join()
+            .expect("tray thread hide_to_tray");
+        }
+        // `is_visible()` must immediately report `false` BEFORE `ShowWindowAsync(SW_HIDE)` drains!
+        assert!(!waker.is_visible());
+        assert!(!snap.read().show_window_requested);
+        assert!(snap.read().hide_window_requested);
+        assert!(hib.load(Ordering::Acquire));
+
+        unsafe {
+            pump_pending_win32_messages();
+            assert_eq!(IsWindowVisible(hwnd), 0, "Win32 HWND must clear WS_VISIBLE");
+        }
+
+        // 4. `toggle_visibility` round-trip (hidden -> shown -> hidden)
+        waker.toggle_visibility(false);
+        unsafe {
+            pump_pending_win32_messages();
+            assert!(waker.is_visible());
+            assert_ne!(IsWindowVisible(hwnd), 0);
+        }
+        waker.toggle_visibility(false);
+        unsafe {
+            pump_pending_win32_messages();
+            assert!(!waker.is_visible());
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

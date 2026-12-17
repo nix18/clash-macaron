@@ -168,8 +168,8 @@ fn inject_windows_pe_resources(manifest_dir: &Path, ver: &ResolvedVersion) {
         .set_version_info(winresource::VersionInfo::PRODUCTVERSION, packed_version)
         .set("FileVersion", &ver.release_version)
         .set("ProductVersion", &ver.release_version)
-        .set("ProductName", "Clash Party (Rust Native)")
-        .set("FileDescription", "Clash Party Native Rust GUI Client")
+        .set("ProductName", "Clash Party")
+        .set("FileDescription", "Clash Party Desktop Client")
         .set("OriginalFilename", "clash-party.exe");
 
     res.compile()

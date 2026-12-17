@@ -93,7 +93,7 @@ pub fn format_tray_tooltip(snap: &UiSnapshot) -> String {
         "TUN:OFF"
     };
     format!(
-        "Clash Party v{} ({})\n{} | {}\n↓ {}   ↑ {}",
+        "Clash Party v{} ({})\n{} | {}\nDL {}   UL {}",
         snap.display_version,
         mode_txt,
         sys_flag,
@@ -269,12 +269,12 @@ fn build_dynamic_tray_menu(
     actions.insert(item_show_hide.id().clone(), TrayAction::ToggleOrShowWindow);
     menu.append(&item_show_hide)?;
 
-    // 2. Show Floating Capsule
+    // 2. Show Floating Window
     let item_floating = CheckMenuItem::new(
         if zh {
-            "显示悬浮胶囊"
+            "显示悬浮窗"
         } else {
-            "Show Floating Capsule"
+            "Show Floating Window"
         },
         true,
         snap.app_config.show_floating_window,
@@ -368,8 +368,8 @@ fn build_dynamic_tray_menu(
             let mut group_submenus = Vec::with_capacity(visible_groups.len());
             for group in visible_groups {
                 let now_trimmed = group.now.trim();
-                let _ = snap.app_config.show_current_proxy_in_tray;
-                let title = if !now_trimmed.is_empty() {
+                let title = if snap.app_config.show_current_proxy_in_tray && !now_trimmed.is_empty()
+                {
                     format!(
                         "{}  [{}]",
                         escape_mnemonic(&group.name),
@@ -382,14 +382,14 @@ fn build_dynamic_tray_menu(
                 let group_sub = Submenu::new(title, true);
                 let bench_label = if group.testing {
                     if zh {
-                        "⏳ 测速中..."
+                        "测速中..."
                     } else {
-                        "⏳ Testing..."
+                        "Testing..."
                     }
                 } else if zh {
-                    "⚡ 延迟测试"
+                    "延迟测试"
                 } else {
-                    "⚡ Latency Test"
+                    "Latency Test"
                 };
                 let item_bench = MenuItem::new(bench_label, !group.testing, None);
                 actions.insert(
@@ -821,8 +821,106 @@ fn dispatch_tray_action(
     }
 }
 
+fn process_menu_action_id(
+    id: &MenuId,
+    actions: &RwLock<HashMap<MenuId, TrayAction>>,
+    snapshot: &Arc<RwLock<UiSnapshot>>,
+    cmd_tx: &UnboundedSender<CoreCommand>,
+    win_ctrl: &Arc<dyn WindowController>,
+    menu_dirty: &AtomicBool,
+) -> bool {
+    let matched = actions.read().get(id).cloned();
+    if let Some(action) = matched {
+        menu_dirty.store(true, Ordering::Release);
+        dispatch_tray_action(action, snapshot, cmd_tx, win_ctrl);
+        true
+    } else {
+        false
+    }
+}
+
+fn process_tray_icon_event(
+    event: &TrayIconEvent,
+    expected_tray_id: &tray_icon::TrayIconId,
+    snapshot: &Arc<RwLock<UiSnapshot>>,
+    win_ctrl: &Arc<dyn WindowController>,
+    menu_dirty: &AtomicBool,
+) -> bool {
+    if event.id() != expected_tray_id {
+        return false;
+    }
+    match event {
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } => {
+            let (is_toggle, release_on_close) = {
+                let s = snapshot.read();
+                (
+                    s.app_config
+                        .trigger_main_window_behavior
+                        .trim()
+                        .eq_ignore_ascii_case("toggle"),
+                    s.app_config.release_window_on_close,
+                )
+            };
+            if is_toggle {
+                win_ctrl.toggle_visibility(release_on_close);
+            } else {
+                win_ctrl.show_and_focus();
+            }
+            menu_dirty.store(true, Ordering::Release);
+            true
+        }
+        TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        } => {
+            let is_toggle = snapshot
+                .read()
+                .app_config
+                .trigger_main_window_behavior
+                .trim()
+                .eq_ignore_ascii_case("toggle");
+            if !is_toggle {
+                win_ctrl.show_and_focus();
+                menu_dirty.store(true, Ordering::Release);
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn drain_queued_tray_events(
+    expected_tray_id: &tray_icon::TrayIconId,
+    actions: &RwLock<HashMap<MenuId, TrayAction>>,
+    snapshot: &Arc<RwLock<UiSnapshot>>,
+    cmd_tx: &UnboundedSender<CoreCommand>,
+    win_ctrl: &Arc<dyn WindowController>,
+    menu_dirty: &AtomicBool,
+) -> bool {
+    let mut handled = false;
+    while let Ok(event) = MenuEvent::receiver().try_recv() {
+        if process_menu_action_id(&event.id, actions, snapshot, cmd_tx, win_ctrl, menu_dirty) {
+            handled = true;
+        }
+    }
+    while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+        if process_tray_icon_event(&event, expected_tray_id, snapshot, win_ctrl, menu_dirty) {
+            handled = true;
+        }
+    }
+    handled
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 type TraySyncWake = Arc<dyn Fn() + Send + Sync>;
 
+#[cfg(not(any(windows, target_os = "linux")))]
 fn spawn_menu_event_listener(
     actions: Arc<RwLock<HashMap<MenuId, TrayAction>>>,
     snapshot: Arc<RwLock<UiSnapshot>>,
@@ -840,10 +938,14 @@ fn spawn_menu_event_listener(
                 if !alive.load(Ordering::Acquire) {
                     break;
                 }
-                let matched = actions.read().get(&event.id).cloned();
-                if let Some(action) = matched {
-                    menu_dirty.store(true, Ordering::Release);
-                    dispatch_tray_action(action, &snapshot, &cmd_tx, &win_ctrl);
+                if process_menu_action_id(
+                    &event.id,
+                    &actions,
+                    &snapshot,
+                    &cmd_tx,
+                    &win_ctrl,
+                    &menu_dirty,
+                ) {
                     if let Some(ref wake) = tray_sync_wake {
                         wake();
                     }
@@ -852,10 +954,12 @@ fn spawn_menu_event_listener(
         });
 }
 
+#[cfg(not(any(windows, target_os = "linux")))]
 fn spawn_tray_click_listener(
     expected_tray_id: tray_icon::TrayIconId,
     snapshot: Arc<RwLock<UiSnapshot>>,
     win_ctrl: Arc<dyn WindowController>,
+    menu_dirty: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     tray_sync_wake: Option<TraySyncWake>,
 ) {
@@ -867,52 +971,16 @@ fn spawn_tray_click_listener(
                 if !alive.load(Ordering::Acquire) {
                     break;
                 }
-                if event.id() != &expected_tray_id {
-                    continue;
-                }
-                match event {
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } => {
-                        let (is_toggle, release_on_close) = {
-                            let s = snapshot.read();
-                            (
-                                s.app_config
-                                    .trigger_main_window_behavior
-                                    .trim()
-                                    .eq_ignore_ascii_case("toggle"),
-                                s.app_config.release_window_on_close,
-                            )
-                        };
-                        if is_toggle {
-                            win_ctrl.toggle_visibility(release_on_close);
-                        } else {
-                            win_ctrl.show_and_focus();
-                        }
-                        if let Some(ref wake) = tray_sync_wake {
-                            wake();
-                        }
+                if process_tray_icon_event(
+                    &event,
+                    &expected_tray_id,
+                    &snapshot,
+                    &win_ctrl,
+                    &menu_dirty,
+                ) {
+                    if let Some(ref wake) = tray_sync_wake {
+                        wake();
                     }
-                    TrayIconEvent::DoubleClick {
-                        button: MouseButton::Left,
-                        ..
-                    } => {
-                        let is_toggle = snapshot
-                            .read()
-                            .app_config
-                            .trigger_main_window_behavior
-                            .trim()
-                            .eq_ignore_ascii_case("toggle");
-                        if !is_toggle {
-                            win_ctrl.show_and_focus();
-                            if let Some(ref wake) = tray_sync_wake {
-                                wake();
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
         });
@@ -927,8 +995,8 @@ mod win32_tray_runner {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EndMenu, GetMessageW,
-        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
-        TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WM_APP, WNDCLASSEXW,
+        PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage,
+        GWLP_USERDATA, HWND_MESSAGE, MSG, PM_REMOVE, WM_APP, WM_QUIT, WNDCLASSEXW,
     };
 
     pub(super) const WM_APP_TRAY_SYNC: u32 = WM_APP + 0x41;
@@ -937,15 +1005,37 @@ mod win32_tray_runner {
     static BRIDGE_CLASS_ATOM: OnceLock<u16> = OnceLock::new();
 
     #[inline]
-    #[allow(clippy::unnecessary_cast)]
     unsafe fn get_bridge_userdata<T>(hwnd: HWND) -> *const T {
-        (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as isize) as *const T
+        #[cfg(target_pointer_width = "64")]
+        {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+                as *const T
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            (windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, GWLP_USERDATA)
+                as isize) as *const T
+        }
     }
 
     #[inline]
-    #[allow(clippy::unnecessary_cast)]
     unsafe fn set_bridge_userdata(hwnd: HWND, ptr_val: isize) {
-        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr_val as _);
+        #[cfg(target_pointer_width = "64")]
+        {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                ptr_val,
+            );
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongW(
+                hwnd,
+                GWLP_USERDATA,
+                ptr_val as i32,
+            );
+        }
     }
 
     unsafe extern "system" fn tray_bridge_wnd_proc(
@@ -1051,7 +1141,7 @@ mod win32_tray_runner {
 
                 // Point `GWLP_USERDATA` to `sync_thread` (`Arc<AtomicBool>` kept alive across the loop)
                 // so `WM_APP_TRAY_SYNC` dispatched inside `TrackPopupMenu` modal loops defers menu
-                // replacement safely until the popup closes.
+                // replacement safely until the popup closes and queued `WM_COMMAND` is dispatched.
                 let sync_flag_ptr = Arc::as_ptr(&sync_thread) as isize;
                 unsafe {
                     set_bridge_userdata(wake_hwnd, sync_flag_ptr);
@@ -1078,33 +1168,6 @@ mod win32_tray_runner {
                 };
 
                 let wake_raw = wake_hwnd as isize;
-                let sync_waker: Arc<dyn Fn() + Send + Sync> = {
-                    let flag = Arc::clone(&sync_thread);
-                    Arc::new(move || {
-                        if !flag.swap(true, Ordering::AcqRel) {
-                            post_bridge_message(wake_raw, WM_APP_TRAY_SYNC);
-                        }
-                    })
-                };
-
-                spawn_menu_event_listener(
-                    Arc::clone(&actions),
-                    Arc::clone(&snapshot),
-                    cmd_tx,
-                    Arc::clone(&win_ctrl),
-                    Arc::clone(&menu_dirty),
-                    Arc::clone(&alive_thread),
-                    Some(Arc::clone(&sync_waker)),
-                );
-
-                spawn_tray_click_listener(
-                    tray_id,
-                    Arc::clone(&snapshot),
-                    Arc::clone(&win_ctrl),
-                    Arc::clone(&alive_thread),
-                    Some(sync_waker),
-                );
-
                 let _ = init_tx.send(Ok(wake_raw));
 
                 // SAFETY: Standard Win32 message pump driving `TrayIcon` and `muda::Menu` on the
@@ -1112,18 +1175,56 @@ mod win32_tray_runner {
                 unsafe {
                     let mut msg: MSG = std::mem::zeroed();
                     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                        let mut should_quit = false;
+                        let mut need_sync = false;
+
                         if msg.hwnd == wake_hwnd && msg.message == WM_APP_TRAY_QUIT {
-                            break;
-                        }
-                        let direct_sync = msg.hwnd == wake_hwnd && msg.message == WM_APP_TRAY_SYNC;
-                        if !direct_sync {
+                            should_quit = true;
+                        } else if msg.hwnd == wake_hwnd && msg.message == WM_APP_TRAY_SYNC {
+                            need_sync = true;
+                        } else {
                             let _ = TranslateMessage(&msg);
                             let _ = DispatchMessageW(&msg);
                         }
-                        if !alive_thread.load(Ordering::Acquire) {
+
+                        // Drain ALL queued Win32 messages (crucially `WM_COMMAND` posted by
+                        // `TrackPopupMenu` on menu click!) BEFORE `core.sync` rebuilds `muda::Menu`
+                        // or overwrites `actions`.
+                        while !should_quit
+                            && PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0
+                        {
+                            if msg.message == WM_QUIT
+                                || (msg.hwnd == wake_hwnd && msg.message == WM_APP_TRAY_QUIT)
+                            {
+                                should_quit = true;
+                                break;
+                            } else if msg.hwnd == wake_hwnd && msg.message == WM_APP_TRAY_SYNC {
+                                need_sync = true;
+                            } else {
+                                let _ = TranslateMessage(&msg);
+                                let _ = DispatchMessageW(&msg);
+                            }
+                        }
+
+                        if drain_queued_tray_events(
+                            &tray_id,
+                            &actions,
+                            &snapshot,
+                            &cmd_tx,
+                            &win_ctrl,
+                            &menu_dirty,
+                        ) {
+                            need_sync = true;
+                        }
+
+                        if should_quit || !alive_thread.load(Ordering::Acquire) {
                             break;
                         }
-                        if direct_sync || sync_thread.swap(false, Ordering::AcqRel) {
+
+                        if need_sync
+                            || sync_thread.swap(false, Ordering::AcqRel)
+                            || menu_dirty.load(Ordering::Acquire)
+                        {
                             let explicit = pending_thread.write().take();
                             if let Some(ref s) = explicit {
                                 core.sync(s);
@@ -1149,6 +1250,136 @@ mod win32_tray_runner {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_gtk_tray_runner {
+    use super::*;
+    use std::time::Duration;
+
+    fn ensure_linux_gtk_and_indicator_ready() -> anyhow::Result<()> {
+        const CANDIDATES: &[&str] = &[
+            "libayatana-appindicator3.so.1",
+            "libappindicator3.so.1",
+            "libayatana-appindicator3.so",
+            "libappindicator3.so",
+        ];
+
+        let mut indicator_loaded = false;
+        for candidate in CANDIDATES {
+            // SAFETY: Pre-probes whether an AppIndicator shared library is installed on the host
+            // before `libappindicator-sys`'s `Lazy::new` attempts initialization (which otherwise
+            // panics/aborts when missing). `mem::forget` keeps GType registrations resident.
+            if let Ok(lib) = unsafe { libloading::Library::new(candidate) } {
+                std::mem::forget(lib);
+                indicator_loaded = true;
+                break;
+            }
+        }
+
+        if !indicator_loaded {
+            anyhow::bail!(
+                "missing libayatana-appindicator3 / libappindicator3 shared library for Linux system tray"
+            );
+        }
+
+        gtk::init().context("gtk::init() failed on Linux display")?;
+        Ok(())
+    }
+
+    pub(super) fn spawn_linux_tray_thread(
+        snapshot: Arc<RwLock<UiSnapshot>>,
+        cmd_tx: UnboundedSender<CoreCommand>,
+        win_ctrl: Arc<dyn WindowController>,
+        alive: Arc<AtomicBool>,
+        sync_queued: Arc<AtomicBool>,
+        pending_snap: Arc<RwLock<Option<UiSnapshot>>>,
+    ) -> anyhow::Result<std::thread::JoinHandle<()>> {
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(1);
+        let alive_thread = Arc::clone(&alive);
+        let sync_thread = Arc::clone(&sync_queued);
+        let pending_thread = Arc::clone(&pending_snap);
+
+        let join_handle = std::thread::Builder::new()
+            .name("cp-linux-gtk-tray".to_string())
+            .spawn(move || {
+                if let Err(err) = ensure_linux_gtk_and_indicator_ready() {
+                    let _ = init_tx.send(Err(err));
+                    return;
+                }
+
+                let actions = Arc::new(RwLock::new(HashMap::new()));
+                let menu_dirty = Arc::new(AtomicBool::new(false));
+                let initial_snap = snapshot.read().clone();
+
+                let (mut core, tray_id) = match TrayCoreState::new(
+                    &initial_snap,
+                    Arc::clone(&actions),
+                    Arc::clone(&win_ctrl),
+                    Arc::clone(&menu_dirty),
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                let _ = init_tx.send(Ok(()));
+
+                while alive_thread.load(Ordering::Acquire) {
+                    while gtk::events_pending() {
+                        let _ = gtk::main_iteration_do(false);
+                    }
+
+                    let mut need_sync = drain_queued_tray_events(
+                        &tray_id,
+                        &actions,
+                        &snapshot,
+                        &cmd_tx,
+                        &win_ctrl,
+                        &menu_dirty,
+                    );
+
+                    if sync_thread.swap(false, Ordering::AcqRel)
+                        || menu_dirty.load(Ordering::Acquire)
+                    {
+                        need_sync = true;
+                    }
+
+                    if need_sync {
+                        let explicit = pending_thread.write().take();
+                        if let Some(ref s) = explicit {
+                            core.sync(s);
+                        } else {
+                            let latest = snapshot.read().clone();
+                            core.sync(&latest);
+                        }
+                        while gtk::events_pending() {
+                            let _ = gtk::main_iteration_do(false);
+                        }
+                    }
+
+                    if !alive_thread.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    std::thread::park_timeout(Duration::from_millis(40));
+                }
+
+                drop(core);
+                while gtk::events_pending() {
+                    let _ = gtk::main_iteration_do(false);
+                }
+            })
+            .context("failed to spawn Linux GTK system tray thread")?;
+
+        init_rx
+            .recv()
+            .context("Linux GTK system tray thread exited during initialization")??;
+
+        Ok(join_handle)
+    }
+}
+
 /// Native OS system tray controller managing dynamic 4-color state icons and full-featured `muda` context menu.
 #[cfg(windows)]
 pub struct SystemTrayController {
@@ -1159,7 +1390,15 @@ pub struct SystemTrayController {
     join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub struct SystemTrayController {
+    sync_queued: Arc<AtomicBool>,
+    pending_snap: Arc<RwLock<Option<UiSnapshot>>>,
+    alive: Arc<AtomicBool>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub struct SystemTrayController {
     core: TrayCoreState,
     alive: Arc<AtomicBool>,
@@ -1175,6 +1414,13 @@ impl Drop for SystemTrayController {
                 win32_tray_runner::WM_APP_TRAY_QUIT,
             );
             if let Some(handle) = self.join_handle.take() {
+                let _ = handle.join();
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(handle) = self.join_handle.take() {
+                handle.thread().unpark();
                 let _ = handle.join();
             }
         }
@@ -1208,7 +1454,28 @@ pub fn init_system_tray(
         })
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let alive = Arc::new(AtomicBool::new(true));
+        let sync_queued = Arc::new(AtomicBool::new(false));
+        let pending_snap = Arc::new(RwLock::new(None));
+        let join_handle = linux_gtk_tray_runner::spawn_linux_tray_thread(
+            snapshot,
+            cmd_tx,
+            win_ctrl,
+            Arc::clone(&alive),
+            Arc::clone(&sync_queued),
+            Arc::clone(&pending_snap),
+        )?;
+        Ok(SystemTrayController {
+            sync_queued,
+            pending_snap,
+            alive,
+            join_handle: Some(join_handle),
+        })
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let actions = Arc::new(RwLock::new(HashMap::new()));
         let menu_dirty = Arc::new(AtomicBool::new(false));
@@ -1222,16 +1489,30 @@ pub fn init_system_tray(
             Arc::clone(&menu_dirty),
         )?;
 
+        let sync_wake: TraySyncWake = {
+            let wc = Arc::clone(&win_ctrl);
+            Arc::new(move || {
+                wc.request_repaint();
+            })
+        };
+
         spawn_menu_event_listener(
             actions,
             Arc::clone(&snapshot),
             cmd_tx,
             Arc::clone(&win_ctrl),
+            Arc::clone(&menu_dirty),
+            Arc::clone(&alive),
+            Some(Arc::clone(&sync_wake)),
+        );
+        spawn_tray_click_listener(
+            tray_id,
+            snapshot,
+            win_ctrl,
             menu_dirty,
             Arc::clone(&alive),
-            None,
+            Some(sync_wake),
         );
-        spawn_tray_click_listener(tray_id, snapshot, win_ctrl, Arc::clone(&alive), None);
 
         Ok(SystemTrayController { core, alive })
     }
@@ -1252,21 +1533,181 @@ impl SystemTrayController {
             }
         }
 
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            *self.pending_snap.write() = Some(snap.clone());
+            if !self.sync_queued.swap(true, Ordering::AcqRel) {
+                if let Some(ref handle) = self.join_handle {
+                    handle.thread().unpark();
+                }
+            }
+        }
+
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             self.core.sync(snap);
         }
     }
 
-    /// Lightweight wake hook for background telemetry notifications on Windows (reads latest `UiSnapshot`
-    /// directly on the Win32 tray thread without cloning on the caller thread).
-    #[cfg(windows)]
+    /// Lightweight wake hook for background telemetry notifications on Windows and Linux (reads latest
+    /// `UiSnapshot` directly on the dedicated tray thread without cloning on the caller thread).
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn notify_background_sync(&self) {
+        #[cfg(windows)]
         if !self.sync_queued.swap(true, Ordering::AcqRel) {
             win32_tray_runner::post_bridge_message(
                 self.wake_hwnd,
                 win32_tray_runner::WM_APP_TRAY_SYNC,
             );
         }
+
+        #[cfg(target_os = "linux")]
+        if !self.sync_queued.swap(true, Ordering::AcqRel) {
+            if let Some(ref handle) = self.join_handle {
+                handle.thread().unpark();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cp_types::{ProxyGroupView, ProxyNodeView};
+
+    struct MockWinCtrl {
+        visible: AtomicBool,
+        show_calls: std::sync::atomic::AtomicUsize,
+        hide_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MockWinCtrl {
+        fn new(initial_visible: bool) -> Self {
+            Self {
+                visible: AtomicBool::new(initial_visible),
+                show_calls: std::sync::atomic::AtomicUsize::new(0),
+                hide_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl WindowController for MockWinCtrl {
+        fn show_and_focus(&self) {
+            self.visible.store(true, Ordering::Release);
+            self.show_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+
+        fn hide_to_tray(&self, _trim_working_set: bool) {
+            self.visible.store(false, Ordering::Release);
+            self.hide_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+
+        fn toggle_visibility(&self, trim_working_set: bool) {
+            if self.is_visible() {
+                self.hide_to_tray(trim_working_set);
+            } else {
+                self.show_and_focus();
+            }
+        }
+
+        fn is_visible(&self) -> bool {
+            self.visible.load(Ordering::Acquire)
+        }
+
+        fn request_repaint(&self) {}
+        fn request_close(&self) {}
+        fn copy_to_clipboard(&self, _text: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn tray_menu_show_hide_action_round_trip_and_proxy_title_respect_flags() {
+        let mut snap = UiSnapshot::default();
+        snap.app_config.proxy_in_tray = true;
+        snap.app_config.show_current_proxy_in_tray = false;
+        Arc::make_mut(&mut snap.groups).push(ProxyGroupView {
+            name: "Proxy".to_string(),
+            group_type: "Selector".to_string(),
+            now: "HK-01".to_string(),
+            all: vec![ProxyNodeView {
+                name: "HK-01".to_string(),
+                proxy_type: "VLESS".to_string(),
+                alive: true,
+                delay_ms: Some(28),
+                udp: true,
+                smart_weight: None,
+                provider_name: None,
+            }],
+            hidden: false,
+            testing: false,
+        });
+
+        let sig_hidden = TrayDynamicSignature::from_snapshot(&snap, false);
+        let sig_visible = TrayDynamicSignature::from_snapshot(&snap, true);
+        assert_ne!(
+            sig_hidden, sig_visible,
+            "window visibility change must invalidate tray dynamic signature"
+        );
+
+        let snapshot = Arc::new(RwLock::new(snap.clone()));
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mock_ctrl = Arc::new(MockWinCtrl::new(true));
+        let win_ctrl: Arc<dyn WindowController> = mock_ctrl.clone();
+        let menu_dirty = AtomicBool::new(false);
+
+        // 1. Build menu while window is visible -> click Show/Hide item -> must hide window
+        let (_menu_vis, actions_vis) =
+            build_dynamic_tray_menu(&snap, win_ctrl.is_visible()).expect("build visible tray menu");
+        let show_hide_id_vis = actions_vis
+            .iter()
+            .find_map(|(id, act)| matches!(act, TrayAction::ToggleOrShowWindow).then(|| id.clone()))
+            .expect("ToggleOrShowWindow action in visible menu");
+        let actions_lock = RwLock::new(actions_vis);
+
+        assert!(process_menu_action_id(
+            &show_hide_id_vis,
+            &actions_lock,
+            &snapshot,
+            &cmd_tx,
+            &win_ctrl,
+            &menu_dirty,
+        ));
+        assert!(menu_dirty.swap(false, Ordering::AcqRel));
+        assert!(!win_ctrl.is_visible());
+        assert_eq!(
+            mock_ctrl
+                .hide_calls
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+
+        // 2. Rebuild menu while window is hidden -> click Show/Hide item -> must show & focus window
+        let (_menu_hid, actions_hid) =
+            build_dynamic_tray_menu(&snap, win_ctrl.is_visible()).expect("build hidden tray menu");
+        let show_hide_id_hid = actions_hid
+            .iter()
+            .find_map(|(id, act)| matches!(act, TrayAction::ToggleOrShowWindow).then(|| id.clone()))
+            .expect("ToggleOrShowWindow action in hidden menu");
+        *actions_lock.write() = actions_hid;
+
+        assert!(process_menu_action_id(
+            &show_hide_id_hid,
+            &actions_lock,
+            &snapshot,
+            &cmd_tx,
+            &win_ctrl,
+            &menu_dirty,
+        ));
+        assert!(menu_dirty.load(Ordering::Acquire));
+        assert!(win_ctrl.is_visible());
+        assert_eq!(
+            mock_ctrl
+                .show_calls
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
     }
 }

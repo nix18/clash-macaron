@@ -8,16 +8,18 @@ pub mod settings;
 pub mod traffic_logs;
 
 use crate::i18n::I18n;
-use crate::theme::{tint_fill, ThemePalette};
-use cp_types::{AppConfig, CoreCommand, OutboundMode, ProxyGroupView};
-use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Response, RichText,
-    Sense, Stroke, TextEdit, Ui,
+use crate::icons::{
+    icon_danger_button, icon_ghost_button, icon_pill_badge, icon_primary_button,
+    icon_secondary_button,
 };
+use crate::primitives::{segmented_control, vector_search_capsule};
+use crate::theme::ThemePalette;
+use cp_types::{AppConfig, CoreCommand, OutboundMode, ProxyGroupView};
+use egui::{pos2, vec2, Color32, CornerRadius, Response, Sense, Stroke, StrokeKind, Ui};
 
-/// Smooth animated iOS/macOS-style pill toggle switch.
+/// Smooth animated desktop pill toggle switch (`36 x 20 px`).
 pub fn toggle_switch(ui: &mut Ui, on: &mut bool, palette: &ThemePalette) -> Response {
-    let desired_size = vec2(38.0, 20.0);
+    let desired_size = vec2(36.0, 20.0);
     let (rect, mut response) = ui.allocate_exact_size(desired_size, Sense::click());
     if response.clicked() {
         *on = !*on;
@@ -27,14 +29,14 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool, palette: &ThemePalette) -> Resp
     let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
     if ui.is_rect_visible(rect) {
         let bg_off = if palette.is_dark {
-            Color32::from_rgb(0x2B, 0x33, 0x46)
+            Color32::from_rgb(0x27, 0x2E, 0x3F)
         } else {
             Color32::from_rgb(0xCB, 0xD5, 0xE1)
         };
         let bg = lerp_color(bg_off, palette.accent, how_on);
         let radius = (rect.height() * 0.5).round() as u8;
         let stroke_col = if response.hovered() {
-            palette.accent
+            palette.border_strong
         } else {
             Color32::TRANSPARENT
         };
@@ -44,7 +46,7 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool, palette: &ThemePalette) -> Resp
             CornerRadius::same(radius),
             bg,
             Stroke::new(1.0_f32, stroke_col),
-            egui::StrokeKind::Inside,
+            StrokeKind::Inside,
         );
 
         let circle_r = rect.height() * 0.5 - 2.5;
@@ -65,8 +67,7 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(mix(ar, br), mix(ag, bg), mix(ab, bb), mix(aa, ba))
 }
 
-/// Fixed 28.0px height rounded search capsule that aligns with 0px vertical error alongside
-/// standard 28.0px toolbar buttons and `ComboBox` controls.
+/// Exact `30.0px` height vector-icon search input box.
 pub fn search_input_capsule(
     ui: &mut Ui,
     query: &mut String,
@@ -74,216 +75,67 @@ pub fn search_input_capsule(
     width: f32,
     palette: &ThemePalette,
 ) -> Response {
-    let target_w = width.max(108.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(target_w, 28.0), Sense::hover());
-    let bg_idx = ui.painter().add(egui::Shape::Noop);
-
-    let inner_rect = rect.shrink2(vec2(8.0, 0.0));
-    let mut child_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(inner_rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    child_ui.spacing_mut().interact_size.y = 20.0;
-    child_ui.spacing_mut().item_spacing.x = 5.0;
-
-    let (icon_rect, _) = child_ui.allocate_exact_size(vec2(14.0, 20.0), Sense::hover());
-    child_ui.painter().text(
-        icon_rect.center(),
-        Align2::CENTER_CENTER,
-        "🔍",
-        FontId::proportional(12.0),
-        palette.text_muted,
-    );
-
-    let has_clear = !query.is_empty();
-    let clear_reserve = if has_clear { 23.0 } else { 0.0 };
-    let edit_w = (inner_rect.width() - 19.0 - clear_reserve).max(36.0);
-
-    let text_resp = child_ui.add(
-        TextEdit::singleline(query)
-            .hint_text(hint)
-            .desired_width(edit_w)
-            .frame(false),
-    );
-
-    if has_clear {
-        let (clear_rect, clear_resp) =
-            child_ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-        if clear_resp.hovered() {
-            child_ui.painter().rect_filled(
-                clear_rect,
-                CornerRadius::same(4),
-                tint_fill(palette.text_muted, 0.20),
-            );
-        }
-        child_ui.painter().text(
-            clear_rect.center(),
-            Align2::CENTER_CENTER,
-            "✕",
-            FontId::proportional(10.5),
-            if clear_resp.hovered() {
-                palette.text_primary
-            } else {
-                palette.text_muted
-            },
-        );
-        if clear_resp.clicked() {
-            query.clear();
-        }
-    }
-
-    let border_col = if text_resp.has_focus() {
-        palette.accent
-    } else if text_resp.hovered() {
-        tint_fill(palette.accent, 0.55)
-    } else {
-        palette.border
-    };
-    ui.painter().set(
-        bg_idx,
-        egui::Shape::rect_filled(rect, CornerRadius::same(8), palette.bg_input),
-    );
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0_f32, border_col),
-        egui::StrokeKind::Inside,
-    );
-
-    text_resp
+    vector_search_capsule(ui, query, hint, width, palette)
 }
 
-/// Renders a compact rounded pill badge.
+/// Compact rounded pill badge without emoji dependencies.
 pub fn pill_badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
-    egui::Frame::new()
-        .fill(bg)
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(fg));
-        });
+    icon_pill_badge(ui, None, text, fg, bg);
 }
 
-/// Primary vibrant electric-blue CTA button.
+/// Primary CTA button (`30.0px` height, `6px` radius).
+pub fn primary_button(ui: &mut Ui, label: &str, palette: &ThemePalette) -> Response {
+    icon_primary_button(ui, None, label, palette)
+}
+
+/// Alias for [`primary_button`].
 pub fn accent_button(ui: &mut Ui, label: &str, palette: &ThemePalette) -> Response {
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .size(12.5)
-            .strong()
-            .color(Color32::WHITE),
-    )
-    .fill(palette.accent)
-    .stroke(Stroke::new(1.0_f32, palette.accent))
-    .corner_radius(CornerRadius::same(8));
-    ui.add(btn)
+    icon_primary_button(ui, None, label, palette)
 }
 
-/// Tinted secondary action button.
+/// Neutral secondary outline button (`30.0px` height, `6px` radius, 1px hairline border).
+pub fn secondary_button(ui: &mut Ui, label: &str, palette: &ThemePalette) -> Response {
+    icon_secondary_button(ui, None, label, palette)
+}
+
+/// Borderless ghost button (`30.0px` height).
+pub fn ghost_button(ui: &mut Ui, label: &str, palette: &ThemePalette) -> Response {
+    icon_ghost_button(ui, None, label, palette)
+}
+
+/// Restrained destructive button (`30.0px` height).
+pub fn danger_button(
+    ui: &mut Ui,
+    label: &str,
+    confirming: bool,
+    palette: &ThemePalette,
+) -> Response {
+    icon_danger_button(ui, None, label, confirming, palette)
+}
+
+/// Legacy shim mapped to restrained neutral secondary button (or destructive when `tone == palette.danger`)
+/// so multi-color rainbow button soup is eliminated everywhere.
 pub fn tinted_button(ui: &mut Ui, label: &str, tone: Color32, palette: &ThemePalette) -> Response {
-    let fill = tint_fill(tone, if palette.is_dark { 0.18 } else { 0.12 });
-    let btn = egui::Button::new(RichText::new(label).size(12.0).strong().color(tone))
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, tint_fill(tone, 0.45)))
-        .corner_radius(CornerRadius::same(8));
-    ui.add(btn)
+    if tone == palette.danger {
+        icon_danger_button(ui, None, label, false, palette)
+    } else {
+        icon_secondary_button(ui, None, label, palette)
+    }
 }
 
-/// Three-way segmented selector for `OutboundMode` (`Rule` / `Global` / `Direct`).
+/// Restrained 3-way segmented selector for `OutboundMode` (`Rule` / `Global` / `Direct`, exact `30.0px` height).
 pub fn outbound_mode_segmented(
     ui: &mut Ui,
     current: OutboundMode,
     palette: &ThemePalette,
     i18n: I18n,
 ) -> Option<OutboundMode> {
-    let mut clicked_mode = None;
-    egui::Frame::new()
-        .fill(palette.bg_input)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(3))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            ui.horizontal(|ui| {
-                for candidate in [
-                    OutboundMode::Rule,
-                    OutboundMode::Global,
-                    OutboundMode::Direct,
-                ] {
-                    let active = current == candidate;
-                    let mode_col = palette.outbound_mode_color(candidate);
-                    let fill = if active {
-                        mode_col
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let fg = if active {
-                        Color32::WHITE
-                    } else {
-                        palette.text_secondary
-                    };
-                    let btn = egui::Button::new(
-                        RichText::new(i18n.mode_label(candidate))
-                            .size(12.5)
-                            .strong()
-                            .color(fg),
-                    )
-                    .fill(fill)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(vec2(54.0, 24.0));
-
-                    if ui.add(btn).clicked() && !active {
-                        clicked_mode = Some(candidate);
-                    }
-                }
-            });
-        });
-    clicked_mode
-}
-
-/// Styled metric summary tile used across Connections, Traffic/Logs, and Native HUD.
-pub fn stat_metric_tile(
-    ui: &mut Ui,
-    title: &str,
-    value: &str,
-    subtitle: Option<&str>,
-    accent: Color32,
-    palette: &ThemePalette,
-    min_width: f32,
-) {
-    egui::Frame::new()
-        .fill(palette.bg_card)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_min_width(min_width);
-            ui.horizontal(|ui| {
-                let (bar_rect, _) = ui.allocate_exact_size(vec2(3.5, 34.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(bar_rect, CornerRadius::same(2), accent);
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        RichText::new(title)
-                            .size(11.5)
-                            .color(palette.text_secondary),
-                    );
-                    ui.label(
-                        RichText::new(value)
-                            .size(16.0)
-                            .strong()
-                            .monospace()
-                            .color(palette.text_primary),
-                    );
-                    if let Some(sub) = subtitle {
-                        ui.label(RichText::new(sub).size(10.5).color(palette.text_muted));
-                    }
-                });
-            });
-        });
+    let options = [
+        (OutboundMode::Rule, i18n.mode_label(OutboundMode::Rule)),
+        (OutboundMode::Global, i18n.mode_label(OutboundMode::Global)),
+        (OutboundMode::Direct, i18n.mode_label(OutboundMode::Direct)),
+    ];
+    segmented_control(ui, current, &options, palette)
 }
 
 /// Builds `CoreCommand::UpdateAppPreferences` from an `AppConfig` snapshot.

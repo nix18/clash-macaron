@@ -2252,6 +2252,7 @@ pub struct UiSnapshot {
     pub runtime_config_loading: bool,
     pub toasts: Vec<ToastMessage>,
     pub show_window_requested: bool,
+    pub hide_window_requested: bool,
     pub open_command_palette_requested: bool,
     pub quit_requested: bool,
 }
@@ -2259,7 +2260,7 @@ pub struct UiSnapshot {
 impl Default for UiSnapshot {
     fn default() -> Self {
         Self {
-            display_version: "2.0.5.2".to_string(),
+            display_version: "2.0.5.3".to_string(),
             upstream_version: "2.0.5".to_string(),
             core_version: String::new(),
             core_running: false,
@@ -2298,6 +2299,7 @@ impl Default for UiSnapshot {
             runtime_config_loading: false,
             toasts: Vec::new(),
             show_window_requested: false,
+            hide_window_requested: false,
             open_command_palette_requested: false,
             quit_requested: false,
         }

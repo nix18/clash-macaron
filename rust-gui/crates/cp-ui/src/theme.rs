@@ -8,7 +8,17 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-/// Latency classification tiers for proxy delay badges.
+/// Strict 5-step typographic scale across the entire UI (modeled on Rerun `re_ui` & Zed `gpui`).
+pub const FONT_MICRO: f32 = 11.0;
+pub const FONT_CAPTION: f32 = 12.0;
+pub const FONT_BODY: f32 = 13.0;
+pub const FONT_TITLE: f32 = 15.0;
+pub const FONT_DISPLAY: f32 = 18.0;
+
+/// Unified height for all single-line controls (buttons, inputs, search boxes, combo boxes, segmented controls).
+pub const CONTROL_HEIGHT: f32 = 30.0;
+
+/// Latency classification tiers for proxy delay indicators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LatencyTier {
     /// `< 120ms` — Emerald green
@@ -33,9 +43,7 @@ pub fn classify_delay(alive: bool, delay_ms: Option<u32>) -> LatencyTier {
     }
 }
 
-/// High-craft dual-theme color system:
-/// - **Obsidian** (Dark): Graphite slate-blue layered surfaces (`#0F1117` / `#161922` / `#1E2330`)
-/// - **Porcelain** (Light): Crisp daylight surfaces (`#F3F5F9` / `#F8FAFC` / `#FFFFFF`)
+/// Restrained 4-tier neutral surface & semantic design tokens (Obsidian Dark / Porcelain Light v2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePalette {
     pub is_dark: bool,
@@ -43,14 +51,20 @@ pub struct ThemePalette {
     pub bg_sidebar: Color32,
     pub bg_panel: Color32,
     pub bg_card: Color32,
+    pub bg_control: Color32,
     pub bg_card_hover: Color32,
     pub bg_input: Color32,
-    pub border: Color32,
+    pub bg_active: Color32,
     pub border_subtle: Color32,
+    pub border: Color32,
+    pub border_strong: Color32,
+    pub accent_border: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
     pub accent: Color32,
+    pub accent_hover: Color32,
+    pub chart_down: Color32,
     pub accent_cyan: Color32,
     pub accent_soft_bg: Color32,
     pub success: Color32,
@@ -59,49 +73,65 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// Obsidian dark graphite-blue theme.
+    /// Obsidian v2 dark neutral-carbon theme.
     pub const fn obsidian_dark() -> Self {
+        let bg_active = Color32::from_rgb(0x17, 0x20, 0x33);
+        let chart_down = Color32::from_rgb(0x38, 0xBD, 0xF8);
         Self {
             is_dark: true,
-            bg_base: Color32::from_rgb(0x0F, 0x11, 0x17),
-            bg_sidebar: Color32::from_rgb(0x13, 0x16, 0x1F),
-            bg_panel: Color32::from_rgb(0x16, 0x19, 0x22),
-            bg_card: Color32::from_rgb(0x1E, 0x23, 0x30),
-            bg_card_hover: Color32::from_rgb(0x26, 0x2D, 0x3D),
-            bg_input: Color32::from_rgb(0x12, 0x15, 0x1E),
-            border: Color32::from_rgb(0x2A, 0x31, 0x43),
-            border_subtle: Color32::from_rgb(0x20, 0x26, 0x34),
-            text_primary: Color32::from_rgb(0xF1, 0xF5, 0xF9),
-            text_secondary: Color32::from_rgb(0x94, 0xA3, 0xB8),
-            text_muted: Color32::from_rgb(0x64, 0x74, 0x8B),
+            bg_base: Color32::from_rgb(0x0B, 0x0D, 0x11),
+            bg_sidebar: Color32::from_rgb(0x11, 0x14, 0x1B),
+            bg_panel: Color32::from_rgb(0x0F, 0x12, 0x18),
+            bg_card: Color32::from_rgb(0x15, 0x19, 0x22),
+            bg_control: Color32::from_rgb(0x1A, 0x1F, 0x2B),
+            bg_card_hover: Color32::from_rgb(0x1D, 0x22, 0x2E),
+            bg_input: Color32::from_rgb(0x0E, 0x11, 0x17),
+            bg_active,
+            border_subtle: Color32::from_rgb(0x1C, 0x21, 0x2D),
+            border: Color32::from_rgb(0x23, 0x29, 0x38),
+            border_strong: Color32::from_rgb(0x31, 0x3A, 0x4E),
+            accent_border: Color32::from_rgb(0x28, 0x43, 0x7A),
+            text_primary: Color32::from_rgb(0xF3, 0xF5, 0xF8),
+            text_secondary: Color32::from_rgb(0x94, 0x9F, 0xB1),
+            text_muted: Color32::from_rgb(0x5F, 0x6B, 0x7C),
             accent: Color32::from_rgb(0x3B, 0x82, 0xF6),
-            accent_cyan: Color32::from_rgb(0x06, 0xB6, 0xD4),
-            accent_soft_bg: Color32::from_rgba_premultiplied(0x10, 0x24, 0x46, 0x58),
-            success: Color32::from_rgb(0x10, 0xB9, 0x81),
+            accent_hover: Color32::from_rgb(0x25, 0x63, 0xEB),
+            chart_down,
+            accent_cyan: chart_down,
+            accent_soft_bg: bg_active,
+            success: Color32::from_rgb(0x1F, 0xC1, 0x6B),
             warning: Color32::from_rgb(0xF5, 0x9E, 0x0B),
-            danger: Color32::from_rgb(0xEF, 0x44, 0x44),
+            danger: Color32::from_rgb(0xF0, 0x44, 0x38),
         }
     }
 
-    /// Porcelain pure bright daylight theme.
+    /// Porcelain v2 crisp daylight theme.
     pub const fn porcelain_light() -> Self {
+        let bg_active = Color32::from_rgb(0xF0, 0xF5, 0xFF);
+        let chart_down = Color32::from_rgb(0x02, 0x84, 0xC7);
         Self {
             is_dark: false,
-            bg_base: Color32::from_rgb(0xF3, 0xF6, 0xFB),
-            bg_sidebar: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            bg_panel: Color32::from_rgb(0xF8, 0xFA, 0xFC),
+            bg_base: Color32::from_rgb(0xF6, 0xF8, 0xFA),
+            bg_sidebar: Color32::from_rgb(0xF0, 0xF3, 0xF6),
+            bg_panel: Color32::from_rgb(0xEE, 0xF1, 0xF5),
             bg_card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            bg_card_hover: Color32::from_rgb(0xEE, 0xF3, 0xFB),
-            bg_input: Color32::from_rgb(0xEE, 0xF2, 0xF7),
-            border: Color32::from_rgb(0xDC, 0xE3, 0xEE),
-            border_subtle: Color32::from_rgb(0xE9, 0xEE, 0xF5),
-            text_primary: Color32::from_rgb(0x0F, 0x17, 0x2A),
-            text_secondary: Color32::from_rgb(0x47, 0x55, 0x69),
-            text_muted: Color32::from_rgb(0x8A, 0x99, 0xAD),
+            bg_control: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            bg_card_hover: Color32::from_rgb(0xF3, 0xF5, 0xF8),
+            bg_input: Color32::from_rgb(0xEE, 0xF1, 0xF5),
+            bg_active,
+            border_subtle: Color32::from_rgb(0xEA, 0xEC, 0xEF),
+            border: Color32::from_rgb(0xE2, 0xE7, 0xEE),
+            border_strong: Color32::from_rgb(0xCB, 0xD2, 0xDC),
+            accent_border: Color32::from_rgb(0xBF, 0xDB, 0xFE),
+            text_primary: Color32::from_rgb(0x11, 0x18, 0x27),
+            text_secondary: Color32::from_rgb(0x52, 0x5E, 0x6F),
+            text_muted: Color32::from_rgb(0x88, 0x93, 0xA2),
             accent: Color32::from_rgb(0x25, 0x63, 0xEB),
-            accent_cyan: Color32::from_rgb(0x08, 0x91, 0xB2),
-            accent_soft_bg: Color32::from_rgba_premultiplied(0x22, 0x35, 0x58, 0x24),
-            success: Color32::from_rgb(0x05, 0x96, 0x69),
+            accent_hover: Color32::from_rgb(0x1D, 0x4E, 0xD8),
+            chart_down,
+            accent_cyan: chart_down,
+            accent_soft_bg: bg_active,
+            success: Color32::from_rgb(0x10, 0x98, 0x68),
             warning: Color32::from_rgb(0xD9, 0x77, 0x06),
             danger: Color32::from_rgb(0xDC, 0x26, 0x26),
         }
@@ -129,14 +159,14 @@ impl ThemePalette {
                 }
             }
         };
-        let bg = tint_fill(fg, if self.is_dark { 0.16 } else { 0.12 });
+        let bg = tint_fill(fg, if self.is_dark { 0.14 } else { 0.10 });
         (fg, bg)
     }
 
     pub fn outbound_mode_color(&self, mode: OutboundMode) -> Color32 {
         match mode {
             OutboundMode::Rule => self.accent,
-            OutboundMode::Global => self.accent_cyan,
+            OutboundMode::Global => self.chart_down,
             OutboundMode::Direct => self.success,
         }
     }
@@ -150,41 +180,41 @@ impl ThemePalette {
         }
     }
 
-    /// Standard 10px rounded surface card frame.
+    /// Standard 10px rounded elevated surface card frame with 1px hairline border.
     pub fn card_frame(&self) -> Frame {
         Frame::new()
             .fill(self.bg_card)
             .stroke(Stroke::new(1.0_f32, self.border))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(14))
+            .inner_margin(Margin::same(16))
     }
 
-    /// Compact 10px rounded panel frame for toolbars and stat strips.
+    /// Clean 8px rounded surface frame for compact control headers.
     pub fn toolbar_frame(&self) -> Frame {
         Frame::new()
-            .fill(self.bg_panel)
-            .stroke(Stroke::new(1.0_f32, self.border_subtle))
-            .corner_radius(CornerRadius::same(10))
+            .fill(self.bg_card)
+            .stroke(Stroke::new(1.0_f32, self.border))
+            .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(12, 10))
     }
 
-    /// Elevated floating modal frame (Command Palette, YAML Editor, Toast).
+    /// Elevated floating modal frame (Command Palette, YAML Editor, Dialogs).
     pub fn modal_frame(&self) -> Frame {
         Frame::new()
             .fill(self.bg_card)
             .stroke(Stroke::new(1.0_f32, self.border))
             .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(16))
+            .inner_margin(Margin::same(18))
             .shadow(Shadow {
-                offset: [0, 10],
+                offset: [0, 8],
                 blur: 24,
-                spread: 2,
-                color: Color32::from_black_alpha(if self.is_dark { 130 } else { 42 }),
+                spread: 0,
+                color: Color32::from_black_alpha(if self.is_dark { 140 } else { 28 }),
             })
     }
 }
 
-/// Premultiplied-alpha tint helper for soft badge backgrounds.
+/// Alpha tint helper for soft semantic indicators.
 pub fn tint_fill(base: Color32, alpha_factor: f32) -> Color32 {
     let f = alpha_factor.clamp(0.0, 1.0);
     let [r, g, b, _] = base.to_array();
@@ -200,38 +230,41 @@ pub fn resolve_is_dark(mode: ThemeMode, os_theme: Option<Theme>) -> bool {
     }
 }
 
-/// Builds the custom `egui::Style` for the active `ThemePalette` (10px cards, 8px buttons).
+/// Builds the custom `egui::Style` for the active `ThemePalette` (10px cards, 6px controls, 0px hover jitter).
 pub fn build_egui_style(palette: &ThemePalette) -> Style {
     let mut style = Style {
         text_styles: [
             (
                 TextStyle::Small,
-                FontId::new(11.5, FontFamily::Proportional),
+                FontId::new(FONT_MICRO, FontFamily::Proportional),
             ),
-            (TextStyle::Body, FontId::new(13.5, FontFamily::Proportional)),
             (
                 TextStyle::Button,
-                FontId::new(13.0, FontFamily::Proportional),
-            ),
-            (
-                TextStyle::Heading,
-                FontId::new(18.0, FontFamily::Proportional),
+                FontId::new(FONT_CAPTION, FontFamily::Proportional),
             ),
             (
                 TextStyle::Monospace,
-                FontId::new(12.5, FontFamily::Monospace),
+                FontId::new(FONT_CAPTION, FontFamily::Monospace),
+            ),
+            (
+                TextStyle::Body,
+                FontId::new(FONT_BODY, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Heading,
+                FontId::new(FONT_TITLE, FontFamily::Proportional),
             ),
         ]
         .into(),
         ..Default::default()
     };
 
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 6.0);
-    style.spacing.window_margin = Margin::same(12);
-    style.spacing.menu_margin = Margin::same(8);
-    style.spacing.interact_size = egui::vec2(40.0, 28.0);
-    style.spacing.combo_height = 240.0;
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(11.0, 5.0);
+    style.spacing.window_margin = Margin::same(14);
+    style.spacing.menu_margin = Margin::same(6);
+    style.spacing.interact_size = egui::vec2(40.0, CONTROL_HEIGHT);
+    style.spacing.combo_height = 260.0;
 
     let mut visuals = if palette.is_dark {
         Visuals::dark()
@@ -243,7 +276,7 @@ pub fn build_egui_style(palette: &ThemePalette) -> Style {
     visuals.window_fill = palette.bg_card;
     visuals.window_stroke = Stroke::new(1.0_f32, palette.border);
     visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.menu_corner_radius = CornerRadius::same(10);
+    visuals.menu_corner_radius = CornerRadius::same(8);
     visuals.extreme_bg_color = palette.bg_input;
     visuals.faint_bg_color = palette.bg_panel;
     visuals.code_bg_color = palette.bg_input;
@@ -252,41 +285,43 @@ pub fn build_egui_style(palette: &ThemePalette) -> Style {
     visuals.error_fg_color = palette.danger;
 
     visuals.selection.bg_fill =
-        tint_fill(palette.accent, if palette.is_dark { 0.35 } else { 0.22 });
+        tint_fill(palette.accent, if palette.is_dark { 0.32 } else { 0.18 });
     visuals.selection.stroke = Stroke::new(1.0_f32, palette.accent);
 
-    let btn_radius = CornerRadius::same(8);
+    let ctrl_radius = CornerRadius::same(6);
     visuals.widgets.noninteractive.bg_fill = palette.bg_panel;
     visuals.widgets.noninteractive.weak_bg_fill = palette.bg_panel;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.border_subtle);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(10);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.inactive.bg_fill = palette.bg_card;
-    visuals.widgets.inactive.weak_bg_fill = palette.bg_card;
+    visuals.widgets.inactive.bg_fill = palette.bg_control;
+    visuals.widgets.inactive.weak_bg_fill = palette.bg_control;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
-    visuals.widgets.inactive.corner_radius = btn_radius;
+    visuals.widgets.inactive.corner_radius = ctrl_radius;
+    visuals.widgets.inactive.expansion = 0.0;
 
     visuals.widgets.hovered.bg_fill = palette.bg_card_hover;
     visuals.widgets.hovered.weak_bg_fill = palette.bg_card_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.accent);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, palette.text_primary);
-    visuals.widgets.hovered.corner_radius = btn_radius;
-    visuals.widgets.hovered.expansion = 0.5;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.border_strong);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
+    visuals.widgets.hovered.corner_radius = ctrl_radius;
+    visuals.widgets.hovered.expansion = 0.0;
 
-    visuals.widgets.active.bg_fill = tint_fill(palette.accent, 0.25);
-    visuals.widgets.active.weak_bg_fill = tint_fill(palette.accent, 0.25);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, palette.accent);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, palette.text_primary);
-    visuals.widgets.active.corner_radius = btn_radius;
+    visuals.widgets.active.bg_fill = palette.bg_panel;
+    visuals.widgets.active.weak_bg_fill = palette.bg_panel;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, palette.border_strong);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
+    visuals.widgets.active.corner_radius = ctrl_radius;
     visuals.widgets.active.expansion = 0.0;
 
     visuals.widgets.open.bg_fill = palette.bg_card_hover;
     visuals.widgets.open.weak_bg_fill = palette.bg_card_hover;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, palette.border_strong);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
-    visuals.widgets.open.corner_radius = btn_radius;
+    visuals.widgets.open.corner_radius = ctrl_radius;
+    visuals.widgets.open.expansion = 0.0;
 
     style.visuals = visuals;
     style
@@ -320,13 +355,6 @@ pub fn system_cjk_font_candidates() -> &'static [&'static str] {
         "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
         "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
-    ]
-}
-
-fn system_symbol_font_candidates() -> &'static [&'static str] {
-    &[
-        "C:/Windows/Fonts/seguisym.ttf",
-        "/System/Library/Fonts/Apple Symbols.ttf",
     ]
 }
 
@@ -428,9 +456,9 @@ fn load_system_font_data(path: &Path) -> Option<Arc<FontData>> {
         .map(|bytes| Arc::new(FontData::from_owned(bytes)))
 }
 
-/// Probes system CJK & symbol fonts and constructs `egui::FontDefinitions` with zero binary bloat
+/// Probes system CJK fonts and constructs `egui::FontDefinitions` with zero binary bloat
 /// and zero private heap duplication (`FontData::from_static` over read-only OS file mapping).
-/// Returns `(FontDefinitions, Option<loaded_primary_font_path>)`.
+/// All UI icons use geometric `egui::Painter` paths (`crate::icons`), requiring zero OS emoji fonts.
 pub fn build_system_font_definitions() -> (FontDefinitions, Option<String>) {
     let mut fonts = FontDefinitions::default();
     let mut loaded_cjk_path = None;
@@ -456,28 +484,10 @@ pub fn build_system_font_definitions() -> (FontDefinitions, Option<String>) {
         }
     }
 
-    for symbol_candidate in system_symbol_font_candidates() {
-        let path = Path::new(symbol_candidate);
-        if !path.is_file() {
-            continue;
-        }
-        if let Some(font_data) = load_system_font_data(path) {
-            let symbol_key = "system_emoji".to_string();
-            fonts.font_data.insert(symbol_key.clone(), font_data);
-            if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-                prop.push(symbol_key.clone());
-            }
-            if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-                mono.push(symbol_key);
-            }
-            break;
-        }
-    }
-
     (fonts, loaded_cjk_path)
 }
 
-/// Mounts system CJK & symbol fonts onto the `egui::Context`.
+/// Mounts system CJK fonts onto the `egui::Context`.
 pub fn install_system_fonts(ctx: &Context) -> Option<String> {
     let (fonts, path) = build_system_font_definitions();
     if let Some(ref p) = path {

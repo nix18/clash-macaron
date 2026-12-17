@@ -24,10 +24,6 @@ url.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-gtk.workspace = true
-libloading.workspace = true
-
 [build-dependencies]
 serde_json.workspace = true
 

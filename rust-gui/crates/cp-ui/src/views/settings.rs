@@ -1,18 +1,73 @@
 use crate::i18n::{I18n, TextKey};
-use crate::theme::{tint_fill, ThemePalette};
-use crate::views::{accent_button, pill_badge, stat_metric_tile, tinted_button, toggle_switch};
+use crate::icons::{
+    compact_ghost_button, icon_primary_button, icon_secondary_button, neutral_tag, VectorIcon,
+};
+use crate::primitives::{info_tiles_grid, segmented_control, split_row, text_input_box};
+use crate::theme::{tint_fill, ThemePalette, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION};
+use crate::views::toggle_switch;
 use cp_types::{
     format_bytes, AppLanguage, CoreCommand, CoreVariant, FindProcessMode, MihomoDnsConfig,
     MihomoSnifferConfig, OpenDirTarget, SmartCoreStrategy, SysProxyConfig, ThemeMode, TunConfig,
     UiSnapshot, DEFAULT_PAC_SCRIPT,
 };
 use egui::{
-    vec2, Align, CornerRadius, DragValue, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
-    TextEdit, Ui,
+    pos2, vec2, Align, CornerRadius, DragValue, Frame, Layout, Margin, RichText, ScrollArea, Shape,
+    Stroke, StrokeKind, TextEdit, TextStyle, TextWrapMode, Ui, WidgetText,
 };
 use parking_lot::RwLock;
+use std::hash::Hash;
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunStackChoice {
+    Mixed,
+    Gvisor,
+    System,
+}
+
+impl TunStackChoice {
+    fn from_str_lossy(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("gvisor") {
+            Self::Gvisor
+        } else if raw.eq_ignore_ascii_case("system") {
+            Self::System
+        } else {
+            Self::Mixed
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mixed => "mixed",
+            Self::Gvisor => "gvisor",
+            Self::System => "system",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsEnhancedChoice {
+    FakeIp,
+    RedirHost,
+}
+
+impl DnsEnhancedChoice {
+    fn from_str_lossy(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("redir-host") {
+            Self::RedirHost
+        } else {
+            Self::FakeIp
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::FakeIp => "fake-ip",
+            Self::RedirHost => "redir-host",
+        }
+    }
+}
 
 pub struct SettingsViewState {
     initialized: bool,
@@ -211,47 +266,1264 @@ impl SettingsViewState {
         self.sync_drafts_if_external_changed(snap);
 
         ScrollArea::vertical()
-            .id_salt("cp_settings_hud_scroll")
+            .id_salt("cp_settings_scroll")
+            .drag_to_scroll(false)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // 1. Rust Native Resource & Telemetry Comparison HUD Card
-                self.render_native_hud_card(ui, snap, palette, i18n, cmd_tx);
+                ui.add_space(2.0);
+                let full_w = ui.available_width();
+                let col_w = (full_w - 8.0).clamp(320.0, 880.0);
+                let pad_left = ((full_w - 8.0 - col_w) * 0.5).floor().max(0.0);
 
-                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if pad_left > 0.0 {
+                        ui.add_space(pad_left);
+                    }
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        ui.set_max_width(col_w);
 
-                // 2. Network Interception, Process Lookup & Listening Ports Card
-                self.render_network_ports_card(ui, snap, palette, i18n, cmd_tx);
+                        // 1. General & Appearance
+                        self.render_general_appearance_section(
+                            ui,
+                            col_w,
+                            snap,
+                            snapshot_lock,
+                            palette,
+                            i18n,
+                            cmd_tx,
+                        );
+                        ui.add_space(18.0);
 
-                ui.add_space(12.0);
+                        // 2. Network & Listening Ports
+                        self.render_network_ports_section(ui, snap, palette, i18n, cmd_tx);
+                        ui.add_space(18.0);
 
-                // 3. System Proxy & PAC Advanced Settings Card
-                self.render_sysproxy_pac_card(ui, snap, palette, i18n, cmd_tx);
+                        // 3. System Proxy & PAC
+                        self.render_sysproxy_pac_section(ui, snap, palette, i18n, cmd_tx);
+                        ui.add_space(18.0);
 
-                ui.add_space(12.0);
+                        // 4. TUN Interface
+                        self.render_tun_section(ui, col_w, snap, palette, i18n, cmd_tx);
+                        ui.add_space(18.0);
 
-                // 4. TUN Virtual NIC Advanced Settings Card
-                self.render_tun_advanced_card(ui, snap, palette, i18n, cmd_tx);
+                        // 5. DNS & Sniffer
+                        self.render_dns_sniffer_section(ui, col_w, snap, palette, i18n, cmd_tx);
+                        ui.add_space(18.0);
 
-                ui.add_space(12.0);
+                        // 6. Core & Smart Routing
+                        self.render_core_smart_section(
+                            ui,
+                            snap,
+                            snapshot_lock,
+                            palette,
+                            i18n,
+                            cmd_tx,
+                        );
+                        ui.add_space(18.0);
 
-                // 5. DNS Override & Domain Sniffer Card
-                self.render_dns_sniffer_card(ui, snap, palette, i18n, cmd_tx);
-
-                ui.add_space(12.0);
-
-                // 6. Core Binary Variant & Smart Core AI Routing Card
-                self.render_core_smart_card(ui, snap, snapshot_lock, palette, i18n, cmd_tx);
-
-                ui.add_space(12.0);
-
-                // 7. Appearance, Benchmark & Memory Optimization Card
-                self.render_preferences_card(ui, snap, snapshot_lock, palette, i18n, cmd_tx);
-
-                ui.add_space(16.0);
+                        // 7. About & Directories (placed cleanly at the very bottom)
+                        self.render_about_directories_section(ui, snap, palette, i18n, cmd_tx);
+                        ui.add_space(20.0);
+                    });
+                });
             });
     }
 
-    fn render_native_hud_card(
+    #[allow(clippy::too_many_arguments)]
+    fn render_general_appearance_section(
+        &mut self,
+        ui: &mut Ui,
+        col_w: f32,
+        snap: &UiSnapshot,
+        snapshot_lock: &Arc<RwLock<UiSnapshot>>,
+        palette: &ThemePalette,
+        i18n: I18n,
+        cmd_tx: &UnboundedSender<CoreCommand>,
+    ) {
+        let trimmed_url = self.delay_test_url.trim().to_string();
+        let url_valid = is_valid_delay_test_url(&trimmed_url);
+        let save_lbl = i18n.tr(TextKey::SavePreferences);
+        let save_w = measure_btn_width(ui, false, save_lbl, true);
+
+        settings_section_header(
+            ui,
+            "sec_hdr_general",
+            i18n.tr(TextKey::PreferencesSection),
+            save_w,
+            palette,
+            |ui| {
+                ui.add_enabled_ui(url_valid, |ui| {
+                    if icon_primary_button(ui, None, save_lbl, palette).clicked() {
+                        let timeout = self.delay_test_timeout.clamp(500, 30_000);
+                        let concurrency = self.delay_test_concurrency.clamp(1, 64);
+                        self.delay_test_url = trimmed_url.clone();
+                        self.delay_test_timeout = timeout;
+                        self.delay_test_concurrency = concurrency;
+                        self.last_ext_bench = (trimmed_url.clone(), timeout, concurrency);
+                        dispatch_updated_prefs(snap, snapshot_lock, cmd_tx, |cfg| {
+                            cfg.delay_test_url = trimmed_url.clone();
+                            cfg.delay_test_timeout = timeout;
+                            cfg.delay_test_concurrency = concurrency;
+                        });
+                    }
+                });
+            },
+        );
+
+        let mut next_theme = snap.app_config.app_theme;
+        let mut next_lang = snap.app_config.language;
+        let mut show_float = snap.app_config.show_floating_window;
+        let mut release_on_close = snap.app_config.release_window_on_close;
+        let mut instant_changed = false;
+
+        settings_group_card(ui, palette, |ui| {
+            let theme_opts = [
+                (ThemeMode::System, i18n.theme_label(ThemeMode::System)),
+                (ThemeMode::Dark, i18n.theme_label(ThemeMode::Dark)),
+                (ThemeMode::Light, i18n.theme_label(ThemeMode::Light)),
+            ];
+            let theme_w = measure_segmented_width(ui, next_theme, &theme_opts);
+            settings_row(
+                ui,
+                "row_general_theme",
+                i18n.tr(TextKey::ThemeLabel),
+                None,
+                theme_w,
+                false,
+                palette,
+                |ui| {
+                    if let Some(th) = segmented_control(ui, next_theme, &theme_opts, palette) {
+                        next_theme = th;
+                        instant_changed = true;
+                    }
+                },
+            );
+
+            let lang_opts = [
+                (AppLanguage::ZhCn, "简体中文"),
+                (AppLanguage::EnUs, "English"),
+            ];
+            let lang_w = measure_segmented_width(ui, next_lang, &lang_opts);
+            settings_row(
+                ui,
+                "row_general_lang",
+                i18n.tr(TextKey::LanguageLabel),
+                None,
+                lang_w,
+                false,
+                palette,
+                |ui| {
+                    if let Some(lang) = segmented_control(ui, next_lang, &lang_opts, palette) {
+                        next_lang = lang;
+                        instant_changed = true;
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_general_float",
+                i18n.tr(TextKey::FloatingPill),
+                Some(if i18n.is_zh() {
+                    "在桌面显示实时速率与快捷出站模式切换窗"
+                } else {
+                    "Show floating desktop widget for live throughput and mode switching"
+                }),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    if toggle_switch(ui, &mut show_float, palette).changed() {
+                        instant_changed = true;
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_general_tray_close",
+                if i18n.is_zh() {
+                    "关闭主窗口最小化至托盘"
+                } else {
+                    "Minimize to Tray on Close"
+                },
+                Some(i18n.tr(TextKey::ReleaseWindowOnCloseLabel)),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    if toggle_switch(ui, &mut release_on_close, palette).changed() {
+                        instant_changed = true;
+                    }
+                },
+            );
+
+            let url_box_w = ((col_w - 32.0) * 0.54).clamp(296.0, 380.0);
+            let url_sub = if !url_valid {
+                Some(if i18n.is_zh() {
+                    "请输入以 http:// 或 https:// 开头的有效测试地址"
+                } else {
+                    "Must start with http:// or https:// without spaces"
+                })
+            } else {
+                None
+            };
+            settings_row(
+                ui,
+                "row_general_delay_url",
+                i18n.tr(TextKey::DelayTestUrlLabel),
+                url_sub,
+                url_box_w,
+                false,
+                palette,
+                |ui| {
+                    text_input_box(
+                        ui,
+                        &mut self.delay_test_url,
+                        "https://www.gstatic.com/generate_204",
+                        url_box_w,
+                        palette,
+                    );
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_general_delay_timeout",
+                i18n.tr(TextKey::DelayTestTimeoutLabel),
+                None,
+                96.0,
+                false,
+                palette,
+                |ui| {
+                    ui.add_sized(
+                        [96.0, CONTROL_HEIGHT],
+                        DragValue::new(&mut self.delay_test_timeout)
+                            .range(500..=30_000)
+                            .speed(100),
+                    );
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_general_delay_conc",
+                i18n.tr(TextKey::DelayTestConcurrencyLabel),
+                None,
+                96.0,
+                true,
+                palette,
+                |ui| {
+                    ui.add_sized(
+                        [96.0, CONTROL_HEIGHT],
+                        DragValue::new(&mut self.delay_test_concurrency).range(1..=64),
+                    );
+                },
+            );
+        });
+
+        if instant_changed {
+            dispatch_updated_prefs(snap, snapshot_lock, cmd_tx, |cfg| {
+                cfg.app_theme = next_theme;
+                cfg.language = next_lang;
+                cfg.show_floating_window = show_float;
+                cfg.release_window_on_close = release_on_close;
+            });
+        }
+    }
+
+    fn render_network_ports_section(
+        &mut self,
+        ui: &mut Ui,
+        snap: &UiSnapshot,
+        palette: &ThemePalette,
+        i18n: I18n,
+        cmd_tx: &UnboundedSender<CoreCommand>,
+    ) {
+        let apply_lbl = i18n.tr(TextKey::ApplyPorts);
+        let apply_w = measure_btn_width(ui, false, apply_lbl, true);
+
+        settings_section_header(
+            ui,
+            "sec_hdr_network_ports",
+            i18n.tr(TextKey::NetworkPortsSection),
+            apply_w,
+            palette,
+            |ui| {
+                if icon_primary_button(ui, None, apply_lbl, palette).clicked() {
+                    let _ = cmd_tx.send(CoreCommand::UpdatePorts {
+                        mixed_port: self.mixed_port,
+                        socks_port: self.socks_port,
+                        http_port: self.http_port,
+                        allow_lan: self.allow_lan,
+                    });
+                }
+            },
+        );
+
+        settings_group_card(ui, palette, |ui| {
+            settings_row(
+                ui,
+                "row_net_sysproxy",
+                i18n.tr(TextKey::SysProxy),
+                Some(if i18n.is_zh() {
+                    "配置操作系统 HTTP / SOCKS 系统代理转发"
+                } else {
+                    "Configure OS system-wide HTTP and SOCKS proxy forwarding"
+                }),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    let mut sys_on = snap.app_config.sys_proxy.enable;
+                    if toggle_switch(ui, &mut sys_on, palette).changed() {
+                        let _ = cmd_tx.send(CoreCommand::ToggleSystemProxy(sys_on));
+                    }
+                },
+            );
+
+            let admin_lbl = i18n.tr(TextKey::RestartAsAdmin);
+            let tun_right_w = if !snap.metrics.is_elevated {
+                measure_btn_width(ui, true, admin_lbl, false) + 8.0 + 36.0
+            } else {
+                36.0
+            };
+            settings_row(
+                ui,
+                "row_net_tun",
+                i18n.tr(TextKey::TunMode),
+                Some(if i18n.is_zh() {
+                    "通过虚拟网卡接管全局三层流量（需管理员权限）"
+                } else {
+                    "Capture global L3 IP traffic via virtual network interface"
+                }),
+                tun_right_w,
+                false,
+                palette,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if !snap.metrics.is_elevated
+                        && icon_secondary_button(ui, Some(VectorIcon::Shield), admin_lbl, palette)
+                            .clicked()
+                    {
+                        let _ = cmd_tx.send(CoreCommand::RequestAdminRestart);
+                    }
+                    let mut tun_on = snap.mihomo_config.tun.enable;
+                    if toggle_switch(ui, &mut tun_on, palette).changed() {
+                        let _ = cmd_tx.send(CoreCommand::ToggleTun(tun_on));
+                    }
+                },
+            );
+
+            let proc_opts = [
+                (
+                    FindProcessMode::Always,
+                    if i18n.is_zh() { "开启" } else { "Always" },
+                ),
+                (
+                    FindProcessMode::Strict,
+                    if i18n.is_zh() { "按规则" } else { "Strict" },
+                ),
+                (
+                    FindProcessMode::Off,
+                    if i18n.is_zh() { "关闭" } else { "Off" },
+                ),
+            ];
+            let proc_w =
+                measure_segmented_width(ui, snap.mihomo_config.find_process_mode, &proc_opts);
+            settings_row(
+                ui,
+                "row_net_find_process",
+                if i18n.is_zh() {
+                    "进程识别模式"
+                } else {
+                    "Process Lookup Mode"
+                },
+                Some(if i18n.is_zh() {
+                    "匹配本地连接发起进程与路径 (find-process-mode)"
+                } else {
+                    "Resolve local process names for active connections"
+                }),
+                proc_w,
+                false,
+                palette,
+                |ui| {
+                    if let Some(next_mode) = segmented_control(
+                        ui,
+                        snap.mihomo_config.find_process_mode,
+                        &proc_opts,
+                        palette,
+                    ) {
+                        let _ = cmd_tx.send(CoreCommand::SetFindProcessMode(next_mode));
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_net_mixed_port",
+                i18n.tr(TextKey::MixedPort),
+                Some(if i18n.is_zh() {
+                    "HTTP 与 SOCKS5 混合监听端口"
+                } else {
+                    "Unified HTTP and SOCKS5 listening port"
+                }),
+                96.0,
+                false,
+                palette,
+                |ui| {
+                    ui.add_sized(
+                        [96.0, CONTROL_HEIGHT],
+                        DragValue::new(&mut self.mixed_port).range(0..=65535),
+                    );
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_net_socks_port",
+                i18n.tr(TextKey::SocksPort),
+                Some(if i18n.is_zh() {
+                    "独立 SOCKS5 端口（0 为禁用）"
+                } else {
+                    "Dedicated SOCKS5 port (0 to disable)"
+                }),
+                96.0,
+                false,
+                palette,
+                |ui| {
+                    ui.add_sized(
+                        [96.0, CONTROL_HEIGHT],
+                        DragValue::new(&mut self.socks_port).range(0..=65535),
+                    );
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_net_http_port",
+                i18n.tr(TextKey::HttpPort),
+                Some(if i18n.is_zh() {
+                    "独立 HTTP 端口（0 为禁用）"
+                } else {
+                    "Dedicated HTTP port (0 to disable)"
+                }),
+                96.0,
+                false,
+                palette,
+                |ui| {
+                    ui.add_sized(
+                        [96.0, CONTROL_HEIGHT],
+                        DragValue::new(&mut self.http_port).range(0..=65535),
+                    );
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_net_allow_lan",
+                i18n.tr(TextKey::AllowLan),
+                Some(if i18n.is_zh() {
+                    "允许同一局域网内的其他设备连接代理端口"
+                } else {
+                    "Allow other devices on the local network to connect"
+                }),
+                36.0,
+                true,
+                palette,
+                |ui| {
+                    toggle_switch(ui, &mut self.allow_lan, palette);
+                },
+            );
+        });
+    }
+
+    fn render_sysproxy_pac_section(
+        &mut self,
+        ui: &mut Ui,
+        snap: &UiSnapshot,
+        palette: &ThemePalette,
+        i18n: I18n,
+        cmd_tx: &UnboundedSender<CoreCommand>,
+    ) {
+        let save_lbl = if i18n.is_zh() {
+            "保存代理配置"
+        } else {
+            "Save Proxy Config"
+        };
+        let save_w = measure_btn_width(ui, false, save_lbl, true);
+
+        settings_section_header(
+            ui,
+            "sec_hdr_sysproxy_pac",
+            if i18n.is_zh() {
+                "系统代理与 PAC"
+            } else {
+                "System Proxy & PAC"
+            },
+            save_w,
+            palette,
+            |ui| {
+                if icon_primary_button(ui, None, save_lbl, palette).clicked() {
+                    let bypass = split_list_tokens(&self.sysproxy_bypass_text);
+                    let host_trimmed = self.sysproxy_host.trim().to_string();
+                    let pac_trimmed = self.sysproxy_pac_script.trim().to_string();
+                    let _ = cmd_tx.send(CoreCommand::UpdateSysProxySettings {
+                        enable: snap.app_config.sys_proxy.enable,
+                        mode: self.sysproxy_mode.clone(),
+                        host: (!host_trimmed.is_empty()).then_some(host_trimmed),
+                        bypass,
+                        pac_script: (!pac_trimmed.is_empty()).then_some(pac_trimmed),
+                    });
+                }
+            },
+        );
+
+        settings_group_card(ui, palette, |ui| {
+            let is_pac = self.sysproxy_mode.eq_ignore_ascii_case("auto");
+            let mode_opts = [
+                (false, if i18n.is_zh() { "手动" } else { "Manual" }),
+                (true, "PAC"),
+            ];
+            let mode_w = measure_segmented_width(ui, is_pac, &mode_opts);
+            settings_row(
+                ui,
+                "row_sp_mode",
+                if i18n.is_zh() {
+                    "代理模式"
+                } else {
+                    "Proxy Mode"
+                },
+                None,
+                mode_w,
+                false,
+                palette,
+                |ui| {
+                    if let Some(next_pac) = segmented_control(ui, is_pac, &mode_opts, palette) {
+                        self.sysproxy_mode = if next_pac {
+                            "auto".to_string()
+                        } else {
+                            "manual".to_string()
+                        };
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_sp_host",
+                if i18n.is_zh() {
+                    "监听主机"
+                } else {
+                    "Listen Host"
+                },
+                None,
+                180.0,
+                false,
+                palette,
+                |ui| {
+                    text_input_box(ui, &mut self.sysproxy_host, "127.0.0.1", 180.0, palette);
+                },
+            );
+
+            settings_multiline_row(
+                ui,
+                "row_sp_bypass",
+                if i18n.is_zh() {
+                    "代理绕过列表 (Bypass)"
+                } else {
+                    "Bypass Domains & Subnets"
+                },
+                Some(if i18n.is_zh() {
+                    "逗号或换行分隔，匹配的目标地址将直接连接"
+                } else {
+                    "Comma or newline separated hosts and CIDR ranges bypassed from proxy"
+                }),
+                &mut self.sysproxy_bypass_text,
+                "localhost, 127.*, 10.*, 172.16.*, 192.168.*",
+                2,
+                false,
+                None,
+                false,
+                palette,
+            );
+
+            let mut reset_pac = false;
+            settings_multiline_row(
+                ui,
+                "row_sp_pac_script",
+                if i18n.is_zh() {
+                    "PAC 脚本模板"
+                } else {
+                    "PAC Script Template"
+                },
+                Some(if i18n.is_zh() {
+                    "%mixed-port% 将在运行时自动替换为当前混合端口"
+                } else {
+                    "%mixed-port% is automatically substituted with the active mixed port"
+                }),
+                &mut self.sysproxy_pac_script,
+                "function FindProxyForURL(url, host) { ... }",
+                4,
+                true,
+                Some((
+                    if i18n.is_zh() {
+                        "恢复默认"
+                    } else {
+                        "Reset Default"
+                    },
+                    &mut reset_pac,
+                )),
+                true,
+                palette,
+            );
+            if reset_pac {
+                self.sysproxy_pac_script = DEFAULT_PAC_SCRIPT.trim().to_string();
+            }
+        });
+    }
+
+    fn render_tun_section(
+        &mut self,
+        ui: &mut Ui,
+        col_w: f32,
+        snap: &UiSnapshot,
+        palette: &ThemePalette,
+        i18n: I18n,
+        cmd_tx: &UnboundedSender<CoreCommand>,
+    ) {
+        let apply_lbl = if i18n.is_zh() {
+            "应用 TUN 配置"
+        } else {
+            "Apply TUN"
+        };
+        let apply_w = measure_btn_width(ui, false, apply_lbl, true);
+
+        settings_section_header(
+            ui,
+            "sec_hdr_tun",
+            if i18n.is_zh() {
+                "TUN 虚拟网卡"
+            } else {
+                "TUN Interface"
+            },
+            apply_w,
+            palette,
+            |ui| {
+                if icon_primary_button(ui, None, apply_lbl, palette).clicked() {
+                    let dns_hijack = split_list_tokens(&self.tun_dns_hijack_text);
+                    let _ = cmd_tx.send(CoreCommand::UpdateTunSettings {
+                        enable: snap.mihomo_config.tun.enable,
+                        stack: self.tun_stack.clone(),
+                        mtu: self.tun_mtu,
+                        auto_route: self.tun_auto_route,
+                        strict_route: self.tun_strict_route,
+                        auto_detect_interface: self.tun_auto_detect_interface,
+                        dns_hijack: if dns_hijack.is_empty() {
+                            vec!["any:53".to_string()]
+                        } else {
+                            dns_hijack
+                        },
+                    });
+                }
+            },
+        );
+
+        let has_win_fw = cfg!(target_os = "windows");
+
+        settings_group_card(ui, palette, |ui| {
+            let cur_stack = TunStackChoice::from_str_lossy(&self.tun_stack);
+            let stack_opts = [
+                (TunStackChoice::Mixed, "mixed"),
+                (TunStackChoice::Gvisor, "gvisor"),
+                (TunStackChoice::System, "system"),
+            ];
+            let stack_w = measure_segmented_width(ui, cur_stack, &stack_opts);
+            settings_row(
+                ui,
+                "row_tun_stack",
+                if i18n.is_zh() {
+                    "网络协议栈"
+                } else {
+                    "Network Stack"
+                },
+                Some(if i18n.is_zh() {
+                    "推荐使用 mixed（TCP system + UDP gvisor）兼顾吞吐与兼容性"
+                } else {
+                    "Recommended: mixed (system TCP + gVisor UDP)"
+                }),
+                stack_w,
+                false,
+                palette,
+                |ui| {
+                    if let Some(next_st) = segmented_control(ui, cur_stack, &stack_opts, palette) {
+                        self.tun_stack = next_st.as_str().to_string();
+                    }
+                },
+            );
+
+            settings_row(ui, "row_tun_mtu", "MTU", None, 96.0, false, palette, |ui| {
+                ui.add_sized(
+                    [96.0, CONTROL_HEIGHT],
+                    DragValue::new(&mut self.tun_mtu)
+                        .range(576..=65535)
+                        .speed(10),
+                );
+            });
+
+            settings_row(
+                ui,
+                "row_tun_auto_route",
+                if i18n.is_zh() {
+                    "自动配置全局路由 (Auto Route)"
+                } else {
+                    "Auto Route"
+                },
+                None,
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    toggle_switch(ui, &mut self.tun_auto_route, palette);
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_tun_strict_route",
+                if i18n.is_zh() {
+                    "严格路由防泄漏 (Strict Route)"
+                } else {
+                    "Strict Route"
+                },
+                None,
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    toggle_switch(ui, &mut self.tun_strict_route, palette);
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_tun_auto_iface",
+                if i18n.is_zh() {
+                    "自动探测出口网卡 (Auto Detect Interface)"
+                } else {
+                    "Auto Detect Outbound Interface"
+                },
+                None,
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    toggle_switch(ui, &mut self.tun_auto_detect_interface, palette);
+                },
+            );
+
+            let hijack_w = ((col_w - 32.0) * 0.50).clamp(240.0, 360.0);
+            settings_row(
+                ui,
+                "row_tun_dns_hijack",
+                "DNS Hijack",
+                Some(if i18n.is_zh() {
+                    "需要拦截接管的 DNS 目标地址与端口"
+                } else {
+                    "Intercepted DNS destination endpoints"
+                }),
+                hijack_w,
+                !has_win_fw,
+                palette,
+                |ui| {
+                    text_input_box(
+                        ui,
+                        &mut self.tun_dns_hijack_text,
+                        "any:53, tcp://any:53",
+                        hijack_w,
+                        palette,
+                    );
+                },
+            );
+
+            if has_win_fw {
+                let fw_lbl = if i18n.is_zh() {
+                    "重置防火墙规则"
+                } else {
+                    "Reset Firewall Rules"
+                };
+                let fw_w = measure_btn_width(ui, true, fw_lbl, false);
+                settings_row(
+                    ui,
+                    "row_tun_win_fw",
+                    if i18n.is_zh() {
+                        "Windows 内核防火墙放行"
+                    } else {
+                        "Windows Core Firewall Rules"
+                    },
+                    Some(if i18n.is_zh() {
+                        "重新注册内核进程在 Windows 防火墙中的入站放行规则"
+                    } else {
+                        "Re-register Windows Firewall inbound rules for the Mihomo binary"
+                    }),
+                    fw_w,
+                    true,
+                    palette,
+                    |ui| {
+                        if icon_secondary_button(ui, Some(VectorIcon::Shield), fw_lbl, palette)
+                            .clicked()
+                        {
+                            let _ = cmd_tx.send(CoreCommand::ResetWindowsFirewall);
+                        }
+                    },
+                );
+            }
+        });
+    }
+
+    fn render_dns_sniffer_section(
+        &mut self,
+        ui: &mut Ui,
+        col_w: f32,
+        snap: &UiSnapshot,
+        palette: &ThemePalette,
+        i18n: I18n,
+        cmd_tx: &UnboundedSender<CoreCommand>,
+    ) {
+        let save_lbl = if i18n.is_zh() {
+            "保存 DNS 配置"
+        } else {
+            "Save DNS & Sniffer"
+        };
+        let save_w = measure_btn_width(ui, false, save_lbl, true);
+
+        settings_section_header(
+            ui,
+            "sec_hdr_dns_sniffer",
+            if i18n.is_zh() {
+                "DNS 与域名嗅探"
+            } else {
+                "DNS & Sniffer"
+            },
+            save_w,
+            palette,
+            |ui| {
+                if icon_primary_button(ui, None, save_lbl, palette).clicked() {
+                    let mut next_dns = snap.mihomo_config.dns.clone().unwrap_or_default();
+                    next_dns.enable = true;
+                    next_dns.enhanced_mode = self.dns_enhanced_mode.clone();
+                    next_dns.ipv6 = self.dns_ipv6;
+                    if !self.dns_fake_ip_range.trim().is_empty() {
+                        next_dns.fake_ip_range = self.dns_fake_ip_range.trim().to_string();
+                    }
+                    let filters = split_list_tokens(&self.dns_fake_ip_filter_text);
+                    if !filters.is_empty() {
+                        next_dns.fake_ip_filter = filters;
+                    }
+                    let boot_ns = split_list_tokens(&self.dns_default_ns_text);
+                    if !boot_ns.is_empty() {
+                        next_dns.default_nameserver = boot_ns;
+                    }
+                    let main_ns = split_list_tokens(&self.dns_nameserver_text);
+                    if !main_ns.is_empty() {
+                        next_dns.nameserver = main_ns;
+                    }
+
+                    let mut next_sniffer = snap.mihomo_config.sniffer.clone().unwrap_or_default();
+                    next_sniffer.enable = self.control_sniff;
+                    next_sniffer.parse_pure_ip = self.sniff_parse_pure_ip;
+                    next_sniffer.override_destination = self.sniff_override_destination;
+
+                    let _ = cmd_tx.send(CoreCommand::UpdateDnsSnifferSettings {
+                        control_dns: self.control_dns,
+                        dns: next_dns,
+                        control_sniff: self.control_sniff,
+                        sniffer: next_sniffer,
+                    });
+                }
+            },
+        );
+
+        settings_group_card(ui, palette, |ui| {
+            settings_row(
+                ui,
+                "row_dns_control",
+                if i18n.is_zh() {
+                    "接管 DNS 配置"
+                } else {
+                    "Override Profile DNS"
+                },
+                Some(if i18n.is_zh() {
+                    "启用后使用下方参数覆写订阅中的 DNS 配置"
+                } else {
+                    "Override profile DNS configuration with the parameters below"
+                }),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    toggle_switch(ui, &mut self.control_dns, palette);
+                },
+            );
+
+            let cur_em = DnsEnhancedChoice::from_str_lossy(&self.dns_enhanced_mode);
+            let em_opts = [
+                (DnsEnhancedChoice::FakeIp, "fake-ip"),
+                (DnsEnhancedChoice::RedirHost, "redir-host"),
+            ];
+            let em_w = measure_segmented_width(ui, cur_em, &em_opts);
+            settings_row(
+                ui,
+                "row_dns_enhanced",
+                if i18n.is_zh() {
+                    "增强模式"
+                } else {
+                    "Enhanced Mode"
+                },
+                None,
+                em_w,
+                false,
+                palette,
+                |ui| {
+                    if let Some(next_em) = segmented_control(ui, cur_em, &em_opts, palette) {
+                        self.dns_enhanced_mode = next_em.as_str().to_string();
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_dns_ipv6",
+                if i18n.is_zh() {
+                    "IPv6 域名解析"
+                } else {
+                    "IPv6 DNS Resolution"
+                },
+                None,
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    toggle_switch(ui, &mut self.dns_ipv6, palette);
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_dns_fakeip_range",
+                if i18n.is_zh() {
+                    "Fake-IP 网段"
+                } else {
+                    "Fake-IP Range"
+                },
+                None,
+                210.0,
+                false,
+                palette,
+                |ui| {
+                    text_input_box(
+                        ui,
+                        &mut self.dns_fake_ip_range,
+                        "198.18.0.1/16",
+                        210.0,
+                        palette,
+                    );
+                },
+            );
+
+            let boot_w = ((col_w - 32.0) * 0.50).clamp(240.0, 360.0);
+            settings_row(
+                ui,
+                "row_dns_bootstrap",
+                if i18n.is_zh() {
+                    "引导 DNS (Bootstrap)"
+                } else {
+                    "Bootstrap DNS"
+                },
+                Some(if i18n.is_zh() {
+                    "用于解析加密 DNS 服务器域名的纯 IP 地址"
+                } else {
+                    "Plain-IP resolvers used to bootstrap encrypted DoH / DoT servers"
+                }),
+                boot_w,
+                false,
+                palette,
+                |ui| {
+                    text_input_box(
+                        ui,
+                        &mut self.dns_default_ns_text,
+                        "223.5.5.5, 119.29.29.29",
+                        boot_w,
+                        palette,
+                    );
+                },
+            );
+
+            settings_multiline_row(
+                ui,
+                "row_dns_fakeip_filter",
+                if i18n.is_zh() {
+                    "Fake-IP 豁免列表 (fake-ip-filter)"
+                } else {
+                    "Fake-IP Filter"
+                },
+                Some(if i18n.is_zh() {
+                    "匹配的域名返回真实 IP 地址（逗号或换行分隔）"
+                } else {
+                    "Domains returning real IP addresses instead of Fake-IP"
+                }),
+                &mut self.dns_fake_ip_filter_text,
+                "*.lan, *.local, +.msftconnecttest.com",
+                2,
+                false,
+                None,
+                false,
+                palette,
+            );
+
+            settings_multiline_row(
+                ui,
+                "row_dns_nameservers",
+                if i18n.is_zh() {
+                    "主 DNS 服务器 (nameserver)"
+                } else {
+                    "Primary Nameservers"
+                },
+                Some(if i18n.is_zh() {
+                    "逗号或换行分隔，支持 UDP / TCP / DoT / DoH / DoQ"
+                } else {
+                    "Comma or newline separated (UDP / TCP / DoT / DoH / DoQ)"
+                }),
+                &mut self.dns_nameserver_text,
+                "https://dns.alidns.com/dns-query\nhttps://doh.pub/dns-query",
+                3,
+                true,
+                None,
+                false,
+                palette,
+            );
+
+            settings_row(
+                ui,
+                "row_sniff_enable",
+                if i18n.is_zh() {
+                    "启用域名嗅探"
+                } else {
+                    "Enable Domain Sniffer"
+                },
+                Some(if i18n.is_zh() {
+                    "从 TLS SNI 与 HTTP Host 提取目标域名"
+                } else {
+                    "Extract target hostnames from TLS SNI and HTTP Host headers"
+                }),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    toggle_switch(ui, &mut self.control_sniff, palette);
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_sniff_pure_ip",
+                if i18n.is_zh() {
+                    "纯 IP 连接嗅探还原 (parse-pure-ip)"
+                } else {
+                    "Sniff Pure-IP Connections"
+                },
+                None,
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    toggle_switch(ui, &mut self.sniff_parse_pure_ip, palette);
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_sniff_override_dest",
+                if i18n.is_zh() {
+                    "强制覆盖目标地址 (override-destination)"
+                } else {
+                    "Override Connection Destination"
+                },
+                None,
+                36.0,
+                true,
+                palette,
+                |ui| {
+                    toggle_switch(ui, &mut self.sniff_override_destination, palette);
+                },
+            );
+        });
+    }
+
+    fn render_core_smart_section(
+        &mut self,
+        ui: &mut Ui,
+        snap: &UiSnapshot,
+        snapshot_lock: &Arc<RwLock<UiSnapshot>>,
+        palette: &ThemePalette,
+        i18n: I18n,
+        cmd_tx: &UnboundedSender<CoreCommand>,
+    ) {
+        let reload_lbl = i18n.tr(TextKey::ReloadCore);
+        let flush_lbl = i18n.tr(TextKey::FlushSmartCache);
+        let hdr_right_w = measure_btn_width(ui, true, reload_lbl, false)
+            + 8.0
+            + measure_btn_width(ui, false, flush_lbl, false);
+
+        settings_section_header(
+            ui,
+            "sec_hdr_core_smart",
+            i18n.tr(TextKey::CoreSmartSection),
+            hdr_right_w,
+            palette,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if icon_secondary_button(ui, Some(VectorIcon::Refresh), reload_lbl, palette)
+                    .clicked()
+                {
+                    let _ = cmd_tx.send(CoreCommand::RestartCore);
+                }
+                if icon_secondary_button(ui, None, flush_lbl, palette).clicked() {
+                    let _ = cmd_tx.send(CoreCommand::FlushSmartCache);
+                }
+            },
+        );
+
+        let mut smart_override = snap.app_config.enable_smart_override;
+        let mut light_gbm = snap.app_config.smart_core_use_light_gbm;
+        let mut collect_data = snap.app_config.smart_core_collect_data;
+        let mut strategy = snap.app_config.smart_core_strategy;
+        let mut changed = false;
+
+        settings_group_card(ui, palette, |ui| {
+            let mut variant_opts = vec![
+                (
+                    CoreVariant::Mihomo,
+                    i18n.core_variant_label(CoreVariant::Mihomo),
+                ),
+                (
+                    CoreVariant::MihomoSmart,
+                    i18n.core_variant_label(CoreVariant::MihomoSmart),
+                ),
+                (
+                    CoreVariant::MihomoAlpha,
+                    i18n.core_variant_label(CoreVariant::MihomoAlpha),
+                ),
+            ];
+            if snap.app_config.core == CoreVariant::MihomoSpecific {
+                variant_opts.push((
+                    CoreVariant::MihomoSpecific,
+                    i18n.core_variant_label(CoreVariant::MihomoSpecific),
+                ));
+            }
+            let var_w = measure_segmented_width(ui, snap.app_config.core, &variant_opts);
+            settings_row(
+                ui,
+                "row_core_variant",
+                i18n.tr(TextKey::CoreVariantLabel),
+                None,
+                var_w,
+                false,
+                palette,
+                |ui| {
+                    if let Some(next_var) =
+                        segmented_control(ui, snap.app_config.core, &variant_opts, palette)
+                    {
+                        let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(next_var));
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_smart_override",
+                i18n.tr(TextKey::SmartOverrideLabel),
+                None,
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    if toggle_switch(ui, &mut smart_override, palette).changed() {
+                        changed = true;
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_smart_lgbm",
+                i18n.tr(TextKey::SmartLightGbmLabel),
+                None,
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    if toggle_switch(ui, &mut light_gbm, palette).changed() {
+                        changed = true;
+                    }
+                },
+            );
+
+            settings_row(
+                ui,
+                "row_smart_collect",
+                i18n.tr(TextKey::SmartCollectDataLabel),
+                None,
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    if toggle_switch(ui, &mut collect_data, palette).changed() {
+                        changed = true;
+                    }
+                },
+            );
+
+            let strat_opts = [
+                (
+                    SmartCoreStrategy::StickySessions,
+                    i18n.smart_strategy_label(SmartCoreStrategy::StickySessions),
+                ),
+                (
+                    SmartCoreStrategy::RoundRobin,
+                    i18n.smart_strategy_label(SmartCoreStrategy::RoundRobin),
+                ),
+            ];
+            let strat_w = measure_segmented_width(ui, strategy, &strat_opts);
+            settings_row(
+                ui,
+                "row_smart_strategy",
+                i18n.tr(TextKey::SmartStrategyLabel),
+                None,
+                strat_w,
+                true,
+                palette,
+                |ui| {
+                    if let Some(next_st) = segmented_control(ui, strategy, &strat_opts, palette) {
+                        strategy = next_st;
+                        changed = true;
+                    }
+                },
+            );
+        });
+
+        if changed {
+            dispatch_updated_prefs(snap, snapshot_lock, cmd_tx, |cfg| {
+                cfg.enable_smart_override = smart_override;
+                cfg.smart_core_use_light_gbm = light_gbm;
+                cfg.smart_core_collect_data = collect_data;
+                cfg.smart_core_strategy = strategy;
+            });
+        }
+    }
+
+    fn render_about_directories_section(
         &self,
         ui: &mut Ui,
         snap: &UiSnapshot,
@@ -259,1313 +1531,474 @@ impl SettingsViewState {
         i18n: I18n,
         cmd_tx: &UnboundedSender<CoreCommand>,
     ) {
-        egui::Frame::new()
-            .fill(palette.bg_card)
-            .stroke(Stroke::new(1.4_f32, palette.accent))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+        settings_section_header(
+            ui,
+            "sec_hdr_about_dirs",
+            i18n.tr(TextKey::NativeHudTitle),
+            0.0,
+            palette,
+            |_| {},
+        );
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("⚡ {}", i18n.tr(TextKey::NativeHudTitle)))
-                            .size(16.0)
-                            .strong()
-                            .color(palette.text_primary),
-                    );
-                    let ver = if snap.display_version.is_empty() {
-                        "v2.0.5.2".to_string()
-                    } else if snap.display_version.starts_with('v') {
-                        snap.display_version.clone()
-                    } else {
-                        format!("v{}", snap.display_version)
-                    };
-                    pill_badge(ui, &ver, palette.accent, tint_fill(palette.accent, 0.18));
+        let app_ver = if snap.display_version.is_empty() {
+            "v2.0.5.3".to_string()
+        } else if snap.display_version.starts_with('v') {
+            snap.display_version.clone()
+        } else {
+            format!("v{}", snap.display_version)
+        };
 
-                    if !snap.core_version.is_empty() {
-                        pill_badge(
-                            ui,
-                            &format!(
-                                "{} {}",
-                                snap.app_config.core.executable_stem(),
-                                snap.core_version
-                            ),
-                            palette.accent_cyan,
-                            tint_fill(palette.accent_cyan, 0.15),
-                        );
-                    }
-                });
+        let core_ver = if snap.core_version.is_empty() {
+            snap.app_config.core.executable_stem().to_string()
+        } else {
+            format!(
+                "{} {}",
+                snap.app_config.core.executable_stem(),
+                snap.core_version
+            )
+        };
 
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::NativeHudSubtitle))
-                        .size(12.0)
-                        .color(palette.text_secondary),
-                );
+        let gui_bytes = if snap.metrics.gui_private_bytes > 0 {
+            snap.metrics.gui_private_bytes
+        } else {
+            snap.metrics.gui_rss_bytes
+        };
+        let gui_mem = if gui_bytes > 0 {
+            format_bytes(gui_bytes)
+        } else {
+            "-".to_string()
+        };
+        let core_mem = if snap.metrics.core_inuse_bytes > 0 {
+            format_bytes(snap.metrics.core_inuse_bytes)
+        } else {
+            "-".to_string()
+        };
+        let mem_summary = if i18n.is_zh() {
+            format!("界面 {gui_mem} · 内核 {core_mem}")
+        } else {
+            format!("UI {gui_mem} · Core {core_mem}")
+        };
 
-                ui.add_space(10.0);
+        let mode_txt = if snap.metrics.is_portable {
+            i18n.tr(TextKey::PortableMode)
+        } else {
+            i18n.tr(TextKey::StandardMode)
+        };
+        let priv_txt = if snap.metrics.is_elevated {
+            i18n.tr(TextKey::PrivilegeElevated)
+        } else {
+            i18n.tr(TextKey::PrivilegeStandard)
+        };
+        let env_summary = format!("{mode_txt} · {priv_txt}");
 
-                let (gui_title, gui_val, gui_sub, gui_tip, effective_gui_bytes) =
-                    if snap.metrics.gui_private_bytes > 0 {
-                        let priv_str = format_bytes(snap.metrics.gui_private_bytes);
-                        let rss_str = format_bytes(snap.metrics.gui_rss_bytes);
-                        let title = if i18n.is_zh() {
-                            "GUI 专用内存"
-                        } else {
-                            "GUI Private RAM"
-                        };
-                        let sub = if snap.metrics.gui_rss_bytes > 0 {
+        settings_group_card(ui, palette, |ui| {
+            // 1. 4 objective diagnostic tiles via info_tiles_grid
+            let tiles_resp = Frame::new()
+                .inner_margin(Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.set_width(ui.available_width());
+                    let fields = [
+                        (
                             if i18n.is_zh() {
-                                format!("共享工作集 {rss_str} | vs Electron ~280 MB")
+                                "应用版本"
                             } else {
-                                format!("Working Set {rss_str} | vs Electron ~280 MB")
-                            }
-                        } else {
-                            "vs Electron ~280 MB".to_string()
-                        };
-                        let tip = if i18n.is_zh() {
-                            format!(
-                                "GUI 专用工作集 (对齐任务管理器内存列): {priv_str}\n含系统/显卡驱动共享工作集: {rss_str} | vs Electron ~280 MB"
-                            )
-                        } else {
-                            format!(
-                                "Dedicated Private Working Set: {priv_str}\nTotal Working Set (incl. OS/GPU driver DLLs): {rss_str} | vs Electron ~280 MB"
-                            )
-                        };
+                                "App Version"
+                            },
+                            app_ver.as_str(),
+                        ),
                         (
-                            title,
-                            priv_str,
-                            sub,
-                            tip,
-                            snap.metrics.gui_private_bytes as f32,
-                        )
-                    } else if snap.metrics.gui_rss_bytes > 0 {
-                        let rss_str = format_bytes(snap.metrics.gui_rss_bytes);
+                            if i18n.is_zh() {
+                                "Mihomo 内核"
+                            } else {
+                                "Mihomo Core"
+                            },
+                            core_ver.as_str(),
+                        ),
                         (
-                            i18n.tr(TextKey::GuiMemoryLabel),
-                            rss_str.clone(),
-                            "vs Electron ~280 MB".to_string(),
-                            format!("Working Set: {rss_str} | vs Electron ~280 MB"),
-                            snap.metrics.gui_rss_bytes as f32,
-                        )
-                    } else {
+                            if i18n.is_zh() {
+                                "内存占用"
+                            } else {
+                                "Memory Usage"
+                            },
+                            mem_summary.as_str(),
+                        ),
                         (
-                            i18n.tr(TextKey::GuiMemoryLabel),
-                            "~14.0 MB".to_string(),
-                            "vs Electron ~280 MB".to_string(),
-                            "vs Electron ~280 MB".to_string(),
-                            14.0 * 1024.0 * 1024.0,
-                        )
-                    };
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.scope(|ui| {
-                        stat_metric_tile(
-                            ui,
-                            gui_title,
-                            &gui_val,
-                            Some(&gui_sub),
-                            palette.success,
-                            palette,
-                            180.0,
-                        );
-                    })
-                    .response
-                    .on_hover_text(gui_tip);
-
-                    stat_metric_tile(
-                        ui,
-                        i18n.tr(TextKey::CoreMemoryLabel),
-                        &format_bytes(snap.metrics.core_inuse_bytes),
-                        Some(snap.app_config.core.executable_stem()),
-                        palette.accent_cyan,
-                        palette,
-                        155.0,
-                    );
-
-                    stat_metric_tile(
-                        ui,
-                        i18n.tr(TextKey::ColdStartupLabel),
-                        &format!("{} ms", snap.metrics.startup_ms),
-                        Some("Instant Native Boot"),
-                        palette.accent,
-                        palette,
-                        140.0,
-                    );
-
-                    let mode_txt = if snap.metrics.is_portable {
-                        i18n.tr(TextKey::PortableMode)
-                    } else {
-                        i18n.tr(TextKey::StandardMode)
-                    };
-                    let priv_txt = if snap.metrics.is_elevated {
-                        i18n.tr(TextKey::PrivilegeElevated)
-                    } else {
-                        i18n.tr(TextKey::PrivilegeStandard)
-                    };
-                    stat_metric_tile(
-                        ui,
-                        i18n.tr(TextKey::RuntimeModeLabel),
-                        mode_txt,
-                        Some(priv_txt),
-                        if snap.metrics.is_elevated {
-                            palette.success
-                        } else {
-                            palette.warning
-                        },
-                        palette,
-                        170.0,
-                    );
-                });
-
-                ui.add_space(10.0);
-
-                // Visual RAM footprint comparison bar (Rust Native Private RAM vs Electron baseline 280 MB)
-                let baseline_bytes = 280.0 * 1024.0 * 1024.0_f32;
-                let ratio = (effective_gui_bytes / baseline_bytes).clamp(0.03, 1.0);
-                let (bar_rect, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(bar_rect, CornerRadius::same(4), palette.bg_input);
-                let mut rust_rect = bar_rect;
-                rust_rect.set_width(bar_rect.width() * ratio);
-                ui.painter()
-                    .rect_filled(rust_rect, CornerRadius::same(4), palette.success);
-
-                ui.add_space(10.0);
-
-                // Active IPC & 4 Directory Quick-Open Buttons
-                ui.horizontal_wrapped(|ui| {
-                    let ipc_txt = if snap.metrics.ipc_endpoint.is_empty() {
-                        "Named Pipe / Local Controller"
-                    } else {
-                        snap.metrics.ipc_endpoint.as_str()
-                    };
-                    ui.label(
-                        RichText::new(format!("{}: ", i18n.tr(TextKey::IpcEndpointLabel)))
-                            .size(12.0)
-                            .color(palette.text_secondary),
-                    );
-                    pill_badge(ui, ipc_txt, palette.text_primary, palette.bg_input);
-
-                    ui.add_space(8.0);
-
-                    let dirs: &[(OpenDirTarget, &str, &str)] = &[
-                        (OpenDirTarget::Data, "📂 数据目录", "📂 Data Dir"),
-                        (OpenDirTarget::Work, "📂 工作目录", "📂 Work Dir"),
-                        (OpenDirTarget::Core, "📂 内核目录", "📂 Core Dir"),
-                        (OpenDirTarget::Logs, "📂 日志目录", "📂 Logs Dir"),
+                            if i18n.is_zh() {
+                                "运行环境"
+                            } else {
+                                "Environment"
+                            },
+                            env_summary.as_str(),
+                        ),
                     ];
-                    for &(target, zh_lbl, en_lbl) in dirs {
-                        let lbl = if i18n.is_zh() { zh_lbl } else { en_lbl };
-                        if tinted_button(ui, lbl, palette.accent, palette).clicked() {
-                            let _ = cmd_tx.send(CoreCommand::OpenDirectory(target));
-                        }
-                    }
+                    info_tiles_grid(ui, "cp_about_runtime_tiles", &fields, 175.0, palette);
                 });
-            });
-    }
+            paint_row_hairline(ui, tiles_resp.response.rect, palette);
 
-    fn render_network_ports_card(
-        &mut self,
-        ui: &mut Ui,
-        snap: &UiSnapshot,
-        palette: &ThemePalette,
-        i18n: I18n,
-        cmd_tx: &UnboundedSender<CoreCommand>,
-    ) {
-        palette.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(i18n.tr(TextKey::NetworkPortsSection))
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text_primary),
-            );
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                let mut sys_on = snap.app_config.sys_proxy.enable;
-                if toggle_switch(ui, &mut sys_on, palette).changed() {
-                    let _ = cmd_tx.send(CoreCommand::ToggleSystemProxy(sys_on));
-                }
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::SysProxy))
-                        .size(13.0)
-                        .strong()
-                        .color(palette.text_primary),
-                );
-
-                ui.add_space(18.0);
-
-                let mut tun_on = snap.mihomo_config.tun.enable;
-                if toggle_switch(ui, &mut tun_on, palette).changed() {
-                    let _ = cmd_tx.send(CoreCommand::ToggleTun(tun_on));
-                }
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::TunMode))
-                        .size(13.0)
-                        .strong()
-                        .color(palette.text_primary),
-                );
-
-                if !snap.metrics.is_elevated {
-                    ui.add_space(8.0);
-                    if tinted_button(
-                        ui,
-                        i18n.tr(TextKey::RestartAsAdmin),
-                        palette.warning,
-                        palette,
-                    )
-                    .clicked()
+            // 2. Read-only IPC endpoint row
+            let ipc_txt = if snap.metrics.ipc_endpoint.is_empty() {
+                "local-ipc"
+            } else {
+                snap.metrics.ipc_endpoint.as_str()
+            };
+            let copy_lbl = i18n.tr(TextKey::CopyText);
+            let ipc_tag_w = measure_neutral_tag_width(ui, ipc_txt);
+            let ipc_copy_w = measure_compact_btn_width(ui, true, copy_lbl);
+            settings_row(
+                ui,
+                "row_about_ipc",
+                i18n.tr(TextKey::IpcEndpointLabel),
+                None,
+                ipc_tag_w + 8.0 + ipc_copy_w,
+                false,
+                palette,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    neutral_tag(ui, None, ipc_txt, palette);
+                    if compact_ghost_button(ui, Some(VectorIcon::Copy), copy_lbl, palette).clicked()
                     {
-                        let _ = cmd_tx.send(CoreCommand::RequestAdminRestart);
+                        ui.ctx().copy_text(ipc_txt.to_string());
                     }
-                }
-            });
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            // Process Identification Mode (`find-process-mode`) 3-way Switcher
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "进程识别模式 (find-process-mode):"
-                    } else {
-                        "Process Lookup Mode:"
-                    })
-                    .size(12.5)
-                    .color(palette.text_secondary),
-                );
-
-                for (mode, zh_lbl, en_lbl) in [
-                    (FindProcessMode::Always, "开启 (always)", "Always"),
-                    (FindProcessMode::Strict, "按规则自动 (strict)", "Strict"),
-                    (FindProcessMode::Off, "关闭 (off)", "Off"),
-                ] {
-                    let active = snap.mihomo_config.find_process_mode == mode;
-                    let lbl = if i18n.is_zh() { zh_lbl } else { en_lbl };
-                    let btn = egui::Button::new(RichText::new(lbl).size(12.0).strong().color(
-                        if active {
-                            palette.accent
-                        } else {
-                            palette.text_secondary
-                        },
-                    ))
-                    .fill(if active {
-                        tint_fill(palette.accent, 0.20)
-                    } else {
-                        palette.bg_panel
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if active {
-                            palette.accent
-                        } else {
-                            palette.border
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(8));
-                    if ui.add(btn).clicked() && !active {
-                        let _ = cmd_tx.send(CoreCommand::SetFindProcessMode(mode));
-                    }
-                }
-            });
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::MixedPort))
-                        .size(12.5)
-                        .color(palette.text_secondary),
-                );
-                ui.add(DragValue::new(&mut self.mixed_port).range(0..=65535));
-
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::SocksPort))
-                        .size(12.5)
-                        .color(palette.text_secondary),
-                );
-                ui.add(DragValue::new(&mut self.socks_port).range(0..=65535));
-
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::HttpPort))
-                        .size(12.5)
-                        .color(palette.text_secondary),
-                );
-                ui.add(DragValue::new(&mut self.http_port).range(0..=65535));
-
-                ui.add_space(12.0);
-                toggle_switch(ui, &mut self.allow_lan, palette);
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::AllowLan))
-                        .size(12.5)
-                        .color(palette.text_secondary),
-                );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if accent_button(ui, i18n.tr(TextKey::ApplyPorts), palette).clicked() {
-                        let _ = cmd_tx.send(CoreCommand::UpdatePorts {
-                            mixed_port: self.mixed_port,
-                            socks_port: self.socks_port,
-                            http_port: self.http_port,
-                            allow_lan: self.allow_lan,
-                        });
-                    }
-                });
-            });
-        });
-    }
-
-    fn render_sysproxy_pac_card(
-        &mut self,
-        ui: &mut Ui,
-        snap: &UiSnapshot,
-        palette: &ThemePalette,
-        i18n: I18n,
-        cmd_tx: &UnboundedSender<CoreCommand>,
-    ) {
-        palette.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "系统代理与 PAC 高级设置"
-                    } else {
-                        "System Proxy & PAC Advanced Settings"
-                    })
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text_primary),
-                );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let save_lbl = if i18n.is_zh() {
-                        "保存系统代理配置"
-                    } else {
-                        "Save System Proxy Settings"
-                    };
-                    if accent_button(ui, save_lbl, palette).clicked() {
-                        let bypass = split_list_tokens(&self.sysproxy_bypass_text);
-                        let host_trimmed = self.sysproxy_host.trim().to_string();
-                        let pac_trimmed = self.sysproxy_pac_script.trim().to_string();
-                        let _ = cmd_tx.send(CoreCommand::UpdateSysProxySettings {
-                            enable: snap.app_config.sys_proxy.enable,
-                            mode: self.sysproxy_mode.clone(),
-                            host: (!host_trimmed.is_empty()).then_some(host_trimmed),
-                            bypass,
-                            pac_script: (!pac_trimmed.is_empty()).then_some(pac_trimmed),
-                        });
-                    }
-                });
-            });
-
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "代理模式:"
-                    } else {
-                        "Proxy Mode:"
-                    })
-                    .size(12.5)
-                    .color(palette.text_secondary),
-                );
-
-                for (mode_val, zh_lbl, en_lbl) in [
-                    ("manual", "手动代理 (manual)", "Manual Proxy"),
-                    ("auto", "PAC 自动代理 (auto)", "PAC Auto Proxy"),
-                ] {
-                    let active = self.sysproxy_mode.eq_ignore_ascii_case(mode_val);
-                    let lbl = if i18n.is_zh() { zh_lbl } else { en_lbl };
-                    let btn = egui::Button::new(RichText::new(lbl).size(12.0).strong().color(
-                        if active {
-                            palette.accent
-                        } else {
-                            palette.text_secondary
-                        },
-                    ))
-                    .fill(if active {
-                        tint_fill(palette.accent, 0.20)
-                    } else {
-                        palette.bg_panel
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if active {
-                            palette.accent
-                        } else {
-                            palette.border
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(8));
-                    if ui.add(btn).clicked() {
-                        self.sysproxy_mode = mode_val.to_string();
-                    }
-                }
-
-                ui.add_space(12.0);
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "监听主机 (Host):"
-                    } else {
-                        "Listen Host:"
-                    })
-                    .size(12.5)
-                    .color(palette.text_secondary),
-                );
-                ui.add(
-                    TextEdit::singleline(&mut self.sysproxy_host)
-                        .hint_text("127.0.0.1")
-                        .desired_width(135.0),
-                );
-            });
-
-            ui.add_space(8.0);
-
-            ui.label(
-                RichText::new(if i18n.is_zh() {
-                    "代理绕过列表 Bypass (逗号或换行分隔):"
-                } else {
-                    "Bypass Domains / Subnets (comma or newline separated):"
-                })
-                .size(12.0)
-                .color(palette.text_secondary),
-            );
-            ui.add(
-                TextEdit::singleline(&mut self.sysproxy_bypass_text)
-                    .hint_text("localhost, 127.*, 10.*, 192.168.*")
-                    .desired_width(f32::INFINITY),
+                },
             );
 
-            ui.add_space(8.0);
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "PAC 脚本模板 (%mixed-port% 将自动替换为当前端口):"
-                    } else {
-                        "PAC Script Template (%mixed-port% auto-substituted):"
-                    })
-                    .size(12.0)
-                    .color(palette.text_secondary),
-                );
-                if ui
-                    .small_button(if i18n.is_zh() {
-                        "恢复默认模板"
-                    } else {
-                        "Reset Default"
-                    })
-                    .clicked()
-                {
-                    self.sysproxy_pac_script = DEFAULT_PAC_SCRIPT.trim().to_string();
-                }
-            });
-            ui.add(
-                TextEdit::multiline(&mut self.sysproxy_pac_script)
-                    .code_editor()
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY),
-            );
-        });
-    }
-
-    fn render_tun_advanced_card(
-        &mut self,
-        ui: &mut Ui,
-        snap: &UiSnapshot,
-        palette: &ThemePalette,
-        i18n: I18n,
-        cmd_tx: &UnboundedSender<CoreCommand>,
-    ) {
-        palette.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "TUN 虚拟网卡高级设置"
-                    } else {
-                        "TUN Virtual NIC Advanced Settings"
-                    })
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text_primary),
-                );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let apply_lbl = if i18n.is_zh() {
-                        "应用 TUN 配置"
-                    } else {
-                        "Apply TUN Settings"
-                    };
-                    if accent_button(ui, apply_lbl, palette).clicked() {
-                        let dns_hijack = split_list_tokens(&self.tun_dns_hijack_text);
-                        let _ = cmd_tx.send(CoreCommand::UpdateTunSettings {
-                            enable: snap.mihomo_config.tun.enable,
-                            stack: self.tun_stack.clone(),
-                            mtu: self.tun_mtu,
-                            auto_route: self.tun_auto_route,
-                            strict_route: self.tun_strict_route,
-                            auto_detect_interface: self.tun_auto_detect_interface,
-                            dns_hijack: if dns_hijack.is_empty() {
-                                vec!["any:53".to_string()]
-                            } else {
-                                dns_hijack
-                            },
-                        });
-                    }
-
-                    if cfg!(target_os = "windows") {
-                        let fw_lbl = if i18n.is_zh() {
-                            "🛡 重设内核防火墙放行规则"
-                        } else {
-                            "🛡 Reset Core Firewall Rules"
-                        };
-                        if tinted_button(ui, fw_lbl, palette.warning, palette).clicked() {
-                            let _ = cmd_tx.send(CoreCommand::ResetWindowsFirewall);
-                        }
-                    }
-                });
-            });
-
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "网络协议栈 (Stack):"
-                    } else {
-                        "TUN Stack:"
-                    })
-                    .size(12.5)
-                    .color(palette.text_secondary),
-                );
-
-                for stack_opt in ["mixed", "gvisor", "system"] {
-                    let active = self.tun_stack.eq_ignore_ascii_case(stack_opt);
-                    let btn = egui::Button::new(
-                        RichText::new(stack_opt)
-                            .size(12.0)
-                            .strong()
-                            .monospace()
-                            .color(if active {
-                                palette.accent
-                            } else {
-                                palette.text_secondary
-                            }),
-                    )
-                    .fill(if active {
-                        tint_fill(palette.accent, 0.20)
-                    } else {
-                        palette.bg_panel
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if active {
-                            palette.accent
-                        } else {
-                            palette.border
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(8));
-                    if ui.add(btn).clicked() {
-                        self.tun_stack = stack_opt.to_string();
-                    }
-                }
-
-                ui.add_space(12.0);
-                ui.label(
-                    RichText::new("MTU:")
-                        .size(12.5)
-                        .color(palette.text_secondary),
-                );
-                ui.add(
-                    DragValue::new(&mut self.tun_mtu)
-                        .range(576..=65535)
-                        .speed(10),
-                );
-            });
-
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                toggle_switch(ui, &mut self.tun_auto_route, palette);
-                ui.label(
-                    RichText::new("Auto Route")
-                        .size(12.5)
-                        .color(palette.text_primary),
-                );
-
-                ui.add_space(14.0);
-                toggle_switch(ui, &mut self.tun_strict_route, palette);
-                ui.label(
-                    RichText::new("Strict Route")
-                        .size(12.5)
-                        .color(palette.text_primary),
-                );
-
-                ui.add_space(14.0);
-                toggle_switch(ui, &mut self.tun_auto_detect_interface, palette);
-                ui.label(
-                    RichText::new("Auto Detect Interface")
-                        .size(12.5)
-                        .color(palette.text_primary),
-                );
-            });
-
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("DNS Hijack:")
-                        .size(12.0)
-                        .color(palette.text_secondary),
-                );
-                let w = (ui.available_width() - 10.0).max(160.0);
-                ui.add(
-                    TextEdit::singleline(&mut self.tun_dns_hijack_text)
-                        .hint_text("any:53, tcp://any:53")
-                        .desired_width(w),
-                );
-            });
-        });
-    }
-
-    fn render_dns_sniffer_card(
-        &mut self,
-        ui: &mut Ui,
-        snap: &UiSnapshot,
-        palette: &ThemePalette,
-        i18n: I18n,
-        cmd_tx: &UnboundedSender<CoreCommand>,
-    ) {
-        palette.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "DNS 覆写与域名嗅探 (Sniffer)"
-                    } else {
-                        "DNS Override & Domain Sniffer"
-                    })
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text_primary),
-                );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let save_lbl = if i18n.is_zh() {
-                        "保存 DNS 与嗅探配置"
-                    } else {
-                        "Save DNS & Sniffer Settings"
-                    };
-                    if accent_button(ui, save_lbl, palette).clicked() {
-                        let mut next_dns = snap.mihomo_config.dns.clone().unwrap_or_default();
-                        next_dns.enable = true;
-                        next_dns.enhanced_mode = self.dns_enhanced_mode.clone();
-                        next_dns.ipv6 = self.dns_ipv6;
-                        if !self.dns_fake_ip_range.trim().is_empty() {
-                            next_dns.fake_ip_range = self.dns_fake_ip_range.trim().to_string();
-                        }
-                        let filters = split_list_tokens(&self.dns_fake_ip_filter_text);
-                        if !filters.is_empty() {
-                            next_dns.fake_ip_filter = filters;
-                        }
-                        let boot_ns = split_list_tokens(&self.dns_default_ns_text);
-                        if !boot_ns.is_empty() {
-                            next_dns.default_nameserver = boot_ns;
-                        }
-                        let main_ns = split_list_tokens(&self.dns_nameserver_text);
-                        if !main_ns.is_empty() {
-                            next_dns.nameserver = main_ns;
-                        }
-
-                        let mut next_sniffer =
-                            snap.mihomo_config.sniffer.clone().unwrap_or_default();
-                        next_sniffer.enable = self.control_sniff;
-                        next_sniffer.parse_pure_ip = self.sniff_parse_pure_ip;
-                        next_sniffer.override_destination = self.sniff_override_destination;
-
-                        let _ = cmd_tx.send(CoreCommand::UpdateDnsSnifferSettings {
-                            control_dns: self.control_dns,
-                            dns: next_dns,
-                            control_sniff: self.control_sniff,
-                            sniffer: next_sniffer,
-                        });
-                    }
-                });
-            });
-
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                toggle_switch(ui, &mut self.control_dns, palette);
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "接管 DNS 配置 (controlDns)"
-                    } else {
-                        "Take Over DNS Config (controlDns)"
-                    })
-                    .size(12.5)
-                    .strong()
-                    .color(palette.text_primary),
-                );
-
-                ui.add_space(14.0);
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "增强模式:"
-                    } else {
-                        "Enhanced Mode:"
-                    })
-                    .size(12.5)
-                    .color(palette.text_secondary),
-                );
-
-                for em in ["fake-ip", "redir-host"] {
-                    let active = self.dns_enhanced_mode.eq_ignore_ascii_case(em);
-                    let btn =
-                        egui::Button::new(RichText::new(em).size(12.0).strong().monospace().color(
-                            if active {
-                                palette.accent
-                            } else {
-                                palette.text_secondary
-                            },
-                        ))
-                        .fill(if active {
-                            tint_fill(palette.accent, 0.20)
-                        } else {
-                            palette.bg_panel
-                        })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if active {
-                                palette.accent
-                            } else {
-                                palette.border
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(8));
-                    if ui.add(btn).clicked() {
-                        self.dns_enhanced_mode = em.to_string();
-                    }
-                }
-
-                ui.add_space(12.0);
-                toggle_switch(ui, &mut self.dns_ipv6, palette);
-                ui.label(
-                    RichText::new("IPv6 DNS")
-                        .size(12.5)
-                        .color(palette.text_primary),
-                );
-            });
-
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "Fake-IP 网段:"
-                    } else {
-                        "Fake-IP Range:"
-                    })
-                    .size(12.0)
-                    .color(palette.text_secondary),
-                );
-                ui.add(
-                    TextEdit::singleline(&mut self.dns_fake_ip_range)
-                        .hint_text("198.18.0.1/16")
-                        .desired_width(145.0),
-                );
-
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "引导 DNS (Bootstrap):"
-                    } else {
-                        "Bootstrap DNS:"
-                    })
-                    .size(12.0)
-                    .color(palette.text_secondary),
-                );
-                let bw = (ui.available_width() - 10.0).max(150.0);
-                ui.add(
-                    TextEdit::singleline(&mut self.dns_default_ns_text)
-                        .hint_text("223.5.5.5, 119.29.29.29")
-                        .desired_width(bw),
-                );
-            });
-
-            ui.add_space(6.0);
-
-            ui.label(
-                RichText::new(if i18n.is_zh() {
-                    "Fake-IP 豁免过滤 (fake-ip-filter):"
-                } else {
-                    "Fake-IP Filter:"
-                })
-                .size(12.0)
-                .color(palette.text_secondary),
-            );
-            ui.add(
-                TextEdit::singleline(&mut self.dns_fake_ip_filter_text)
-                    .hint_text("*.lan, *.local, +.msftconnecttest.com")
-                    .desired_width(f32::INFINITY),
-            );
-
-            ui.add_space(6.0);
-
-            ui.label(
-                RichText::new(if i18n.is_zh() {
-                    "主 DNS 服务器列表 (nameserver — 逗号或换行分隔，支持 DoH / DoT / DoQ):"
-                } else {
-                    "Primary Nameservers (comma or newline separated):"
-                })
-                .size(12.0)
-                .color(palette.text_secondary),
-            );
-            ui.add(
-                TextEdit::multiline(&mut self.dns_nameserver_text)
-                    .code_editor()
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY),
-            );
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                toggle_switch(ui, &mut self.control_sniff, palette);
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "启用域名嗅探 (controlSniff)"
-                    } else {
-                        "Enable Domain Sniffer"
-                    })
-                    .size(12.5)
-                    .strong()
-                    .color(palette.text_primary),
-                );
-
-                ui.add_space(14.0);
-                toggle_switch(ui, &mut self.sniff_parse_pure_ip, palette);
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "纯 IP 嗅探还原 (parse-pure-ip)"
-                    } else {
-                        "Parse Pure IP"
-                    })
-                    .size(12.5)
-                    .color(palette.text_primary),
-                );
-
-                ui.add_space(14.0);
-                toggle_switch(ui, &mut self.sniff_override_destination, palette);
-                ui.label(
-                    RichText::new(if i18n.is_zh() {
-                        "覆盖目标地址 (override-destination)"
-                    } else {
-                        "Override Destination"
-                    })
-                    .size(12.5)
-                    .color(palette.text_primary),
-                );
-            });
-        });
-    }
-
-    fn render_core_smart_card(
-        &mut self,
-        ui: &mut Ui,
-        snap: &UiSnapshot,
-        snapshot_lock: &Arc<RwLock<UiSnapshot>>,
-        palette: &ThemePalette,
-        i18n: I18n,
-        cmd_tx: &UnboundedSender<CoreCommand>,
-    ) {
-        palette.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::CoreSmartSection))
-                        .size(15.0)
-                        .strong()
-                        .color(palette.text_primary),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if tinted_button(
-                        ui,
-                        i18n.tr(TextKey::FlushSmartCache),
-                        palette.warning,
-                        palette,
-                    )
-                    .clicked()
-                    {
-                        let _ = cmd_tx.send(CoreCommand::FlushSmartCache);
-                    }
-                    if tinted_button(
-                        ui,
-                        i18n.tr(TextKey::ReloadCore),
-                        palette.accent_cyan,
-                        palette,
-                    )
-                    .clicked()
-                    {
-                        let _ = cmd_tx.send(CoreCommand::RestartCore);
-                    }
-                });
-            });
-
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::CoreVariantLabel))
-                        .size(12.5)
-                        .color(palette.text_secondary),
-                );
-                for variant in [
-                    CoreVariant::Mihomo,
-                    CoreVariant::MihomoSmart,
-                    CoreVariant::MihomoAlpha,
-                ] {
-                    let active = snap.app_config.core == variant;
-                    let btn = egui::Button::new(
-                        RichText::new(i18n.core_variant_label(variant))
-                            .size(12.0)
-                            .strong()
-                            .color(if active {
-                                palette.accent
-                            } else {
-                                palette.text_secondary
-                            }),
-                    )
-                    .fill(if active {
-                        tint_fill(palette.accent, 0.20)
-                    } else {
-                        palette.bg_panel
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if active {
-                            palette.accent
-                        } else {
-                            palette.border
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(8));
-                    if ui.add(btn).clicked() && !active {
-                        let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(variant));
-                    }
-                }
-                if snap.app_config.core == CoreVariant::MihomoSpecific {
-                    pill_badge(
-                        ui,
-                        i18n.core_variant_label(CoreVariant::MihomoSpecific),
-                        palette.accent,
-                        tint_fill(palette.accent, 0.20),
-                    );
-                }
-            });
-
-            ui.add_space(8.0);
-
-            let mut smart_override = snap.app_config.enable_smart_override;
-            let mut light_gbm = snap.app_config.smart_core_use_light_gbm;
-            let mut collect_data = snap.app_config.smart_core_collect_data;
-            let mut strategy = snap.app_config.smart_core_strategy;
-            let mut changed = false;
-
-            ui.horizontal_wrapped(|ui| {
-                if toggle_switch(ui, &mut smart_override, palette).changed() {
-                    changed = true;
-                }
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::SmartOverrideLabel))
-                        .size(12.5)
-                        .color(palette.text_primary),
-                );
-
-                ui.add_space(14.0);
-                if toggle_switch(ui, &mut light_gbm, palette).changed() {
-                    changed = true;
-                }
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::SmartLightGbmLabel))
-                        .size(12.5)
-                        .color(palette.text_primary),
-                );
-
-                ui.add_space(14.0);
-                if toggle_switch(ui, &mut collect_data, palette).changed() {
-                    changed = true;
-                }
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::SmartCollectDataLabel))
-                        .size(12.5)
-                        .color(palette.text_primary),
-                );
-            });
-
-            ui.add_space(6.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::SmartStrategyLabel))
-                        .size(12.5)
-                        .color(palette.text_secondary),
-                );
-                for st in [
-                    SmartCoreStrategy::StickySessions,
-                    SmartCoreStrategy::RoundRobin,
-                ] {
-                    let active = strategy == st;
-                    let btn = egui::Button::new(
-                        RichText::new(i18n.smart_strategy_label(st))
-                            .size(12.0)
-                            .color(if active {
-                                palette.accent
-                            } else {
-                                palette.text_secondary
-                            }),
-                    )
-                    .fill(if active {
-                        tint_fill(palette.accent, 0.20)
-                    } else {
-                        palette.bg_panel
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if active {
-                            palette.accent
-                        } else {
-                            palette.border
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(8));
-                    if ui.add(btn).clicked() && !active {
-                        strategy = st;
-                        changed = true;
-                    }
-                }
-            });
-
-            if changed {
-                dispatch_updated_prefs(snap, snapshot_lock, cmd_tx, |cfg| {
-                    cfg.enable_smart_override = smart_override;
-                    cfg.smart_core_use_light_gbm = light_gbm;
-                    cfg.smart_core_collect_data = collect_data;
-                    cfg.smart_core_strategy = strategy;
-                });
-            }
-        });
-    }
-
-    fn render_preferences_card(
-        &mut self,
-        ui: &mut Ui,
-        snap: &UiSnapshot,
-        snapshot_lock: &Arc<RwLock<UiSnapshot>>,
-        palette: &ThemePalette,
-        i18n: I18n,
-        cmd_tx: &UnboundedSender<CoreCommand>,
-    ) {
-        palette.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(i18n.tr(TextKey::PreferencesSection))
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text_primary),
-            );
-            ui.add_space(8.0);
-
-            let mut next_theme = snap.app_config.app_theme;
-            let mut next_lang = snap.app_config.language;
-            let mut show_float = snap.app_config.show_floating_window;
-            let mut release_on_close = snap.app_config.release_window_on_close;
-            let mut instant_changed = false;
-
-            // Theme & Language row
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::ThemeLabel))
-                        .size(12.5)
-                        .color(palette.text_secondary),
-                );
-                for th in [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light] {
-                    let active = next_theme == th;
-                    let btn = egui::Button::new(
-                        RichText::new(i18n.theme_label(th))
-                            .size(12.0)
-                            .strong()
-                            .color(if active {
-                                palette.accent
-                            } else {
-                                palette.text_secondary
-                            }),
-                    )
-                    .fill(if active {
-                        tint_fill(palette.accent, 0.20)
-                    } else {
-                        palette.bg_panel
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if active {
-                            palette.accent
-                        } else {
-                            palette.border
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(8));
-                    if ui.add(btn).clicked() && !active {
-                        next_theme = th;
-                        instant_changed = true;
-                    }
-                }
-
-                ui.add_space(16.0);
-
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::LanguageLabel))
-                        .size(12.5)
-                        .color(palette.text_secondary),
-                );
-                for (lang, text) in [
-                    (AppLanguage::ZhCn, "简体中文"),
-                    (AppLanguage::EnUs, "English"),
-                ] {
-                    let active = next_lang == lang;
-                    let btn = egui::Button::new(RichText::new(text).size(12.0).strong().color(
-                        if active {
-                            palette.accent
-                        } else {
-                            palette.text_secondary
-                        },
-                    ))
-                    .fill(if active {
-                        tint_fill(palette.accent, 0.20)
-                    } else {
-                        palette.bg_panel
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if active {
-                            palette.accent
-                        } else {
-                            palette.border
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(8));
-                    if ui.add(btn).clicked() && !active {
-                        next_lang = lang;
-                        instant_changed = true;
-                    }
-                }
-            });
-
-            ui.add_space(8.0);
-
-            // Floating Pill & Release Window on Close toggles
-            ui.horizontal_wrapped(|ui| {
-                if toggle_switch(ui, &mut show_float, palette).changed() {
-                    instant_changed = true;
-                }
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::FloatingPill))
-                        .size(12.5)
-                        .color(palette.text_primary),
-                );
-
-                ui.add_space(18.0);
-
-                if toggle_switch(ui, &mut release_on_close, palette).changed() {
-                    instant_changed = true;
-                }
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::ReleaseWindowOnCloseLabel))
-                        .size(12.5)
-                        .color(palette.text_primary),
-                );
-            });
-
-            if instant_changed {
-                dispatch_updated_prefs(snap, snapshot_lock, cmd_tx, |cfg| {
-                    cfg.app_theme = next_theme;
-                    cfg.language = next_lang;
-                    cfg.show_floating_window = show_float;
-                    cfg.release_window_on_close = release_on_close;
-                });
-            }
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            // Latency benchmark URL / timeout / concurrency
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::DelayTestUrlLabel))
-                        .size(12.5)
-                        .color(palette.text_secondary),
-                );
-                ui.add(TextEdit::singleline(&mut self.delay_test_url).desired_width(240.0));
-
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::DelayTestTimeoutLabel))
-                        .size(12.5)
-                        .color(palette.text_secondary),
-                );
-                ui.add(
-                    DragValue::new(&mut self.delay_test_timeout)
-                        .range(500..=30_000)
-                        .speed(100),
-                );
-
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(i18n.tr(TextKey::DelayTestConcurrencyLabel))
-                        .size(12.5)
-                        .color(palette.text_secondary),
-                );
-                ui.add(DragValue::new(&mut self.delay_test_concurrency).range(1..=64));
-
-                let trimmed_url = self.delay_test_url.trim().to_string();
-                let url_valid = is_valid_delay_test_url(&trimmed_url);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_enabled_ui(url_valid, |ui| {
-                        if accent_button(ui, i18n.tr(TextKey::SavePreferences), palette).clicked() {
-                            let timeout = self.delay_test_timeout.clamp(500, 30_000);
-                            let concurrency = self.delay_test_concurrency.clamp(1, 64);
-                            self.delay_test_url = trimmed_url.clone();
-                            self.delay_test_timeout = timeout;
-                            self.delay_test_concurrency = concurrency;
-                            self.last_ext_bench = (trimmed_url.clone(), timeout, concurrency);
-                            dispatch_updated_prefs(snap, snapshot_lock, cmd_tx, |cfg| {
-                                cfg.delay_test_url = trimmed_url;
-                                cfg.delay_test_timeout = timeout;
-                                cfg.delay_test_concurrency = concurrency;
-                            });
+            // 3. 4 VectorIcon::Folder directory quick-open buttons
+            Frame::new()
+                .inner_margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let dirs: &[(OpenDirTarget, &str, &str)] = &[
+                            (OpenDirTarget::Data, "数据目录", "Data Directory"),
+                            (OpenDirTarget::Work, "工作目录", "Work Directory"),
+                            (OpenDirTarget::Core, "内核目录", "Core Directory"),
+                            (OpenDirTarget::Logs, "日志目录", "Logs Directory"),
+                        ];
+                        for &(target, zh_lbl, en_lbl) in dirs {
+                            let lbl = if i18n.is_zh() { zh_lbl } else { en_lbl };
+                            if icon_secondary_button(ui, Some(VectorIcon::Folder), lbl, palette)
+                                .clicked()
+                            {
+                                let _ = cmd_tx.send(CoreCommand::OpenDirectory(target));
+                            }
                         }
                     });
                 });
-            });
         });
     }
+}
+
+fn settings_section_header(
+    ui: &mut Ui,
+    id_salt: impl Hash,
+    title: &str,
+    right_width: f32,
+    palette: &ThemePalette,
+    add_right: impl FnOnce(&mut Ui),
+) {
+    if right_width <= 0.0 {
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 24.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(title)
+                        .size(FONT_BODY)
+                        .strong()
+                        .color(palette.text_secondary),
+                );
+            },
+        );
+    } else {
+        split_row(
+            ui,
+            id_salt,
+            CONTROL_HEIGHT,
+            right_width + 2.0,
+            280.0,
+            |ui, _| {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(title)
+                        .size(FONT_BODY)
+                        .strong()
+                        .color(palette.text_secondary),
+                );
+            },
+            add_right,
+        );
+    }
+    ui.add_space(6.0);
+}
+
+fn settings_group_card(ui: &mut Ui, palette: &ThemePalette, add_contents: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(palette.bg_card)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add_contents(ui);
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settings_row(
+    ui: &mut Ui,
+    id_salt: impl Hash,
+    title: &str,
+    subtitle: Option<&str>,
+    right_width: f32,
+    is_last: bool,
+    palette: &ThemePalette,
+    add_right: impl FnOnce(&mut Ui),
+) {
+    let row_resp = Frame::new()
+        .inner_margin(Margin::symmetric(16, 11))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            split_row(
+                ui,
+                id_salt,
+                CONTROL_HEIGHT,
+                right_width + 2.0,
+                320.0,
+                |ui, left_w| {
+                    if let Some(sub) = subtitle {
+                        ui.vertical(|ui| {
+                            ui.set_max_width(left_w);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new(title)
+                                    .size(FONT_BODY)
+                                    .color(palette.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(sub)
+                                    .size(FONT_CAPTION)
+                                    .color(palette.text_muted),
+                            );
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new(title)
+                                .size(FONT_BODY)
+                                .color(palette.text_primary),
+                        );
+                    }
+                },
+                add_right,
+            );
+        });
+
+    if !is_last {
+        paint_row_hairline(ui, row_resp.response.rect, palette);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settings_multiline_row(
+    ui: &mut Ui,
+    id_salt: impl Hash,
+    title: &str,
+    subtitle: Option<&str>,
+    value: &mut String,
+    hint: &str,
+    rows: usize,
+    code_editor: bool,
+    reset_action: Option<(&str, &mut bool)>,
+    is_last: bool,
+    palette: &ThemePalette,
+) {
+    let row_resp = Frame::new()
+        .inner_margin(Margin::symmetric(16, 11))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+
+            if let Some((reset_lbl, triggered)) = reset_action {
+                let btn_w = measure_compact_btn_width(ui, true, reset_lbl) + 2.0;
+                split_row(
+                    ui,
+                    (&id_salt, "hdr"),
+                    24.0,
+                    btn_w,
+                    280.0,
+                    |ui, left_w| {
+                        render_title_and_subtitle(ui, title, subtitle, left_w, palette);
+                    },
+                    |ui| {
+                        if compact_ghost_button(ui, Some(VectorIcon::Refresh), reset_lbl, palette)
+                            .clicked()
+                        {
+                            *triggered = true;
+                        }
+                    },
+                );
+            } else {
+                let avail_w = ui.available_width();
+                render_title_and_subtitle(ui, title, subtitle, avail_w, palette);
+            }
+
+            let box_w = ui.available_width();
+            let bg_idx = ui.painter().add(Shape::Noop);
+            let inner_resp = Frame::new()
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width((box_w - 20.0).max(120.0));
+                    let mut edit = TextEdit::multiline(value)
+                        .hint_text(hint)
+                        .desired_rows(rows)
+                        .desired_width(f32::INFINITY)
+                        .font(TextStyle::Monospace)
+                        .frame(false);
+                    if code_editor {
+                        edit = edit.code_editor();
+                    }
+                    ui.add(edit)
+                });
+
+            let rect = inner_resp.response.rect;
+            let edit_resp = &inner_resp.inner;
+            let border_col = if edit_resp.has_focus() {
+                palette.accent
+            } else if edit_resp.hovered() {
+                palette.border_strong
+            } else {
+                palette.border
+            };
+
+            ui.painter().set(
+                bg_idx,
+                Shape::rect_filled(rect, CornerRadius::same(6), palette.bg_input),
+            );
+            if edit_resp.has_focus() {
+                ui.painter().rect_stroke(
+                    rect.expand(1.5),
+                    CornerRadius::same(7),
+                    Stroke::new(1.5_f32, tint_fill(palette.accent, 0.22)),
+                    StrokeKind::Outside,
+                );
+            }
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, border_col),
+                StrokeKind::Inside,
+            );
+        });
+
+    if !is_last {
+        paint_row_hairline(ui, row_resp.response.rect, palette);
+    }
+}
+
+fn render_title_and_subtitle(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    max_w: f32,
+    palette: &ThemePalette,
+) {
+    ui.vertical(|ui| {
+        ui.set_max_width(max_w);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(
+            RichText::new(title)
+                .size(FONT_BODY)
+                .color(palette.text_primary),
+        );
+        if let Some(sub) = subtitle {
+            ui.label(
+                RichText::new(sub)
+                    .size(FONT_CAPTION)
+                    .color(palette.text_muted),
+            );
+        }
+    });
+}
+
+fn paint_row_hairline(ui: &mut Ui, row_rect: egui::Rect, palette: &ThemePalette) {
+    ui.painter().line_segment(
+        [
+            pos2(row_rect.left() + 16.0, row_rect.bottom()),
+            pos2(row_rect.right() - 16.0, row_rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, palette.border_subtle),
+    );
+}
+
+fn measure_btn_width(ui: &Ui, has_icon: bool, label: &str, strong: bool) -> f32 {
+    let rt = if strong {
+        RichText::new(label).size(FONT_CAPTION).strong()
+    } else {
+        RichText::new(label).size(FONT_CAPTION)
+    };
+    let galley = WidgetText::from(rt).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Button,
+    );
+    let icon_sz = (FONT_CAPTION + 1.5).clamp(12.0, 14.5);
+    let icon_w = if has_icon { icon_sz + 5.5 } else { 0.0 };
+    (22.0 + icon_w + galley.size().x).ceil().max(32.0)
+}
+
+fn measure_compact_btn_width(ui: &Ui, has_icon: bool, label: &str) -> f32 {
+    let font_size = crate::theme::FONT_MICRO;
+    let galley = WidgetText::from(RichText::new(label).size(font_size)).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Button,
+    );
+    let icon_sz = (font_size + 1.5).clamp(12.0, 14.5);
+    let icon_w = if has_icon { icon_sz + 5.5 } else { 0.0 };
+    (15.0 + icon_w + galley.size().x).ceil().max(32.0)
+}
+
+fn measure_neutral_tag_width(ui: &Ui, text: &str) -> f32 {
+    let galley = WidgetText::from(
+        RichText::new(text)
+            .size(crate::theme::FONT_MICRO)
+            .monospace(),
+    )
+    .into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Monospace,
+    );
+    (14.0 + galley.size().x).ceil()
+}
+
+fn measure_segmented_width<T: Copy + PartialEq>(ui: &Ui, current: T, options: &[(T, &str)]) -> f32 {
+    let mut total = 6.0_f32;
+    for (idx, &(val, label)) in options.iter().enumerate() {
+        if idx > 0 {
+            total += 2.0;
+        }
+        let rt = if current == val {
+            RichText::new(label).size(FONT_CAPTION).strong()
+        } else {
+            RichText::new(label).size(FONT_CAPTION)
+        };
+        let galley = WidgetText::from(rt).into_galley(
+            ui,
+            Some(TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Button,
+        );
+        total += (galley.size().x + 20.0).ceil().max(48.0);
+    }
+    total
 }
 
 fn split_list_tokens(raw: &str) -> Vec<String> {
@@ -1599,4 +2032,60 @@ pub(crate) fn is_valid_delay_test_url(raw: &str) -> bool {
         rest,
         Some(tail) if !tail.is_empty() && !tail.starts_with('/') && !tail.chars().any(char::is_whitespace)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Rect;
+
+    #[test]
+    fn settings_source_has_zero_ai_hype_zero_emoji_and_zero_rtl() {
+        let src = include_str!("settings.rs");
+        let needle_rtl = ["right", "to", "left"].join("_");
+        let needle_electron = ["vs", "Electron"].join(" ");
+        let needle_native_boot = ["Instant", "Native", "Boot"].join(" ");
+        let needle_rust_hud = ["Rust", "Native"].join(" ");
+
+        assert!(!src.contains(&needle_rtl));
+        assert!(!src.contains(&needle_electron));
+        assert!(!src.contains(&needle_native_boot));
+        assert!(!src.contains(&needle_rust_hud));
+
+        for ch in src.chars() {
+            let cp = ch as u32;
+            let forbidden = (0x2190..=0x2BFF).contains(&cp)
+                || (0x1F000..=0x1FFFF).contains(&cp)
+                || (0xFE00..=0xFE0F).contains(&cp);
+            assert!(
+                !forbidden,
+                "forbidden symbol U+{cp:04X} ('{ch}') in settings.rs"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_egui_renders_all_seven_grouped_settings_sections() {
+        let ctx = egui::Context::default();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let snap = UiSnapshot::default();
+        let snap_lock = Arc::new(RwLock::new(snap.clone()));
+        let mut view = SettingsViewState::default();
+
+        for (width, is_dark, lang) in [
+            (580.0_f32, true, AppLanguage::ZhCn),
+            (1080.0_f32, false, AppLanguage::EnUs),
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 900.0))),
+                ..Default::default()
+            };
+            let palette = ThemePalette::for_dark_flag(is_dark);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    view.show(ui, &snap, &snap_lock, &palette, I18n::new(lang), &cmd_tx);
+                });
+            });
+        }
+    }
 }

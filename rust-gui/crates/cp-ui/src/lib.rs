@@ -3,6 +3,8 @@ pub mod command_palette;
 pub mod floating_pill;
 pub mod fuzzy;
 pub mod i18n;
+pub mod icons;
+pub mod primitives;
 pub mod theme;
 pub mod tray;
 pub mod views;
@@ -343,7 +345,7 @@ mod tests {
         );
         assert_eq!(
             dark_style.visuals.widgets.inactive.corner_radius,
-            CornerRadius::same(8)
+            CornerRadius::same(6)
         );
     }
 

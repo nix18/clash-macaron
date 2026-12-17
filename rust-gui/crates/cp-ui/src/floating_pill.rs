@@ -10,13 +10,15 @@ use tokio::sync::mpsc::UnboundedSender;
 #[cfg(not(windows))]
 use crate::i18n::TextKey;
 #[cfg(not(windows))]
+use crate::icons::{paint_icon, ui_icon, VectorIcon};
+#[cfg(not(windows))]
 use crate::theme::tint_fill;
 #[cfg(not(windows))]
 use cp_types::format_speed;
 #[cfg(not(windows))]
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Order, Pos2, Rect,
-    RichText, Sense, Shape, Stroke, Ui, ViewportBuilder, ViewportClass, ViewportCommand,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, Frame, Id, Label, Layout, Order, Pos2, Rect,
+    RichText, Sense, Shape, Stroke, Ui, UiBuilder, ViewportBuilder, ViewportClass, ViewportCommand,
     ViewportId, WindowLevel,
 };
 
@@ -162,81 +164,122 @@ fn render_pill_contents(
     paint_mini_sparkline(&painter, rect.shrink(3.0), snap, palette, mode_color);
 
     let content_rect = rect.shrink2(vec2(10.0, 6.0));
-    let mut child_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(content_rect)
-            .layout(Layout::left_to_right(Align::Center)),
+    let dot_rect = Rect::from_min_size(content_rect.min, vec2(14.0, content_rect.height()));
+    let badge_w = 34.0;
+    let badge_h = 22.0;
+    let badge_rect = Rect::from_min_size(
+        pos2(
+            (content_rect.right() - badge_w).max(dot_rect.right() + 8.0),
+            content_rect.center().y - badge_h * 0.5,
+        ),
+        vec2(badge_w, badge_h),
+    );
+    let speed_rect = Rect::from_min_max(
+        pos2(dot_rect.right() + 5.0, content_rect.top()),
+        pos2(
+            (badge_rect.left() - 5.0).max(dot_rect.right() + 12.0),
+            content_rect.bottom(),
+        ),
     );
 
-    let (dot_rect, dot_resp) = child_ui.allocate_exact_size(vec2(14.0, 36.0), Sense::click());
+    let dot_resp = ui.interact(dot_rect, Id::new("cp_pill_status_dot"), Sense::click());
     let dot_center = dot_rect.center();
     if sys_on || tun_on {
-        child_ui
-            .painter()
-            .circle_filled(dot_center, 6.5, tint_fill(mode_color, 0.25));
+        painter.circle_filled(dot_center, 6.5, tint_fill(mode_color, 0.25));
     }
-    child_ui
-        .painter()
-        .circle_filled(dot_center, 4.0, mode_color);
+    painter.circle_filled(dot_center, 4.0, mode_color);
     if dot_resp.clicked() {
         action.wake_main_window = true;
     }
 
-    child_ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(
-            RichText::new(format!("↓ {}", format_speed(snap.traffic_current.down)))
-                .size(11.5)
+    let mid_y = speed_rect.center().y;
+    let down_row = Rect::from_min_max(speed_rect.min, pos2(speed_rect.right(), mid_y));
+    let up_row = Rect::from_min_max(pos2(speed_rect.left(), mid_y), speed_rect.max);
+
+    let mut down_ui = ui.new_child(
+        UiBuilder::new()
+            .id_salt("cp_pill_down_row")
+            .max_rect(down_row)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    down_ui.spacing_mut().item_spacing.x = 3.0;
+    ui_icon(&mut down_ui, VectorIcon::ArrowDown, 10.0, palette.accent);
+    down_ui.add(
+        Label::new(
+            RichText::new(format_speed(snap.traffic_current.down))
+                .size(11.0)
                 .monospace()
                 .strong()
                 .color(palette.text_primary),
-        );
-        ui.label(
-            RichText::new(format!("↑ {}", format_speed(snap.traffic_current.up)))
+        )
+        .truncate(),
+    );
+
+    let mut up_ui = ui.new_child(
+        UiBuilder::new()
+            .id_salt("cp_pill_up_row")
+            .max_rect(up_row)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    up_ui.spacing_mut().item_spacing.x = 3.0;
+    ui_icon(
+        &mut up_ui,
+        VectorIcon::ArrowUp,
+        10.0,
+        palette.text_secondary,
+    );
+    up_ui.add(
+        Label::new(
+            RichText::new(format_speed(snap.traffic_current.up))
                 .size(10.5)
                 .monospace()
                 .color(palette.text_secondary),
-        );
-    });
+        )
+        .truncate(),
+    );
 
-    child_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let pill_fill = if tun_on {
-            tint_fill(palette.success, 0.22)
-        } else if sys_on {
-            tint_fill(palette.accent, 0.22)
-        } else {
-            palette.bg_panel
-        };
-        let pill_fg = if tun_on {
-            palette.success
-        } else if sys_on {
-            palette.accent
-        } else {
-            palette.text_muted
-        };
-        let tag = if tun_on {
-            "TUN"
-        } else if sys_on {
-            "SYS"
-        } else {
-            "OFF"
-        };
+    let pill_fill = if tun_on {
+        tint_fill(palette.success, 0.22)
+    } else if sys_on {
+        tint_fill(palette.accent, 0.22)
+    } else {
+        palette.bg_panel
+    };
+    let pill_fg = if tun_on {
+        palette.success
+    } else if sys_on {
+        palette.accent
+    } else {
+        palette.text_muted
+    };
+    let tag = if tun_on {
+        "TUN"
+    } else if sys_on {
+        "SYS"
+    } else {
+        "OFF"
+    };
 
-        let btn = egui::Button::new(RichText::new(tag).size(10.0).strong().color(pill_fg))
-            .fill(pill_fill)
-            .stroke(Stroke::new(1.0_f32, tint_fill(pill_fg, 0.45)))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(vec2(32.0, 22.0));
-
-        let toggle_resp = ui.add(btn).on_hover_text(format!(
-            "{} · {}",
-            i18n.tr(TextKey::SysProxy),
-            i18n.mode_label(snap.mihomo_config.mode)
-        ));
-        if toggle_resp.clicked() {
-            action.toggle_sys_proxy = Some(!sys_on);
-        }
-    });
+    let _ = paint_icon;
+    let mut badge_ui = ui.new_child(
+        UiBuilder::new()
+            .id_salt("cp_pill_mode_badge")
+            .max_rect(badge_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let btn = egui::Button::new(RichText::new(tag).size(10.0).strong().color(pill_fg))
+        .fill(pill_fill)
+        .stroke(Stroke::new(1.0_f32, tint_fill(pill_fg, 0.45)))
+        .corner_radius(CornerRadius::same(6))
+        .min_size(vec2(badge_w, badge_h));
+    let toggle_resp = badge_ui.add(btn).on_hover_text(format!(
+        "{} · {}",
+        i18n.tr(TextKey::SysProxy),
+        i18n.mode_label(snap.mihomo_config.mode)
+    ));
+    if toggle_resp.clicked() {
+        action.toggle_sys_proxy = Some(!sys_on);
+    }
 
     if resp.clicked() && action.toggle_sys_proxy.is_none() {
         action.wake_main_window = true;
@@ -331,16 +374,16 @@ mod win32_capsule {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, EndMenu, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-        GetWindowRect, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-        SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
-        SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS,
-        GWLP_USERDATA, HTCAPTION, IDC_ARROW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA,
-        WM_APP, WM_CANCELMODE, WM_DESTROY, WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-        WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        DispatchMessageW, EndMenu, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect,
+        KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+        SetForegroundWindow, SetTimer, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
+        TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA, HTCAPTION, IDC_ARROW,
+        MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CANCELMODE, WM_DESTROY,
+        WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+        WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
 
     const LOGICAL_CAPSULE_W: f32 = 176.0;
@@ -954,8 +997,8 @@ mod win32_capsule {
                 (0x64, 0x74, 0x8B)
             };
 
-            let down_str = format!("↓ {}", format_speed(snap.traffic_current.down));
-            let up_str = format!("↑ {}", format_speed(snap.traffic_current.up));
+            let down_str = format_speed(snap.traffic_current.down);
+            let up_str = format_speed(snap.traffic_current.up);
             let tag_str = if tun_on {
                 "TUN"
             } else if sys_on {
@@ -964,7 +1007,79 @@ mod win32_capsule {
                 "OFF"
             };
 
-            let text_left = (27.5 * s).round() as i32;
+            // Anti-aliased geometric down/up vector arrows (zero font glyph reliance)
+            let draw_arrow = |canvas: &mut [u32],
+                              cx_a: f32,
+                              cy_a: f32,
+                              pointing_down: bool,
+                              rgb: (u8, u8, u8)| {
+                let half_h = 3.9 * s;
+                let wing_w = 2.8 * s;
+                let wing_h = 2.8 * s;
+                let half_stroke = (0.72 * s).max(0.55);
+                let tip_y = if pointing_down {
+                    cy_a + half_h
+                } else {
+                    cy_a - half_h
+                };
+                let tail_y = if pointing_down {
+                    cy_a - half_h
+                } else {
+                    cy_a + half_h
+                };
+                let wing_y = if pointing_down {
+                    tip_y - wing_h
+                } else {
+                    tip_y + wing_h
+                };
+                let segs = [
+                    (cx_a, tail_y, cx_a, tip_y),
+                    (cx_a - wing_w, wing_y, cx_a, tip_y),
+                    (cx_a + wing_w, wing_y, cx_a, tip_y),
+                ];
+                let min_x = ((cx_a - wing_w - 2.0 * s).floor() as i32).max(0);
+                let max_x = ((cx_a + wing_w + 2.0 * s).ceil() as i32).min(w - 1);
+                let min_y = ((cy_a - half_h - 2.0 * s).floor() as i32).max(0);
+                let max_y = ((cy_a + half_h + 2.0 * s).ceil() as i32).min(h - 1);
+                for yy in min_y..=max_y {
+                    let py = yy as f32 + 0.5;
+                    let ro = (yy as usize) * stride;
+                    for xx in min_x..=max_x {
+                        let px = xx as f32 + 0.5;
+                        let mut best_d = f32::MAX;
+                        for &(ax, ay, bx, by) in &segs {
+                            let vx = bx - ax;
+                            let vy = by - ay;
+                            let len_sq = vx * vx + vy * vy;
+                            let t = if len_sq > 1e-5 {
+                                ((px - ax) * vx + (py - ay) * vy) / len_sq
+                            } else {
+                                0.0
+                            }
+                            .clamp(0.0, 1.0);
+                            let dx = px - (ax + t * vx);
+                            let dy = py - (ay + t * vy);
+                            best_d = best_d.min(dx.hypot(dy));
+                        }
+                        let cov = (half_stroke + 0.5 - best_d).clamp(0.0, 1.0);
+                        if cov > 0.0 {
+                            let idx = ro + xx as usize;
+                            canvas[idx] = blend_over_premul(
+                                canvas[idx],
+                                rgb.0,
+                                rgb.1,
+                                rgb.2,
+                                (245.0 * cov).round() as u8,
+                            );
+                        }
+                    }
+                }
+            };
+
+            draw_arrow(&mut self.canvas, 31.0 * s, 16.5 * s, true, accent_rgb);
+            draw_arrow(&mut self.canvas, 31.0 * s, 37.0 * s, false, text_secondary);
+
+            let text_left = (37.5 * s).round() as i32;
             let text_right = (badge_cx - badge_hw - 4.0 * s).round() as i32;
             let down_rc = RECT {
                 left: text_left,
@@ -1108,15 +1223,37 @@ mod win32_capsule {
     }
 
     #[inline]
-    #[allow(clippy::unnecessary_cast)]
     unsafe fn get_capsule_userdata<T>(hwnd: HWND) -> *const T {
-        (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as isize) as *const T
+        #[cfg(target_pointer_width = "64")]
+        {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+                as *const T
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            (windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, GWLP_USERDATA)
+                as isize) as *const T
+        }
     }
 
     #[inline]
-    #[allow(clippy::unnecessary_cast)]
     unsafe fn set_capsule_userdata(hwnd: HWND, ptr_val: isize) {
-        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr_val as _);
+        #[cfg(target_pointer_width = "64")]
+        {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                ptr_val,
+            );
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongW(
+                hwnd,
+                GWLP_USERDATA,
+                ptr_val as i32,
+            );
+        }
     }
 
     unsafe fn handle_capsule_left_down(
@@ -1188,7 +1325,7 @@ mod win32_capsule {
     }
 
     unsafe fn handle_capsule_context_menu(cell: &RefCell<CapsuleWndContext>, hwnd: HWND) {
-        let (zh, sys_on, tun_on, mode) = {
+        let (zh, sys_on, tun_on, mode, win_visible, release_on_close) = {
             let Ok(ctx) = cell.try_borrow() else {
                 return;
             };
@@ -1198,6 +1335,8 @@ mod win32_capsule {
                 s.app_config.sys_proxy.enable,
                 s.mihomo_config.tun.enable,
                 s.mihomo_config.mode,
+                ctx.win_ctrl.is_visible(),
+                s.app_config.release_window_on_close,
             )
         };
 
@@ -1215,7 +1354,13 @@ mod win32_capsule {
         append_item(
             MENU_CMD_SHOW_MAIN,
             false,
-            if zh {
+            if win_visible {
+                if zh {
+                    "隐藏主窗口"
+                } else {
+                    "Hide Main Window"
+                }
+            } else if zh {
                 "显示主窗口"
             } else {
                 "Show Main Window"
@@ -1257,9 +1402,9 @@ mod win32_capsule {
             MENU_CMD_CLOSE_PILL,
             false,
             if zh {
-                "关闭悬浮胶囊"
+                "隐藏悬浮窗"
             } else {
-                "Hide Floating Capsule"
+                "Hide Floating Window"
             },
         );
 
@@ -1288,7 +1433,11 @@ mod win32_capsule {
                 match chosen {
                     MENU_CMD_SHOW_MAIN => {
                         drop(ctx);
-                        wc.show_and_focus();
+                        if wc.is_visible() {
+                            wc.hide_to_tray(release_on_close);
+                        } else {
+                            wc.show_and_focus();
+                        }
                         None
                     }
                     MENU_CMD_SYS_PROXY => {
