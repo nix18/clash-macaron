@@ -25,7 +25,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./images/macaron-hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="./images/macaron-hero-light.svg">
-    <img width="94%" src="./images/macaron-hero-light.svg" alt="Clash Party Rust Native — Studio Cream Macaron & Twilight Cocoa Preview">
+    <img width="94%" src="./images/macaron-hero-light.svg" alt="Clash Party Rust Native — Vanilla Oat Patisserie & Midnight Cocoa Preview">
   </picture>
 </p>
 
@@ -33,7 +33,7 @@
 
 Clash Party Rust Native is a pure Rust desktop re-architecture of [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) built with `eframe` / `egui` (`glow`) and `tokio`. By removing Chromium and Node.js completely, it delivers instant native startup, ultra-low background RAM usage, and full lossless compatibility with upstream configurations.
 
-- **Four-Part Versioning**: Tracks upstream releases as `UPSTREAM.N` (for example `v2.0.5.4`), enabling clean upstream `smart_core` merges alongside rapid Rust-native iterations.
+- **Four-Part Versioning**: Tracks upstream releases as `UPSTREAM.N` (for example `v2.0.5.5`), enabling clean upstream `smart_core` merges alongside rapid Rust-native iterations.
 - **Zero-Migration Config Interop**: Reads and writes the standard `%APPDATA%\mihomo-party` (Windows), `~/Library/Application Support/mihomo-party` (macOS), and `~/.config/mihomo-party` (Linux) directories while preserving unknown upstream YAML keys losslessly via `#[serde(flatten)]`.
 
 <p align="center">
@@ -44,7 +44,7 @@ Clash Party Rust Native is a pure Rust desktop re-architecture of [mihomo-party-
 
 ### Visual Craft & Interaction
 
-- **Studio Cream Macaron & Twilight Cocoa Themes**: Warm cream paper (`#FFF9F2`) and Twilight Cocoa dark (`#1A1722`) palettes calibrated to WCAG AA contrast, paired with subtle four-corner ambient glows, wavy dividers, pill CTAs, and crisp vector icons.
+- **Eye-Friendly Soft Macaron Themes (Vanilla Oat Patisserie & Midnight Cocoa)**: Built on the 60-30-10 soft pastel rule with warm oat-cream (`#F7F3EC`) and milk-foam (`#FCF9F4`, zero pure-white glare) surfaces in Light mode, anti-halation Midnight Cocoa (`#1F1C22`) with desaturated glowing accents in Dark mode (WCAG AA throughout), plus dismissible (`×`) hover-paused auto-closing inline notice banners, wavy dividers, and crisp vector icons.
 - **Frameless Native Window Chrome**: Hides the native OS titlebar by default with 8-way edge resizing, draggable topbar/sidebar, double-click maximize, Windows 11 rounded corners, and custom Minimize/Maximize/Close-to-Tray controls (native OS decorations remain toggleable in Settings).
 - **Compact Macaron Floating Capsule (`148 × 44 px`)**: Rendered in-process with zero external helper binaries; features a traffic-reactive rotating mascot medallion (strictly 0 Hz at rest), single-click main-window toggle, smooth drag persistence, and a native right-click menu.
 - **Global Command Palette (`Ctrl+K` / `Cmd+K`)**: Instant keyboard access to proxies, outbound modes, System Proxy/TUN toggles, core version checks, app updates, and directory shortcuts.
@@ -60,7 +60,7 @@ Clash Party Rust Native is a pure Rust desktop re-architecture of [mihomo-party-
 
 - **Mihomo Kernel Upgrade & Tag Selector**: Check Stable / Alpha / Smart versions, run online `/upgrade` on the active core, or fetch `MetaCubeX/mihomo` tags to download, smoke-test (`-v`), and atomically switch `mihomo-specific` with automatic `.bak` rollback.
 - **Built-in App Self-Updater (`nix18/clash-party`)**: Automatic or manual checks against `latest-rust.yml` with local proxy and GitHub mirror fallback, mandatory **triple SHA-256 verification** (`computed == manifest == .sha256`), and silent Windows NSIS upgrade + relaunch (`/S --updated --force-run`).
-- **On-Demand Win32 Tray Menu & Hibernation Trim**: Eliminates persistent `muda` menus on Windows in favor of on-demand Win32 `CreatePopupMenu` + `TPM_RETURNCMD` + `DestroyMenu` (zero 16-bit ID overflow, zero idle menu memory), combined with hibernation WS/RSS throttling and delayed post-hide working-set trimming (~`4–6 MB` idle in tray).
+- **Cross-Platform Native Tray, macOS Dock Reopen, Launch at Login & Hibernation Trim**: Eliminates persistent `muda` menus on Windows in favor of on-demand Win32 `CreatePopupMenu` + `TPM_RETURNCMD` + `DestroyMenu` (zero 16-bit ID overflow, zero idle menu memory); ships a crisp `36×36` Retina `iconTemplate.png` status bar icon and native `applicationShouldHandleReopen:hasVisibleWindows:` Dock-reopen hook on macOS; includes cross-platform Launch at Login (Windows Task Scheduler + HKCU fallback, macOS `LaunchAgents`, Linux XDG `autostart`); and pairs hibernation WS/RSS throttling with delayed post-hide working-set trimming (~`4–6 MB` idle in tray).
 
 ## Downloads & Platform Matrix
 
