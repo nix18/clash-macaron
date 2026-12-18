@@ -98,10 +98,11 @@ struct MacaronPillColors {
     medallion_bg: (u8, u8, u8),
     orbital_ring: (u8, u8, u8),
     cat_fill: (u8, u8, u8),
-    ear_left_mint: (u8, u8, u8),
-    ear_right_sky: (u8, u8, u8),
+    cat_ear_inner: (u8, u8, u8),
+    cat_cream: (u8, u8, u8),
+    cat_bottom_mint: (u8, u8, u8),
     cat_eye: (u8, u8, u8),
-    cat_nose: (u8, u8, u8),
+    cat_bolt: (u8, u8, u8),
     up_sky: (u8, u8, u8),
     down_mint: (u8, u8, u8),
     mode_rule_sky: (u8, u8, u8),
@@ -124,13 +125,14 @@ impl MacaronPillColors {
                 card_bg: (0x2B, 0x27, 0x31),
                 card_alpha: 246,
                 border: (0x51, 0x49, 0x5B),
-                medallion_bg: (0xB8, 0xAC, 0xE6),
+                medallion_bg: (0x36, 0x30, 0x42),
                 orbital_ring: (0x68, 0x5B, 0x8E),
-                cat_fill: (0x22, 0x1D, 0x29),
-                ear_left_mint: (0x98, 0xD4, 0xBA),
-                ear_right_sky: (0xA6, 0xCC, 0xEA),
-                cat_eye: (0xEA, 0xE3, 0xDC),
-                cat_nose: (0xE6, 0xA9, 0xB2),
+                cat_fill: (0xB5, 0xA7, 0xE3),
+                cat_ear_inner: (0x8D, 0x7D, 0xC2),
+                cat_cream: (0xF7, 0xF0, 0xE0),
+                cat_bottom_mint: (0x6F, 0xB8, 0x9D),
+                cat_eye: (0x35, 0x2F, 0x42),
+                cat_bolt: (0x37, 0xC7, 0x99),
                 up_sky: (0xA6, 0xCC, 0xEA),
                 down_mint: (0x98, 0xD4, 0xBA),
                 mode_rule_sky: (0xA6, 0xCC, 0xEA),
@@ -170,13 +172,14 @@ impl MacaronPillColors {
                 card_bg: (0xFC, 0xF9, 0xF4),
                 card_alpha: 246,
                 border: (0xDD, 0xD2, 0xC4),
-                medallion_bg: (0x76, 0x68, 0xA6),
+                medallion_bg: (0xF7, 0xF3, 0xEC),
                 orbital_ring: (0xD1, 0xC7, 0xE8),
-                cat_fill: (0xFC, 0xF9, 0xF4),
-                ear_left_mint: (0xBD, 0xD9, 0xCB),
-                ear_right_sky: (0xC3, 0xD7, 0xE8),
-                cat_eye: (0x45, 0x3D, 0x3B),
-                cat_nose: (0xE7, 0xC4, 0xC9),
+                cat_fill: (0xA6, 0x97, 0xD6),
+                cat_ear_inner: (0x8A, 0x7B, 0xBE),
+                cat_cream: (0xF7, 0xF0, 0xE0),
+                cat_bottom_mint: (0x74, 0xB9, 0x9F),
+                cat_eye: (0x35, 0x2F, 0x42),
+                cat_bolt: (0x37, 0xC7, 0x99),
                 up_sky: (0x3B, 0x65, 0x8E),
                 down_mint: (0x2E, 0x6E, 0x56),
                 mode_rule_sky: (0x3B, 0x65, 0x8E),
@@ -556,73 +559,106 @@ fn render_pill_contents(
     let sin_a = angle_rad.sin();
     let cat_col = rgb_color32(colors.cat_fill, 255);
 
-    // Left & right cat ears (convex triangles)
+    // Style A: Soft Taro cat ears + dome, vanilla cream band, mint bottom shell, dot eyes, lightning bolt
     let left_ear = vec![
-        rotate_local_pt(med_center, -5.8, 0.2, cos_a, sin_a),
-        rotate_local_pt(med_center, -5.9, -6.5, cos_a, sin_a),
-        rotate_local_pt(med_center, -1.0, -3.2, cos_a, sin_a),
+        rotate_local_pt(med_center, -6.2, -0.5, cos_a, sin_a),
+        rotate_local_pt(med_center, -5.8, -6.6, cos_a, sin_a),
+        rotate_local_pt(med_center, -1.0, -3.3, cos_a, sin_a),
     ];
     let right_ear = vec![
-        rotate_local_pt(med_center, 5.8, 0.2, cos_a, sin_a),
-        rotate_local_pt(med_center, 5.9, -6.5, cos_a, sin_a),
-        rotate_local_pt(med_center, 1.0, -3.2, cos_a, sin_a),
+        rotate_local_pt(med_center, 6.2, -0.5, cos_a, sin_a),
+        rotate_local_pt(med_center, 5.8, -6.6, cos_a, sin_a),
+        rotate_local_pt(med_center, 1.0, -3.3, cos_a, sin_a),
     ];
     painter.add(Shape::convex_polygon(left_ear, cat_col, Stroke::NONE));
     painter.add(Shape::convex_polygon(right_ear, cat_col, Stroke::NONE));
 
-    // Rounded cat face ellipse polygon (20-gon)
-    let mut face_pts = Vec::with_capacity(20);
-    for i in 0..20 {
-        let th = (i as f32) * TAU / 20.0;
-        face_pts.push(rotate_local_pt(
+    let ear_inner_col = rgb_color32(colors.cat_ear_inner, 255);
+    let inner_l = vec![
+        rotate_local_pt(med_center, -5.0, -1.5, cos_a, sin_a),
+        rotate_local_pt(med_center, -4.8, -5.1, cos_a, sin_a),
+        rotate_local_pt(med_center, -2.2, -3.2, cos_a, sin_a),
+    ];
+    let inner_r = vec![
+        rotate_local_pt(med_center, 5.0, -1.5, cos_a, sin_a),
+        rotate_local_pt(med_center, 4.8, -5.1, cos_a, sin_a),
+        rotate_local_pt(med_center, 2.2, -3.2, cos_a, sin_a),
+    ];
+    painter.add(Shape::convex_polygon(inner_l, ear_inner_col, Stroke::NONE));
+    painter.add(Shape::convex_polygon(inner_r, ear_inner_col, Stroke::NONE));
+
+    // Mint bottom shell
+    let mut bot_pts = Vec::with_capacity(16);
+    for i in 0..16 {
+        let th = (i as f32) * TAU / 16.0;
+        bot_pts.push(rotate_local_pt(
             med_center,
-            6.5 * th.cos(),
-            1.4 + 5.2 * th.sin(),
+            6.1 * th.cos(),
+            4.0 + 3.0 * th.sin(),
             cos_a,
             sin_a,
         ));
     }
-    painter.add(Shape::convex_polygon(face_pts, cat_col, Stroke::NONE));
-
-    // Mint left inner ear & Sky right inner ear hints
-    let inner_l = vec![
-        rotate_local_pt(med_center, -4.7, -1.2, cos_a, sin_a),
-        rotate_local_pt(med_center, -4.8, -4.9, cos_a, sin_a),
-        rotate_local_pt(med_center, -2.2, -3.1, cos_a, sin_a),
-    ];
-    let inner_r = vec![
-        rotate_local_pt(med_center, 4.7, -1.2, cos_a, sin_a),
-        rotate_local_pt(med_center, 4.8, -4.9, cos_a, sin_a),
-        rotate_local_pt(med_center, 2.2, -3.1, cos_a, sin_a),
-    ];
     painter.add(Shape::convex_polygon(
-        inner_l,
-        rgb_color32(colors.ear_left_mint, 255),
-        Stroke::NONE,
-    ));
-    painter.add(Shape::convex_polygon(
-        inner_r,
-        rgb_color32(colors.ear_right_sky, 255),
+        bot_pts,
+        rgb_color32(colors.cat_bottom_mint, 255),
         Stroke::NONE,
     ));
 
-    // Dark plum eyes & sakura nose
+    // Vanilla cream filling strip
+    let cream_pts = vec![
+        rotate_local_pt(med_center, -6.2, 1.2, cos_a, sin_a),
+        rotate_local_pt(med_center, 6.2, 1.2, cos_a, sin_a),
+        rotate_local_pt(med_center, 6.2, 3.6, cos_a, sin_a),
+        rotate_local_pt(med_center, -6.2, 3.6, cos_a, sin_a),
+    ];
+    painter.add(Shape::convex_polygon(
+        cream_pts,
+        rgb_color32(colors.cat_cream, 255),
+        Stroke::NONE,
+    ));
+
+    // Top Taro macaron dome
+    let mut top_pts = Vec::with_capacity(18);
+    for i in 0..18 {
+        let th = (i as f32) * TAU / 18.0;
+        top_pts.push(rotate_local_pt(
+            med_center,
+            6.6 * th.cos(),
+            -0.6 + 3.8 * th.sin(),
+            cos_a,
+            sin_a,
+        ));
+    }
+    painter.add(Shape::convex_polygon(top_pts, cat_col, Stroke::NONE));
+
+    // Espresso dot eyes
     let eye_col = rgb_color32(colors.cat_eye, 255);
     painter.circle_filled(
-        rotate_local_pt(med_center, -2.3, 1.0, cos_a, sin_a),
-        1.1,
+        rotate_local_pt(med_center, -2.5, -0.5, cos_a, sin_a),
+        1.05,
         eye_col,
     );
     painter.circle_filled(
-        rotate_local_pt(med_center, 2.3, 1.0, cos_a, sin_a),
-        1.1,
+        rotate_local_pt(med_center, 2.5, -0.5, cos_a, sin_a),
+        1.05,
         eye_col,
     );
-    painter.circle_filled(
-        rotate_local_pt(med_center, 0.0, 2.5, cos_a, sin_a),
-        0.8,
-        rgb_color32(colors.cat_nose, 255),
-    );
+
+    // Signature mint routing lightning bolt
+    let bolt_col = rgb_color32(colors.cat_bolt, 255);
+    let bolt_top = vec![
+        rotate_local_pt(med_center, 1.2, -0.4, cos_a, sin_a),
+        rotate_local_pt(med_center, -2.0, 2.7, cos_a, sin_a),
+        rotate_local_pt(med_center, 0.4, 2.7, cos_a, sin_a),
+    ];
+    let bolt_bot = vec![
+        rotate_local_pt(med_center, 2.0, 2.2, cos_a, sin_a),
+        rotate_local_pt(med_center, -0.4, 2.2, cos_a, sin_a),
+        rotate_local_pt(med_center, -1.2, 5.6, cos_a, sin_a),
+    ];
+    painter.add(Shape::convex_polygon(bolt_top, bolt_col, Stroke::NONE));
+    painter.add(Shape::convex_polygon(bolt_bot, bolt_col, Stroke::NONE));
 
     // 3. Zone 2 (49..118): Dual speeds (upload Sky top, download Mint bottom) with crisp vector arrows
     let up_col = rgb_color32(colors.up_sky, 255);
@@ -1201,12 +1237,36 @@ mod win32_capsule {
                     }
                 }
 
-                // Cat silhouette (plump rounded face + two soft-tipped ears)
+                // Style A: Soft Taro cat ears + dome, vanilla cream band, mint bottom shell, dot eyes, lightning bolt
                 if r_local < 11.8 {
-                    let d_face = ellipse_sdf(lx, ly - 1.4, 6.5, 5.2);
-                    let d_ear_l = triangle_sdf(lx, ly, -5.7, 0.2, -5.9, -6.5, -1.1, -3.3) - 0.72;
-                    let d_ear_r = triangle_sdf(lx, ly, 5.7, 0.2, 5.9, -6.5, 1.1, -3.3) - 0.72;
-                    let d_cat = d_face.min(d_ear_l).min(d_ear_r) * p.scale;
+                    let d_bot = ellipse_sdf(lx, ly - 3.9, 6.2, 3.1) * p.scale;
+                    let bot_cov = (0.5 - d_bot).clamp(0.0, 1.0) * med_cov;
+                    if bot_cov > 0.0 {
+                        pixel = blend_over_premul(
+                            pixel,
+                            p.colors.cat_bottom_mint.0,
+                            p.colors.cat_bottom_mint.1,
+                            p.colors.cat_bottom_mint.2,
+                            (255.0 * bot_cov).round() as u8,
+                        );
+                    }
+
+                    let d_cream = rounded_box_sdf(lx, ly, 0.0, 2.2, 6.3, 1.35, 1.1) * p.scale;
+                    let cream_cov = (0.5 - d_cream).clamp(0.0, 1.0) * med_cov;
+                    if cream_cov > 0.0 {
+                        pixel = blend_over_premul(
+                            pixel,
+                            p.colors.cat_cream.0,
+                            p.colors.cat_cream.1,
+                            p.colors.cat_cream.2,
+                            (255.0 * cream_cov).round() as u8,
+                        );
+                    }
+
+                    let d_top = ellipse_sdf(lx, ly + 0.6, 6.6, 3.8);
+                    let d_ear_l = triangle_sdf(lx, ly, -6.1, -0.5, -5.8, -6.6, -1.0, -3.3) - 0.65;
+                    let d_ear_r = triangle_sdf(lx, ly, 6.1, -0.5, 5.8, -6.6, 1.0, -3.3) - 0.65;
+                    let d_cat = d_top.min(d_ear_l).min(d_ear_r) * p.scale;
                     let cat_cov = (0.5 - d_cat).clamp(0.0, 1.0) * med_cov;
                     if cat_cov > 0.0 {
                         pixel = blend_over_premul(
@@ -1217,38 +1277,25 @@ mod win32_capsule {
                             (255.0 * cat_cov).round() as u8,
                         );
 
-                        // Mint left inner ear hint
-                        let d_in_l = (triangle_sdf(lx, ly, -4.7, -1.2, -4.8, -4.9, -2.2, -3.1)
-                            - 0.28)
+                        let d_in_l = (triangle_sdf(lx, ly, -5.0, -1.5, -4.8, -5.1, -2.2, -3.2)
+                            - 0.24)
                             * p.scale;
-                        let in_l_cov = (0.5 - d_in_l).clamp(0.0, 1.0) * cat_cov;
-                        if in_l_cov > 0.0 {
+                        let d_in_r = (triangle_sdf(lx, ly, 5.0, -1.5, 4.8, -5.1, 2.2, -3.2) - 0.24)
+                            * p.scale;
+                        let in_cov = (0.5 - d_in_l.min(d_in_r)).clamp(0.0, 1.0) * cat_cov;
+                        if in_cov > 0.0 {
                             pixel = blend_over_premul(
                                 pixel,
-                                p.colors.ear_left_mint.0,
-                                p.colors.ear_left_mint.1,
-                                p.colors.ear_left_mint.2,
-                                (245.0 * in_l_cov).round() as u8,
+                                p.colors.cat_ear_inner.0,
+                                p.colors.cat_ear_inner.1,
+                                p.colors.cat_ear_inner.2,
+                                (245.0 * in_cov).round() as u8,
                             );
                         }
 
-                        // Sky right inner ear hint
-                        let d_in_r = (triangle_sdf(lx, ly, 4.7, -1.2, 4.8, -4.9, 2.2, -3.1) - 0.28)
-                            * p.scale;
-                        let in_r_cov = (0.5 - d_in_r).clamp(0.0, 1.0) * cat_cov;
-                        if in_r_cov > 0.0 {
-                            pixel = blend_over_premul(
-                                pixel,
-                                p.colors.ear_right_sky.0,
-                                p.colors.ear_right_sky.1,
-                                p.colors.ear_right_sky.2,
-                                (245.0 * in_r_cov).round() as u8,
-                            );
-                        }
-
-                        // Two dark plum eyes
-                        let d_eye_l = ((lx + 2.3).hypot(ly - 1.0) - 1.05) * p.scale;
-                        let d_eye_r = ((lx - 2.3).hypot(ly - 1.0) - 1.05) * p.scale;
+                        // Minimal espresso dot eyes
+                        let d_eye_l = ((lx + 2.5).hypot(ly + 0.5) - 1.0) * p.scale;
+                        let d_eye_r = ((lx - 2.5).hypot(ly + 0.5) - 1.0) * p.scale;
                         let eye_cov = (0.5 - d_eye_l.min(d_eye_r)).clamp(0.0, 1.0) * cat_cov;
                         if eye_cov > 0.0 {
                             pixel = blend_over_premul(
@@ -1259,19 +1306,21 @@ mod win32_capsule {
                                 (255.0 * eye_cov).round() as u8,
                             );
                         }
+                    }
 
-                        // Tiny sakura nose
-                        let d_nose = (lx.hypot(ly - 2.5) - 0.78) * p.scale;
-                        let nose_cov = (0.5 - d_nose).clamp(0.0, 1.0) * cat_cov;
-                        if nose_cov > 0.0 {
-                            pixel = blend_over_premul(
-                                pixel,
-                                p.colors.cat_nose.0,
-                                p.colors.cat_nose.1,
-                                p.colors.cat_nose.2,
-                                (240.0 * nose_cov).round() as u8,
-                            );
-                        }
+                    // Center routing lightning spark across cream wave
+                    let d_bolt_top = triangle_sdf(lx, ly, 1.2, -0.4, -2.0, 2.7, 0.4, 2.7);
+                    let d_bolt_bot = triangle_sdf(lx, ly, 2.0, 2.2, -0.4, 2.2, -1.2, 5.6);
+                    let d_bolt = d_bolt_top.min(d_bolt_bot) * p.scale;
+                    let bolt_cov = (0.5 - d_bolt).clamp(0.0, 1.0) * med_cov;
+                    if bolt_cov > 0.0 {
+                        pixel = blend_over_premul(
+                            pixel,
+                            p.colors.cat_bolt.0,
+                            p.colors.cat_bolt.1,
+                            p.colors.cat_bolt.2,
+                            (255.0 * bolt_cov).round() as u8,
+                        );
                     }
                 }
             }
@@ -2880,9 +2929,10 @@ mod tests {
         assert_eq!(light.card_bg, (0xFC, 0xF9, 0xF4));
         assert_eq!(light.card_alpha, 246);
         assert_eq!(light.border, (0xDD, 0xD2, 0xC4));
-        assert_eq!(light.medallion_bg, (0x76, 0x68, 0xA6));
+        assert_eq!(light.medallion_bg, (0xF7, 0xF3, 0xEC));
         assert_eq!(light.orbital_ring, (0xD1, 0xC7, 0xE8));
-        assert_eq!(light.cat_fill, (0xFC, 0xF9, 0xF4));
+        assert_eq!(light.cat_fill, (0xA6, 0x97, 0xD6));
+        assert_eq!(light.cat_bottom_mint, (0x74, 0xB9, 0x9F));
         assert_eq!(light.up_sky, (0x3B, 0x65, 0x8E));
         assert_eq!(light.down_mint, (0x2E, 0x6E, 0x56));
         assert_eq!(
@@ -2902,10 +2952,10 @@ mod tests {
         assert_eq!(dark.card_bg, (0x2B, 0x27, 0x31));
         assert_eq!(dark.card_alpha, 246);
         assert_eq!(dark.border, (0x51, 0x49, 0x5B));
-        assert_eq!(dark.medallion_bg, (0xB8, 0xAC, 0xE6));
+        assert_eq!(dark.medallion_bg, (0x36, 0x30, 0x42));
         assert_eq!(dark.orbital_ring, (0x68, 0x5B, 0x8E));
-        assert_eq!(dark.cat_fill, (0x22, 0x1D, 0x29));
-        assert_eq!(dark.cat_eye, (0xEA, 0xE3, 0xDC));
+        assert_eq!(dark.cat_fill, (0xB5, 0xA7, 0xE3));
+        assert_eq!(dark.cat_eye, (0x35, 0x2F, 0x42));
         assert_eq!(dark.up_sky, (0xA6, 0xCC, 0xEA));
         assert_eq!(dark.down_mint, (0x98, 0xD4, 0xBA));
     }

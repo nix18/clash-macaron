@@ -22,9 +22,9 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./images/macaron-hero-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./images/macaron-hero-light.svg">
-    <img width="94%" src="./images/macaron-hero-light.svg" alt="Clash Macaron — Vanilla Oat Patisserie & Midnight Cocoa Preview">
+    <source media="(prefers-color-scheme: dark)" srcset="./images/preview-desktop-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./images/preview-desktop-en-light.png">
+    <img width="94%" src="./images/preview-desktop-en-light.png" alt="Clash Macaron — Real Vanilla Oat Patisserie & Midnight Cocoa UI Preview">
   </picture>
 </p>
 
@@ -32,17 +32,26 @@
 
 **Clash Macaron** is a pure Rust native desktop rebuild of [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) with eye-friendly soft Macaron aesthetics, built on `eframe` / `egui` (`glow`) and `tokio`. By removing Chromium and Node.js completely, it delivers instant native startup, ultra-low background RAM usage, and **100% lossless compatibility with Clash Party configuration directories and YAML formats**.
 
-- **Four-Part Versioning**: Tracks upstream releases as `UPSTREAM.N` (currently `v2.0.5.7`), enabling clean upstream `smart_core` merges alongside rapid Rust-native iterations.
+- **Four-Part Versioning**: Tracks upstream releases as `UPSTREAM.N` (currently `v2.0.5.10`), enabling clean upstream `smart_core` merges alongside rapid Rust-native iterations.
+- **Unified Cross-Platform Ecosystem**: Shares a unified brand icon, Soft Macaron 60-30-10 design language, and lossless YAML compatibility with [Clash Macaron Android](https://github.com/nix18/clash-macaron-android).
 - **100% Lossless Clash Party Config Interop**: Reads and writes the standard `%APPDATA%\mihomo-party` (Windows), `~/Library/Application Support/mihomo-party` (macOS), and `~/.config/mihomo-party` (Linux) directories while preserving all unknown upstream YAML keys losslessly via `#[serde(flatten)]` and registering `clash://`, `mihomo://`, and `clash-macaron://` URI handlers.
 
 <p align="center">
-  <img width="88%" src="./images/macaron-pill-preview.svg" alt="Macaron Floating Capsule & Resource Footprint">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./images/preview-desktop-pill-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./images/preview-desktop-pill-en-light.png">
+    <img width="88%" src="./images/preview-desktop-pill-en-light.png" alt="Clash Macaron Floating Capsule Real UI Preview">
+  </picture>
 </p>
 
-## macOS Desktop Widgets (Shadowrocket × Macaron Style)
+## Desktop Widgets (Shadowrocket × Macaron Style)
 
 <p align="center">
-  <img width="92%" src="./images/macaron-desktop-widget-preview.svg" alt="Clash Macaron — Shadowrocket × Macaron macOS Desktop Widgets (Small, Medium, Large)">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./images/preview-desktop-widgets-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./images/preview-desktop-widgets-en-light.png">
+    <img width="92%" src="./images/preview-desktop-widgets-en-light.png" alt="Clash Macaron — Real Shadowrocket × Macaron Desktop Widgets (Small, Medium, Large)">
+  </picture>
 </p>
 
 Starting with `v2.0.5.7`, Clash Macaron ships a **dual-track desktop widget architecture** combining Shadowrocket-inspired tactile proxy controls with Vanilla Oat Light & Midnight Cocoa Dark aesthetics across `Small (170×170)`, `Medium (364×170)`, and `Large (364×364)` layouts:
@@ -60,6 +69,14 @@ Starting with `v2.0.5.7`, Clash Macaron ships a **dual-track desktop widget arch
 - **Global Command Palette (`Ctrl+K` / `Cmd+K`)**: Instant keyboard access to proxies, outbound modes, System Proxy/TUN toggles, core version checks, app updates, and directory shortcuts.
 
 ### Proxies, Routing & Diagnostics
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./images/preview-desktop-topology-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./images/preview-desktop-topology-en-light.png">
+    <img width="94%" src="./images/preview-desktop-topology-en-light.png" alt="Clash Macaron — Real 5-Tier GPU Bezier Routing Topology Preview">
+  </picture>
+</p>
 
 - **Default-Collapsed Proxy Groups & Streaming Latency**: Starts cleanly with only the first visible group expanded; batch proxy tests and website probes stream results in real time as each target completes.
 - **5-Tier GPU Bezier Routing Topology**: Real-time visualization of `Group → Proxy → Rule → Client → Port` chains with hover lineage highlighting, smooth panning, and tier collapse controls.

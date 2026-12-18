@@ -22,9 +22,9 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./images/macaron-hero-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./images/macaron-hero-light.svg">
-    <img width="94%" src="./images/macaron-hero-light.svg" alt="Clash Macaron — Vanilla Oat Patisserie & Midnight Cocoa Preview">
+    <source media="(prefers-color-scheme: dark)" srcset="./images/preview-desktop-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./images/preview-desktop-light.png">
+    <img width="94%" src="./images/preview-desktop-light.png" alt="Clash Macaron — 燕麦奶霜浅色与午夜可可深色真实界面预览">
   </picture>
 </p>
 
@@ -32,17 +32,26 @@
 
 **Clash Macaron** 是基于 [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) 的纯 Rust 原生马卡龙美学重构版（本仓库默认主分支 `rust-native`），使用 `eframe` / `egui` (`glow`) + `tokio` 构建，彻底移除 Chromium 与 Node.js 运行时，同时 **100% 无损兼容 Clash Party 配置目录与 YAML 格式**，随时可与原版双向无缝切换。
 
-- **版本号规范**：遵循四段式版本号 `上游版本.N`（当前 `v2.0.5.7`），持续跟进上游 `smart_core` 特性迭代并保持原生桌面端快速演进。
+- **版本号规范**：遵循四段式版本号 `上游版本.N`（当前 `v2.0.5.10`），持续跟进上游 `smart_core` 特性迭代并保持原生桌面端快速演进。
+- **跨端统一马卡龙生态**：与 Android 端 [Clash Macaron Android](https://github.com/nix18/clash-macaron-android) 共享统一品牌图标、柔和护眼马卡龙视觉语言与无损 YAML 配置格式。
 - **100% 无损兼容 Clash Party 配置**：默认读写 `%APPDATA%\mihomo-party`（Windows）/ `~/Library/Application Support/mihomo-party`（macOS）/ `~/.config/mihomo-party`（Linux），通过 `#[serde(flatten)]` 完整保留上游全部扩展 YAML 字段，并原生承接 `clash://`、`mihomo://` 与 `clash-macaron://` 协议。
 
 <p align="center">
-  <img width="88%" src="./images/macaron-pill-preview.svg" alt="Macaron Floating Capsule & Resource Footprint">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./images/preview-desktop-pill-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./images/preview-desktop-pill-light.png">
+    <img width="88%" src="./images/preview-desktop-pill-light.png" alt="Clash Macaron 紧凑悬浮胶囊真实预览">
+  </picture>
 </p>
 
-## macOS 桌面小组件（Shadowrocket × 马卡龙风格）
+## 桌面小组件（Shadowrocket × 马卡龙风格）
 
 <p align="center">
-  <img width="92%" src="./images/macaron-desktop-widget-preview.svg" alt="Clash Macaron — Shadowrocket × Macaron macOS Desktop Widgets (Small, Medium, Large)">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./images/preview-desktop-widgets-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./images/preview-desktop-widgets-light.png">
+    <img width="92%" src="./images/preview-desktop-widgets-light.png" alt="Clash Macaron — Shadowrocket × 马卡龙桌面小组件真实预览（Small / Medium / Large）">
+  </picture>
 </p>
 
 Clash Macaron 在 `v2.0.5.7` 起引入 **双轨桌面小组件架构**，将 Shadowrocket 的直觉操作效率与马卡龙柔和配色融为一体（提供 `Small 170×170`、`Medium 364×170`、`Large 364×364` 三种规格）：
@@ -60,6 +69,14 @@ Clash Macaron 在 `v2.0.5.7` 起引入 **双轨桌面小组件架构**，将 Sha
 - **全局命令面板（`Ctrl+K` / `Cmd+K`）**：键盘直达节点切换、出站模式、系统代理/TUN、内核检查、应用更新与目录打开。
 
 ### 代理、分流与网络诊断
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./images/preview-desktop-topology-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./images/preview-desktop-topology-light.png">
+    <img width="94%" src="./images/preview-desktop-topology-light.png" alt="Clash Macaron — 5 阶 GPU 贝塞尔实时路由拓扑真实预览">
+  </picture>
+</p>
 
 - **默认折叠策略组与流式测速**：代理节点页默认仅展开首个可见策略组；整组测速与网站连通测试采用并发流式推送，节点完成即实时显示延迟与进度计数。
 - **5 阶 GPU 贝塞尔实时路由拓扑**：可视化呈现 `策略组 → 代理节点 → 命中规则 → 来源客户端 → 端口` 完整流向，支持悬停链路追踪、缩放平移与按层折叠。

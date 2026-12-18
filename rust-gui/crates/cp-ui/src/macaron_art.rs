@@ -177,97 +177,108 @@ fn quad_bezier(p0: Pos2, p1: Pos2, p2: Pos2, t: f32) -> Pos2 {
 fn paint_cat_face(painter: &Painter, center: Pos2, scale_r: f32, palette: &ThemePalette) {
     let pt = |nx: f32, ny: f32| pos2(center.x + nx * scale_r, center.y + ny * scale_r);
 
-    // Unified soft Taro cat silhouette with Milk-Foam / Deep-Espresso eyes and Matcha/Sky inner ears
-    let head_col = palette.accent_primary;
-    let eye_col = palette.accent_primary_fg;
-    let left_ear_inner = palette.mint.border;
-    let right_ear_inner = palette.sky.border;
-    let cheek_col = if palette.is_dark {
-        tint_fill(palette.sakura.ink, 0.85)
+    // Unified Style A brand mark (shared across Desktop & Android):
+    // Soft Taro cat-eared top macaron shell + vanilla cream wave + patisserie mint bottom shell
+    // + minimal espresso dot eyes + crisp mint-to-taro routing lightning spark.
+    let taro_top = if palette.is_dark {
+        Color32::from_rgb(0xB5, 0xA7, 0xE3)
     } else {
-        tint_fill(palette.sakura.border, 0.92)
+        Color32::from_rgb(0xA6, 0x97, 0xD6)
     };
+    let taro_inner_ear = if palette.is_dark {
+        Color32::from_rgb(0x8D, 0x7D, 0xC2)
+    } else {
+        Color32::from_rgb(0x8A, 0x7B, 0xBE)
+    };
+    let mint_bottom = if palette.is_dark {
+        Color32::from_rgb(0x6F, 0xB8, 0x9D)
+    } else {
+        Color32::from_rgb(0x74, 0xB9, 0x9F)
+    };
+    let cream_fill = Color32::from_rgb(0xF7, 0xF0, 0xE0);
+    let eye_col = Color32::from_rgb(0x35, 0x2F, 0x42);
+    let spark_mint = Color32::from_rgb(0x37, 0xC7, 0x99);
+    let spark_taro = Color32::from_rgb(0x64, 0x58, 0xAE);
 
-    // Outer ears (convex triangles) + plump top macaron-cat dome
+    // Outer cat ears (soft rounded polygons)
     painter.add(Shape::convex_polygon(
-        vec![pt(-0.42, -0.14), pt(-0.35, -0.58), pt(-0.10, -0.32)],
-        head_col,
+        vec![pt(-0.46, -0.06), pt(-0.39, -0.58), pt(-0.08, -0.32)],
+        taro_top,
         Stroke::NONE,
     ));
     painter.add(Shape::convex_polygon(
-        vec![pt(0.42, -0.14), pt(0.35, -0.58), pt(0.10, -0.32)],
-        head_col,
+        vec![pt(0.46, -0.06), pt(0.39, -0.58), pt(0.08, -0.32)],
+        taro_top,
         Stroke::NONE,
     ));
-    // Bottom macaron shell
+    // Inner ear shading
     painter.add(Shape::convex_polygon(
-        ellipse_points(pt(0.0, 0.30), 0.41 * scale_r, 0.21 * scale_r, 20),
-        head_col,
+        vec![pt(-0.38, -0.18), pt(-0.34, -0.46), pt(-0.17, -0.31)],
+        taro_inner_ear,
         Stroke::NONE,
     ));
-    // Signature Mint & Vanilla cream filling band between shells
-    let cream_fill = if palette.is_dark {
-        palette.text_primary
-    } else {
-        palette.bg_card
-    };
-    let mint_fill = if palette.is_dark {
-        palette.mint.ink
-    } else {
-        palette.mint.border
-    };
-    let fill_band =
-        Rect::from_center_size(pt(0.0, 0.19), egui::vec2(0.84 * scale_r, 0.14 * scale_r));
+    painter.add(Shape::convex_polygon(
+        vec![pt(0.38, -0.18), pt(0.34, -0.46), pt(0.17, -0.31)],
+        taro_inner_ear,
+        Stroke::NONE,
+    ));
+
+    // Patisserie Mint bottom macaron shell
+    painter.add(Shape::convex_polygon(
+        ellipse_points(pt(0.0, 0.30), 0.45 * scale_r, 0.22 * scale_r, 22),
+        mint_bottom,
+        Stroke::NONE,
+    ));
+
+    // Warm Vanilla Cream wave band between shells
+    let cream_band =
+        Rect::from_center_size(pt(0.0, 0.16), egui::vec2(0.90 * scale_r, 0.16 * scale_r));
     painter.rect_filled(
-        fill_band,
-        CornerRadius::same((0.07 * scale_r).round().max(2.0) as u8),
-        mint_fill,
-    );
-    let cream_ribbon =
-        Rect::from_center_size(pt(0.0, 0.215), egui::vec2(0.76 * scale_r, 0.065 * scale_r));
-    painter.rect_filled(
-        cream_ribbon,
-        CornerRadius::same((0.035 * scale_r).round().max(1.0) as u8),
+        cream_band,
+        CornerRadius::same((0.08 * scale_r).round().max(2.0) as u8),
         cream_fill,
     );
-    // Top domed cat-macaron shell
+
+    // Soft Taro top macaron dome + pied lip
     painter.add(Shape::convex_polygon(
-        ellipse_points(pt(0.0, -0.05), 0.45 * scale_r, 0.28 * scale_r, 24),
-        head_col,
+        ellipse_points(pt(0.0, -0.06), 0.48 * scale_r, 0.30 * scale_r, 24),
+        taro_top,
         Stroke::NONE,
     ));
+    let top_lip = Rect::from_center_size(pt(0.0, 0.06), egui::vec2(0.94 * scale_r, 0.10 * scale_r));
+    painter.rect_filled(
+        top_lip,
+        CornerRadius::same((0.05 * scale_r).round().max(1.0) as u8),
+        taro_inner_ear,
+    );
 
-    // Pastel inner ears (mint left, sky right)
+    // Minimal clean espresso dot eyes
+    let eye_r = (0.068 * scale_r).max(1.1);
+    painter.circle_filled(pt(-0.18, -0.06), eye_r, eye_col);
+    painter.circle_filled(pt(0.18, -0.06), eye_r, eye_col);
+
+    // Cream halo + Mint-to-Taro routing lightning spark across the cream band
     painter.add(Shape::convex_polygon(
-        vec![pt(-0.33, -0.25), pt(-0.29, -0.47), pt(-0.17, -0.33)],
-        left_ear_inner,
+        vec![pt(0.11, -0.04), pt(-0.18, 0.24), pt(0.04, 0.24)],
+        cream_fill,
         Stroke::NONE,
     ));
     painter.add(Shape::convex_polygon(
-        vec![pt(0.33, -0.25), pt(0.29, -0.47), pt(0.17, -0.33)],
-        right_ear_inner,
+        vec![pt(0.18, 0.14), pt(-0.04, 0.14), pt(-0.11, 0.46)],
+        cream_fill,
         Stroke::NONE,
     ));
-
-    // Crisp eyes
-    let eye_r = (0.072 * scale_r).max(1.0);
-    painter.circle_filled(pt(-0.16, -0.08), eye_r, eye_col);
-    painter.circle_filled(pt(0.16, -0.08), eye_r, eye_col);
-
-    // Soft sakura nose dot
-    let nose_r = (0.06 * scale_r).max(0.9);
-    painter.circle_filled(pt(0.0, -0.015), nose_r, cheek_col);
-
-    // Gentle cat smile arc
-    let smile_pts: Vec<Pos2> = (0..=6)
-        .map(|i| {
-            let t = i as f32 / 6.0;
-            quad_bezier(pt(-0.07, 0.045), pt(0.0, 0.11), pt(0.07, 0.045), t)
-        })
-        .collect();
-    painter.add(Shape::line(
-        smile_pts,
-        Stroke::new((0.05 * scale_r).clamp(0.9, 1.5), eye_col),
+    // Upper mint triangle of lightning bolt
+    painter.add(Shape::convex_polygon(
+        vec![pt(0.08, 0.01), pt(-0.13, 0.21), pt(0.02, 0.21)],
+        spark_mint,
+        Stroke::NONE,
+    ));
+    // Lower taro triangle of lightning bolt
+    painter.add(Shape::convex_polygon(
+        vec![pt(0.13, 0.18), pt(-0.02, 0.18), pt(-0.08, 0.41)],
+        spark_taro,
+        Stroke::NONE,
     ));
 }
 
