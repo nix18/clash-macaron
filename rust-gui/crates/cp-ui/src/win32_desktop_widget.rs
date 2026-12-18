@@ -31,9 +31,9 @@ use crate::theme::ThemePalette;
 #[cfg(any(windows, test))]
 use crate::views::is_manual_selectable_group;
 #[cfg(windows)]
-use cp_types::{format_speed, TrafficSample};
+use cp_types::format_speed;
 #[cfg(any(windows, test))]
-use cp_types::{AppLanguage, DesktopWidgetSize, OutboundMode};
+use cp_types::{AppLanguage, DesktopWidgetSize, OutboundMode, TrafficSample};
 
 // ============================================================================
 // Pure Cross-Platform Geometry, Hit-Testing, Scroll & Render-Key Logic
