@@ -1655,8 +1655,17 @@ pub fn spawn_realtime_streams_with_tracker(
 }
 
 /// Spawns resilient realtime collectors that pause background WebSocket streams while
-/// `ui_hibernating` is raised (`/traffic` stays active only while the main window or
-/// floating capsule is visible; `/memory`, `/connections`, and `/logs` pause while hidden).
+pub(crate) const fn should_pause_traffic_stream(
+    ui_hibernating: bool,
+    show_floating_window: bool,
+    show_desktop_widget: bool,
+) -> bool {
+    ui_hibernating && !show_floating_window && !show_desktop_widget
+}
+
+/// Spawns live Mihomo streams (`/traffic`, `/memory`, `/connections`, `/logs`) that pause when
+/// `ui_hibernating` is raised (`/traffic` stays active while the main window, floating capsule,
+/// or desktop widget is visible; `/memory`, `/connections`, and `/logs` pause while hibernating).
 pub fn spawn_realtime_streams_with_hibernation(
     client: MihomoClient,
     log_level: String,
@@ -1667,7 +1676,7 @@ pub fn spawn_realtime_streams_with_hibernation(
 ) -> RealtimeStreamsGuard {
     let (stop_tx, stop_rx) = watch::channel(false);
 
-    // 1. `/traffic` stream (active when main window is visible OR floating capsule is enabled)
+    // 1. `/traffic` stream (active when main window, floating capsule, or desktop widget is enabled)
     {
         let endpoint = client.endpoint().clone();
         let snap = Arc::clone(&snapshot);
@@ -1677,7 +1686,12 @@ pub fn spawn_realtime_streams_with_hibernation(
         tokio::spawn(async move {
             let mut backoff_ms = 1_000u64;
             let should_pause = || {
-                hibernating.load(Ordering::Relaxed) && !snap.read().app_config.show_floating_window
+                let s = snap.read();
+                should_pause_traffic_stream(
+                    hibernating.load(Ordering::Relaxed),
+                    s.app_config.show_floating_window,
+                    s.app_config.show_desktop_widget,
+                )
             };
             while !*rx.borrow() {
                 if should_pause() {

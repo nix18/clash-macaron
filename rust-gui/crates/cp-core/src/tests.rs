@@ -1893,6 +1893,7 @@ items:
             auth_token: None,
             user_agent_override: None,
             prefer_proxy: false,
+            request_headers: &[],
         },
     )
     .await;
@@ -1909,6 +1910,7 @@ items:
             auth_token: target.auth_token.as_deref(),
             user_agent_override: target.user_agent_override.as_deref(),
             prefer_proxy: target.prefer_proxy,
+            request_headers: &target.request_headers,
         },
     )
     .await
@@ -1916,6 +1918,186 @@ items:
     assert!(authed_res.yaml_content.contains("MATCH,DIRECT"));
 
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn remote_subscription_fetch_honors_custom_provider_headers_from_linked_local_profile() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if raw.windows(4).any(|w| w == b"\r\n\r\n") || raw.len() >= 16_384 {
+                break;
+            }
+        }
+        let req_text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        let ok_accept = req_text.contains("accept: application/vnd.github.raw+json");
+        let ok_auth = req_text.contains("authorization: bearer test-header-token");
+        let ok_multi_1 = req_text.contains("x-profile-tier: pro");
+        let ok_multi_2 = req_text.contains("x-profile-tier: beta");
+        let no_bad_encoding = !req_text.contains("accept-encoding: br");
+        let resp = if ok_accept && ok_auth && ok_multi_1 && ok_multi_2 && no_bad_encoding {
+            let body = "proxies: []\nrules:\n  - MATCH,DIRECT\n";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        } else {
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nforbidden"
+                .to_string()
+        };
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+
+    let tmp = TempTestDir::new("custom-provider-headers");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+    let local_yaml = r#"
+proxy-providers:
+  Private:
+    type: http
+    url: "https://example.test/private"
+    header:
+      Accept:
+        - "application/vnd.github.raw+json"
+      X-Profile-Tier:
+        - "pro"
+        - "beta"
+      Accept-Encoding:
+        - "br"
+      Authorization:
+        - "should-be-ignored"
+      User-Agent:
+        - "should-be-ignored"
+      X-Injected:
+        - "ok\r\nEvil: 1"
+"#;
+    std::fs::write(
+        dirs::profile_file_path(tmp.path(), "local_base"),
+        local_yaml,
+    )
+    .unwrap();
+
+    let profile_yaml = format!(
+        r#"
+current: remote_linked
+items:
+  - id: remote_linked
+    name: Linked Private Sub
+    type: remote
+    url: "http://{addr}/private.yaml"
+    authToken: "Bearer test-header-token"
+    nodeSource:
+      localProfileId: local_base
+      name: Private
+      prefix: ""
+      mode: http
+  - id: substore_linked
+    name: SubStore Sub
+    type: remote
+    substore: true
+    url: "http://{addr}/substore.yaml"
+    headers:
+      X-Direct: "should-be-skipped-for-substore"
+    nodeSource:
+      localProfileId: local_base
+      name: Private
+      prefix: ""
+      mode: http
+  - id: direct_scalar
+    name: Direct Header Sub
+    type: remote
+    url: "http://{addr}/direct.yaml"
+    headers:
+      X-Custom: "scalar-val"
+"#
+    );
+    let parsed_cfg: ProfileConfig = serde_yaml_ng::from_str(&profile_yaml).unwrap();
+    let target = profile::resolve_remote_fetch_target_with_data_dir(
+        &parsed_cfg,
+        None,
+        Some(tmp.path()),
+        "remote_linked",
+    )
+    .expect("resolve linked remote target");
+    assert_eq!(target.request_headers.len(), 3);
+    assert!(target
+        .request_headers
+        .iter()
+        .any(|(k, v)| k == "Accept" && v == "application/vnd.github.raw+json"));
+    assert!(target
+        .request_headers
+        .iter()
+        .any(|(k, v)| k == "X-Profile-Tier" && v == "pro"));
+    assert!(target
+        .request_headers
+        .iter()
+        .any(|(k, v)| k == "X-Profile-Tier" && v == "beta"));
+
+    // substore: true skips BOTH direct headers AND linked nodeSource provider headers
+    let substore_target = profile::resolve_remote_fetch_target_with_data_dir(
+        &parsed_cfg,
+        None,
+        Some(tmp.path()),
+        "substore_linked",
+    )
+    .expect("resolve substore target");
+    assert!(substore_target.request_headers.is_empty());
+
+    // Direct scalar header value on ProfileItem is parsed cleanly
+    let direct_target = profile::resolve_remote_fetch_target_with_data_dir(
+        &parsed_cfg,
+        None,
+        Some(tmp.path()),
+        "direct_scalar",
+    )
+    .expect("resolve direct header target");
+    assert_eq!(
+        direct_target.request_headers,
+        vec![("X-Custom".to_string(), "scalar-val".to_string())]
+    );
+
+    let fetched = profile::fetch_remote_subscription(
+        &target.url,
+        &profile::SubscriptionFetchParams {
+            upstream_version: "2.0.5",
+            display_version: "2.0.5.12",
+            timeout_ms: 5_000,
+            mixed_port: 0,
+            auth_token: target.auth_token.as_deref(),
+            user_agent_override: target.user_agent_override.as_deref(),
+            prefer_proxy: false,
+            request_headers: &target.request_headers,
+        },
+    )
+    .await
+    .expect("fetch with linked provider custom headers succeeds");
+    assert!(fetched.yaml_content.contains("MATCH,DIRECT"));
+    let _ = server.await;
+}
+
+#[test]
+fn traffic_stream_stays_active_during_hibernation_when_desktop_widget_or_floating_pill_is_open() {
+    assert!(!ipc::should_pause_traffic_stream(false, false, false));
+    assert!(!ipc::should_pause_traffic_stream(false, true, false));
+    assert!(!ipc::should_pause_traffic_stream(false, false, true));
+    assert!(!ipc::should_pause_traffic_stream(false, true, true));
+    assert!(ipc::should_pause_traffic_stream(true, false, false));
+    assert!(!ipc::should_pause_traffic_stream(true, true, false));
+    assert!(!ipc::should_pause_traffic_stream(true, false, true));
+    assert!(!ipc::should_pause_traffic_stream(true, true, true));
 }
 
 #[tokio::test]
@@ -4911,7 +5093,7 @@ async fn core_runtime_executes_widget_actions_and_persists_widget_snapshot() {
         ..
     } = start_core_runtime(
         CoreInitOptions {
-            display_version: "2.0.5.11".to_string(),
+            display_version: "2.0.5.12".to_string(),
             upstream_version: "2.0.5".to_string(),
             force_portable: true,
             startup_instant: Instant::now(),
@@ -5022,7 +5204,7 @@ async fn core_runtime_executes_widget_actions_and_persists_widget_snapshot() {
         parsed_snap.schema_version,
         widget_bridge::WIDGET_SNAPSHOT_SCHEMA_VERSION
     );
-    assert_eq!(parsed_snap.app_version, "2.0.5.11");
+    assert_eq!(parsed_snap.app_version, "2.0.5.12");
     assert_eq!(parsed_snap.mode, "global");
     assert_eq!(parsed_snap.theme, "dark");
     assert_eq!(parsed_snap.language, "en-US");
@@ -5188,7 +5370,7 @@ async fn add_remote_profile_unwraps_subscription_deep_link_and_fetches_mock_http
         ..
     } = start_core_runtime(
         CoreInitOptions {
-            display_version: "2.0.5.11".to_string(),
+            display_version: "2.0.5.12".to_string(),
             upstream_version: "2.0.5".to_string(),
             force_portable: true,
             startup_instant: Instant::now(),
@@ -5598,7 +5780,7 @@ async fn controller_update_tun_and_dns_policy_validates_persists_and_compiles() 
 
     let handle = crate::start_core_runtime(
         crate::CoreInitOptions {
-            display_version: "2.0.5.11".to_string(),
+            display_version: "2.0.5.12".to_string(),
             upstream_version: "2.0.5".to_string(),
             release_repo: "nix18/clash-macaron".to_string(),
             force_portable: false,

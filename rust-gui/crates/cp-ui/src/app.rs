@@ -41,7 +41,7 @@ const fn has_active_secondary_viewport(
     show_desktop_widget: bool,
     show_floating_window: bool,
 ) -> bool {
-    show_desktop_widget || (!cfg!(windows) && show_floating_window)
+    !cfg!(windows) && (show_desktop_widget || show_floating_window)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -521,7 +521,7 @@ impl ClashPartyNativeApp {
             if !cfg!(windows) || !self.hidden_to_tray {
                 ctx.request_repaint();
             }
-            if next_cfg.show_desktop_widget {
+            if !cfg!(windows) && next_cfg.show_desktop_widget {
                 ctx.request_repaint_of(desktop_widget_viewport_id());
             }
         }
@@ -551,6 +551,7 @@ impl ClashPartyNativeApp {
         } else {
             self.purge_main_window_resources(ctx, release_window_on_close);
         }
+        self.ui_hibernating.store(!has_secondary, Ordering::Release);
     }
 
     fn handle_window_lifecycle(&mut self, ctx: &egui::Context, snap: &mut UiSnapshot) -> bool {
@@ -708,7 +709,7 @@ impl ClashPartyNativeApp {
 
                     let raw_ver = snap.display_version.trim().trim_start_matches('v');
                     let ver_label = if raw_ver.is_empty() {
-                        "Rust v2.0.5.11".to_string()
+                        "Rust v2.0.5.12".to_string()
                     } else {
                         format!("Rust v{raw_ver}")
                     };
@@ -3501,16 +3502,26 @@ items:
             local_toast: None,
         };
 
-        // Closing main window to tray while desktop widget is enabled must NOT hibernate on any OS
+        // Closing main window to tray while desktop widget is enabled:
+        // - Windows uses a pure-native Win32 layered DesktopWidgetController (zero OpenGL/egui),
+        //   so closing main window enters FullHibernation immediately (`ui_hibernating == true`).
+        // - macOS/Linux host Desktop Widget as an egui secondary viewport (`ui_hibernating == false`).
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             let mut snap = app.snapshot.read().clone();
             app.handle_close_action(ctx, &mut snap, false);
         });
         assert!(app.hidden_to_tray);
-        assert!(
-            !ui_hibernating.load(Ordering::Acquire),
-            "active desktop widget must keep ui_hibernating == false"
-        );
+        if cfg!(windows) {
+            assert!(
+                ui_hibernating.load(Ordering::Acquire),
+                "Windows native Win32 desktop widget must allow immediate ui_hibernating == true"
+            );
+        } else {
+            assert!(
+                !ui_hibernating.load(Ordering::Acquire),
+                "non-Windows egui desktop widget must keep ui_hibernating == false"
+            );
+        }
 
         // Applying desktop widget actions updates snapshot optimistically and dispatches CoreCommands
         let mut woke = false;
@@ -3696,12 +3707,60 @@ items:
         };
 
         // 1. Close main window while Desktop Widget is open:
-        //    must purge main-window caches and trim working set while keeping CJK fonts warm.
+        //    - On Windows, Desktop Widget runs as a standalone Win32 layered window with zero
+        //      OpenGL/egui dependency, so closing main enters FullHibernation immediately and
+        //      purges the heavy CJK font atlas right away!
+        //    - On macOS/Linux, Desktop Widget runs as an egui secondary viewport, so closing main
+        //      purges main caches first (MainWindowHiddenOnly) and upgrades to FullHibernation
+        //      once the widget closes.
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             let mut snap_copy = app.snapshot.read().clone();
             app.handle_close_action(ctx, &mut snap_copy, false);
         });
         assert!(app.hidden_to_tray);
+        assert!(
+            ctrl_concrete.last_trim.load(Ordering::Acquire),
+            "hide_to_tray must receive release_window_on_close=true to schedule delayed trims"
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                app.hibernation_purge_level,
+                HibernationPurgeLevel::FullHibernation
+            );
+            assert!(
+                app.fonts_purged_for_hibernation,
+                "Windows must purge CJK font atlas immediately even while native Win32 widget is open"
+            );
+            assert_eq!(app.hibernation_purge_flush_frames, 2);
+            assert!(ui_hibernating.load(Ordering::Acquire));
+
+            // Subsequent hidden frame stays idempotent (no duplicate trim scheduling)
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let snap_copy = app.snapshot.read().clone();
+                assert!(app.finish_hidden_or_minimized_frame(ctx, &snap_copy, false, false));
+            });
+            assert_eq!(
+                ctrl_concrete
+                    .hibernation_trim_schedule_count
+                    .load(Ordering::Acquire),
+                0
+            );
+
+            // External tray hide with Desktop Widget open also enters FullHibernation immediately
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                app.wake_main_window(ctx);
+                app.snapshot.write().hide_window_requested = true;
+                app.apply_external_hide_to_tray(ctx);
+            });
+            assert!(app.hidden_to_tray);
+            assert_eq!(
+                app.hibernation_purge_level,
+                HibernationPurgeLevel::FullHibernation
+            );
+            assert!(app.fonts_purged_for_hibernation);
+            assert!(ui_hibernating.load(Ordering::Acquire));
+            return;
+        }
         assert_eq!(
             app.hibernation_purge_level,
             HibernationPurgeLevel::MainWindowHiddenOnly
@@ -3715,10 +3774,6 @@ items:
             ctrl_concrete.trim_memory_count.load(Ordering::Acquire),
             1,
             "closing main window with active widget must immediately trim working set"
-        );
-        assert!(
-            ctrl_concrete.last_trim.load(Ordering::Acquire),
-            "hide_to_tray must receive release_window_on_close=true to schedule delayed trims"
         );
 
         // 2. Later close Desktop Widget while main window remains hidden:

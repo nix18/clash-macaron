@@ -1,8 +1,8 @@
 {
   "upstreamBase": "2.0.5",
-  "forkPatch": 11,
-  "releaseVersion": "2.0.5.11",
-  "cargoVersion": "2.0.5+11",
+  "forkPatch": 12,
+  "releaseVersion": "2.0.5.12",
+  "cargoVersion": "2.0.5+12",
   "releaseRepo": "nix18/clash-macaron",
-  "lastSyncedUpstreamCommit": "89740f42"
+  "lastSyncedUpstreamCommit": "6281313c"
 }

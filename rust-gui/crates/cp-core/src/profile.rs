@@ -84,6 +84,7 @@ pub struct SubscriptionFetchParams<'a> {
     pub auth_token: Option<&'a str>,
     pub user_agent_override: Option<&'a str>,
     pub prefer_proxy: bool,
+    pub request_headers: &'a [(String, String)],
 }
 
 #[derive(Debug, Clone)]
@@ -94,14 +95,162 @@ pub struct RemoteProfileFetchTarget {
     pub user_agent_override: Option<String>,
     pub timeout_override_ms: Option<u64>,
     pub prefer_proxy: bool,
+    pub request_headers: Vec<(String, String)>,
+}
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn parse_custom_headers_value(val: &Value) -> Vec<(String, String)> {
+    let Some(map) = val.as_mapping() else {
+        return Vec::new();
+    };
+    let mut seen_lower = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (k, v) in map {
+        let Some(name) = k.as_str().map(str::trim) else {
+            continue;
+        };
+        if !is_valid_http_header_name(name) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "user-agent" | "authorization" | "accept-encoding"
+        ) || !seen_lower.insert(lower)
+        {
+            continue;
+        }
+        if let Some(seq) = v.as_sequence() {
+            for entry in seq {
+                if let Some(s) = entry.as_str() {
+                    if !s.contains('\r') && !s.contains('\n') {
+                        out.push((name.to_string(), s.to_string()));
+                    }
+                }
+            }
+        } else if let Some(s) = v.as_str() {
+            if !s.contains('\r') && !s.contains('\n') {
+                out.push((name.to_string(), s.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn extract_node_source_provider_headers(
+    item: &ProfileItem,
+    data_dir: &Path,
+) -> Vec<(String, String)> {
+    if item
+        .unknown
+        .get("substore")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Vec::new();
+    }
+    let Some(ns) = item.unknown.get("nodeSource").and_then(Value::as_mapping) else {
+        return Vec::new();
+    };
+    let Some(local_id) = ns
+        .get(Value::String("localProfileId".to_string()))
+        .and_then(Value::as_str)
+    else {
+        return Vec::new();
+    };
+    let Some(source_name) = ns
+        .get(Value::String("name".to_string()))
+        .and_then(Value::as_str)
+    else {
+        return Vec::new();
+    };
+    let mode = ns
+        .get(Value::String("mode".to_string()))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if local_id == item.id || !matches!(mode, "http" | "inline") {
+        return Vec::new();
+    }
+    let Ok(safe_local_id) = dirs::validate_safe_id(local_id) else {
+        return Vec::new();
+    };
+    let local_path = dirs::profile_file_path(data_dir, safe_local_id);
+    let Ok(raw) = fs::read_to_string(local_path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_yaml_ng::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(provider) = parsed
+        .as_mapping()
+        .and_then(|m| m.get(Value::String("proxy-providers".to_string())))
+        .and_then(Value::as_mapping)
+        .and_then(|m| m.get(Value::String(source_name.to_string())))
+        .and_then(Value::as_mapping)
+    else {
+        return Vec::new();
+    };
+    if provider
+        .get(Value::String("type".to_string()))
+        .and_then(Value::as_str)
+        != Some(mode)
+    {
+        return Vec::new();
+    }
+    provider
+        .get(Value::String("header".to_string()))
+        .map(parse_custom_headers_value)
+        .unwrap_or_default()
 }
 
 async fn download_once(
     client: &reqwest::Client,
     url: &str,
     auth_token: Option<&str>,
+    request_headers: &[(String, String)],
 ) -> Result<(String, Option<SubscriptionUserInfo>)> {
     let mut req = client.get(url);
+    for (name, value) in request_headers {
+        if !is_valid_http_header_name(name)
+            || matches!(
+                name.to_ascii_lowercase().as_str(),
+                "user-agent" | "authorization" | "accept-encoding"
+            )
+            || value.contains('\r')
+            || value.contains('\n')
+        {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            req = req.header(hn, hv);
+        }
+    }
     if let Some(token) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.header(reqwest::header::AUTHORIZATION, token);
     }
@@ -152,6 +301,7 @@ pub async fn fetch_remote_subscription(
     let timeout = Duration::from_millis(params.timeout_ms.clamp(3_000, 120_000));
     let mixed_port = params.mixed_port;
     let auth_token = params.auth_token;
+    let request_headers = params.request_headers;
 
     let build_direct = || -> Result<reqwest::Client> {
         reqwest::Client::builder()
@@ -175,7 +325,7 @@ pub async fn fetch_remote_subscription(
 
     if params.prefer_proxy && mixed_port > 0 {
         let proxy_client = build_proxy(mixed_port)?;
-        match download_once(&proxy_client, trimmed_url, auth_token).await {
+        match download_once(&proxy_client, trimmed_url, auth_token, request_headers).await {
             Ok((yaml_content, sub_info)) => {
                 return Ok(FetchedSubscription {
                     yaml_content,
@@ -185,7 +335,9 @@ pub async fn fetch_remote_subscription(
             }
             Err(proxy_err) => {
                 let direct_client = build_direct()?;
-                return match download_once(&direct_client, trimmed_url, auth_token).await {
+                return match download_once(&direct_client, trimmed_url, auth_token, request_headers)
+                    .await
+                {
                     Ok((yaml_content, sub_info)) => Ok(FetchedSubscription {
                         yaml_content,
                         sub_info,
@@ -200,7 +352,7 @@ pub async fn fetch_remote_subscription(
     }
 
     let direct_client = build_direct()?;
-    match download_once(&direct_client, trimmed_url, auth_token).await {
+    match download_once(&direct_client, trimmed_url, auth_token, request_headers).await {
         Ok((yaml_content, sub_info)) => Ok(FetchedSubscription {
             yaml_content,
             sub_info,
@@ -219,7 +371,7 @@ pub async fn fetch_remote_subscription(
             );
 
             let proxy_client = build_proxy(mixed_port)?;
-            match download_once(&proxy_client, trimmed_url, auth_token).await {
+            match download_once(&proxy_client, trimmed_url, auth_token, request_headers).await {
                 Ok((yaml_content, sub_info)) => Ok(FetchedSubscription {
                     yaml_content,
                     sub_info,
@@ -288,11 +440,13 @@ pub async fn add_remote_profile(
     persist_added_remote_profile(data_dir, profile_cfg, name, url, fetched)
 }
 
-/// Extracts saved Electron remote fetch metadata (`url`, `authToken`, `userAgent`, `updateTimeout`, `useProxy`)
+/// Extracts saved Electron remote fetch metadata (`url`, `authToken`, `userAgent`,
+/// `updateTimeout`, `useProxy`, and custom `headers` / linked `nodeSource` provider headers)
 /// from a `ProfileItem`.
-pub fn extract_remote_fetch_target(
+pub fn extract_remote_fetch_target_with_data_dir(
     item: &ProfileItem,
     global_user_agent: Option<&str>,
+    data_dir: Option<&Path>,
 ) -> Option<RemoteProfileFetchTarget> {
     let safe_id = dirs::validate_safe_id(&item.id).ok()?.to_string();
     let url = item
@@ -328,6 +482,26 @@ pub fn extract_remote_fetch_target(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let is_substore = item
+        .unknown
+        .get("substore")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut request_headers = if is_substore {
+        Vec::new()
+    } else {
+        item.unknown
+            .get("headers")
+            .or_else(|| item.unknown.get("header"))
+            .map(parse_custom_headers_value)
+            .unwrap_or_default()
+    };
+    if !is_substore && request_headers.is_empty() {
+        if let Some(dir) = data_dir {
+            request_headers = extract_node_source_provider_headers(item, dir);
+        }
+    }
+
     Some(RemoteProfileFetchTarget {
         id: safe_id,
         url,
@@ -335,13 +509,24 @@ pub fn extract_remote_fetch_target(
         user_agent_override,
         timeout_override_ms,
         prefer_proxy,
+        request_headers,
     })
 }
 
-/// Validates `id` and resolves its remote subscription URL + saved auth/UA metadata from `profile_cfg`.
-pub fn resolve_remote_fetch_target(
+/// Extracts saved Electron remote fetch metadata (`url`, `authToken`, `userAgent`, `updateTimeout`, `useProxy`)
+/// from a `ProfileItem`.
+pub fn extract_remote_fetch_target(
+    item: &ProfileItem,
+    global_user_agent: Option<&str>,
+) -> Option<RemoteProfileFetchTarget> {
+    extract_remote_fetch_target_with_data_dir(item, global_user_agent, None)
+}
+
+/// Validates `id` and resolves its remote subscription URL + saved auth/UA/header metadata from `profile_cfg`.
+pub fn resolve_remote_fetch_target_with_data_dir(
     profile_cfg: &ProfileConfig,
     global_user_agent: Option<&str>,
+    data_dir: Option<&Path>,
     id: &str,
 ) -> Result<RemoteProfileFetchTarget> {
     let safe_id = dirs::validate_safe_id(id)?;
@@ -351,8 +536,17 @@ pub fn resolve_remote_fetch_target(
         .find(|p| p.id == safe_id)
         .with_context(|| format!("未找到 ID 为 '{safe_id}' 的订阅配置"))?;
 
-    extract_remote_fetch_target(item, global_user_agent)
+    extract_remote_fetch_target_with_data_dir(item, global_user_agent, data_dir)
         .with_context(|| format!("订阅 '{}' 是本地配置，没有远程更新链接", item.name))
+}
+
+/// Validates `id` and resolves its remote subscription URL + saved auth/UA metadata from `profile_cfg`.
+pub fn resolve_remote_fetch_target(
+    profile_cfg: &ProfileConfig,
+    global_user_agent: Option<&str>,
+    id: &str,
+) -> Result<RemoteProfileFetchTarget> {
+    resolve_remote_fetch_target_with_data_dir(profile_cfg, global_user_agent, None, id)
 }
 
 /// Validates `id` and resolves its remote subscription URL from `profile_cfg`.
@@ -401,7 +595,13 @@ pub async fn update_existing_profile(
 ) -> Result<(String, bool)> {
     let app_cfg = dirs::load_or_init_app_config(data_dir).unwrap_or_default();
     let global_ua = app_cfg.extra.get("userAgent").and_then(Value::as_str);
-    let target = resolve_remote_fetch_target(profile_cfg, global_ua, id)?;
+    let target =
+        resolve_remote_fetch_target_with_data_dir(profile_cfg, global_ua, Some(data_dir), id)?;
+    let merged_headers = if params.request_headers.is_empty() {
+        target.request_headers.as_slice()
+    } else {
+        params.request_headers
+    };
     let merged_params = SubscriptionFetchParams {
         upstream_version: params.upstream_version,
         display_version: params.display_version,
@@ -412,6 +612,7 @@ pub async fn update_existing_profile(
             .user_agent_override
             .or(target.user_agent_override.as_deref()),
         prefer_proxy: params.prefer_proxy || target.prefer_proxy,
+        request_headers: merged_headers,
     };
     let fetched = fetch_remote_subscription(&target.url, &merged_params).await?;
     let safe_id = target.id;

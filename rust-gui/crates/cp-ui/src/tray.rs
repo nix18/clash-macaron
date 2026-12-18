@@ -920,6 +920,10 @@ fn dispatch_tray_action(
                 w.app_config.clone()
             };
             let _ = cmd_tx.send(build_update_prefs_cmd(&cfg));
+            crate::desktop_widget::notify_desktop_widget_visibility_changed(
+                cfg.show_desktop_widget,
+                cfg.app_theme,
+            );
             win_ctrl.request_repaint();
         }
         TrayAction::OpenCommandPalette => {

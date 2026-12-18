@@ -1,42 +1,53 @@
 use crate::i18n::{I18n, TextKey};
 use crate::icons::{paint_icon, VectorIcon};
 use crate::macaron_art::paint_mascot_badge;
-use crate::theme::{
-    resolve_is_dark, tint_fill, MacaronTriad, ThemePalette, FONT_BODY, FONT_CAPTION, FONT_MICRO,
-};
-use crate::views::{
-    is_group_visible_for_mode, is_manual_selectable_group, prefs_command_from_config,
-};
+#[cfg(not(windows))]
+use crate::theme::resolve_is_dark;
+use crate::theme::{tint_fill, MacaronTriad, ThemePalette, FONT_BODY, FONT_CAPTION, FONT_MICRO};
+#[cfg(not(windows))]
+use crate::views::prefs_command_from_config;
+use crate::views::{is_group_visible_for_mode, is_manual_selectable_group};
+#[cfg(not(windows))]
+use cp_types::DESKTOP_WIDGET_WINDOW_TITLE;
 use cp_types::{
     format_speed, CoreCommand, DesktopWidgetSavedState, DesktopWidgetSize, OutboundMode,
     ProxyGroupView, ProxyNodeView, TrafficSample, UiSnapshot, WidgetAction, WindowController,
-    DESKTOP_WIDGET_WINDOW_TITLE,
 };
 use egui::{
     epaint::{Mesh, Vertex, WHITE_UV},
     pos2,
     scroll_area::ScrollBarVisibility,
     style::ScrollStyle,
-    vec2, Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Order, Painter,
-    PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode,
-    Ui, UiBuilder, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, WidgetText,
-    WindowLevel,
+    vec2, Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Id, Painter, PointerButton,
+    Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder,
+    ViewportCommand, ViewportId, WidgetText,
 };
+#[cfg(any(not(windows), test))]
+use egui::{Frame, WindowLevel};
+#[cfg(not(windows))]
+use egui::{Order, ViewportBuilder, ViewportClass};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashSet;
 use std::f32::consts::{PI, TAU};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(windows))]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
+pub use crate::win32_desktop_widget::{
+    notify_desktop_widget_visibility_changed, DesktopWidgetController,
+};
+
 const DESKTOP_WIDGET_VIEWPORT_KEY: &str = "clash_macaron_desktop_widget";
 const WIDGET_STATE_FILE_NAME: &str = "desktop-widget.yaml";
+#[cfg_attr(windows, allow(dead_code))]
 const POSITION_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
-const SINGLE_NODE_TEST_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const SINGLE_NODE_TEST_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_DELAY_CHAIN_HOPS: usize = 8;
-const CARD_CORNER_RADIUS: u8 = 22;
-const TRAFFIC_CHART_SLOTS: usize = 24;
+pub(crate) const CARD_CORNER_RADIUS: u8 = 22;
+pub(crate) const TRAFFIC_CHART_SLOTS: usize = 24;
 
 /// Actions emitted by the Desktop Widget UI for `ClashPartyNativeApp` to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +63,7 @@ pub enum DesktopWidgetUiAction {
 /// Thread-safe runtime state shared between root `ClashPartyNativeApp` and the independent
 /// `ViewportClass::Deferred` desktop-widget callback so widget scrolling, hovering, and dragging
 /// never force root main-window repaints or double-VSync stalls.
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Default)]
 struct DesktopWidgetRuntime {
     pending_actions: Vec<DesktopWidgetUiAction>,
@@ -69,6 +81,7 @@ struct DesktopWidgetRuntime {
     testing_single_node: Option<(String, u64, Instant)>,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 impl DesktopWidgetRuntime {
     fn observe_position(&mut self, data_dir: &Path, x: i32, y: i32, now: Instant) -> bool {
         if !is_valid_saved_position(x, y) {
@@ -133,6 +146,7 @@ impl DesktopWidgetRuntime {
 }
 
 /// Persistent lifecycle and viewport sync state owned by `ClashPartyNativeApp`.
+#[cfg_attr(windows, allow(dead_code))]
 pub struct DesktopWidgetState {
     initialized_from_disk: bool,
     initial_pos: Option<Pos2>,
@@ -185,6 +199,7 @@ impl DesktopWidgetState {
         }
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     fn ensure_loaded_from_disk(&mut self, data_dir: &Path) {
         if self.initialized_from_disk {
             return;
@@ -203,11 +218,11 @@ impl DesktopWidgetState {
     }
 }
 
-fn is_valid_saved_position(x: i32, y: i32) -> bool {
+pub(crate) fn is_valid_saved_position(x: i32, y: i32) -> bool {
     (-16_000..=32_000).contains(&x) && (-16_000..=32_000).contains(&y)
 }
 
-fn load_saved_widget_state(data_dir: &Path) -> DesktopWidgetSavedState {
+pub(crate) fn load_saved_widget_state(data_dir: &Path) -> DesktopWidgetSavedState {
     if data_dir.as_os_str().is_empty() {
         return DesktopWidgetSavedState::default();
     }
@@ -218,7 +233,7 @@ fn load_saved_widget_state(data_dir: &Path) -> DesktopWidgetSavedState {
         .unwrap_or_default()
 }
 
-fn save_widget_state(data_dir: &Path, state: &DesktopWidgetSavedState) -> bool {
+pub(crate) fn save_widget_state(data_dir: &Path, state: &DesktopWidgetSavedState) -> bool {
     if data_dir.as_os_str().is_empty() {
         return false;
     }
@@ -245,10 +260,11 @@ pub fn desktop_widget_viewport_id() -> ViewportId {
     ViewportId::from_hash_of(DESKTOP_WIDGET_VIEWPORT_KEY)
 }
 
+#[cfg(any(not(windows), test))]
 fn resolve_window_level(pin_to_desktop: bool) -> WindowLevel {
     if pin_to_desktop {
         // On macOS, native `sync_desktop_widget_layer(true)` pins the NSWindow to desktop level,
-        // so use Normal here to avoid fighting AppKit. On Windows/Linux, AlwaysOnBottom nestles
+        // so use Normal here to avoid fighting AppKit. On Linux, AlwaysOnBottom nestles
         // the widget behind normal windows close to the desktop wallpaper.
         if cfg!(target_os = "macos") {
             WindowLevel::Normal
@@ -260,10 +276,8 @@ fn resolve_window_level(pin_to_desktop: bool) -> WindowLevel {
     }
 }
 
-/// Executes desktop-widget actions directly inside the standalone `Deferred` viewport so every
-/// button (including Power, Mode, Node switch, Delay test, Size, Pin, Lock, Open Main, Close)
-/// remains 100% responsive even while the Windows main window is hidden in tray (`SW_HIDE`) and
-/// `ViewportId::ROOT` is not receiving `WM_PAINT`.
+/// Executes desktop-widget actions directly inside the standalone `Deferred` viewport.
+#[cfg(not(windows))]
 #[allow(clippy::too_many_arguments)]
 fn execute_deferred_widget_actions(
     vp_ctx: &Context,
@@ -352,15 +366,7 @@ fn execute_deferred_widget_actions(
     }
 
     if wake_root {
-        // On Windows, avoid direct `request_repaint_of(ROOT)` from a secondary viewport because
-        // `eframe` enters `ControlFlow::Poll` if the root HWND is `SW_HIDE`/`IsIconic`; instead
-        // route through `win_ctrl.request_repaint()`, which wakes visible roots normally and
-        // posts `WM_PAINT` directly to suppressed roots only on open/close transitions.
-        #[cfg(not(windows))]
         vp_ctx.request_repaint_of(ViewportId::ROOT);
-        #[cfg(windows)]
-        win_ctrl.request_repaint();
-        #[cfg(not(windows))]
         if closing {
             win_ctrl.request_repaint();
         }
@@ -368,6 +374,29 @@ fn execute_deferred_widget_actions(
 }
 
 /// Manages and renders the standalone Clash Macaron Desktop Widget secondary deferred viewport.
+/// On Windows, the Desktop Widget runs as a dedicated zero-OpenGL native Win32 layered window
+/// (`DesktopWidgetController`) so the main window enters full ~6-10 MB hibernation even while
+/// the widget stays open, making this `egui` viewport hook a clean no-op.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub fn show_desktop_widget(
+    _ctx: &Context,
+    _snap: &UiSnapshot,
+    _snapshot_lock: &Arc<RwLock<UiSnapshot>>,
+    _cmd_tx: &UnboundedSender<CoreCommand>,
+    _palette: &ThemePalette,
+    _i18n: I18n,
+    _data_dir: &Path,
+    state: &mut DesktopWidgetState,
+    _win_ctrl: &Arc<dyn WindowController>,
+) -> Vec<DesktopWidgetUiAction> {
+    state.was_visible = false;
+    Vec::new()
+}
+
+/// Manages and renders the standalone Clash Macaron Desktop Widget secondary deferred viewport
+/// on macOS and Linux (with zero per-second `UiSnapshot` cloning).
+#[cfg(not(windows))]
 #[allow(clippy::too_many_arguments)]
 pub fn show_desktop_widget(
     ctx: &Context,
@@ -443,8 +472,18 @@ pub fn show_desktop_widget(
     let data_dir_owned: PathBuf = data_dir.to_path_buf();
 
     ctx.show_viewport_deferred(vp_id, builder, move |vp_ctx, class| {
-        let live_snap = snapshot_clone.read().clone();
-        if !live_snap.app_config.show_desktop_widget {
+        let (widget_enabled, app_theme, language, live_size, live_pin, delay_seq_at_frame) = {
+            let s = snapshot_clone.read();
+            (
+                s.app_config.show_desktop_widget,
+                s.app_config.app_theme,
+                s.app_config.language,
+                s.app_config.desktop_widget_size,
+                s.app_config.desktop_widget_pin_desktop,
+                s.delay_update_seq,
+            )
+        };
+        if !widget_enabled {
             {
                 let mut rt = runtime_clone.lock();
                 rt.flush_pending_position(&data_dir_owned);
@@ -454,33 +493,31 @@ pub fn show_desktop_widget(
             }
             vp_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             vp_ctx.send_viewport_cmd(ViewportCommand::Close);
-            #[cfg(not(windows))]
             vp_ctx.request_repaint_of(ViewportId::ROOT);
             win_ctrl_clone.request_repaint();
             return;
         }
-        let is_dark = resolve_is_dark(live_snap.app_config.app_theme, vp_ctx.system_theme());
+        let is_dark = resolve_is_dark(app_theme, vp_ctx.system_theme());
         let live_palette = ThemePalette::for_dark_flag(is_dark);
-        let live_i18n = I18n::new(live_snap.app_config.language);
-        let live_size = live_snap.app_config.desktop_widget_size;
+        let live_i18n = I18n::new(language);
         let (lw, lh) = live_size.dimensions();
-        let live_pin = live_snap.app_config.desktop_widget_pin_desktop;
         let live_level = resolve_window_level(live_pin);
 
         let mut frame_actions = Vec::new();
         let now = Instant::now();
 
         if class == ViewportClass::Embedded {
+            let snap_guard = snapshot_clone.read();
             let testing_node = runtime_clone
                 .lock()
-                .active_single_node_testing(&live_snap, now);
+                .active_single_node_testing(&snap_guard, now);
             egui::Area::new(Id::new("cp_embedded_desktop_widget"))
                 .order(Order::Foreground)
                 .anchor(Align2::RIGHT_TOP, vec2(-20.0, 64.0))
                 .show(vp_ctx, |ui| {
                     render_desktop_widget_contents_inner(
                         ui,
-                        &live_snap,
+                        &snap_guard,
                         &live_palette,
                         live_i18n,
                         testing_node.as_deref(),
@@ -488,6 +525,7 @@ pub fn show_desktop_widget(
                         None,
                     );
                 });
+            drop(snap_guard);
             if !frame_actions.is_empty() {
                 let mut rt = runtime_clone.lock();
                 rt.pending_actions.extend(frame_actions);
@@ -503,7 +541,7 @@ pub fn show_desktop_widget(
                     &win_ctrl_clone,
                     &runtime_clone,
                     &data_dir_owned,
-                    live_snap.delay_update_seq,
+                    delay_seq_at_frame,
                     now,
                     vec![DesktopWidgetUiAction::CloseWidget],
                 );
@@ -516,6 +554,7 @@ pub fn show_desktop_widget(
                 .clamp(1.0, 2.5);
             let ui_scale_bits = ui_scale.to_bits();
             let (sync_size, sync_pin, restore_visible, testing_node, should_sync_native) = {
+                let snap_guard = snapshot_clone.read();
                 let mut rt = runtime_clone.lock();
                 let need_size = rt.last_applied_size != Some(live_size);
                 let need_pin = rt.last_applied_pin != Some(live_pin);
@@ -532,7 +571,7 @@ pub fn show_desktop_widget(
                 rt.last_dpi_bits = dpi_bits;
                 rt.last_ui_scale_bits = ui_scale_bits;
 
-                let testing = rt.active_single_node_testing(&live_snap, now);
+                let testing = rt.active_single_node_testing(&snap_guard, now);
                 let do_sync = if rt.native_layer_sync_frames > 0 {
                     rt.native_layer_sync_frames -= 1;
                     true
@@ -570,19 +609,24 @@ pub fn show_desktop_widget(
                 win_ctrl: &win_ctrl_clone,
             };
 
-            egui::CentralPanel::default()
-                .frame(Frame::NONE.fill(Color32::TRANSPARENT))
-                .show(vp_ctx, |ui| {
-                    render_desktop_widget_contents_inner(
-                        ui,
-                        &live_snap,
-                        &live_palette,
-                        live_i18n,
-                        testing_node.as_deref(),
-                        &mut frame_actions,
-                        Some(&mut drag_ctx),
-                    );
-                });
+            // Borrow `UiSnapshot` under read lock strictly during paint (zero per-second deep clone)
+            // and drop the read guard before executing any mutating widget actions below.
+            {
+                let snap_guard = snapshot_clone.read();
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(Color32::TRANSPARENT))
+                    .show(vp_ctx, |ui| {
+                        render_desktop_widget_contents_inner(
+                            ui,
+                            &snap_guard,
+                            &live_palette,
+                            live_i18n,
+                            testing_node.as_deref(),
+                            &mut frame_actions,
+                            Some(&mut drag_ctx),
+                        );
+                    });
+            }
 
             if let Some(outer_rect) = vp_ctx.input(|i| i.viewport().outer_rect) {
                 let cur_x = outer_rect.min.x.round() as i32;
@@ -594,12 +638,9 @@ pub fn show_desktop_widget(
                 }
             }
 
-            let is_dragging = runtime_clone.lock().active_drag_anchor.is_some();
-            if should_sync_native || (cfg!(windows) && !is_dragging) {
-                // Keep Windows native layer & work-area bounds checked (cached O(1) when unchanged)
-                // without snapping mid-drag, while macOS runs uncached AppKit sync only on transitions.
-                win_ctrl_clone.sync_desktop_widget_layer_scaled(live_pin, ui_scale, !is_dragging);
-                if should_sync_native && runtime_clone.lock().native_layer_sync_frames > 0 {
+            if should_sync_native {
+                win_ctrl_clone.sync_desktop_widget_layer_scaled(live_pin, ui_scale, false);
+                if runtime_clone.lock().native_layer_sync_frames > 0 {
                     vp_ctx.request_repaint_after(Duration::from_millis(60));
                 }
             }
@@ -612,7 +653,7 @@ pub fn show_desktop_widget(
                     &win_ctrl_clone,
                     &runtime_clone,
                     &data_dir_owned,
-                    live_snap.delay_update_seq,
+                    delay_seq_at_frame,
                     now,
                     frame_actions,
                 );
@@ -658,31 +699,31 @@ struct StandaloneDragContext<'a> {
 }
 
 #[derive(Debug, Clone)]
-struct ActiveNodeSummary {
-    group_name: Option<String>,
-    display_name: String,
-    test_node_name: Option<String>,
-    alive: bool,
-    delay_ms: Option<u32>,
-    testing: bool,
+pub(crate) struct ActiveNodeSummary {
+    pub(crate) group_name: Option<String>,
+    pub(crate) display_name: String,
+    pub(crate) test_node_name: Option<String>,
+    pub(crate) alive: bool,
+    pub(crate) delay_ms: Option<u32>,
+    pub(crate) testing: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct WidgetSurfaceTokens {
-    card_bg: Color32,
-    card_border: Color32,
-    inner_sheen: Color32,
-    glow_top: Color32,
-    glow_bottom: Color32,
-    matcha_solid: Color32,
-    lavender_solid: Color32,
-    power_icon_on: Color32,
-    recessed_bg: Color32,
-    recessed_border: Color32,
+pub(crate) struct WidgetSurfaceTokens {
+    pub(crate) card_bg: Color32,
+    pub(crate) card_border: Color32,
+    pub(crate) inner_sheen: Color32,
+    pub(crate) glow_top: Color32,
+    pub(crate) glow_bottom: Color32,
+    pub(crate) matcha_solid: Color32,
+    pub(crate) lavender_solid: Color32,
+    pub(crate) power_icon_on: Color32,
+    pub(crate) recessed_bg: Color32,
+    pub(crate) recessed_border: Color32,
 }
 
 impl WidgetSurfaceTokens {
-    fn from_palette(palette: &ThemePalette) -> Self {
+    pub(crate) fn from_palette(palette: &ThemePalette) -> Self {
         if palette.is_dark {
             Self {
                 card_bg: Color32::from_rgba_unmultiplied(0x26, 0x21, 0x31, 248),
@@ -932,7 +973,7 @@ fn paint_soft_radial_glow(
     painter.add(Shape::mesh(mesh));
 }
 
-fn resolve_primary_group(snap: &UiSnapshot) -> Option<&ProxyGroupView> {
+pub(crate) fn resolve_primary_group(snap: &UiSnapshot) -> Option<&ProxyGroupView> {
     let mode = snap.mihomo_config.mode;
     if mode == OutboundMode::Direct {
         return None;
@@ -989,7 +1030,7 @@ fn resolve_leaf_node_info(
     (target_name.to_string(), last_alive, last_delay)
 }
 
-fn resolve_active_node_summary(
+pub(crate) fn resolve_active_node_summary(
     snap: &UiSnapshot,
     i18n: I18n,
     testing_single_node: Option<&str>,
@@ -1045,11 +1086,11 @@ fn resolve_active_node_summary(
     }
 }
 
-fn is_proxy_protected(snap: &UiSnapshot) -> bool {
+pub(crate) fn is_proxy_protected(snap: &UiSnapshot) -> bool {
     snap.core_running && (snap.app_config.sys_proxy.enable || snap.mihomo_config.tun.enable)
 }
 
-fn resolve_small_status_badge(
+pub(crate) fn resolve_small_status_badge(
     snap: &UiSnapshot,
     palette: &ThemePalette,
     i18n: I18n,
@@ -1088,7 +1129,7 @@ fn resolve_small_status_badge(
     }
 }
 
-fn cycle_outbound_mode(mode: OutboundMode) -> OutboundMode {
+pub(crate) fn cycle_outbound_mode(mode: OutboundMode) -> OutboundMode {
     match mode {
         OutboundMode::Rule => OutboundMode::Global,
         OutboundMode::Global => OutboundMode::Direct,
@@ -1096,7 +1137,7 @@ fn cycle_outbound_mode(mode: OutboundMode) -> OutboundMode {
     }
 }
 
-fn mode_triad(mode: OutboundMode, palette: &ThemePalette) -> MacaronTriad {
+pub(crate) fn mode_triad(mode: OutboundMode, palette: &ThemePalette) -> MacaronTriad {
     match mode {
         OutboundMode::Rule => palette.sky,
         OutboundMode::Global => palette.lavender,
@@ -1104,7 +1145,12 @@ fn mode_triad(mode: OutboundMode, palette: &ThemePalette) -> MacaronTriad {
     }
 }
 
-fn format_delay_label(alive: bool, delay_ms: Option<u32>, testing: bool, i18n: I18n) -> String {
+pub(crate) fn format_delay_label(
+    alive: bool,
+    delay_ms: Option<u32>,
+    testing: bool,
+    i18n: I18n,
+) -> String {
     if testing {
         return "...".to_string();
     }
@@ -1661,7 +1707,10 @@ fn render_large_layout(
     render_large_footer_bar(ui, foot_rect, snap, palette, i18n, actions);
 }
 
-fn select_all_visible_nodes(group: &ProxyGroupView, hide_unavailable: bool) -> Vec<&ProxyNodeView> {
+pub(crate) fn select_all_visible_nodes(
+    group: &ProxyGroupView,
+    hide_unavailable: bool,
+) -> Vec<&ProxyNodeView> {
     group
         .all
         .iter()

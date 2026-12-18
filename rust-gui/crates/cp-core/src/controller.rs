@@ -3568,9 +3568,12 @@ impl ControllerState {
                     .extra
                     .get("userAgent")
                     .and_then(serde_yaml_ng::Value::as_str);
-                let Ok(target) =
-                    profile::resolve_remote_fetch_target(&self.profile_cfg, global_ua, &id)
-                else {
+                let Ok(target) = profile::resolve_remote_fetch_target_with_data_dir(
+                    &self.profile_cfg,
+                    global_ua,
+                    Some(&self.data_dir),
+                    &id,
+                ) else {
                     return true;
                 };
                 if !self
@@ -3615,6 +3618,7 @@ impl ControllerState {
                         auth_token: target.auth_token.as_deref(),
                         user_agent_override: target.user_agent_override.as_deref(),
                         prefer_proxy: target.prefer_proxy,
+                        request_headers: &target.request_headers,
                     };
                     let result = profile::fetch_remote_subscription(&target.url, &params).await;
                     let _ = tx.send(InternalEvent::SingleUpdate {
@@ -5453,6 +5457,7 @@ impl ControllerState {
                         auth_token: None,
                         user_agent_override: global_ua.as_deref(),
                         prefer_proxy: false,
+                        request_headers: &[],
                     };
                     let result = profile::fetch_remote_subscription(&url, &params).await;
                     let _ = tx.send(InternalEvent::RemoteAdd { name, url, result });
@@ -5639,14 +5644,18 @@ impl ControllerState {
                     .extra
                     .get("userAgent")
                     .and_then(serde_yaml_ng::Value::as_str);
-                let target =
-                    match profile::resolve_remote_fetch_target(&self.profile_cfg, global_ua, &id) {
-                        Ok(t) => t,
-                        Err(err) => {
-                            self.toast(ToastLevel::Error, format!("更新订阅失败: {err:#}"));
-                            return true;
-                        }
-                    };
+                let target = match profile::resolve_remote_fetch_target_with_data_dir(
+                    &self.profile_cfg,
+                    global_ua,
+                    Some(&self.data_dir),
+                    &id,
+                ) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        self.toast(ToastLevel::Error, format!("更新订阅失败: {err:#}"));
+                        return true;
+                    }
+                };
 
                 self.toast(ToastLevel::Info, "正在更新远程订阅...");
                 let upstream_ver = self.upstream_version.clone();
@@ -5668,6 +5677,7 @@ impl ControllerState {
                         auth_token: target.auth_token.as_deref(),
                         user_agent_override: target.user_agent_override.as_deref(),
                         prefer_proxy: target.prefer_proxy,
+                        request_headers: &target.request_headers,
                     };
                     let result = profile::fetch_remote_subscription(&target.url, &params).await;
                     let _ = tx.send(InternalEvent::SingleUpdate {
@@ -5688,7 +5698,13 @@ impl ControllerState {
                     .profile_cfg
                     .items
                     .iter()
-                    .filter_map(|p| profile::extract_remote_fetch_target(p, global_ua))
+                    .filter_map(|p| {
+                        profile::extract_remote_fetch_target_with_data_dir(
+                            p,
+                            global_ua,
+                            Some(&self.data_dir),
+                        )
+                    })
                     .collect();
 
                 if targets.is_empty() {
@@ -5728,6 +5744,7 @@ impl ControllerState {
                                 auth_token: target.auth_token.as_deref(),
                                 user_agent_override: target.user_agent_override.as_deref(),
                                 prefer_proxy: target.prefer_proxy,
+                                request_headers: &target.request_headers,
                             };
                             let res =
                                 profile::fetch_remote_subscription(&target.url, &params).await;
@@ -6670,6 +6687,7 @@ impl ControllerState {
                         auth_token: None,
                         user_agent_override: None,
                         prefer_proxy: false,
+                        request_headers: &[],
                     };
                     let result = profile::fetch_remote_override(&url, None, &params).await;
                     let _ = tx.send(InternalEvent::RemoteOverrideAdd { name, url, result });
@@ -6721,6 +6739,7 @@ impl ControllerState {
                         auth_token: None,
                         user_agent_override: None,
                         prefer_proxy: false,
+                        request_headers: &[],
                     };
                     let result =
                         profile::fetch_remote_override(&url, Some(&ext_hint), &params).await;

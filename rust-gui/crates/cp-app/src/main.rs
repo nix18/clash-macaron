@@ -24,8 +24,6 @@ const DELAYED_TRIM_SECOND_DELTA_MS: u64 = 1_550;
 const HIDDEN_FLUSH_FIRST_MS: u64 = 80;
 #[cfg(windows)]
 const HIDDEN_FLUSH_SECOND_DELTA_MS: u64 = 100;
-#[cfg(windows)]
-const HIDDEN_PAINT_RETRY_DEBOUNCE_MS: u64 = 40;
 
 #[derive(Debug, Default)]
 struct CliOptions {
@@ -548,52 +546,27 @@ fn apply_win11_rounded_corners(hwnd_raw: isize) {
 }
 
 #[cfg(windows)]
-mod windows_desktop_widget {
-    use super::set_dwm_window_corner_preference;
-    use cp_types::DESKTOP_WIDGET_WINDOW_TITLE;
-    use std::ptr;
-    use std::sync::atomic::{AtomicIsize, Ordering};
-    use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+mod windows_display_metrics {
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
-        SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::HiDpi::{
         GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
     };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindow, SetWindowPos, HWND_BOTTOM, HWND_NOTOPMOST,
-        HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
-    const WIDGET_CARD_CORNER_RADIUS_PT: f32 = 22.0;
-    const DWMWCP_DONOTROUND: u32 = 1;
-
-    /// Queries physical resolution `(width, height)` and OS DPI scale (`dpi / 96.0`) for `target_hwnd`'s
-    /// active monitor (or the primary monitor when `target_hwnd` is `None`).
-    fn query_monitor_metrics_for_hwnd(
-        main_hwnd_raw: isize,
-        target_hwnd: Option<HWND>,
-    ) -> Option<(u32, u32, f32)> {
+    /// Queries physical resolution `(width, height)` and OS DPI scale (`dpi / 96.0`) for the
+    /// primary monitor.
+    pub(super) fn query_primary_display_metrics(main_hwnd_raw: isize) -> Option<(u32, u32, f32)> {
         // SAFETY: Read-only thread-safe Win32 display/DPI queries.
         unsafe {
             let primary_mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let active_mon = target_hwnd
-                .map(|h| MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST))
-                .filter(|m| !m.is_null())
-                .unwrap_or(primary_mon);
             let mut phys_w = GetSystemMetrics(SM_CXSCREEN).max(0) as u32;
             let mut phys_h = GetSystemMetrics(SM_CYSCREEN).max(0) as u32;
             let mut dpi: u32 = 0;
 
-            if !active_mon.is_null() {
+            if !primary_mon.is_null() {
                 let mut mi = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                     rcMonitor: RECT {
@@ -610,7 +583,7 @@ mod windows_desktop_widget {
                     },
                     dwFlags: 0,
                 };
-                if GetMonitorInfoW(active_mon, &mut mi) != 0 {
+                if GetMonitorInfoW(primary_mon, &mut mi) != 0 {
                     let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
                     let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
                     if mw > 0 && mh > 0 {
@@ -620,17 +593,9 @@ mod windows_desktop_widget {
                 }
                 let mut dx: u32 = 0;
                 let mut dy: u32 = 0;
-                if GetDpiForMonitor(active_mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0
+                if GetDpiForMonitor(primary_mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0
                 {
                     dpi = dx;
-                }
-            }
-            if dpi == 0 {
-                if let Some(h) = target_hwnd {
-                    let d = GetDpiForWindow(h);
-                    if d > 0 {
-                        dpi = d;
-                    }
                 }
             }
             if dpi == 0 && main_hwnd_raw != 0 {
@@ -649,317 +614,6 @@ mod windows_desktop_widget {
             }
             let os_scale = (dpi as f32 / 96.0).clamp(1.0, 4.0);
             Some((phys_w, phys_h, os_scale))
-        }
-    }
-
-    pub(super) fn query_primary_display_metrics(main_hwnd_raw: isize) -> Option<(u32, u32, f32)> {
-        query_monitor_metrics_for_hwnd(main_hwnd_raw, None)
-    }
-
-    /// Queries the live monitor containing the Desktop Widget HWND (falling back to the primary
-    /// monitor before the widget HWND exists) so mixed-resolution dual monitors scale accurately.
-    pub(super) fn query_widget_display_metrics(main_hwnd_raw: isize) -> Option<(u32, u32, f32)> {
-        let widget_hwnd = find_widget_hwnd(main_hwnd_raw);
-        query_monitor_metrics_for_hwnd(main_hwnd_raw, widget_hwnd)
-    }
-
-    #[derive(Clone, Copy)]
-    struct WidgetSyncCache {
-        hwnd: isize,
-        width: i32,
-        height: i32,
-        dpi: u32,
-        ui_scale_bits: u32,
-        pin_to_desktop: bool,
-    }
-
-    static CACHED_WIDGET_HWND: AtomicIsize = AtomicIsize::new(0);
-    static LAST_SYNC_STATE: OnceLock<Mutex<Option<WidgetSyncCache>>> = OnceLock::new();
-
-    struct FindWidgetCtx {
-        pid: u32,
-        ui_tid: u32,
-        main_hwnd: isize,
-        expected_title: Vec<u16>,
-        found: isize,
-    }
-
-    unsafe extern "system" fn enum_widget_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &mut *(lparam as *mut FindWidgetCtx);
-        if (hwnd as isize) == ctx.main_hwnd {
-            return 1;
-        }
-        let mut pid: u32 = 0;
-        let tid = GetWindowThreadProcessId(hwnd, &mut pid);
-        // Strictly restrict `GetWindowTextW` to the main UI thread so we never issue a blocking
-        // cross-thread `WM_GETTEXT` to `cp-win32-tray` or `cp-floating-capsule` HWNDs.
-        if pid != ctx.pid || (ctx.ui_tid != 0 && tid != ctx.ui_tid) {
-            return 1;
-        }
-        let mut buf = [0u16; 128];
-        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if len > 0 && buf[..len as usize] == ctx.expected_title[..] {
-            ctx.found = hwnd as isize;
-            return 0;
-        }
-        1
-    }
-
-    fn find_widget_hwnd(main_hwnd_raw: isize) -> Option<HWND> {
-        let expected_title: Vec<u16> = DESKTOP_WIDGET_WINDOW_TITLE.encode_utf16().collect();
-        let ui_tid = if main_hwnd_raw != 0 {
-            // SAFETY: Thread-safe read-only query of `main_hwnd`'s owning UI thread ID.
-            unsafe { GetWindowThreadProcessId(main_hwnd_raw as HWND, ptr::null_mut()) }
-        } else {
-            0
-        };
-        let cached = CACHED_WIDGET_HWND.load(Ordering::Acquire);
-        if cached != 0 && cached != main_hwnd_raw {
-            // SAFETY: Verifies cached HWND is still alive, owned by the UI thread of this process,
-            // and still carries the exact desktop-widget title (guards against handle recycling).
-            unsafe {
-                let hwnd = cached as HWND;
-                if IsWindow(hwnd) != 0 {
-                    let mut pid: u32 = 0;
-                    let tid = GetWindowThreadProcessId(hwnd, &mut pid);
-                    if pid == GetCurrentProcessId() && (ui_tid == 0 || tid == ui_tid) {
-                        let mut buf = [0u16; 128];
-                        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-                        if len > 0 && buf[..len as usize] == expected_title[..] {
-                            return Some(hwnd);
-                        }
-                    }
-                }
-            }
-            CACHED_WIDGET_HWND.store(0, Ordering::Release);
-        }
-
-        let mut ctx = FindWidgetCtx {
-            pid: unsafe { GetCurrentProcessId() },
-            ui_tid,
-            main_hwnd: main_hwnd_raw,
-            expected_title,
-            found: 0,
-        };
-        // SAFETY: `ctx` lives on stack for the entire synchronous `EnumWindows` invocation.
-        unsafe {
-            let _ = EnumWindows(
-                Some(enum_widget_window_proc),
-                (&mut ctx as *mut FindWidgetCtx) as LPARAM,
-            );
-        }
-        if ctx.found != 0 {
-            CACHED_WIDGET_HWND.store(ctx.found, Ordering::Release);
-            Some(ctx.found as HWND)
-        } else {
-            None
-        }
-    }
-
-    /// Clips the Windows desktop-widget secondary viewport to an exact DPI-scaled 22px rounded
-    /// region so zero opaque black corners appear outside the Macaron card, clamps off-screen
-    /// coordinates when not actively dragging (including same-DPI resolution drops / monitor
-    /// unplugs), and enforces the requested Z-order.
-    pub(super) fn sync_window(
-        main_hwnd_raw: isize,
-        pin_to_desktop: bool,
-        ui_scale: f32,
-        allow_work_area_clamp: bool,
-    ) {
-        let Some(hwnd) = find_widget_hwnd(main_hwnd_raw) else {
-            return;
-        };
-        let hwnd_raw = hwnd as isize;
-        let clamped_ui_scale = ui_scale.clamp(1.0, 2.5);
-        let ui_scale_bits = clamped_ui_scale.to_bits();
-
-        let (w, h, dpi) = unsafe {
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetClientRect(hwnd, &mut rc) == 0 {
-                return;
-            }
-            let width = rc.right - rc.left;
-            let height = rc.bottom - rc.top;
-            if width <= 0 || height <= 0 {
-                return;
-            }
-            let raw_dpi = GetDpiForWindow(hwnd);
-            let dpi = if raw_dpi > 0 { raw_dpi } else { 96 };
-            (width, height, dpi)
-        };
-
-        let cache = LAST_SYNC_STATE.get_or_init(|| Mutex::new(None));
-        let prev = cache.lock().ok().and_then(|g| *g);
-        let region_dirty = prev.is_none_or(|c| {
-            c.hwnd != hwnd_raw
-                || c.width != w
-                || c.height != h
-                || c.dpi != dpi
-                || c.ui_scale_bits != ui_scale_bits
-        });
-        let z_dirty = prev.is_none_or(|c| c.hwnd != hwnd_raw || c.pin_to_desktop != pin_to_desktop);
-
-        let mut region_ok = true;
-        if region_dirty {
-            // Prevent Win11 DWM 8px rounding from conflicting with our exact 22px rounded HRGN.
-            set_dwm_window_corner_preference(hwnd_raw, DWMWCP_DONOTROUND);
-            let scale = ((dpi as f32) / 96.0) * clamped_ui_scale;
-            let diam = ((WIDGET_CARD_CORNER_RADIUS_PT * scale) * 2.0)
-                .round()
-                .max(2.0) as i32;
-            // SAFETY: `CreateRoundRectRgn` returns an owned GDI HRGN; `SetWindowRgn` assumes
-            // ownership on non-zero return, and we free it on failure to avoid handle leaks.
-            unsafe {
-                let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, diam, diam);
-                if rgn.is_null() {
-                    region_ok = false;
-                } else if SetWindowRgn(hwnd, rgn, 1) == 0 {
-                    let _ = DeleteObject(rgn);
-                    region_ok = false;
-                }
-            }
-        }
-
-        // Keep widget inside live monitor work area whenever not actively dragging (handles
-        // same-DPI resolution drops and monitor unplugs without snapping mid-drag).
-        if allow_work_area_clamp {
-            // SAFETY: Read-only monitor/rect queries followed by no-activate position clamp.
-            unsafe {
-                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                if !mon.is_null() {
-                    let mut mi = MONITORINFO {
-                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                        rcMonitor: RECT {
-                            left: 0,
-                            top: 0,
-                            right: 0,
-                            bottom: 0,
-                        },
-                        rcWork: RECT {
-                            left: 0,
-                            top: 0,
-                            right: 0,
-                            bottom: 0,
-                        },
-                        dwFlags: 0,
-                    };
-                    let mut wrc = RECT {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    };
-                    if GetMonitorInfoW(mon, &mut mi) != 0 && GetWindowRect(hwnd, &mut wrc) != 0 {
-                        let win_w = (wrc.right - wrc.left).max(w);
-                        let win_h = (wrc.bottom - wrc.top).max(h);
-                        let min_x = mi.rcWork.left;
-                        let min_y = mi.rcWork.top;
-                        let max_x = (mi.rcWork.right - win_w).max(min_x);
-                        let max_y = (mi.rcWork.bottom - win_h).max(min_y);
-                        let cx = wrc.left.clamp(min_x, max_x);
-                        let cy = wrc.top.clamp(min_y, max_y);
-                        if cx != wrc.left || cy != wrc.top {
-                            let _ = SetWindowPos(
-                                hwnd,
-                                ptr::null_mut(),
-                                cx,
-                                cy,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        if z_dirty {
-            // SAFETY: Updates only the Z-order of the desktop-widget HWND without moving/resizing
-            // or stealing keyboard focus. Clear `WS_EX_TOPMOST` before demoting to `HWND_BOTTOM`.
-            unsafe {
-                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-                if pin_to_desktop {
-                    let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-                    let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
-                } else {
-                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-                }
-            }
-        }
-
-        if region_ok {
-            if let Ok(mut guard) = cache.lock() {
-                *guard = Some(WidgetSyncCache {
-                    hwnd: hwnd_raw,
-                    width: w,
-                    height: h,
-                    dpi,
-                    ui_scale_bits,
-                    pin_to_desktop,
-                });
-            }
-        }
-    }
-
-    pub(super) fn drag_begin(main_hwnd_raw: isize) -> Option<(i32, i32, i32, i32)> {
-        let hwnd = find_widget_hwnd(main_hwnd_raw)?;
-        unsafe {
-            let mut cur = POINT { x: 0, y: 0 };
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetCursorPos(&mut cur) == 0 || GetWindowRect(hwnd, &mut rc) == 0 {
-                return None;
-            }
-            Some((cur.x, cur.y, rc.left, rc.top))
-        }
-    }
-
-    pub(super) fn drag_update(
-        main_hwnd_raw: isize,
-        anchor_cursor_x: i32,
-        anchor_cursor_y: i32,
-        anchor_win_x: i32,
-        anchor_win_y: i32,
-    ) -> bool {
-        let Some(hwnd) = find_widget_hwnd(main_hwnd_raw) else {
-            return false;
-        };
-        unsafe {
-            // Guard against sticky drag if focus/capture was lost (e.g. Alt+Tab / UAC) and the
-            // primary mouse button was physically released outside this window.
-            let primary_vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
-                VK_RBUTTON
-            } else {
-                VK_LBUTTON
-            };
-            if (GetAsyncKeyState(i32::from(primary_vk)) as u16 & 0x8000) == 0 {
-                return false;
-            }
-            let mut cur = POINT { x: 0, y: 0 };
-            if GetCursorPos(&mut cur) == 0 {
-                return false;
-            }
-            let next_x = anchor_win_x.saturating_add(cur.x.saturating_sub(anchor_cursor_x));
-            let next_y = anchor_win_y.saturating_add(cur.y.saturating_sub(anchor_cursor_y));
-            SetWindowPos(
-                hwnd,
-                ptr::null_mut(),
-                next_x,
-                next_y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            ) != 0
         }
     }
 }
@@ -2421,8 +2075,6 @@ struct NativeWindowWaker {
     visible_flag: AtomicBool,
     main_window_hidden: Arc<AtomicBool>,
     last_show_ms: AtomicU64,
-    #[cfg(windows)]
-    last_hidden_paint_ms: AtomicU64,
     ui_hibernating: Arc<AtomicBool>,
     trim_generation: Arc<AtomicU64>,
     cached_system_theme: AtomicU8,
@@ -2431,8 +2083,6 @@ struct NativeWindowWaker {
     #[cfg(not(any(windows, target_os = "linux")))]
     tray_sync_pending: AtomicBool,
     last_widget_visible: AtomicBool,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    widget_viewport_open: AtomicBool,
     widget_ui_scale_bits: AtomicU32,
     rt_handle: Option<tokio::runtime::Handle>,
     snapshot: cp_ui::tray::SharedUiSnapshot,
@@ -2451,8 +2101,6 @@ impl NativeWindowWaker {
             visible_flag: AtomicBool::new(initial_visible),
             main_window_hidden: Arc::new(AtomicBool::new(!initial_visible)),
             last_show_ms: AtomicU64::new(if initial_visible { now_unix_ms() } else { 0 }),
-            #[cfg(windows)]
-            last_hidden_paint_ms: AtomicU64::new(0),
             ui_hibernating,
             trim_generation: Arc::new(AtomicU64::new(0)),
             cached_system_theme: AtomicU8::new(0),
@@ -2461,41 +2109,10 @@ impl NativeWindowWaker {
             #[cfg(not(any(windows, target_os = "linux")))]
             tray_sync_pending: AtomicBool::new(false),
             last_widget_visible: AtomicBool::new(false),
-            widget_viewport_open: AtomicBool::new(false),
             widget_ui_scale_bits: AtomicU32::new(1.0_f32.to_bits()),
             rt_handle,
             snapshot,
         }
-    }
-
-    fn query_widget_display_metrics(&self) -> Option<(u32, u32, f32)> {
-        #[cfg(windows)]
-        {
-            windows_desktop_widget::query_widget_display_metrics(
-                self.hwnd_raw.load(Ordering::Acquire),
-            )
-        }
-        #[cfg(not(windows))]
-        {
-            None
-        }
-    }
-
-    #[cfg(windows)]
-    fn post_hidden_root_paint_throttled(&self, immediate: bool) {
-        let raw = self.hwnd_raw.load(Ordering::Acquire);
-        if raw == 0 {
-            return;
-        }
-        let now = now_unix_ms();
-        if !immediate {
-            let prev = self.last_hidden_paint_ms.load(Ordering::Acquire);
-            if now.saturating_sub(prev) < HIDDEN_PAINT_RETRY_DEBOUNCE_MS {
-                return;
-            }
-        }
-        self.last_hidden_paint_ms.store(now, Ordering::Release);
-        post_hidden_root_paint(raw);
     }
 
     fn is_main_window_hidden(&self) -> bool {
@@ -2763,7 +2380,9 @@ impl WindowController for NativeWindowWaker {
             w.open_command_palette_requested = false;
             w.hide_window_requested = true;
             let show_widget = w.app_config.show_desktop_widget;
-            let hibernate = !show_widget && (cfg!(windows) || !w.app_config.show_floating_window);
+            // On Windows, both Floating Capsule and Desktop Widget run as pure-native Win32
+            // layered windows decoupled from egui/OpenGL, so hiding main always hibernates.
+            let hibernate = cfg!(windows) || (!show_widget && !w.app_config.show_floating_window);
             self.last_widget_visible
                 .store(show_widget, Ordering::Release);
             self.ui_hibernating.store(hibernate, Ordering::Release);
@@ -2863,10 +2482,10 @@ impl WindowController for NativeWindowWaker {
             let show_desktop_widget = s.app_config.show_desktop_widget;
             let show_floating_window = s.app_config.show_floating_window;
             let needs_secondary_viewport =
-                show_desktop_widget || (!cfg!(windows) && show_floating_window);
+                !cfg!(windows) && (show_desktop_widget || show_floating_window);
 
-            let widget_vis_changed =
-                self.last_widget_visible.load(Ordering::Acquire) != show_desktop_widget;
+            let widget_vis_changed = !cfg!(windows)
+                && self.last_widget_visible.load(Ordering::Acquire) != show_desktop_widget;
             if should_force_wake || widget_vis_changed {
                 self.ui_hibernating.store(false, Ordering::Release);
                 self.trim_generation.fetch_add(1, Ordering::AcqRel);
@@ -2889,7 +2508,7 @@ impl WindowController for NativeWindowWaker {
                 let prev_vis = self
                     .last_widget_visible
                     .swap(show_desktop_widget, Ordering::AcqRel);
-                let edge_changed = prev_vis != show_desktop_widget;
+                let edge_changed = !cfg!(windows) && prev_vis != show_desktop_widget;
                 Some((
                     should_force_wake,
                     show_desktop_widget,
@@ -2915,17 +2534,12 @@ impl WindowController for NativeWindowWaker {
 
         let hidden = self.main_window_hidden.load(Ordering::Acquire);
         #[cfg(windows)]
-        let (raw, root_suppressed, need_hidden_root_paint) = {
+        let (raw, root_suppressed) = {
             let raw = self.hwnd_raw.load(Ordering::Acquire);
             if raw == 0 {
-                (0, hidden, false)
+                (0, hidden)
             } else {
-                let suppressed = hidden || is_hwnd_iconic(raw);
-                // Use the UI-thread-updated `widget_viewport_open` atomic instead of cross-thread
-                // `GetWindowTextW` (which synchronously sends `WM_GETTEXT` and can AB-BA deadlock).
-                let widget_open = self.widget_viewport_open.load(Ordering::Acquire);
-                let need_paint = suppressed && (edge_changed || show_desktop_widget != widget_open);
-                (raw, suppressed, need_paint)
+                (raw, hidden || is_hwnd_iconic(raw))
             }
         };
         #[cfg(not(windows))]
@@ -2933,12 +2547,12 @@ impl WindowController for NativeWindowWaker {
 
         if let Ok(guard) = self.egui_ctx.lock() {
             if let Some(ctx) = guard.as_ref() {
-                if show_desktop_widget || edge_changed {
+                if !cfg!(windows) && (show_desktop_widget || edge_changed) {
                     ctx.request_repaint_of(cp_ui::desktop_widget::desktop_widget_viewport_id());
                 }
                 // On Windows, NEVER call `ctx.request_repaint()` for a suppressed (`SW_HIDE` or
                 // `IsIconic`) root HWND because `eframe` enters `ControlFlow::Poll` when Win32
-                // drops `RedrawWindow`; drive suppressed roots exclusively via `PostMessageW(WM_PAINT)`.
+                // drops `RedrawWindow`.
                 #[cfg(windows)]
                 let allow_egui_root_repaint = !root_suppressed || raw == 0;
                 #[cfg(not(windows))]
@@ -2954,10 +2568,6 @@ impl WindowController for NativeWindowWaker {
                     ctx.request_repaint();
                 }
             }
-        }
-        #[cfg(windows)]
-        if need_hidden_root_paint {
-            self.post_hidden_root_paint_throttled(edge_changed);
         }
     }
 
@@ -3142,21 +2752,14 @@ impl WindowController for NativeWindowWaker {
             let _ = (ui_scale, allow_work_area_clamp);
             macos_native::sync_desktop_widget_window(pin_to_desktop);
         }
-        #[cfg(windows)]
-        windows_desktop_widget::sync_window(
-            self.hwnd_raw.load(Ordering::Acquire),
-            pin_to_desktop,
-            ui_scale,
-            allow_work_area_clamp,
-        );
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(target_os = "macos"))]
         let _ = (pin_to_desktop, ui_scale, allow_work_area_clamp);
     }
 
     fn query_primary_display_metrics(&self) -> Option<(u32, u32, f32)> {
         #[cfg(windows)]
         {
-            windows_desktop_widget::query_primary_display_metrics(
+            windows_display_metrics::query_primary_display_metrics(
                 self.hwnd_raw.load(Ordering::Acquire),
             )
         }
@@ -3181,38 +2784,17 @@ impl WindowController for NativeWindowWaker {
     }
 
     fn desktop_widget_drag_begin(&self) -> Option<(i32, i32, i32, i32)> {
-        #[cfg(windows)]
-        {
-            windows_desktop_widget::drag_begin(self.hwnd_raw.load(Ordering::Acquire))
-        }
-        #[cfg(not(windows))]
-        {
-            None
-        }
+        None
     }
 
     fn desktop_widget_drag_update(
         &self,
-        anchor_cursor_x: i32,
-        anchor_cursor_y: i32,
-        anchor_win_x: i32,
-        anchor_win_y: i32,
+        _anchor_cursor_x: i32,
+        _anchor_cursor_y: i32,
+        _anchor_win_x: i32,
+        _anchor_win_y: i32,
     ) -> bool {
-        #[cfg(windows)]
-        {
-            windows_desktop_widget::drag_update(
-                self.hwnd_raw.load(Ordering::Acquire),
-                anchor_cursor_x,
-                anchor_cursor_y,
-                anchor_win_x,
-                anchor_win_y,
-            )
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (anchor_cursor_x, anchor_cursor_y, anchor_win_x, anchor_win_y);
-            false
-        }
+        false
     }
 
     fn sync_floating_pill_window(&self) {
@@ -3231,9 +2813,7 @@ impl WindowController for NativeWindowWaker {
         cp_core::trim_current_process_working_set();
     }
 
-    fn set_desktop_widget_open(&self, open: bool) {
-        self.widget_viewport_open.store(open, Ordering::Release);
-    }
+    fn set_desktop_widget_open(&self, _open: bool) {}
 
     fn schedule_hibernation_trim(&self, release_window_on_close: bool) {
         let trim_gen = self.trim_generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -3264,6 +2844,7 @@ struct ClashPartyAppShell {
     core: cp_core::CoreHandle,
     tray: ShellTraySlot,
     floating_capsule: cp_ui::floating_pill::FloatingCapsuleController,
+    desktop_widget: cp_ui::desktop_widget::DesktopWidgetController,
     win_waker: Arc<NativeWindowWaker>,
     data_dir: PathBuf,
     last_window_state: WindowSavedState,
@@ -3331,8 +2912,9 @@ impl ClashPartyAppShell {
         #[cfg(target_os = "macos")]
         self.win_waker.clear_macos_ns_window();
 
-        // Hide floating capsule and remove OS tray icon promptly
+        // Hide floating capsule, desktop widget, and remove OS tray icon promptly
         self.floating_capsule.sync(false, true);
+        self.desktop_widget.sync(false, true);
         self.drop_tray();
 
         if let Err(err) = cp_core::save_window_state(&self.data_dir, &self.last_window_state) {
@@ -3356,6 +2938,7 @@ impl Drop for ClashPartyAppShell {
 /// Applies automatic unscaled-4K/2K HiDPI scaling to secondary-viewport `egui::RawInput`
 /// (native_pixels_per_point, screen_rect, and pointer/touch/wheel-point coordinates) without
 /// mutating global `Context::zoom_factor` or affecting the main window.
+#[cfg(any(not(windows), test))]
 fn apply_secondary_viewport_auto_hidpi(
     raw_input: &mut egui::RawInput,
     raw_os_ppp: f32,
@@ -3407,7 +2990,14 @@ impl eframe::App for ClashPartyAppShell {
         #[cfg(not(any(windows, target_os = "linux")))]
         self.win_waker.clear_tray_sync_pending();
 
-        let (quit_requested, show_floating, theme_mode, wake_pending, release_on_close) = {
+        let (
+            quit_requested,
+            show_floating,
+            show_desktop_widget,
+            theme_mode,
+            wake_pending,
+            release_on_close,
+        ) = {
             let snap = self.core.snapshot.read();
             #[cfg(any(windows, target_os = "linux"))]
             if let Ok(mut guard) = self.tray.lock() {
@@ -3427,6 +3017,7 @@ impl eframe::App for ClashPartyAppShell {
             (
                 snap.quit_requested,
                 snap.app_config.show_floating_window,
+                snap.app_config.show_desktop_widget,
                 snap.app_config.app_theme,
                 snap.show_window_requested || snap.open_command_palette_requested,
                 snap.app_config.release_window_on_close,
@@ -3435,6 +3026,7 @@ impl eframe::App for ClashPartyAppShell {
 
         let is_dark = cp_ui::theme::resolve_is_dark(theme_mode, ctx.system_theme());
         self.floating_capsule.sync(show_floating, is_dark);
+        self.desktop_widget.sync(show_desktop_widget, is_dark);
 
         // Suppress eframe's automatic first-frame `window.set_visible(true)` when launched with
         // `--minimized` / `--silent` / `silentStart: true`, and reschedule the delayed working-set
@@ -3485,13 +3077,14 @@ impl eframe::App for ClashPartyAppShell {
                 raw_input.events.extend(edit_events);
             }
         }
+        #[cfg(not(windows))]
         if raw_input.viewport_id == cp_ui::desktop_widget::desktop_widget_viewport_id() {
             let raw_os_ppp = raw_input
                 .viewport()
                 .native_pixels_per_point
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(1.0);
-            let ui_scale = match self.win_waker.query_widget_display_metrics() {
+            let ui_scale = match self.win_waker.query_primary_display_metrics() {
                 Some((pw, ph, _)) => {
                     cp_types::resolve_unscaled_hidpi_multiplier(pw, ph, raw_os_ppp)
                 }
@@ -3621,8 +3214,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         )
     };
     let initial_hibernating = !initial_visible
-        && !app_cfg.show_desktop_widget
-        && (cfg!(windows) || !app_cfg.show_floating_window);
+        && (cfg!(windows) || (!app_cfg.show_desktop_widget && !app_cfg.show_floating_window));
     ui_hibernating.store(initial_hibernating, Ordering::Release);
 
     let win_waker = Arc::new(NativeWindowWaker::new(
@@ -3639,17 +3231,24 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         data_dir.clone(),
         Arc::clone(&win_ctrl_dyn),
     );
+    let desktop_widget = cp_ui::desktop_widget::DesktopWidgetController::new(
+        core.snapshot.clone(),
+        core.cmd_tx.clone(),
+        data_dir.clone(),
+        Arc::clone(&win_ctrl_dyn),
+    );
 
     #[cfg(any(windows, target_os = "linux"))]
     let shared_tray_slot: ShellTraySlot = Arc::new(Mutex::new(None));
 
-    // Unified background state synchronizer: drives floating capsule, dedicated tray threads,
-    // and main window wakeup/close even while `eframe::App::update` is completely hibernated.
+    // Unified background state synchronizer: drives floating capsule, Windows native desktop
+    // widget, dedicated tray threads, and main window wakeup/close even while hibernated.
     let background_sync: Arc<dyn Fn() + Send + Sync> = {
         let snap_ref = Arc::clone(&core.snapshot);
         let waker_ref = Arc::clone(&win_waker);
         let hibernating_ref = Arc::clone(&ui_hibernating);
         let capsule_ref = floating_capsule.clone();
+        let widget_ref = desktop_widget.clone();
         #[cfg(any(windows, target_os = "linux"))]
         let tray_slot_ref = Arc::clone(&shared_tray_slot);
 
@@ -3670,6 +3269,8 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 cp_ui::theme::resolve_is_dark(theme_mode, waker_ref.current_system_theme());
             let mut cap = capsule_ref.clone();
             cap.sync(show_floating, is_dark);
+            let mut wid = widget_ref.clone();
+            wid.sync(show_desktop_widget, is_dark);
 
             #[cfg(any(windows, target_os = "linux"))]
             if let Ok(guard) = tray_slot_ref.lock() {
@@ -3682,7 +3283,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 waker_ref.request_close();
             } else if show_req || palette_req {
                 waker_ref.show_and_focus();
-            } else if show_desktop_widget {
+            } else if !cfg!(windows) && show_desktop_widget {
                 hibernating_ref.store(false, Ordering::Release);
                 waker_ref.request_repaint();
             } else if !hibernating_ref.load(Ordering::Acquire)
@@ -3732,6 +3333,9 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         let initial_watchdog_state = (
             app_cfg.show_floating_window,
             app_cfg.show_desktop_widget,
+            app_cfg.desktop_widget_size,
+            app_cfg.desktop_widget_pin_desktop,
+            app_cfg.desktop_widget_locked,
             app_cfg.app_theme,
         );
         rt.spawn(async move {
@@ -3745,7 +3349,17 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                         if !hib_watchdog.load(Ordering::Acquire) {
                             continue;
                         }
-                        let (show_req, palette_req, quit_req, show_floating, show_desktop_widget, theme_mode) = {
+                        let (
+                            show_req,
+                            palette_req,
+                            quit_req,
+                            show_floating,
+                            show_desktop_widget,
+                            widget_size,
+                            widget_pin,
+                            widget_lock,
+                            theme_mode,
+                        ) = {
                             let s = snap_watchdog.read();
                             (
                                 s.show_window_requested,
@@ -3753,13 +3367,28 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                                 s.quit_requested,
                                 s.app_config.show_floating_window,
                                 s.app_config.show_desktop_widget,
+                                s.app_config.desktop_widget_size,
+                                s.app_config.desktop_widget_pin_desktop,
+                                s.app_config.desktop_widget_locked,
                                 s.app_config.app_theme,
                             )
                         };
-                        let cur_state = (show_floating, show_desktop_widget, theme_mode);
+                        let cur_state = (
+                            show_floating,
+                            show_desktop_widget,
+                            widget_size,
+                            widget_pin,
+                            widget_lock,
+                            theme_mode,
+                        );
                         let state_changed = cur_state != last_state;
                         last_state = cur_state;
-                        if show_req || palette_req || quit_req || show_desktop_widget || state_changed {
+                        if show_req
+                            || palette_req
+                            || quit_req
+                            || (!cfg!(windows) && show_desktop_widget)
+                            || state_changed
+                        {
                             bg_watchdog();
                         }
                     }
@@ -3838,6 +3467,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     let win_ctrl_for_creator = Arc::clone(&win_ctrl_dyn);
     let hibernating_for_creator = Arc::clone(&ui_hibernating);
     let mut capsule_for_creator = floating_capsule;
+    let mut widget_for_creator = desktop_widget;
     #[cfg(any(windows, target_os = "linux"))]
     let tray_slot_for_creator = Arc::clone(&shared_tray_slot);
 
@@ -3912,6 +3542,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
             };
             let init_dark = cp_ui::theme::resolve_is_dark(init_theme, cc.egui_ctx.system_theme());
             capsule_for_creator.sync(init_floating, init_dark);
+            widget_for_creator.sync(init_desktop_widget, init_dark);
 
             #[cfg(any(windows, target_os = "linux"))]
             let shell_tray = {
@@ -3941,11 +3572,11 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
             };
             if initial_hide_guard_frames > 0 {
                 hibernating_for_creator.store(
-                    !init_desktop_widget && (cfg!(windows) || !init_floating),
+                    cfg!(windows) || (!init_desktop_widget && !init_floating),
                     Ordering::Release,
                 );
                 win_ctrl_for_creator.hide_to_tray(init_release_on_close);
-                if init_desktop_widget {
+                if !cfg!(windows) && init_desktop_widget {
                     win_ctrl_for_creator.request_repaint();
                 }
             }
@@ -3955,6 +3586,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 core,
                 tray: shell_tray,
                 floating_capsule: capsule_for_creator,
+                desktop_widget: widget_for_creator,
                 win_waker: waker_for_creator,
                 data_dir,
                 last_window_state: saved_win,
@@ -4562,15 +4194,23 @@ mod tests {
 
         waker.hide_to_tray(false);
         assert!(waker.is_main_window_hidden());
-        assert!(
-            !hib.load(Ordering::Acquire),
-            "ui_hibernating must remain false while desktop widget is enabled"
-        );
-
-        // Even if hibernation had been entered before enabling desktop widget, request_repaint wakes it
-        hib.store(true, Ordering::Release);
-        waker.request_repaint();
-        assert!(!hib.load(Ordering::Acquire));
+        if cfg!(windows) {
+            assert!(
+                hib.load(Ordering::Acquire),
+                "Windows native Win32 desktop widget must allow immediate ui_hibernating == true"
+            );
+            // Steady-state repaint while hibernated on Windows stays hibernated
+            waker.request_repaint();
+            assert!(hib.load(Ordering::Acquire));
+        } else {
+            assert!(
+                !hib.load(Ordering::Acquire),
+                "non-Windows egui desktop widget must keep ui_hibernating == false"
+            );
+            hib.store(true, Ordering::Release);
+            waker.request_repaint();
+            assert!(!hib.load(Ordering::Acquire));
+        }
 
         // Disabling desktop widget allows normal hibernation on next hide
         snap.write().app_config.show_desktop_widget = false;
@@ -4596,13 +4236,10 @@ mod tests {
             Some(rt.handle().clone()),
         ));
 
-        // Close main window while Desktop Widget is open (trim_working_set = true):
-        // ui_hibernating stays false, yet main_window_hidden is true so delayed working-set
-        // trim STILL schedules and executes cleanly.
         waker.hide_to_tray(true);
         let gen_with_widget = waker.trim_generation.load(Ordering::Acquire);
         assert!(waker.is_main_window_hidden());
-        assert!(!hib.load(Ordering::Acquire));
+        assert_eq!(hib.load(Ordering::Acquire), cfg!(windows));
         assert!(should_execute_delayed_trim(
             &waker.trim_generation,
             &waker.main_window_hidden,
@@ -4665,7 +4302,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn win32_hidden_root_receives_wm_paint_for_widget_open_and_close_without_flashing() {
+    fn win32_hidden_root_hibernates_cleanly_without_flashing_or_spurious_widget_wakes() {
         use std::ptr::{null, null_mut};
         use std::sync::atomic::AtomicUsize;
         use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -4729,7 +4366,6 @@ mod tests {
                 hIconSm: null_mut(),
             };
             let _ = RegisterClassExW(&wc);
-            // Created WITHOUT WS_VISIBLE (identical to SW_HIDE main window in tray)
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 class_name.as_ptr(),
@@ -4752,11 +4388,7 @@ mod tests {
         let main_hwnd = HwndGuard(main_hwnd_raw);
         unsafe {
             pump_messages(main_hwnd.0);
-            assert_eq!(
-                IsWindowVisible(main_hwnd.0),
-                0,
-                "probe HWND must start strictly hidden (WS_VISIBLE == 0)"
-            );
+            assert_eq!(IsWindowVisible(main_hwnd.0), 0);
         }
         PAINT_COUNT.store(0, Ordering::Release);
 
@@ -4770,8 +4402,9 @@ mod tests {
         ));
         waker.set_hwnd(main_hwnd.0 as isize);
 
-        // 1a. Cross-thread tray toggle: show_desktop_widget false -> true while main window hidden.
-        //     Must deliver WM_PAINT to hidden main_hwnd so eframe spawns Desktop Widget with ZERO flash.
+        // 1. Toggling show_desktop_widget on Windows while main window is hibernated MUST NOT
+        //    wake the hidden OpenGL root HWND or clear ui_hibernating (handled natively by
+        //    standalone Win32 DesktopWidgetController).
         {
             let snap_bg = Arc::clone(&snap);
             let waker_bg = Arc::clone(&waker);
@@ -4784,106 +4417,42 @@ mod tests {
         }
         unsafe {
             pump_messages(main_hwnd.0);
-            assert_eq!(
-                IsWindowVisible(main_hwnd.0),
-                0,
-                "waking hidden root for desktop widget must NEVER show/flash the main window"
-            );
+            assert_eq!(IsWindowVisible(main_hwnd.0), 0);
         }
-        assert!(
-            PAINT_COUNT.load(Ordering::Acquire) >= 1,
-            "PostMessageW(WM_PAINT) must reach hidden WndProc while WS_VISIBLE == 0"
-        );
-        assert!(!hib.load(Ordering::Acquire));
-
-        // 1b. Post-debounce retry: while `widget_viewport_open` is still false (widget not yet
-        //     registered by root), a subsequent repaint after debounce must STILL post WM_PAINT.
-        PAINT_COUNT.store(0, Ordering::Release);
-        waker.last_hidden_paint_ms.store(0, Ordering::Release);
-        {
-            let waker_bg = Arc::clone(&waker);
-            std::thread::spawn(move || waker_bg.request_repaint())
-                .join()
-                .expect("retry hidden wake before widget opens");
-        }
-        unsafe { pump_messages(main_hwnd.0) };
-        assert_eq!(
-            PAINT_COUNT.load(Ordering::Acquire),
-            1,
-            "unregistered widget viewport must retry hidden WM_PAINT after debounce window"
-        );
-
-        // 2. Once the UI thread marks `set_desktop_widget_open(true)`, steady-state cross-thread
-        //    telemetry ticks must NOT wake the hidden main window (even with debounce cleared!)
-        //    and must NEVER deadlock on cross-thread `WM_GETTEXT`.
-        waker.set_desktop_widget_open(true);
-        waker.last_hidden_paint_ms.store(0, Ordering::Release);
-        PAINT_COUNT.store(0, Ordering::Release);
-        {
-            let waker_bg = Arc::clone(&waker);
-            std::thread::spawn(move || waker_bg.request_repaint())
-                .join()
-                .expect("cross-thread steady-state repaint must never deadlock");
-        }
-        unsafe { pump_messages(main_hwnd.0) };
         assert_eq!(
             PAINT_COUNT.load(Ordering::Acquire),
             0,
-            "steady-state telemetry repaint must not wake hidden main_hwnd while widget viewport is open"
+            "enabling native Win32 desktop widget must NOT wake hidden OpenGL root HWND"
         );
-
-        // 3. Toggle show_desktop_widget true -> false from a background thread while main window is
-        //    hidden: must deliver WM_PAINT to hidden main_hwnd for viewport teardown & hibernation.
-        {
-            let snap_bg = Arc::clone(&snap);
-            let waker_bg = Arc::clone(&waker);
-            std::thread::spawn(move || {
-                snap_bg.write().app_config.show_desktop_widget = false;
-                waker_bg.request_repaint();
-            })
-            .join()
-            .expect("background thread disable desktop widget");
-        }
-        unsafe {
-            pump_messages(main_hwnd.0);
-            assert_eq!(IsWindowVisible(main_hwnd.0), 0);
-        }
         assert!(
-            PAINT_COUNT.load(Ordering::Acquire) >= 1,
-            "disabling desktop widget while main window is hidden must deliver WM_PAINT for teardown"
+            hib.load(Ordering::Acquire),
+            "ui_hibernating must remain true while native Win32 desktop widget runs"
         );
-        waker.set_desktop_widget_open(false);
 
-        // 4. Hidden flush sequence: verifies 2-pulse completion, non-hibernating gating, and
-        //    deterministic wake cancellation.
+        // 2. Hidden flush sequence: verifies 2-pulse completion, non-hibernating gating, and
+        //    deterministic wake cancellation without flashing.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .expect("build lightweight tokio runtime");
         hib.store(false, Ordering::Release);
         let flush_gen = waker.trim_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        assert!(
-            !should_execute_hidden_flush(
-                &waker.trim_generation,
-                &waker.main_window_hidden,
-                &waker.hwnd_raw,
-                &hib,
-                flush_gen,
-                true,
-            ),
-            "require_hibernating=true must block flush when ui_hibernating is false"
-        );
-        assert!(
-            should_execute_hidden_flush(
-                &waker.trim_generation,
-                &waker.main_window_hidden,
-                &waker.hwnd_raw,
-                &hib,
-                flush_gen,
-                false,
-            ),
-            "require_hibernating=false must still allow hidden settle pulses while main window is hidden"
-        );
+        assert!(!should_execute_hidden_flush(
+            &waker.trim_generation,
+            &waker.main_window_hidden,
+            &waker.hwnd_raw,
+            &hib,
+            flush_gen,
+            true,
+        ));
+        assert!(should_execute_hidden_flush(
+            &waker.trim_generation,
+            &waker.main_window_hidden,
+            &waker.hwnd_raw,
+            &hib,
+            flush_gen,
+            false,
+        ));
 
         hib.store(true, Ordering::Release);
         PAINT_COUNT.store(0, Ordering::Release);
@@ -4909,7 +4478,8 @@ mod tests {
             "hidden hibernation flush sequence must deliver 2 WM_PAINT pulses to free CJK font texture"
         );
 
-        // Wake before first flush pulse cancels both pulses deterministically
+        // Cancelling generation + clearing hidden state before first flush pulse cancels both
+        // pulses deterministically without showing the offscreen probe HWND or disturbing focus.
         let cancel_gen = waker.trim_generation.fetch_add(1, Ordering::AcqRel) + 1;
         PAINT_COUNT.store(0, Ordering::Release);
         rt.block_on({
@@ -4931,7 +4501,9 @@ mod tests {
                     move || post_hidden_root_paint(hwnd_raw_for_flush),
                 ));
                 tokio::task::yield_now().await;
-                waker_ref.show_and_focus();
+                waker_ref.trim_generation.fetch_add(1, Ordering::AcqRel);
+                waker_ref.main_window_hidden.store(false, Ordering::Release);
+                waker_ref.ui_hibernating.store(false, Ordering::Release);
                 handle.await.expect("cancelled hidden flush task");
             }
         });
