@@ -1,5 +1,7 @@
 use crate::command_palette::{CommandPaletteState, PaletteOutcome};
-use crate::desktop_widget::{show_desktop_widget, DesktopWidgetState, DesktopWidgetUiAction};
+use crate::desktop_widget::{
+    desktop_widget_viewport_id, show_desktop_widget, DesktopWidgetState, DesktopWidgetUiAction,
+};
 use crate::floating_pill::{apply_pill_action, show_floating_pill};
 use crate::i18n::{I18n, TextKey};
 use crate::icons::{icon_ghost_button, paint_icon, ui_icon, VectorIcon};
@@ -387,7 +389,7 @@ impl ClashPartyNativeApp {
                         next_cfg.show_desktop_widget = false;
                         prefs_dirty = true;
                     }
-                    self.desktop_widget.close_viewport(ctx);
+                    self.desktop_widget.close_viewport(ctx, &self.data_dir);
                     ctx.request_repaint();
                 }
             }
@@ -395,10 +397,15 @@ impl ClashPartyNativeApp {
 
         if prefs_dirty {
             snap.app_config = next_cfg.clone();
-            if let Some(mut w) = self.snapshot.try_write() {
+            {
+                let mut w = self.snapshot.write();
                 w.app_config = next_cfg.clone();
             }
             let _ = self.cmd_tx.send(prefs_command_from_config(&next_cfg));
+            ctx.request_repaint();
+            if next_cfg.show_desktop_widget {
+                ctx.request_repaint_of(desktop_widget_viewport_id());
+            }
         }
 
         woke
@@ -581,7 +588,7 @@ impl ClashPartyNativeApp {
 
                     let raw_ver = snap.display_version.trim().trim_start_matches('v');
                     let ver_label = if raw_ver.is_empty() {
-                        "Rust v2.0.5.6".to_string()
+                        "Rust v2.0.5.8".to_string()
                     } else {
                         format!("Rust v{raw_ver}")
                     };
@@ -1466,10 +1473,12 @@ impl eframe::App for ClashPartyNativeApp {
             woke_this_frame = true;
         }
 
-        // Shadowrocket-inspired Macaron Desktop Widget secondary viewport (cross-platform; pins to desktop layer on macOS)
+        // Shadowrocket-inspired Macaron Desktop Widget secondary deferred viewport
         let widget_actions = show_desktop_widget(
             ctx,
             &snap,
+            &self.snapshot,
+            &self.cmd_tx,
             &self.palette,
             i18n,
             &self.data_dir,

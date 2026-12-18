@@ -385,7 +385,7 @@ async fn run_delayed_trim_sequence<F: FnMut() + Send>(
 }
 
 #[cfg(windows)]
-fn apply_win11_rounded_corners(hwnd_raw: isize) {
+fn set_dwm_window_corner_preference(hwnd_raw: isize, preference: u32) {
     if hwnd_raw == 0 {
         return;
     }
@@ -397,7 +397,6 @@ fn apply_win11_rounded_corners(hwnd_raw: isize) {
     };
 
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWCP_ROUND: u32 = 2;
     const DWMAPI_DLL_W: &[u16] = &[
         b'd' as u16,
         b'w' as u16,
@@ -437,10 +436,9 @@ fn apply_win11_rounded_corners(hwnd_raw: isize) {
     });
 
     if let Some(dwm_set_window_attribute) = func {
-        let preference = DWMWCP_ROUND;
-        // SAFETY: `hwnd_raw` is the live Win32 main window handle; `preference` is a 4-byte `u32`
-        // (`DWMWCP_ROUND = 2`) matching `DWMWA_WINDOW_CORNER_PREFERENCE` (`33`). Errors on
-        // Windows 10 or older are silently ignored.
+        // SAFETY: `hwnd_raw` is a live Win32 window handle; `preference` is a 4-byte `u32`
+        // matching `DWMWA_WINDOW_CORNER_PREFERENCE` (`33`). Errors on Windows 10 or older
+        // are silently ignored.
         unsafe {
             let _ = dwm_set_window_attribute(
                 hwnd_raw as HWND,
@@ -448,6 +446,257 @@ fn apply_win11_rounded_corners(hwnd_raw: isize) {
                 (&preference as *const u32).cast::<c_void>(),
                 std::mem::size_of::<u32>() as u32,
             );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn apply_win11_rounded_corners(hwnd_raw: isize) {
+    const DWMWCP_ROUND: u32 = 2;
+    set_dwm_window_corner_preference(hwnd_raw, DWMWCP_ROUND);
+}
+
+#[cfg(windows)]
+mod windows_desktop_widget {
+    use super::set_dwm_window_corner_preference;
+    use cp_types::DESKTOP_WIDGET_WINDOW_TITLE;
+    use std::ptr;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindow, SetWindowPos, HWND_BOTTOM, HWND_NOTOPMOST,
+        HWND_TOPMOST, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+
+    const WIDGET_CARD_CORNER_RADIUS_PT: f32 = 22.0;
+    const DWMWCP_DONOTROUND: u32 = 1;
+
+    #[derive(Clone, Copy)]
+    struct WidgetSyncCache {
+        hwnd: isize,
+        width: i32,
+        height: i32,
+        dpi: u32,
+        pin_to_desktop: bool,
+    }
+
+    static CACHED_WIDGET_HWND: AtomicIsize = AtomicIsize::new(0);
+    static LAST_SYNC_STATE: OnceLock<Mutex<Option<WidgetSyncCache>>> = OnceLock::new();
+
+    struct FindWidgetCtx {
+        pid: u32,
+        main_hwnd: isize,
+        expected_title: Vec<u16>,
+        found: isize,
+    }
+
+    unsafe extern "system" fn enum_widget_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut FindWidgetCtx);
+        if (hwnd as isize) == ctx.main_hwnd {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != ctx.pid {
+            return 1;
+        }
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 && buf[..len as usize] == ctx.expected_title[..] {
+            ctx.found = hwnd as isize;
+            return 0;
+        }
+        1
+    }
+
+    fn find_widget_hwnd(main_hwnd_raw: isize) -> Option<HWND> {
+        let expected_title: Vec<u16> = DESKTOP_WIDGET_WINDOW_TITLE.encode_utf16().collect();
+        let cached = CACHED_WIDGET_HWND.load(Ordering::Acquire);
+        if cached != 0 && cached != main_hwnd_raw {
+            // SAFETY: Verifies cached HWND is still alive, owned by this process, and still
+            // carries the exact desktop-widget title (guards against Win32 handle recycling).
+            unsafe {
+                let hwnd = cached as HWND;
+                if IsWindow(hwnd) != 0 {
+                    let mut pid: u32 = 0;
+                    let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+                    if pid == GetCurrentProcessId() {
+                        let mut buf = [0u16; 128];
+                        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                        if len > 0 && buf[..len as usize] == expected_title[..] {
+                            return Some(hwnd);
+                        }
+                    }
+                }
+            }
+            CACHED_WIDGET_HWND.store(0, Ordering::Release);
+        }
+
+        let mut ctx = FindWidgetCtx {
+            pid: unsafe { GetCurrentProcessId() },
+            main_hwnd: main_hwnd_raw,
+            expected_title,
+            found: 0,
+        };
+        // SAFETY: `ctx` lives on stack for the entire synchronous `EnumWindows` invocation.
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_widget_window_proc),
+                (&mut ctx as *mut FindWidgetCtx) as LPARAM,
+            );
+        }
+        if ctx.found != 0 {
+            CACHED_WIDGET_HWND.store(ctx.found, Ordering::Release);
+            Some(ctx.found as HWND)
+        } else {
+            None
+        }
+    }
+
+    /// Clips the Windows desktop-widget secondary viewport to an exact DPI-scaled 22px rounded
+    /// region so zero opaque black corners appear outside the Macaron card, and enforces the
+    /// requested Z-order (`HWND_TOPMOST` vs `HWND_BOTTOM`).
+    pub(super) fn sync_window(main_hwnd_raw: isize, pin_to_desktop: bool) {
+        let Some(hwnd) = find_widget_hwnd(main_hwnd_raw) else {
+            return;
+        };
+        let hwnd_raw = hwnd as isize;
+
+        let (w, h, dpi) = unsafe {
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetClientRect(hwnd, &mut rc) == 0 {
+                return;
+            }
+            let width = rc.right - rc.left;
+            let height = rc.bottom - rc.top;
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            let raw_dpi = GetDpiForWindow(hwnd);
+            let dpi = if raw_dpi > 0 { raw_dpi } else { 96 };
+            (width, height, dpi)
+        };
+
+        let cache = LAST_SYNC_STATE.get_or_init(|| Mutex::new(None));
+        let prev = cache.lock().ok().and_then(|g| *g);
+        let region_dirty = prev
+            .is_none_or(|c| c.hwnd != hwnd_raw || c.width != w || c.height != h || c.dpi != dpi);
+        let z_dirty = prev.is_none_or(|c| c.hwnd != hwnd_raw || c.pin_to_desktop != pin_to_desktop);
+
+        let mut region_ok = true;
+        if region_dirty {
+            // Prevent Win11 DWM 8px rounding from conflicting with our exact 22px rounded HRGN.
+            set_dwm_window_corner_preference(hwnd_raw, DWMWCP_DONOTROUND);
+            let scale = (dpi as f32) / 96.0;
+            let diam = ((WIDGET_CARD_CORNER_RADIUS_PT * scale) * 2.0)
+                .round()
+                .max(2.0) as i32;
+            // SAFETY: `CreateRoundRectRgn` returns an owned GDI HRGN; `SetWindowRgn` assumes
+            // ownership on non-zero return, and we free it on failure to avoid handle leaks.
+            unsafe {
+                let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, diam, diam);
+                if rgn.is_null() {
+                    region_ok = false;
+                } else if SetWindowRgn(hwnd, rgn, 1) == 0 {
+                    let _ = DeleteObject(rgn);
+                    region_ok = false;
+                }
+            }
+        }
+
+        if z_dirty {
+            // SAFETY: Updates only the Z-order of the desktop-widget HWND without moving/resizing
+            // or stealing keyboard focus. Clear `WS_EX_TOPMOST` before demoting to `HWND_BOTTOM`.
+            unsafe {
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                if pin_to_desktop {
+                    let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                    let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
+                } else {
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                }
+            }
+        }
+
+        if region_ok {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some(WidgetSyncCache {
+                    hwnd: hwnd_raw,
+                    width: w,
+                    height: h,
+                    dpi,
+                    pin_to_desktop,
+                });
+            }
+        }
+    }
+
+    pub(super) fn drag_begin(main_hwnd_raw: isize) -> Option<(i32, i32, i32, i32)> {
+        let hwnd = find_widget_hwnd(main_hwnd_raw)?;
+        unsafe {
+            let mut cur = POINT { x: 0, y: 0 };
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetCursorPos(&mut cur) == 0 || GetWindowRect(hwnd, &mut rc) == 0 {
+                return None;
+            }
+            Some((cur.x, cur.y, rc.left, rc.top))
+        }
+    }
+
+    pub(super) fn drag_update(
+        main_hwnd_raw: isize,
+        anchor_cursor_x: i32,
+        anchor_cursor_y: i32,
+        anchor_win_x: i32,
+        anchor_win_y: i32,
+    ) -> bool {
+        let Some(hwnd) = find_widget_hwnd(main_hwnd_raw) else {
+            return false;
+        };
+        unsafe {
+            // Guard against sticky drag if focus/capture was lost (e.g. Alt+Tab / UAC) and the
+            // primary mouse button was physically released outside this window.
+            let primary_vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+                VK_RBUTTON
+            } else {
+                VK_LBUTTON
+            };
+            if (GetAsyncKeyState(i32::from(primary_vk)) as u16 & 0x8000) == 0 {
+                return false;
+            }
+            let mut cur = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut cur) == 0 {
+                return false;
+            }
+            let next_x = anchor_win_x.saturating_add(cur.x.saturating_sub(anchor_cursor_x));
+            let next_y = anchor_win_y.saturating_add(cur.y.saturating_sub(anchor_cursor_y));
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                next_x,
+                next_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            ) != 0
         }
     }
 }
@@ -568,7 +817,7 @@ mod macos_native {
     static ORIG_REOPEN_IMP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static ORIG_OPEN_URLS_IMP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
-    static DESIRED_WIDGET_PIN_DESKTOP: AtomicBool = AtomicBool::new(true);
+    static DESIRED_WIDGET_PIN_DESKTOP: AtomicBool = AtomicBool::new(false);
     static DESIRED_USE_WINDOW_FRAME: AtomicBool = AtomicBool::new(false);
 
     static PENDING_EDIT_EVENTS: Mutex<Vec<PendingMacEditEvent>> = Mutex::new(Vec::new());
@@ -1916,6 +2165,7 @@ struct NativeWindowWaker {
     macos_hibernated_shrunk: AtomicBool,
     #[cfg(not(any(windows, target_os = "linux")))]
     tray_sync_pending: AtomicBool,
+    last_widget_visible: AtomicBool,
     rt_handle: Option<tokio::runtime::Handle>,
     snapshot: cp_ui::tray::SharedUiSnapshot,
 }
@@ -1940,6 +2190,7 @@ impl NativeWindowWaker {
             macos_hibernated_shrunk: AtomicBool::new(false),
             #[cfg(not(any(windows, target_os = "linux")))]
             tray_sync_pending: AtomicBool::new(false),
+            last_widget_visible: AtomicBool::new(false),
             rt_handle,
             snapshot,
         }
@@ -2217,15 +2468,24 @@ impl WindowController for NativeWindowWaker {
     }
 
     fn request_repaint(&self) {
-        let (should_force_wake, needs_secondary_viewport) = {
+        let (
+            should_force_wake,
+            show_desktop_widget,
+            show_floating_window,
+            needs_secondary_viewport,
+        ) = {
             let s = self.snapshot.read();
             (
                 s.show_window_requested || s.open_command_palette_requested || s.quit_requested,
+                s.app_config.show_desktop_widget,
+                s.app_config.show_floating_window,
                 s.app_config.show_desktop_widget
                     || (!cfg!(windows) && s.app_config.show_floating_window),
             )
         };
-        if should_force_wake {
+        let widget_vis_changed =
+            self.last_widget_visible.load(Ordering::Acquire) != show_desktop_widget;
+        if should_force_wake || widget_vis_changed {
             self.ui_hibernating.store(false, Ordering::Release);
             self.trim_generation.fetch_add(1, Ordering::AcqRel);
         } else if needs_secondary_viewport {
@@ -2238,13 +2498,28 @@ impl WindowController for NativeWindowWaker {
         let tray_sync_wake = false;
 
         if should_force_wake
+            || widget_vis_changed
             || needs_secondary_viewport
             || tray_sync_wake
             || !self.ui_hibernating.load(Ordering::Acquire)
         {
             if let Ok(guard) = self.egui_ctx.lock() {
                 if let Some(ctx) = guard.as_ref() {
-                    ctx.request_repaint();
+                    let prev_vis = self
+                        .last_widget_visible
+                        .swap(show_desktop_widget, Ordering::AcqRel);
+                    let edge_changed = prev_vis != show_desktop_widget;
+                    if show_desktop_widget || edge_changed {
+                        ctx.request_repaint_of(cp_ui::desktop_widget::desktop_widget_viewport_id());
+                    }
+                    if should_force_wake
+                        || edge_changed
+                        || tray_sync_wake
+                        || !self.main_window_hidden.load(Ordering::Acquire)
+                        || (!cfg!(windows) && show_floating_window)
+                    {
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -2415,8 +2690,45 @@ impl WindowController for NativeWindowWaker {
     fn sync_desktop_widget_layer(&self, pin_to_desktop: bool) {
         #[cfg(target_os = "macos")]
         macos_native::sync_desktop_widget_window(pin_to_desktop);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        windows_desktop_widget::sync_window(self.hwnd_raw.load(Ordering::Acquire), pin_to_desktop);
+        #[cfg(not(any(target_os = "macos", windows)))]
         let _ = pin_to_desktop;
+    }
+
+    fn desktop_widget_drag_begin(&self) -> Option<(i32, i32, i32, i32)> {
+        #[cfg(windows)]
+        {
+            windows_desktop_widget::drag_begin(self.hwnd_raw.load(Ordering::Acquire))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn desktop_widget_drag_update(
+        &self,
+        anchor_cursor_x: i32,
+        anchor_cursor_y: i32,
+        anchor_win_x: i32,
+        anchor_win_y: i32,
+    ) -> bool {
+        #[cfg(windows)]
+        {
+            windows_desktop_widget::drag_update(
+                self.hwnd_raw.load(Ordering::Acquire),
+                anchor_cursor_x,
+                anchor_cursor_y,
+                anchor_win_x,
+                anchor_win_y,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (anchor_cursor_x, anchor_cursor_y, anchor_win_x, anchor_win_y);
+            false
+        }
     }
 
     fn sync_floating_pill_window(&self) {

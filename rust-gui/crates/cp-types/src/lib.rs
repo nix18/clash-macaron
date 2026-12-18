@@ -564,8 +564,26 @@ pub trait WindowController: Send + Sync {
     /// Copies UTF-8 text directly to the OS system clipboard from any thread.
     fn copy_to_clipboard(&self, text: &str) -> bool;
     /// Configures the native OS desktop-widget window layer (e.g. macOS desktop wallpaper layer
-    /// vs floating panel). Default no-op on platforms without custom native window-level hooks.
+    /// vs floating panel, and Windows DPI-scaled rounded window region clipping). Default no-op
+    /// on platforms without custom native window-level hooks.
     fn sync_desktop_widget_layer(&self, _pin_to_desktop: bool) {}
+    /// Captures the physical cursor and desktop-widget window origin when starting a smooth
+    /// native drag on platforms whose default `StartDrag` stutters (Windows). Returns
+    /// `Some((cursor_x, cursor_y, win_x, win_y))` when supported.
+    fn desktop_widget_drag_begin(&self) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+    /// Repositions the desktop-widget window to track the live physical cursor during an active
+    /// smooth native drag. Returns `true` if handled natively.
+    fn desktop_widget_drag_update(
+        &self,
+        _anchor_cursor_x: i32,
+        _anchor_cursor_y: i32,
+        _anchor_win_x: i32,
+        _anchor_win_y: i32,
+    ) -> bool {
+        false
+    }
     /// Configures the native OS floating pill viewport (e.g. macOS clear background & rounded
     /// CoreAnimation layer clipping so zero black corners appear outside the capsule).
     fn sync_floating_pill_window(&self) {}
@@ -1035,7 +1053,7 @@ pub struct AppConfig {
     pub show_desktop_widget: bool,
     #[serde(default, deserialize_with = "deserialize_desktop_widget_size")]
     pub desktop_widget_size: DesktopWidgetSize,
-    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub desktop_widget_pin_desktop: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub desktop_widget_locked: bool,
@@ -1202,7 +1220,7 @@ impl Default for AppConfig {
             disable_animations: false,
             show_desktop_widget: false,
             desktop_widget_size: DesktopWidgetSize::Medium,
-            desktop_widget_pin_desktop: true,
+            desktop_widget_pin_desktop: false,
             desktop_widget_locked: false,
             extra: BTreeMap::new(),
         }
@@ -1902,6 +1920,10 @@ pub enum WidgetAction {
     TestGroupDelay {
         group: String,
     },
+    TestNodeDelay {
+        group: String,
+        node: String,
+    },
     OpenMainWindow,
 }
 
@@ -2579,7 +2601,7 @@ pub struct UiSnapshot {
 impl Default for UiSnapshot {
     fn default() -> Self {
         Self {
-            display_version: "2.0.5.7".to_string(),
+            display_version: "2.0.5.8".to_string(),
             upstream_version: "2.0.5".to_string(),
             release_repo: "nix18/clash-macaron".to_string(),
             core_version: String::new(),
@@ -2835,27 +2857,33 @@ items:
             mode: OutboundMode::Global,
         }
         .wakes_main_window());
+        assert!(!WidgetAction::TestNodeDelay {
+            group: "PROXY".to_string(),
+            node: "QA 卡塔尔".to_string(),
+        }
+        .wakes_main_window());
 
         // Existing Clash Party config.yaml without desktop widget keys must deserialize cleanly
+        // (defaulting to Global Always-On-Top: `desktop_widget_pin_desktop == false`)
         let legacy_yaml = "core: mihomo\nshowFloatingWindow: true\n";
         let cfg: AppConfig = serde_yaml_ng::from_str(legacy_yaml).expect("parse legacy yaml");
         assert!(!cfg.show_desktop_widget);
         assert_eq!(cfg.desktop_widget_size, DesktopWidgetSize::Medium);
-        assert!(cfg.desktop_widget_pin_desktop);
+        assert!(!cfg.desktop_widget_pin_desktop);
         assert!(!cfg.desktop_widget_locked);
 
         // Null / unknown values must fall back gracefully
         let edge_yaml = "desktopWidgetSize: null\ndesktopWidgetPinDesktop: null\n";
         let edge: AppConfig = serde_yaml_ng::from_str(edge_yaml).expect("parse edge yaml");
         assert_eq!(edge.desktop_widget_size, DesktopWidgetSize::Medium);
-        assert!(edge.desktop_widget_pin_desktop);
+        assert!(!edge.desktop_widget_pin_desktop);
 
-        // Explicit values round-trip cleanly
-        let full_yaml = "showDesktopWidget: true\ndesktopWidgetSize: large\ndesktopWidgetPinDesktop: false\ndesktopWidgetLocked: true\n";
+        // Explicit values round-trip cleanly (including opt-in desktop pin mode)
+        let full_yaml = "showDesktopWidget: true\ndesktopWidgetSize: large\ndesktopWidgetPinDesktop: true\ndesktopWidgetLocked: true\n";
         let full: AppConfig = serde_yaml_ng::from_str(full_yaml).expect("parse full yaml");
         assert!(full.show_desktop_widget);
         assert_eq!(full.desktop_widget_size, DesktopWidgetSize::Large);
-        assert!(!full.desktop_widget_pin_desktop);
+        assert!(full.desktop_widget_pin_desktop);
         assert!(full.desktop_widget_locked);
     }
 

@@ -8,7 +8,7 @@
   <rect width="960" height="220" rx="22" fill="#F7F3EC" stroke="#E5DDD1" stroke-width="1.4"/>
 
   <!-- Left Panel: Light & Dark 196 x 48 Macaron Pills with Proxy Status Badge -->
-  <text x="26" y="38" font-family="'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif" font-size="13.5" font-weight="700" fill="#453D3B">Clash Macaron Desktop Capsule (196 × 48 px · v2.0.5.7)</text>
+  <text x="26" y="38" font-family="'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif" font-size="13.5" font-weight="700" fill="#453D3B">Clash Macaron Desktop Capsule (196 × 48 px · v2.0.5.8)</text>
   <text x="26" y="57" font-family="'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif" font-size="11.2" fill="#827772">Rotating mascot · Live speed · High-contrast proxy status &amp; mode badge</text>
 
   <!-- Light Pill (Vanilla Oat Patisserie · 196 x 48 · 系统代理 / 规则) -->

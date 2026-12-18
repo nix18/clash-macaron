@@ -935,9 +935,9 @@ impl SettingsViewState {
                 "row_widget_enable",
                 i18n.tr(TextKey::DesktopWidget),
                 Some(if i18n.is_zh() {
-                    "macOS 开箱即用贴靠桌面层，同时提供 SwiftUI WidgetKit 扩展源码供签名打包集成"
+                    "独立马卡龙桌面控制卡，默认全局置顶并支持小 / 中 / 大三档尺寸与单节点测速"
                 } else {
-                    "Pins cleanly to the macOS desktop layer out of the box, with SwiftUI WidgetKit extension source for signed builds"
+                    "Standalone Macaron desktop card; floats always on top by default with S/M/L sizes and single-node ping"
                 }),
                 36.0,
                 false,
@@ -984,20 +984,22 @@ impl SettingsViewState {
                 },
             );
 
+            let mut widget_always_on_top = !widget_pin;
             settings_row(
                 ui,
                 "row_widget_pin_desktop",
-                i18n.tr(TextKey::DesktopWidgetPinDesktop),
+                i18n.tr(TextKey::DesktopWidgetAlwaysOnTop),
                 Some(if i18n.is_zh() {
-                    "开启后贴靠桌面壁纸层（macOS 原生桌面层级），关闭则悬浮置顶显示"
+                    "默认开启（与悬浮窗一致），小 / 中 / 大三种尺寸共享生效；关闭后贴靠桌面壁纸层"
                 } else {
-                    "Pin to the macOS desktop wallpaper layer; turn off to float always on top"
+                    "Enabled by default (matching Floating Pill) across S/M/L sizes; turn off to pin to the desktop layer"
                 }),
                 36.0,
                 false,
                 palette,
                 |ui| {
-                    if toggle_switch(ui, &mut widget_pin, palette).changed() {
+                    if toggle_switch(ui, &mut widget_always_on_top, palette).changed() {
+                        widget_pin = !widget_always_on_top;
                         instant_changed = true;
                     }
                 },
@@ -4350,7 +4352,7 @@ mod tests {
         assert!(texts
             .iter()
             .any(|t| t == "桌面小组件（Shadowrocket × 马卡龙风格）"));
-        assert!(texts.iter().any(|t| t == "贴靠桌面壁纸层"));
+        assert!(texts.iter().any(|t| t == "全局悬浮置顶"));
         assert!(texts.iter().any(|t| t == "锁定小组件位置"));
 
         let large_rect =
@@ -4391,5 +4393,67 @@ mod tests {
             snap_lock.read().app_config.desktop_widget_size,
             DesktopWidgetSize::Large
         );
+        assert!(
+            !snap_lock.read().app_config.desktop_widget_pin_desktop,
+            "Always on Top must default to enabled (desktop_widget_pin_desktop == false)"
+        );
+
+        // Toggle the inverted "全局悬浮置顶" switch OFF -> desktop_widget_pin_desktop must flip to true
+        snap.app_config.desktop_widget_size = DesktopWidgetSize::Large;
+        let out2 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let top_lbl_rect =
+            find_text_rect(&out2, "全局悬浮置顶").expect("Always on Top row must be rendered");
+        let mut flat_shapes = Vec::new();
+        for clipped in &out2.shapes {
+            collect_shapes_flat(&clipped.shape, &mut flat_shapes);
+        }
+        let toggle_rect = flat_shapes
+            .iter()
+            .find_map(|s| match s {
+                Shape::Rect(rs)
+                    if (rs.rect.width() - 36.0).abs() < 1.5
+                        && (rs.rect.height() - 20.0).abs() < 1.5
+                        && (rs.rect.center().y - (top_lbl_rect.top() + 16.0)).abs() < 22.0 =>
+                {
+                    Some(rs.rect)
+                }
+                _ => None,
+            })
+            .expect("Always on Top 36x20 toggle switch rect must exist on the same row");
+        let toggle_pos = toggle_rect.center();
+        for pressed in [true, false] {
+            let _ = run_settings_frame(
+                &ctx,
+                &mut view,
+                &snap,
+                &snap_lock,
+                &cmd_tx,
+                vec![
+                    egui::Event::PointerMoved(toggle_pos),
+                    egui::Event::PointerButton {
+                        pos: toggle_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        match cmd_rx
+            .try_recv()
+            .expect("toggling Always on Top switch must emit UpdateAppPreferences")
+        {
+            CoreCommand::UpdateAppPreferences {
+                desktop_widget_pin_desktop,
+                ..
+            } => {
+                assert!(
+                    desktop_widget_pin_desktop,
+                    "turning off Always on Top must set desktop_widget_pin_desktop = true"
+                );
+            }
+            other => panic!("expected UpdateAppPreferences, got {other:?}"),
+        }
+        assert!(snap_lock.read().app_config.desktop_widget_pin_desktop);
     }
 }

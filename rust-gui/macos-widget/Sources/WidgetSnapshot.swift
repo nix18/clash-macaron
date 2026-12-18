@@ -136,7 +136,7 @@ extension WidgetSnapshot {
         return WidgetSnapshot(
             schemaVersion: 1,
             updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
-            appVersion: "2.0.5.7",
+            appVersion: "2.0.5.8",
             coreRunning: true,
             proxyActive: true,
             sysProxyEnabled: true,

@@ -1,31 +1,42 @@
 use crate::i18n::{I18n, TextKey};
 use crate::icons::{paint_icon, VectorIcon};
 use crate::macaron_art::paint_mascot_badge;
-use crate::theme::{tint_fill, MacaronTriad, ThemePalette, FONT_BODY, FONT_CAPTION, FONT_MICRO};
-use crate::views::{is_group_visible_for_mode, is_manual_selectable_group};
+use crate::theme::{
+    resolve_is_dark, tint_fill, MacaronTriad, ThemePalette, FONT_BODY, FONT_CAPTION, FONT_MICRO,
+};
+use crate::views::{
+    is_group_visible_for_mode, is_manual_selectable_group, prefs_command_from_config,
+};
 use cp_types::{
-    format_speed, DesktopWidgetSavedState, DesktopWidgetSize, OutboundMode, ProxyGroupView,
-    ProxyNodeView, TrafficSample, UiSnapshot, WidgetAction, WindowController,
+    format_speed, CoreCommand, DesktopWidgetSavedState, DesktopWidgetSize, OutboundMode,
+    ProxyGroupView, ProxyNodeView, TrafficSample, UiSnapshot, WidgetAction, WindowController,
     DESKTOP_WIDGET_WINDOW_TITLE,
 };
 use egui::{
     epaint::{Mesh, Vertex, WHITE_UV},
-    pos2, vec2, Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Order,
-    Painter, PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextStyle,
-    TextWrapMode, Ui, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, WidgetText,
+    pos2,
+    scroll_area::ScrollBarVisibility,
+    style::ScrollStyle,
+    vec2, Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Order, Painter,
+    PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode,
+    Ui, UiBuilder, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, WidgetText,
     WindowLevel,
 };
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashSet;
 use std::f32::consts::{PI, TAU};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
 
 const DESKTOP_WIDGET_VIEWPORT_KEY: &str = "clash_macaron_desktop_widget";
 const WIDGET_STATE_FILE_NAME: &str = "desktop-widget.yaml";
 const POSITION_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
+const SINGLE_NODE_TEST_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_DELAY_CHAIN_HOPS: usize = 8;
 const CARD_CORNER_RADIUS: u8 = 22;
 const TRAFFIC_CHART_SLOTS: usize = 24;
-const LARGE_VISIBLE_NODES: usize = 4;
 
 /// Actions emitted by the Desktop Widget UI for `ClashPartyNativeApp` to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,32 +49,107 @@ pub enum DesktopWidgetUiAction {
     CloseWidget,
 }
 
+/// Thread-safe runtime state shared between root `ClashPartyNativeApp` and the independent
+/// `ViewportClass::Deferred` desktop-widget callback so widget scrolling, hovering, and dragging
+/// never force root main-window repaints or double-VSync stalls.
+#[derive(Default)]
+struct DesktopWidgetRuntime {
+    pending_actions: Vec<DesktopWidgetUiAction>,
+    saved_state: DesktopWidgetSavedState,
+    last_persisted_pos: Option<(i32, i32)>,
+    pending_pos: Option<(i32, i32)>,
+    pending_pos_changed_at: Option<Instant>,
+    active_drag_anchor: Option<(i32, i32, i32, i32)>,
+    last_applied_size: Option<DesktopWidgetSize>,
+    last_applied_pin: Option<bool>,
+    hidden_while_root_idle: bool,
+    last_dpi_bits: u32,
+    native_layer_sync_frames: u8,
+    testing_single_node: Option<(String, u64, Instant)>,
+}
+
+impl DesktopWidgetRuntime {
+    fn observe_position(&mut self, data_dir: &Path, x: i32, y: i32, now: Instant) -> bool {
+        if !is_valid_saved_position(x, y) {
+            return false;
+        }
+        let cur = (x, y);
+        if self.pending_pos != Some(cur) {
+            self.pending_pos = Some(cur);
+            self.pending_pos_changed_at = Some(now);
+            return false;
+        }
+        // Never perform synchronous disk I/O while the user is actively dragging the widget.
+        if self.active_drag_anchor.is_some() {
+            return false;
+        }
+        if self.last_persisted_pos == Some(cur) {
+            return false;
+        }
+        let settled = self.pending_pos_changed_at.is_some_and(|changed_at| {
+            now.saturating_duration_since(changed_at) >= POSITION_SAVE_DEBOUNCE
+        });
+        if !settled {
+            return false;
+        }
+        self.saved_state.x = Some(x);
+        self.saved_state.y = Some(y);
+        if save_widget_state(data_dir, &self.saved_state) {
+            self.last_persisted_pos = Some(cur);
+            return true;
+        }
+        false
+    }
+
+    fn flush_pending_position(&mut self, data_dir: &Path) {
+        let Some((x, y)) = self.pending_pos else {
+            return;
+        };
+        if !is_valid_saved_position(x, y) || self.last_persisted_pos == Some((x, y)) {
+            return;
+        }
+        self.saved_state.x = Some(x);
+        self.saved_state.y = Some(y);
+        if save_widget_state(data_dir, &self.saved_state) {
+            self.last_persisted_pos = Some((x, y));
+        }
+    }
+
+    fn has_unsaved_position(&self) -> bool {
+        self.pending_pos.is_some() && self.pending_pos != self.last_persisted_pos
+    }
+
+    fn active_single_node_testing(&mut self, snap: &UiSnapshot, now: Instant) -> Option<String> {
+        let (node, start_seq, started_at) = self.testing_single_node.as_ref()?;
+        if snap.delay_update_seq != *start_seq
+            || now.saturating_duration_since(*started_at) >= SINGLE_NODE_TEST_TIMEOUT
+        {
+            self.testing_single_node = None;
+            return None;
+        }
+        Some(node.clone())
+    }
+}
+
 /// Persistent lifecycle and viewport sync state owned by `ClashPartyNativeApp`.
 pub struct DesktopWidgetState {
     initialized_from_disk: bool,
     initial_pos: Option<Pos2>,
-    saved_state: DesktopWidgetSavedState,
-    last_persisted_pos: Option<(i32, i32)>,
-    last_save_at: Instant,
     was_visible: bool,
     last_synced_size: Option<DesktopWidgetSize>,
     last_synced_pin: Option<bool>,
-    native_layer_sync_frames: u8,
+    runtime: Arc<Mutex<DesktopWidgetRuntime>>,
 }
 
 impl Default for DesktopWidgetState {
     fn default() -> Self {
-        let now = Instant::now();
         Self {
             initialized_from_disk: false,
             initial_pos: None,
-            saved_state: DesktopWidgetSavedState::default(),
-            last_persisted_pos: None,
-            last_save_at: now.checked_sub(Duration::from_secs(5)).unwrap_or(now),
             was_visible: false,
             last_synced_size: None,
             last_synced_pin: None,
-            native_layer_sync_frames: 0,
+            runtime: Arc::new(Mutex::new(DesktopWidgetRuntime::default())),
         }
     }
 }
@@ -75,16 +161,24 @@ impl DesktopWidgetState {
     }
 
     /// Immediately closes the secondary desktop widget viewport if currently open and resets sync state.
-    pub fn close_viewport(&mut self, ctx: &Context) {
+    pub fn close_viewport(&mut self, ctx: &Context, data_dir: &Path) {
         if self.was_visible {
             ctx.send_viewport_cmd_to(desktop_widget_viewport_id(), ViewportCommand::Close);
-            if let Some((px, py)) = self.last_persisted_pos {
+            let mut rt = self.runtime.lock();
+            rt.flush_pending_position(data_dir);
+            if let Some((px, py)) = rt.pending_pos.or(rt.last_persisted_pos) {
                 self.initial_pos = Some(pos2(px as f32, py as f32));
             }
+            rt.active_drag_anchor = None;
+            rt.last_applied_size = None;
+            rt.last_applied_pin = None;
+            rt.hidden_while_root_idle = false;
+            rt.native_layer_sync_frames = 0;
+            rt.pending_actions.clear();
+            drop(rt);
             self.was_visible = false;
             self.last_synced_size = None;
             self.last_synced_pin = None;
-            self.native_layer_sync_frames = 0;
         }
     }
 
@@ -93,31 +187,16 @@ impl DesktopWidgetState {
             return;
         }
         self.initialized_from_disk = true;
-        self.saved_state = load_saved_widget_state(data_dir);
-        if let (Some(x), Some(y)) = (self.saved_state.x, self.saved_state.y) {
+        let loaded = load_saved_widget_state(data_dir);
+        let mut rt = self.runtime.lock();
+        if let (Some(x), Some(y)) = (loaded.x, loaded.y) {
             if is_valid_saved_position(x, y) {
                 self.initial_pos = Some(pos2(x as f32, y as f32));
-                self.last_persisted_pos = Some((x, y));
+                rt.last_persisted_pos = Some((x, y));
+                rt.pending_pos = Some((x, y));
             }
         }
-    }
-
-    fn maybe_persist_position(&mut self, data_dir: &Path, x: i32, y: i32) {
-        if !is_valid_saved_position(x, y) {
-            return;
-        }
-        if self.last_persisted_pos == Some((x, y)) {
-            return;
-        }
-        if self.last_save_at.elapsed() < POSITION_SAVE_DEBOUNCE {
-            return;
-        }
-        self.saved_state.x = Some(x);
-        self.saved_state.y = Some(y);
-        if save_widget_state(data_dir, &self.saved_state) {
-            self.last_persisted_pos = Some((x, y));
-            self.last_save_at = Instant::now();
-        }
+        rt.saved_state = loaded;
     }
 }
 
@@ -159,7 +238,7 @@ fn save_widget_state(data_dir: &Path, state: &DesktopWidgetSavedState) -> bool {
     false
 }
 
-fn desktop_widget_viewport_id() -> ViewportId {
+pub fn desktop_widget_viewport_id() -> ViewportId {
     ViewportId::from_hash_of(DESKTOP_WIDGET_VIEWPORT_KEY)
 }
 
@@ -178,12 +257,111 @@ fn resolve_window_level(pin_to_desktop: bool) -> WindowLevel {
     }
 }
 
-/// Manages and renders the standalone Clash Macaron Desktop Widget secondary viewport.
+/// Executes desktop-widget actions directly inside the standalone `Deferred` viewport so every
+/// button (including Power, Mode, Node switch, Delay test, Size, Pin, Lock, Open Main, Close)
+/// remains 100% responsive even while the Windows main window is hidden in tray (`SW_HIDE`) and
+/// `ViewportId::ROOT` is not receiving `WM_PAINT`.
+#[allow(clippy::too_many_arguments)]
+fn execute_deferred_widget_actions(
+    vp_ctx: &Context,
+    snapshot_lock: &Arc<RwLock<UiSnapshot>>,
+    cmd_tx: &UnboundedSender<CoreCommand>,
+    win_ctrl: &Arc<dyn WindowController>,
+    runtime: &Arc<Mutex<DesktopWidgetRuntime>>,
+    data_dir: &Path,
+    delay_seq_at_frame: u64,
+    now: Instant,
+    actions: Vec<DesktopWidgetUiAction>,
+) {
+    let mut prefs_dirty = false;
+    let mut closing = false;
+    let mut wake_root = false;
+    let mut next_cfg = snapshot_lock.read().app_config.clone();
+
+    for action in actions {
+        match action {
+            DesktopWidgetUiAction::CoreWidget(wa) => {
+                if let WidgetAction::TestNodeDelay { ref node, .. } = wa {
+                    runtime.lock().testing_single_node =
+                        Some((node.clone(), delay_seq_at_frame, now));
+                }
+                let wakes = wa.wakes_main_window();
+                let _ = cmd_tx.send(CoreCommand::ExecuteWidgetAction(wa));
+                if wakes {
+                    win_ctrl.show_and_focus();
+                    wake_root = true;
+                }
+            }
+            DesktopWidgetUiAction::SetSize(sz) => {
+                if next_cfg.desktop_widget_size != sz {
+                    next_cfg.desktop_widget_size = sz;
+                    prefs_dirty = true;
+                }
+            }
+            DesktopWidgetUiAction::CycleSize => {
+                next_cfg.desktop_widget_size = next_cfg.desktop_widget_size.cycle_next();
+                prefs_dirty = true;
+            }
+            DesktopWidgetUiAction::SetPinToDesktop(pin) => {
+                if next_cfg.desktop_widget_pin_desktop != pin {
+                    next_cfg.desktop_widget_pin_desktop = pin;
+                    prefs_dirty = true;
+                }
+            }
+            DesktopWidgetUiAction::SetLocked(locked) => {
+                if next_cfg.desktop_widget_locked != locked {
+                    next_cfg.desktop_widget_locked = locked;
+                    prefs_dirty = true;
+                }
+            }
+            DesktopWidgetUiAction::CloseWidget => {
+                if next_cfg.show_desktop_widget {
+                    next_cfg.show_desktop_widget = false;
+                    prefs_dirty = true;
+                }
+                closing = true;
+            }
+        }
+    }
+
+    if prefs_dirty {
+        {
+            let mut w = snapshot_lock.write();
+            w.app_config = next_cfg.clone();
+        }
+        let _ = cmd_tx.send(prefs_command_from_config(&next_cfg));
+        wake_root = true;
+    }
+
+    if closing {
+        {
+            let mut rt = runtime.lock();
+            rt.flush_pending_position(data_dir);
+            rt.active_drag_anchor = None;
+            rt.hidden_while_root_idle = true;
+            rt.native_layer_sync_frames = 0;
+        }
+        vp_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        vp_ctx.send_viewport_cmd(ViewportCommand::Close);
+        wake_root = true;
+    } else if prefs_dirty {
+        vp_ctx.request_repaint();
+    }
+
+    if wake_root {
+        vp_ctx.request_repaint_of(ViewportId::ROOT);
+    }
+}
+
+/// Manages and renders the standalone Clash Macaron Desktop Widget secondary deferred viewport.
+#[allow(clippy::too_many_arguments)]
 pub fn show_desktop_widget(
     ctx: &Context,
     snap: &UiSnapshot,
-    palette: &ThemePalette,
-    i18n: I18n,
+    snapshot_lock: &Arc<RwLock<UiSnapshot>>,
+    cmd_tx: &UnboundedSender<CoreCommand>,
+    _palette: &ThemePalette,
+    _i18n: I18n,
     data_dir: &Path,
     state: &mut DesktopWidgetState,
     win_ctrl: &Arc<dyn WindowController>,
@@ -191,7 +369,7 @@ pub fn show_desktop_widget(
     let vp_id = desktop_widget_viewport_id();
 
     if !snap.app_config.show_desktop_widget {
-        state.close_viewport(ctx);
+        state.close_viewport(ctx, data_dir);
         return Vec::new();
     }
 
@@ -206,9 +384,16 @@ pub fn show_desktop_widget(
     let size_changed = state.last_synced_size != Some(size);
     let pin_changed = state.last_synced_pin != Some(pin_to_desktop);
 
-    if just_opened || pin_changed {
-        state.native_layer_sync_frames = 6;
-    }
+    let mut actions = {
+        let mut rt = state.runtime.lock();
+        if just_opened || size_changed || pin_changed {
+            rt.native_layer_sync_frames = 6;
+        }
+        if let Some((px, py)) = rt.pending_pos.or(rt.last_persisted_pos) {
+            state.initial_pos = Some(pos2(px as f32, py as f32));
+        }
+        std::mem::take(&mut rt.pending_actions)
+    };
 
     let mut builder = ViewportBuilder::default()
         .with_title(DESKTOP_WIDGET_WINDOW_TITLE)
@@ -220,74 +405,203 @@ pub fn show_desktop_widget(
         .with_min_inner_size(vec2(w, h))
         .with_max_inner_size(vec2(w, h))
         .with_window_level(window_level);
-    if let Some(pos) = state.initial_pos {
-        builder = builder.with_position(pos);
+    // Only supply an explicit position on initial open so ViewportBuilder::patch never fights
+    // live OS drag coordinates on subsequent frames.
+    if just_opened {
+        if let Some(pos) = state.initial_pos {
+            builder = builder.with_position(pos);
+        }
     }
 
-    let mut actions = Vec::new();
+    let snapshot_clone = Arc::clone(snapshot_lock);
+    let cmd_tx_clone = cmd_tx.clone();
+    let runtime_clone = Arc::clone(&state.runtime);
+    let win_ctrl_clone = Arc::clone(win_ctrl);
+    let data_dir_owned: PathBuf = data_dir.to_path_buf();
 
-    ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+    ctx.show_viewport_deferred(vp_id, builder, move |vp_ctx, class| {
+        let live_snap = snapshot_clone.read().clone();
+        if !live_snap.app_config.show_desktop_widget {
+            {
+                let mut rt = runtime_clone.lock();
+                rt.flush_pending_position(&data_dir_owned);
+                rt.active_drag_anchor = None;
+                rt.hidden_while_root_idle = true;
+                rt.native_layer_sync_frames = 0;
+            }
+            vp_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            vp_ctx.send_viewport_cmd(ViewportCommand::Close);
+            vp_ctx.request_repaint_of(ViewportId::ROOT);
+            return;
+        }
+        let is_dark = resolve_is_dark(live_snap.app_config.app_theme, vp_ctx.system_theme());
+        let live_palette = ThemePalette::for_dark_flag(is_dark);
+        let live_i18n = I18n::new(live_snap.app_config.language);
+        let live_size = live_snap.app_config.desktop_widget_size;
+        let (lw, lh) = live_size.dimensions();
+        let live_pin = live_snap.app_config.desktop_widget_pin_desktop;
+        let live_level = resolve_window_level(live_pin);
+
+        let mut frame_actions = Vec::new();
+        let now = Instant::now();
+
         if class == ViewportClass::Embedded {
+            let testing_node = runtime_clone
+                .lock()
+                .active_single_node_testing(&live_snap, now);
             egui::Area::new(Id::new("cp_embedded_desktop_widget"))
                 .order(Order::Foreground)
                 .anchor(Align2::RIGHT_TOP, vec2(-20.0, 64.0))
                 .show(vp_ctx, |ui| {
                     render_desktop_widget_contents_inner(
                         ui,
-                        snap,
-                        palette,
-                        i18n,
-                        &mut actions,
-                        false,
+                        &live_snap,
+                        &live_palette,
+                        live_i18n,
+                        testing_node.as_deref(),
+                        &mut frame_actions,
+                        None,
                     );
                 });
+            if !frame_actions.is_empty() {
+                let mut rt = runtime_clone.lock();
+                rt.pending_actions.extend(frame_actions);
+                drop(rt);
+                vp_ctx.request_repaint_of(ViewportId::ROOT);
+            }
         } else {
             if vp_ctx.input(|i| i.viewport().close_requested()) {
-                actions.push(DesktopWidgetUiAction::CloseWidget);
+                execute_deferred_widget_actions(
+                    vp_ctx,
+                    &snapshot_clone,
+                    &cmd_tx_clone,
+                    &win_ctrl_clone,
+                    &runtime_clone,
+                    &data_dir_owned,
+                    live_snap.delay_update_seq,
+                    now,
+                    vec![DesktopWidgetUiAction::CloseWidget],
+                );
                 return;
             }
 
-            if !just_opened && size_changed {
-                let target = vec2(w, h);
-                vp_ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(target));
-                vp_ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(target));
-                vp_ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
+            let dpi_bits = vp_ctx.pixels_per_point().to_bits();
+            let (prev_size, sync_size, sync_pin, restore_visible, testing_node, should_sync_native) = {
+                let mut rt = runtime_clone.lock();
+                let prev_sz = rt.last_applied_size;
+                let need_size = prev_sz != Some(live_size);
+                let need_pin = rt.last_applied_pin != Some(live_pin);
+                let need_dpi = rt.last_dpi_bits != 0 && rt.last_dpi_bits != dpi_bits;
+                let need_show = rt.hidden_while_root_idle;
+                if need_size || need_pin || need_dpi || need_show {
+                    rt.native_layer_sync_frames = rt.native_layer_sync_frames.max(6);
+                }
+                rt.hidden_while_root_idle = false;
+                rt.last_applied_size = Some(live_size);
+                rt.last_applied_pin = Some(live_pin);
+                rt.last_dpi_bits = dpi_bits;
+
+                let testing = rt.active_single_node_testing(&live_snap, now);
+                let do_sync = if rt.native_layer_sync_frames > 0 {
+                    rt.native_layer_sync_frames -= 1;
+                    true
+                } else {
+                    false
+                };
+                (prev_sz, need_size, need_pin, need_show, testing, do_sync)
+            };
+
+            if restore_visible {
+                vp_ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             }
-            if !just_opened && pin_changed {
-                vp_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(window_level));
+            if sync_size {
+                let target = vec2(lw, lh);
+                let growing = prev_size.is_some_and(|prev| {
+                    let (pw, ph) = prev.dimensions();
+                    lw > pw || lh > ph
+                });
+                if growing {
+                    // Expand MaxInnerSize before raising MinInnerSize to avoid transient min > max
+                    vp_ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(target));
+                    vp_ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
+                    vp_ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(target));
+                } else {
+                    vp_ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(target));
+                    vp_ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
+                    vp_ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(target));
+                }
+            }
+            if sync_pin {
+                vp_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(live_level));
             }
 
-            if let Some(outer_rect) = vp_ctx.input(|i| i.viewport().outer_rect) {
-                let cur_x = outer_rect.min.x.round() as i32;
-                let cur_y = outer_rect.min.y.round() as i32;
-                state.maybe_persist_position(data_dir, cur_x, cur_y);
-            }
+            let mut drag_ctx = StandaloneDragContext {
+                runtime: &runtime_clone,
+                win_ctrl: &win_ctrl_clone,
+            };
 
             egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(Color32::TRANSPARENT))
                 .show(vp_ctx, |ui| {
                     render_desktop_widget_contents_inner(
                         ui,
-                        snap,
-                        palette,
-                        i18n,
-                        &mut actions,
-                        true,
+                        &live_snap,
+                        &live_palette,
+                        live_i18n,
+                        testing_node.as_deref(),
+                        &mut frame_actions,
+                        Some(&mut drag_ctx),
                     );
                 });
+
+            if let Some(outer_rect) = vp_ctx.input(|i| i.viewport().outer_rect) {
+                let cur_x = outer_rect.min.x.round() as i32;
+                let cur_y = outer_rect.min.y.round() as i32;
+                let mut rt = runtime_clone.lock();
+                let _ = rt.observe_position(&data_dir_owned, cur_x, cur_y, now);
+                if rt.has_unsaved_position() && rt.active_drag_anchor.is_none() {
+                    vp_ctx.request_repaint_after(Duration::from_millis(650));
+                }
+            }
+
+            if should_sync_native {
+                win_ctrl_clone.sync_desktop_widget_layer(live_pin);
+                if runtime_clone.lock().native_layer_sync_frames > 0 {
+                    vp_ctx.request_repaint_after(Duration::from_millis(60));
+                }
+            }
+
+            if !frame_actions.is_empty() {
+                execute_deferred_widget_actions(
+                    vp_ctx,
+                    &snapshot_clone,
+                    &cmd_tx_clone,
+                    &win_ctrl_clone,
+                    &runtime_clone,
+                    &data_dir_owned,
+                    live_snap.delay_update_seq,
+                    now,
+                    frame_actions,
+                );
+            }
+
+            // Gentle 1s live traffic refresh strictly scoped to the widget viewport
+            vp_ctx.request_repaint_after(Duration::from_millis(1000));
         }
     });
+
+    // Drain any actions produced synchronously (e.g. Embedded viewport mode in headless tests)
+    {
+        let mut rt = state.runtime.lock();
+        actions.append(&mut rt.pending_actions);
+    }
 
     state.was_visible = true;
     state.last_synced_size = Some(size);
     state.last_synced_pin = Some(pin_to_desktop);
 
-    if state.native_layer_sync_frames > 0 {
-        win_ctrl.sync_desktop_widget_layer(pin_to_desktop);
-        state.native_layer_sync_frames -= 1;
-        if state.native_layer_sync_frames > 0 {
-            ctx.request_repaint_after(Duration::from_millis(80));
-        }
+    if just_opened || size_changed || pin_changed {
+        ctx.request_repaint_of(vp_id);
     }
 
     actions
@@ -302,13 +616,19 @@ pub fn render_desktop_widget_contents(
     i18n: I18n,
     actions: &mut Vec<DesktopWidgetUiAction>,
 ) {
-    render_desktop_widget_contents_inner(ui, snap, palette, i18n, actions, false);
+    render_desktop_widget_contents_inner(ui, snap, palette, i18n, None, actions, None);
+}
+
+struct StandaloneDragContext<'a> {
+    runtime: &'a Arc<Mutex<DesktopWidgetRuntime>>,
+    win_ctrl: &'a Arc<dyn WindowController>,
 }
 
 #[derive(Debug, Clone)]
 struct ActiveNodeSummary {
     group_name: Option<String>,
     display_name: String,
+    test_node_name: Option<String>,
     alive: bool,
     delay_ms: Option<u32>,
     testing: bool,
@@ -360,13 +680,29 @@ impl WidgetSurfaceTokens {
     }
 }
 
+fn large_node_list_rect(card_rect: Rect) -> Rect {
+    let inner = card_rect.shrink2(vec2(14.0, 12.0));
+    let upper_bottom = inner.top() + 144.0;
+    let div1_y = upper_bottom + 7.0;
+    let footer_h = 24.0;
+    let div2_y = inner.bottom() - footer_h - 8.0;
+    let mid_top = div1_y + 7.0;
+    let list_top = mid_top + 22.0 + 6.0;
+    Rect::from_min_max(
+        pos2(inner.left(), list_top),
+        pos2(inner.right(), div2_y - 6.0),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_desktop_widget_contents_inner(
     ui: &mut Ui,
     snap: &UiSnapshot,
     palette: &ThemePalette,
     i18n: I18n,
+    testing_single_node: Option<&str>,
     actions: &mut Vec<DesktopWidgetUiAction>,
-    is_standalone_viewport: bool,
+    drag_ctx: Option<&mut StandaloneDragContext<'_>>,
 ) {
     let size = snap.app_config.desktop_widget_size;
     let (w, h) = size.dimensions();
@@ -379,15 +715,43 @@ fn render_desktop_widget_contents_inner(
         Id::new(("cp_desktop_widget_bg", size.as_str())),
         Sense::click_and_drag(),
     );
-    if is_standalone_viewport
-        && !snap.app_config.desktop_widget_locked
-        && bg_resp.drag_started_by(PointerButton::Primary)
-    {
-        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+
+    if let Some(drag) = drag_ctx {
+        let locked = snap.app_config.desktop_widget_locked;
+        let pointer_in_node_list = size == DesktopWidgetSize::Large
+            && ui.input(|i| {
+                i.pointer
+                    .press_origin()
+                    .or_else(|| i.pointer.interact_pos())
+                    .is_some_and(|p| large_node_list_rect(card_rect).contains(p))
+            });
+
+        if !locked && !pointer_in_node_list && bg_resp.drag_started_by(PointerButton::Primary) {
+            if let Some(anchor) = drag.win_ctrl.desktop_widget_drag_begin() {
+                drag.runtime.lock().active_drag_anchor = Some(anchor);
+            } else {
+                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+        }
+
+        let active_anchor = drag.runtime.lock().active_drag_anchor;
+        if let Some((acx, acy, awx, awy)) = active_anchor {
+            let (primary_down, is_focused) =
+                ui.input(|i| (i.pointer.button_down(PointerButton::Primary), i.focused));
+            if primary_down
+                && is_focused
+                && !locked
+                && drag.win_ctrl.desktop_widget_drag_update(acx, acy, awx, awy)
+            {
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            } else {
+                drag.runtime.lock().active_drag_anchor = None;
+            }
+        }
     }
 
     bg_resp.context_menu(|menu_ui| {
-        render_widget_context_menu(menu_ui, snap, i18n, actions);
+        render_widget_context_menu(menu_ui, snap, palette, i18n, actions);
     });
 
     if !ui.is_rect_visible(card_rect) {
@@ -402,10 +766,28 @@ fn render_desktop_widget_contents_inner(
             render_small_layout(ui, card_rect, snap, palette, &tokens, i18n, actions);
         }
         DesktopWidgetSize::Medium => {
-            render_medium_layout(ui, card_rect, snap, palette, &tokens, i18n, actions);
+            render_medium_layout(
+                ui,
+                card_rect,
+                snap,
+                palette,
+                &tokens,
+                i18n,
+                testing_single_node,
+                actions,
+            );
         }
         DesktopWidgetSize::Large => {
-            render_large_layout(ui, card_rect, snap, palette, &tokens, i18n, actions);
+            render_large_layout(
+                ui,
+                card_rect,
+                snap,
+                palette,
+                &tokens,
+                i18n,
+                testing_single_node,
+                actions,
+            );
         }
     }
 }
@@ -541,34 +923,44 @@ fn resolve_primary_group(snap: &UiSnapshot) -> Option<&ProxyGroupView> {
         })
 }
 
-fn resolve_leaf_node_delay(
+fn resolve_leaf_node_info(
     snap: &UiSnapshot,
     start_group: &ProxyGroupView,
     node_name: &str,
-) -> (bool, Option<u32>) {
+) -> (String, bool, Option<u32>) {
     let mut current_group = start_group;
     let mut target_name = node_name;
+    let mut visited: HashSet<&str> = HashSet::new();
+    visited.insert(start_group.name.as_str());
+    let mut last_alive = true;
+    let mut last_delay: Option<u32> = None;
 
-    for _ in 0..3 {
-        if let Some(node) = current_group.all.iter().find(|n| n.name == target_name) {
-            if node.delay_ms.is_some() || !node.alive {
-                return (node.alive, node.delay_ms);
-            }
-            if let Some(sub) = snap.groups.iter().find(|g| g.name == node.name) {
-                if !sub.now.trim().is_empty() && sub.now != target_name {
+    for _ in 0..MAX_DELAY_CHAIN_HOPS {
+        let Some(node) = current_group.all.iter().find(|n| n.name == target_name) else {
+            break;
+        };
+        last_alive = node.alive;
+        last_delay = node.delay_ms;
+        if let Some(sub) = snap.groups.iter().find(|g| g.name == node.name) {
+            if visited.insert(sub.name.as_str()) {
+                let next_name = sub.now.trim();
+                if !next_name.is_empty() && next_name != target_name {
                     current_group = sub;
-                    target_name = sub.now.as_str();
+                    target_name = next_name;
                     continue;
                 }
             }
-            return (node.alive, node.delay_ms);
         }
-        break;
+        return (target_name.to_string(), node.alive, node.delay_ms);
     }
-    (true, None)
+    (target_name.to_string(), last_alive, last_delay)
 }
 
-fn resolve_active_node_summary(snap: &UiSnapshot, i18n: I18n) -> ActiveNodeSummary {
+fn resolve_active_node_summary(
+    snap: &UiSnapshot,
+    i18n: I18n,
+    testing_single_node: Option<&str>,
+) -> ActiveNodeSummary {
     if snap.mihomo_config.mode == OutboundMode::Direct {
         return ActiveNodeSummary {
             group_name: None,
@@ -577,6 +969,7 @@ fn resolve_active_node_summary(snap: &UiSnapshot, i18n: I18n) -> ActiveNodeSumma
             } else {
                 "DIRECT".to_string()
             },
+            test_node_name: None,
             alive: true,
             delay_ms: None,
             testing: false,
@@ -590,22 +983,28 @@ fn resolve_active_node_summary(snap: &UiSnapshot, i18n: I18n) -> ActiveNodeSumma
         } else {
             now_trimmed.to_string()
         };
-        let (alive, delay_ms) = if now_trimmed.is_empty() {
-            (true, None)
+        let (test_node_name, alive, delay_ms) = if now_trimmed.is_empty() {
+            (None, true, None)
         } else {
-            resolve_leaf_node_delay(snap, group, now_trimmed)
+            let (leaf, leaf_alive, leaf_delay) = resolve_leaf_node_info(snap, group, now_trimmed);
+            (Some(leaf), leaf_alive, leaf_delay)
         };
+        let testing_this_node = test_node_name
+            .as_deref()
+            .is_some_and(|n| testing_single_node == Some(n));
         ActiveNodeSummary {
             group_name: Some(group.name.clone()),
             display_name,
+            test_node_name,
             alive,
             delay_ms,
-            testing: group.testing,
+            testing: group.testing || testing_this_node,
         }
     } else {
         ActiveNodeSummary {
             group_name: None,
             display_name: "--".to_string(),
+            test_node_name: None,
             alive: true,
             delay_ms: None,
             testing: false,
@@ -718,14 +1117,30 @@ fn render_small_layout(
         actions.push(DesktopWidgetUiAction::CycleSize);
     }
 
-    let mut status_right_limit = size_btn_rect.left() - 4.0;
+    let pin_desktop = snap.app_config.desktop_widget_pin_desktop;
+    let pin_btn_rect = Rect::from_min_size(
+        pos2(size_btn_rect.left() - 21.0, inner.top() + 1.0),
+        vec2(18.0, 18.0),
+    );
+    if render_pin_toggle_button(
+        ui,
+        "cp_widget_small_pin_btn",
+        pin_btn_rect,
+        pin_desktop,
+        palette,
+        i18n,
+    ) {
+        actions.push(DesktopWidgetUiAction::SetPinToDesktop(!pin_desktop));
+    }
+
+    let mut status_right_limit = pin_btn_rect.left() - 3.0;
     if locked {
         let lock_rect = Rect::from_min_size(
-            pos2(size_btn_rect.left() - 16.0, inner.top() + 2.0),
-            vec2(14.0, 16.0),
+            pos2(pin_btn_rect.left() - 14.0, inner.top() + 2.0),
+            vec2(12.0, 16.0),
         );
-        paint_lock_icon(&painter, lock_rect.shrink(2.0), true, palette.text_muted);
-        status_right_limit = lock_rect.left() - 3.0;
+        paint_lock_icon(&painter, lock_rect.shrink(1.5), true, palette.text_muted);
+        status_right_limit = lock_rect.left() - 2.0;
     }
 
     let (status_text, status_triad, dot_col) = resolve_small_status_badge(snap, palette, i18n);
@@ -762,7 +1177,7 @@ fn render_small_layout(
         }));
     }
 
-    let active_node = resolve_active_node_summary(snap, i18n);
+    let active_node = resolve_active_node_summary(snap, i18n, None);
     let node_rect = Rect::from_min_max(
         pos2(mode_rect.right() + 5.0, row_a_top),
         pos2(inner.right(), row_a_top + 18.0),
@@ -816,6 +1231,7 @@ fn render_small_layout(
 // Medium (364x170): Shadowrocket Classic Dual-Column Macaron Dashboard
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn render_medium_layout(
     ui: &mut Ui,
     card_rect: Rect,
@@ -823,10 +1239,21 @@ fn render_medium_layout(
     palette: &ThemePalette,
     tokens: &WidgetSurfaceTokens,
     i18n: I18n,
+    testing_single_node: Option<&str>,
     actions: &mut Vec<DesktopWidgetUiAction>,
 ) {
     let inner = card_rect.shrink2(vec2(14.0, 12.0));
-    render_dual_console_block(ui, inner, snap, palette, tokens, i18n, true, actions);
+    render_dual_console_block(
+        ui,
+        inner,
+        snap,
+        palette,
+        tokens,
+        i18n,
+        testing_single_node,
+        true,
+        actions,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -837,6 +1264,7 @@ fn render_dual_console_block(
     palette: &ThemePalette,
     tokens: &WidgetSurfaceTokens,
     i18n: I18n,
+    testing_single_node: Option<&str>,
     show_utility_footer: bool,
     actions: &mut Vec<DesktopWidgetUiAction>,
 ) {
@@ -937,7 +1365,7 @@ fn render_dual_console_block(
 
     let info_left = left_col.left() + 58.0;
     let info_w = (left_col.right() - info_left).max(48.0);
-    let active_node = resolve_active_node_summary(snap, i18n);
+    let active_node = resolve_active_node_summary(snap, i18n, testing_single_node);
 
     let group_caption = active_node
         .group_name
@@ -972,7 +1400,10 @@ fn render_dual_console_block(
     let (delay_fg, delay_bg) = palette.delay_badge_colors(active_node.alive, active_node.delay_ms);
     let delay_w = (measure_mono_width(ui, &delay_text, FONT_MICRO) + 24.0).clamp(54.0, info_w);
     let delay_rect = Rect::from_min_size(pos2(info_left, row3_top + 43.0), vec2(delay_w, 20.0));
-    let delay_clickable = active_node.group_name.is_some() && !active_node.testing;
+    let delay_clickable = snap.core_running
+        && active_node.group_name.is_some()
+        && active_node.test_node_name.is_some()
+        && !active_node.testing;
     if render_delay_capsule_button(
         ui,
         delay_rect,
@@ -983,9 +1414,9 @@ fn render_dual_console_block(
         palette,
         i18n,
     ) {
-        if let Some(group) = active_node.group_name {
+        if let (Some(group), Some(node)) = (active_node.group_name, active_node.test_node_name) {
             actions.push(DesktopWidgetUiAction::CoreWidget(
-                WidgetAction::TestGroupDelay { group },
+                WidgetAction::TestNodeDelay { group, node },
             ));
         }
     }
@@ -1065,21 +1496,23 @@ fn render_dual_console_block(
         palette.text_secondary,
     );
 
-    // Row 4 (Medium only): Compact utility bar (connections + lock + size cycle + open app)
+    // Row 4 (Medium only): Compact utility bar (connections + always-on-top pin + lock + size + open app)
     if show_utility_footer {
         let foot_h = 20.0;
         let foot_top = right_col.bottom() - foot_h;
         let open_rect =
-            Rect::from_min_size(pos2(right_col.right() - 22.0, foot_top), vec2(22.0, foot_h));
+            Rect::from_min_size(pos2(right_col.right() - 20.0, foot_top), vec2(20.0, foot_h));
         let size_rect =
-            Rect::from_min_size(pos2(open_rect.left() - 28.0, foot_top), vec2(24.0, foot_h));
+            Rect::from_min_size(pos2(open_rect.left() - 25.0, foot_top), vec2(22.0, foot_h));
         let lock_rect =
-            Rect::from_min_size(pos2(size_rect.left() - 24.0, foot_top), vec2(20.0, foot_h));
+            Rect::from_min_size(pos2(size_rect.left() - 23.0, foot_top), vec2(20.0, foot_h));
+        let pin_rect =
+            Rect::from_min_size(pos2(lock_rect.left() - 23.0, foot_top), vec2(20.0, foot_h));
 
         let conn_rect = Rect::from_min_max(
             pos2(right_col.left(), foot_top),
             pos2(
-                (lock_rect.left() - 4.0).max(right_col.left() + 20.0),
+                (pin_rect.left() - 4.0).max(right_col.left() + 20.0),
                 right_col.bottom(),
             ),
         );
@@ -1097,6 +1530,17 @@ fn render_dual_console_block(
             palette.text_muted,
         );
 
+        let pin_desktop = snap.app_config.desktop_widget_pin_desktop;
+        if render_pin_toggle_button(
+            ui,
+            "cp_widget_med_pin_btn",
+            pin_rect,
+            pin_desktop,
+            palette,
+            i18n,
+        ) {
+            actions.push(DesktopWidgetUiAction::SetPinToDesktop(!pin_desktop));
+        }
         let locked = snap.app_config.desktop_widget_locked;
         if render_lock_toggle_button(ui, lock_rect, locked, palette, i18n) {
             actions.push(DesktopWidgetUiAction::SetLocked(!locked));
@@ -1123,6 +1567,7 @@ fn render_dual_console_block(
 // Large (364x364): Shadowrocket Full Control + Policy Group Quick Node Switcher
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn render_large_layout(
     ui: &mut Ui,
     card_rect: Rect,
@@ -1130,6 +1575,7 @@ fn render_large_layout(
     palette: &ThemePalette,
     tokens: &WidgetSurfaceTokens,
     i18n: I18n,
+    testing_single_node: Option<&str>,
     actions: &mut Vec<DesktopWidgetUiAction>,
 ) {
     let painter = ui.painter_at(card_rect);
@@ -1137,7 +1583,17 @@ fn render_large_layout(
 
     // 1. Upper dual-column console (height 144px)
     let upper_rect = Rect::from_min_size(inner.min, vec2(inner.width(), 144.0));
-    render_dual_console_block(ui, upper_rect, snap, palette, tokens, i18n, false, actions);
+    render_dual_console_block(
+        ui,
+        upper_rect,
+        snap,
+        palette,
+        tokens,
+        i18n,
+        testing_single_node,
+        false,
+        actions,
+    );
 
     // Soft horizontal divider 1
     let div1_y = upper_rect.bottom() + 7.0;
@@ -1149,7 +1605,7 @@ fn render_large_layout(
         Stroke::new(1.0_f32, palette.border_subtle),
     );
 
-    // 2. Middle section: Primary Policy Group Quick Node Switcher (y: div1_y + 7 .. bottom - 38)
+    // 2. Middle section: Primary Policy Group Virtualized Scrollable Node Switcher
     let footer_h = 24.0;
     let div2_y = inner.bottom() - footer_h - 8.0;
     let mid_rect = Rect::from_min_max(
@@ -1167,40 +1623,17 @@ fn render_large_layout(
         Stroke::new(1.0_f32, palette.border_subtle),
     );
 
-    // 3. Bottom Footer Bar (y: bottom - 24 .. bottom): Exit IP / Connections + Lock + Size + Open Main
+    // 3. Bottom Footer Bar (y: bottom - 24 .. bottom): Exit IP + Pin + Lock + Size + Open Main
     let foot_rect = Rect::from_min_max(pos2(inner.left(), inner.bottom() - footer_h), inner.max);
     render_large_footer_bar(ui, foot_rect, snap, palette, i18n, actions);
 }
 
-fn select_visible_nodes(
-    group: &ProxyGroupView,
-    hide_unavailable: bool,
-    max_items: usize,
-) -> Vec<&ProxyNodeView> {
-    let filtered: Vec<&ProxyNodeView> = group
+fn select_all_visible_nodes(group: &ProxyGroupView, hide_unavailable: bool) -> Vec<&ProxyNodeView> {
+    group
         .all
         .iter()
         .filter(|n| !hide_unavailable || n.alive || n.name == group.now)
-        .collect();
-
-    if filtered.len() <= max_items {
-        return filtered;
-    }
-
-    let active_pos = filtered.iter().position(|n| n.name == group.now);
-    let mut out = Vec::with_capacity(max_items);
-    if let Some(idx) = active_pos {
-        if idx >= max_items {
-            out.push(filtered[idx]);
-            for (i, node) in filtered.iter().enumerate() {
-                if i != idx && out.len() < max_items {
-                    out.push(*node);
-                }
-            }
-            return out;
-        }
-    }
-    filtered.into_iter().take(max_items).collect()
+        .collect()
 }
 
 fn render_large_node_switcher(
@@ -1290,6 +1723,11 @@ fn render_large_node_switcher(
         } else {
             "Test"
         };
+        let group_test_tip = if i18n.is_zh() {
+            "测试当前策略组全部节点延迟"
+        } else {
+            "Test all nodes in current group"
+        };
         if render_compact_action_pill(
             ui,
             "cp_widget_large_test_btn",
@@ -1297,6 +1735,7 @@ fn render_large_node_switcher(
             Some(VectorIcon::Zap),
             test_lbl,
             !group.testing,
+            Some(group_test_tip),
             palette.lavender,
             palette,
         ) {
@@ -1308,7 +1747,7 @@ fn render_large_node_switcher(
         }
     }
 
-    // Node List area
+    // Node List area (virtualized vertical ScrollArea supporting all nodes smoothly)
     let list_top = hdr_rect.bottom() + 6.0;
     let list_rect = Rect::from_min_max(pos2(area.left(), list_top), area.max);
 
@@ -1334,11 +1773,7 @@ fn render_large_node_switcher(
         return;
     };
 
-    let visible_nodes = select_visible_nodes(
-        group,
-        snap.app_config.hide_unavailable_proxies,
-        LARGE_VISIBLE_NODES,
-    );
+    let visible_nodes = select_all_visible_nodes(group, snap.app_config.hide_unavailable_proxies);
     if visible_nodes.is_empty() {
         paint_empty_node_placeholder(
             &painter,
@@ -1352,124 +1787,159 @@ fn render_large_node_switcher(
 
     let selectable = is_manual_selectable_group(&group.group_type);
     let row_gap = 3.0_f32;
-    let row_h = ((list_rect.height() - row_gap * ((LARGE_VISIBLE_NODES - 1) as f32))
-        / (LARGE_VISIBLE_NODES as f32))
-        .floor()
-        .clamp(24.0, 29.0);
+    let row_h = 26.0_f32;
+    let total_rows = visible_nodes.len();
 
-    for (idx, node) in visible_nodes.iter().enumerate() {
-        let y = list_rect.top() + (idx as f32) * (row_h + row_gap);
-        let row_rect =
-            Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), row_h));
-        let is_active = node.name == group.now;
+    ui.scope_builder(
+        UiBuilder::new()
+            .id_salt("cp_widget_large_nodes_scope")
+            .max_rect(list_rect),
+        |list_ui| {
+            list_ui.set_clip_rect(list_ui.clip_rect().intersect(list_rect));
+            list_ui.spacing_mut().item_spacing.y = row_gap;
+            let mut scroll_style = ScrollStyle::floating();
+            scroll_style.bar_width = 5.0;
+            scroll_style.bar_inner_margin = 2.0;
+            scroll_style.bar_outer_margin = 1.0;
+            scroll_style.handle_min_length = 18.0;
+            list_ui.spacing_mut().scroll = scroll_style;
 
-        let sense = if selectable {
-            Sense::click()
-        } else {
-            Sense::hover()
-        };
-        let mut resp = ui.interact(
-            row_rect,
-            Id::new(("cp_widget_large_node_row", idx, &group.name, &node.name)),
-            sense,
-        );
-        if selectable {
-            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-        }
+            let need_bar_pad = (total_rows as f32) * (row_h + row_gap) > list_rect.height() + 1.0;
+            let right_pad = if need_bar_pad { 7.0 } else { 0.0 };
 
-        let (fill, stroke) = if is_active {
-            (
-                palette.lavender.wash,
-                Stroke::new(1.0_f32, palette.lavender.border),
-            )
-        } else if resp.hovered() && selectable {
-            (
-                palette.bg_card_hover,
-                Stroke::new(1.0_f32, palette.border_subtle),
-            )
-        } else {
-            (
-                tint_fill(palette.bg_panel, if palette.is_dark { 0.55 } else { 0.65 }),
-                Stroke::NONE,
-            )
-        };
+            egui::ScrollArea::vertical()
+                .id_salt(("cp_widget_large_node_scroll", &group.name))
+                .max_height(list_rect.height())
+                .auto_shrink([false, false])
+                .drag_to_scroll(false)
+                .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
+                .show_rows(list_ui, row_h, total_rows, |ui, row_range| {
+                    ui.spacing_mut().item_spacing.y = row_gap;
+                    let row_w = (list_rect.width() - right_pad).max(120.0);
 
-        painter.rect(
-            row_rect,
-            CornerRadius::same(9),
-            fill,
-            stroke,
-            StrokeKind::Inside,
-        );
+                    for idx in row_range {
+                        let node = visible_nodes[idx];
+                        let is_active = node.name == group.now;
+                        let sense = if selectable {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        };
+                        let (row_rect, mut resp) =
+                            ui.allocate_exact_size(vec2(row_w, row_h), sense);
+                        if selectable {
+                            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        }
 
-        let cy = row_rect.center().y;
-        if is_active {
-            let accent_bar = Rect::from_min_max(
-                pos2(row_rect.left() + 3.0, cy - 6.5),
-                pos2(row_rect.left() + 5.5, cy + 6.5),
-            );
-            painter.rect_filled(accent_bar, CornerRadius::same(2), palette.accent_primary);
-            painter.circle_filled(
-                pos2(row_rect.left() + 13.5, cy),
-                3.0,
-                palette.accent_primary,
-            );
-        } else {
-            painter.circle_stroke(
-                pos2(row_rect.left() + 13.5, cy),
-                2.8,
-                Stroke::new(1.1_f32, palette.border_strong),
-            );
-        }
+                        if !ui.is_rect_visible(row_rect) {
+                            continue;
+                        }
 
-        // Right-aligned fixed-width latency badge
-        let delay_txt = format_delay_label(node.alive, node.delay_ms, false, i18n);
-        let (delay_fg, delay_bg) = palette.delay_badge_colors(node.alive, node.delay_ms);
-        let badge_w = 50.0_f32;
-        let badge_h = 18.0_f32;
-        let badge_rect = Rect::from_min_size(
-            pos2(row_rect.right() - badge_w - 5.0, cy - badge_h * 0.5),
-            vec2(badge_w, badge_h),
-        );
-        painter.rect_filled(badge_rect, CornerRadius::same(9), delay_bg);
-        painter.text(
-            badge_rect.center(),
-            Align2::CENTER_CENTER,
-            delay_txt,
-            FontId::monospace(FONT_MICRO - 0.5),
-            delay_fg,
-        );
+                        let row_painter = ui.painter_at(row_rect);
+                        let (fill, stroke) = if is_active {
+                            (
+                                palette.lavender.wash,
+                                Stroke::new(1.0_f32, palette.lavender.border),
+                            )
+                        } else if resp.hovered() && selectable {
+                            (
+                                palette.bg_card_hover,
+                                Stroke::new(1.0_f32, palette.border_subtle),
+                            )
+                        } else {
+                            (
+                                tint_fill(
+                                    palette.bg_panel,
+                                    if palette.is_dark { 0.55 } else { 0.65 },
+                                ),
+                                Stroke::NONE,
+                            )
+                        };
 
-        // Middle node name with strict clip/truncation
-        let name_rect = Rect::from_min_max(
-            pos2(row_rect.left() + 23.0, row_rect.top()),
-            pos2(
-                (badge_rect.left() - 6.0).max(row_rect.left() + 40.0),
-                row_rect.bottom(),
-            ),
-        );
-        paint_truncated_label(
-            ui,
-            name_rect,
-            &node.name,
-            FONT_CAPTION,
-            is_active,
-            if is_active {
-                palette.lavender.ink
-            } else {
-                palette.text_primary
-            },
-        );
+                        row_painter.rect(
+                            row_rect,
+                            CornerRadius::same(9),
+                            fill,
+                            stroke,
+                            StrokeKind::Inside,
+                        );
 
-        if selectable && resp.clicked() {
-            actions.push(DesktopWidgetUiAction::CoreWidget(
-                WidgetAction::SelectProxy {
-                    group: group.name.clone(),
-                    proxy: node.name.clone(),
-                },
-            ));
-        }
-    }
+                        let cy = row_rect.center().y;
+                        if is_active {
+                            let accent_bar = Rect::from_min_max(
+                                pos2(row_rect.left() + 3.0, cy - 6.5),
+                                pos2(row_rect.left() + 5.5, cy + 6.5),
+                            );
+                            row_painter.rect_filled(
+                                accent_bar,
+                                CornerRadius::same(2),
+                                palette.accent_primary,
+                            );
+                            row_painter.circle_filled(
+                                pos2(row_rect.left() + 13.5, cy),
+                                3.0,
+                                palette.accent_primary,
+                            );
+                        } else {
+                            row_painter.circle_stroke(
+                                pos2(row_rect.left() + 13.5, cy),
+                                2.8,
+                                Stroke::new(1.1_f32, palette.border_strong),
+                            );
+                        }
+
+                        // Right-aligned fixed-width latency badge
+                        let delay_txt = format_delay_label(node.alive, node.delay_ms, false, i18n);
+                        let (delay_fg, delay_bg) =
+                            palette.delay_badge_colors(node.alive, node.delay_ms);
+                        let badge_w = 50.0_f32;
+                        let badge_h = 18.0_f32;
+                        let badge_rect = Rect::from_min_size(
+                            pos2(row_rect.right() - badge_w - 5.0, cy - badge_h * 0.5),
+                            vec2(badge_w, badge_h),
+                        );
+                        row_painter.rect_filled(badge_rect, CornerRadius::same(9), delay_bg);
+                        row_painter.text(
+                            badge_rect.center(),
+                            Align2::CENTER_CENTER,
+                            delay_txt,
+                            FontId::monospace(FONT_MICRO - 0.5),
+                            delay_fg,
+                        );
+
+                        // Middle node name with strict clip/truncation
+                        let name_rect = Rect::from_min_max(
+                            pos2(row_rect.left() + 23.0, row_rect.top()),
+                            pos2(
+                                (badge_rect.left() - 6.0).max(row_rect.left() + 40.0),
+                                row_rect.bottom(),
+                            ),
+                        );
+                        paint_truncated_label(
+                            ui,
+                            name_rect,
+                            &node.name,
+                            FONT_CAPTION,
+                            is_active,
+                            if is_active {
+                                palette.lavender.ink
+                            } else {
+                                palette.text_primary
+                            },
+                        );
+
+                        if selectable && resp.clicked() {
+                            actions.push(DesktopWidgetUiAction::CoreWidget(
+                                WidgetAction::SelectProxy {
+                                    group: group.name.clone(),
+                                    proxy: node.name.clone(),
+                                },
+                            ));
+                        }
+                    }
+                });
+        },
+    );
 }
 
 fn render_large_footer_bar(
@@ -1485,27 +1955,32 @@ fn render_large_footer_bar(
     let btn_h = 22.0_f32;
     let btn_top = cy - btn_h * 0.5;
 
-    // Right-side controls laid out via exact coordinates (zero RTL)
+    // Right-side controls laid out via exact coordinates (zero reverse horizontal layout)
     let open_lbl = i18n.tr(TextKey::DesktopWidgetOpenMain);
-    let open_w = (measure_caption_width(ui, open_lbl, FONT_MICRO) + 28.0).clamp(76.0, 108.0);
-    let size_w = 26.0_f32;
-    let lock_w = 24.0_f32;
+    let open_w = (measure_caption_width(ui, open_lbl, FONT_MICRO) + 26.0).clamp(74.0, 104.0);
+    let size_w = 24.0_f32;
+    let lock_w = 22.0_f32;
+    let pin_w = 22.0_f32;
 
     let open_rect = Rect::from_min_size(
         pos2(foot_rect.right() - open_w, btn_top),
         vec2(open_w, btn_h),
     );
     let size_rect = Rect::from_min_size(
-        pos2(open_rect.left() - 5.0 - size_w, btn_top),
+        pos2(open_rect.left() - 4.0 - size_w, btn_top),
         vec2(size_w, btn_h),
     );
     let lock_rect = Rect::from_min_size(
-        pos2(size_rect.left() - 5.0 - lock_w, btn_top),
+        pos2(size_rect.left() - 4.0 - lock_w, btn_top),
         vec2(lock_w, btn_h),
+    );
+    let pin_rect = Rect::from_min_size(
+        pos2(lock_rect.left() - 4.0 - pin_w, btn_top),
+        vec2(pin_w, btn_h),
     );
 
     // Left-side exit IP / active connections telemetry
-    let left_limit = (lock_rect.left() - 6.0).max(foot_rect.left() + 48.0);
+    let left_limit = (pin_rect.left() - 6.0).max(foot_rect.left() + 48.0);
     let (left_icon, left_col, left_text, use_mono) = match snap.network_probe.ip_info.as_ref() {
         Some(info) if !info.ip.trim().is_empty() => {
             let label = match info
@@ -1571,6 +2046,17 @@ fn render_large_footer_bar(
         );
     }
 
+    let pin_desktop = snap.app_config.desktop_widget_pin_desktop;
+    if render_pin_toggle_button(
+        ui,
+        "cp_widget_large_pin_btn",
+        pin_rect,
+        pin_desktop,
+        palette,
+        i18n,
+    ) {
+        actions.push(DesktopWidgetUiAction::SetPinToDesktop(!pin_desktop));
+    }
     let locked = snap.app_config.desktop_widget_locked;
     if render_lock_toggle_button(ui, lock_rect, locked, palette, i18n) {
         actions.push(DesktopWidgetUiAction::SetLocked(!locked));
@@ -1585,6 +2071,7 @@ fn render_large_footer_bar(
         Some(VectorIcon::ExternalLink),
         open_lbl,
         true,
+        None,
         palette.lavender,
         palette,
     ) {
@@ -1595,15 +2082,105 @@ fn render_large_footer_bar(
 }
 
 // ============================================================================
-// Context Menu
+// Ultra-Compact Non-Overflowing Context Menu (Fits 170x170, 364x170, 364x364)
 // ============================================================================
+
+fn render_menu_pill_row<T: Copy>(
+    ui: &mut Ui,
+    row_id: &str,
+    row_w: f32,
+    row_h: f32,
+    items: &[(&str, bool, MacaronTriad, T)],
+    palette: &ThemePalette,
+) -> Option<T> {
+    if items.is_empty() {
+        return None;
+    }
+    let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+    let gap = 4.0_f32;
+    let count = items.len();
+    let item_w = ((row_w - gap * ((count - 1) as f32)) / (count as f32)).max(24.0);
+    let mut picked = None;
+
+    for (idx, &(label, active, triad, value)) in items.iter().enumerate() {
+        let left = row_rect.left() + (idx as f32) * (item_w + gap);
+        let right = if idx + 1 == count {
+            row_rect.right()
+        } else {
+            left + item_w
+        };
+        let cell = Rect::from_min_max(pos2(left, row_rect.top()), pos2(right, row_rect.bottom()));
+        let resp = ui
+            .interact(cell, Id::new((row_id, idx)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+
+        let painter = ui.painter_at(cell);
+        let (fill, border, fg) = if active {
+            (triad.wash, triad.border, triad.ink)
+        } else if resp.hovered() {
+            (
+                palette.bg_card_hover,
+                palette.border_strong,
+                palette.text_primary,
+            )
+        } else {
+            (
+                palette.bg_panel,
+                palette.border_subtle,
+                palette.text_secondary,
+            )
+        };
+        painter.rect(
+            cell,
+            CornerRadius::same(7),
+            fill,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        let galley = WidgetText::from(if active {
+            RichText::new(label)
+                .size(FONT_MICRO - 0.5)
+                .strong()
+                .color(fg)
+        } else {
+            RichText::new(label).size(FONT_MICRO - 0.5).color(fg)
+        })
+        .into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            (cell.width() - 6.0).max(16.0),
+            TextStyle::Small,
+        );
+        painter.galley(
+            pos2(
+                cell.center().x - galley.size().x * 0.5,
+                cell.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+        if resp.clicked() {
+            picked = Some(value);
+        }
+    }
+    picked
+}
 
 fn render_widget_context_menu(
     ui: &mut Ui,
     snap: &UiSnapshot,
+    palette: &ThemePalette,
     i18n: I18n,
     actions: &mut Vec<DesktopWidgetUiAction>,
 ) {
+    const MENU_W: f32 = 148.0;
+    const ROW_H: f32 = 22.0;
+
+    ui.set_min_width(MENU_W);
+    ui.set_max_width(MENU_W);
+    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+
+    let zh = i18n.is_zh();
     let cur_size = snap.app_config.desktop_widget_size;
     let cur_pin = snap.app_config.desktop_widget_pin_desktop;
     let cur_locked = snap.app_config.desktop_widget_locked;
@@ -1611,98 +2188,143 @@ fn render_widget_context_menu(
     let sys_on = snap.app_config.sys_proxy.enable;
     let tun_on = snap.mihomo_config.tun.enable;
 
-    // 1. Size presets
-    for sz in [
-        DesktopWidgetSize::Small,
-        DesktopWidgetSize::Medium,
-        DesktopWidgetSize::Large,
-    ] {
-        if ui
-            .selectable_label(cur_size == sz, i18n.widget_size_label(sz))
-            .clicked()
-        {
-            actions.push(DesktopWidgetUiAction::SetSize(sz));
-            ui.close_menu();
+    // Row 1: Size presets (S | M | L)
+    let size_items = [
+        (
+            if zh { "小" } else { "S" },
+            cur_size == DesktopWidgetSize::Small,
+            palette.lavender,
+            DesktopWidgetSize::Small,
+        ),
+        (
+            if zh { "中" } else { "M" },
+            cur_size == DesktopWidgetSize::Medium,
+            palette.lavender,
+            DesktopWidgetSize::Medium,
+        ),
+        (
+            if zh { "大" } else { "L" },
+            cur_size == DesktopWidgetSize::Large,
+            palette.lavender,
+            DesktopWidgetSize::Large,
+        ),
+    ];
+    if let Some(sz) = render_menu_pill_row(ui, "cp_wmenu_size", MENU_W, ROW_H, &size_items, palette)
+    {
+        actions.push(DesktopWidgetUiAction::SetSize(sz));
+        ui.close_menu();
+    }
+
+    // Row 2: Layer mode (Always on Top | Pin to Desktop)
+    let layer_items = [
+        (
+            if zh { "全局置顶" } else { "On Top" },
+            !cur_pin,
+            palette.lavender,
+            false,
+        ),
+        (
+            if zh { "贴靠桌面" } else { "Desktop" },
+            cur_pin,
+            palette.sky,
+            true,
+        ),
+    ];
+    if let Some(pin_next) =
+        render_menu_pill_row(ui, "cp_wmenu_layer", MENU_W, ROW_H, &layer_items, palette)
+    {
+        actions.push(DesktopWidgetUiAction::SetPinToDesktop(pin_next));
+        ui.close_menu();
+    }
+
+    // Row 3: Outbound mode (Rule | Global | Direct)
+    let mode_items = [
+        (
+            i18n.mode_label(OutboundMode::Rule),
+            cur_mode == OutboundMode::Rule,
+            palette.sky,
+            OutboundMode::Rule,
+        ),
+        (
+            i18n.mode_label(OutboundMode::Global),
+            cur_mode == OutboundMode::Global,
+            palette.lavender,
+            OutboundMode::Global,
+        ),
+        (
+            i18n.mode_label(OutboundMode::Direct),
+            cur_mode == OutboundMode::Direct,
+            palette.peach,
+            OutboundMode::Direct,
+        ),
+    ];
+    if let Some(mode) =
+        render_menu_pill_row(ui, "cp_wmenu_mode", MENU_W, ROW_H, &mode_items, palette)
+    {
+        actions.push(DesktopWidgetUiAction::CoreWidget(WidgetAction::SetMode {
+            mode,
+        }));
+        ui.close_menu();
+    }
+
+    // Row 4: System Proxy & TUN toggles
+    let net_items = [
+        (
+            if zh { "系统代理" } else { "Proxy" },
+            sys_on,
+            palette.lavender,
+            0u8,
+        ),
+        ("TUN", tun_on, palette.mint, 1u8),
+    ];
+    if let Some(which) =
+        render_menu_pill_row(ui, "cp_wmenu_net", MENU_W, ROW_H, &net_items, palette)
+    {
+        let act = if which == 0 {
+            WidgetAction::ToggleSysProxy
+        } else {
+            WidgetAction::ToggleTun
+        };
+        actions.push(DesktopWidgetUiAction::CoreWidget(act));
+        ui.close_menu();
+    }
+
+    // Row 5: Lock / Open Main / Close Widget
+    let util_items = [
+        (
+            if cur_locked {
+                if zh {
+                    "解锁"
+                } else {
+                    "Unlock"
+                }
+            } else if zh {
+                "锁定"
+            } else {
+                "Lock"
+            },
+            cur_locked,
+            palette.peach,
+            0u8,
+        ),
+        (if zh { "主界面" } else { "Main" }, false, palette.sky, 1u8),
+        (
+            if zh { "关闭" } else { "Close" },
+            false,
+            palette.sakura,
+            2u8,
+        ),
+    ];
+    if let Some(which) =
+        render_menu_pill_row(ui, "cp_wmenu_util", MENU_W, ROW_H, &util_items, palette)
+    {
+        match which {
+            0 => actions.push(DesktopWidgetUiAction::SetLocked(!cur_locked)),
+            1 => actions.push(DesktopWidgetUiAction::CoreWidget(
+                WidgetAction::OpenMainWindow,
+            )),
+            _ => actions.push(DesktopWidgetUiAction::CloseWidget),
         }
-    }
-
-    ui.separator();
-
-    // 2. Window layer (Pin to Desktop vs Float Always on Top) & Lock position
-    if ui
-        .selectable_label(cur_pin, i18n.tr(TextKey::DesktopWidgetPinDesktop))
-        .clicked()
-    {
-        actions.push(DesktopWidgetUiAction::SetPinToDesktop(true));
-        ui.close_menu();
-    }
-    if ui
-        .selectable_label(!cur_pin, i18n.tr(TextKey::DesktopWidgetAlwaysOnTop))
-        .clicked()
-    {
-        actions.push(DesktopWidgetUiAction::SetPinToDesktop(false));
-        ui.close_menu();
-    }
-    let lock_label = if cur_locked {
-        i18n.tr(TextKey::DesktopWidgetUnlockPosition)
-    } else {
-        i18n.tr(TextKey::DesktopWidgetLockPosition)
-    };
-    if ui.button(lock_label).clicked() {
-        actions.push(DesktopWidgetUiAction::SetLocked(!cur_locked));
-        ui.close_menu();
-    }
-
-    ui.separator();
-
-    // 3. System Proxy & TUN toggles
-    if ui
-        .selectable_label(sys_on, i18n.tr(TextKey::SysProxy))
-        .clicked()
-    {
-        actions.push(DesktopWidgetUiAction::CoreWidget(
-            WidgetAction::ToggleSysProxy,
-        ));
-        ui.close_menu();
-    }
-    if ui
-        .selectable_label(tun_on, i18n.tr(TextKey::TunMode))
-        .clicked()
-    {
-        actions.push(DesktopWidgetUiAction::CoreWidget(WidgetAction::ToggleTun));
-        ui.close_menu();
-    }
-
-    ui.separator();
-
-    // 4. Outbound modes
-    for mode in [
-        OutboundMode::Rule,
-        OutboundMode::Global,
-        OutboundMode::Direct,
-    ] {
-        if ui
-            .selectable_label(cur_mode == mode, i18n.mode_label(mode))
-            .clicked()
-        {
-            actions.push(DesktopWidgetUiAction::CoreWidget(WidgetAction::SetMode {
-                mode,
-            }));
-            ui.close_menu();
-        }
-    }
-
-    ui.separator();
-
-    // 5. Open Main Window / Close Desktop Widget
-    if ui.button(i18n.tr(TextKey::DesktopWidgetOpenMain)).clicked() {
-        actions.push(DesktopWidgetUiAction::CoreWidget(
-            WidgetAction::OpenMainWindow,
-        ));
-        ui.close_menu();
-    }
-    if ui.button(i18n.tr(TextKey::DesktopWidgetClose)).clicked() {
-        actions.push(DesktopWidgetUiAction::CloseWidget);
         ui.close_menu();
     }
 }
@@ -2053,9 +2675,14 @@ fn render_delay_capsule_button(
     };
     let mut resp = ui.interact(rect, Id::new("cp_widget_delay_pill"), sense);
     if clickable {
+        let active_delay_tip = if i18n.is_zh() {
+            "点击测试当前节点延迟"
+        } else {
+            "Click to test active node latency"
+        };
         resp = resp
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(i18n.tr(TextKey::TestNodeDelay));
+            .on_hover_text(active_delay_tip);
     }
 
     let painter = ui.painter_at(rect);
@@ -2226,6 +2853,80 @@ fn render_size_tag_button(
     resp.clicked()
 }
 
+fn paint_pin_icon(painter: &Painter, rect: Rect, always_on_top: bool, color: Color32) {
+    let side = rect.width().min(rect.height()).max(8.0);
+    let sq = Rect::from_center_size(rect.center(), vec2(side, side));
+    let s = side / 16.0;
+    let sw = (1.35 * s).clamp(1.05, 1.8);
+    let stroke = Stroke::new(sw, color);
+    let pt = |x: f32, y: f32| pos2(sq.left() + x * s, sq.top() + y * s);
+
+    if always_on_top {
+        // Upright pushpin: solid top bar + body + vertical needle pinned firmly on top
+        painter.line_segment([pt(4.2, 3.0), pt(11.8, 3.0)], stroke);
+        let head = vec![pt(5.4, 3.0), pt(10.6, 3.0), pt(11.8, 9.2), pt(4.2, 9.2)];
+        painter.add(Shape::convex_polygon(head, color, Stroke::NONE));
+        painter.line_segment([pt(8.0, 9.2), pt(8.0, 14.2)], stroke);
+    } else {
+        // Outlined pushpin: indicates pinned to desktop wallpaper layer (not always-on-top)
+        painter.line_segment([pt(4.6, 3.0), pt(11.4, 3.0)], stroke);
+        let head = vec![pt(5.6, 3.0), pt(10.4, 3.0), pt(11.6, 9.0), pt(4.4, 9.0)];
+        painter.add(Shape::closed_line(head, stroke));
+        painter.line_segment([pt(8.0, 9.0), pt(8.0, 14.0)], stroke);
+    }
+}
+
+fn render_pin_toggle_button(
+    ui: &mut Ui,
+    id_salt: &str,
+    rect: Rect,
+    pin_to_desktop: bool,
+    palette: &ThemePalette,
+    i18n: I18n,
+) -> bool {
+    let always_on_top = !pin_to_desktop;
+    let tip = match (i18n.is_zh(), always_on_top) {
+        (true, true) => "全局置顶中（点击改为贴靠桌面）",
+        (true, false) => "已贴靠桌面（点击开启全局置顶）",
+        (false, true) => "Always on Top (click to pin to desktop)",
+        (false, false) => "Pinned to Desktop (click for Always on Top)",
+    };
+    let resp = ui
+        .interact(rect, Id::new(id_salt), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tip);
+
+    let painter = ui.painter_at(rect);
+    let (fill, border, fg) = if always_on_top {
+        (
+            palette.lavender.wash,
+            if resp.hovered() {
+                palette.lavender.ink
+            } else {
+                palette.lavender.border
+            },
+            palette.lavender.ink,
+        )
+    } else if resp.hovered() {
+        (
+            palette.bg_card_hover,
+            palette.border_strong,
+            palette.text_primary,
+        )
+    } else {
+        (palette.bg_panel, palette.border_subtle, palette.text_muted)
+    };
+    painter.rect(
+        rect,
+        CornerRadius::same(9),
+        fill,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    paint_pin_icon(&painter, rect.shrink(3.2), always_on_top, fg);
+    resp.clicked()
+}
+
 fn render_lock_toggle_button(
     ui: &mut Ui,
     rect: Rect,
@@ -2317,6 +3018,7 @@ fn render_compact_action_pill(
     icon: Option<VectorIcon>,
     label: &str,
     enabled: bool,
+    tooltip: Option<&str>,
     triad: MacaronTriad,
     palette: &ThemePalette,
 ) -> bool {
@@ -2328,6 +3030,9 @@ fn render_compact_action_pill(
     let mut resp = ui.interact(rect, Id::new(id_salt), sense);
     if enabled {
         resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    if let Some(tip) = tooltip {
+        resp = resp.on_hover_text(tip);
     }
 
     let painter = ui.painter_at(rect);
@@ -3068,6 +3773,373 @@ mod tests {
             size_acts.contains(&DesktopWidgetUiAction::CycleSize),
             "Clicking M size badge must emit CycleSize, got {size_acts:?}"
         );
+
+        // 7. Medium: clicking active node latency pill (`42 ms`) must test ONLY that node (`TestNodeDelay`),
+        // NOT the entire policy group (`TestGroupDelay`)!
+        let delay_rect = find_text_rect(&med_out2, "42 ms")
+            .expect("Medium widget must render active node latency pill");
+        let delay_acts = click_widget_point(&ctx, &med_snap, &palette, i18n, delay_rect.center());
+        assert!(
+            delay_acts.contains(&DesktopWidgetUiAction::CoreWidget(
+                WidgetAction::TestNodeDelay {
+                    group: "PROXY".to_string(),
+                    node: "Tokyo IEPL 01".to_string(),
+                }
+            )),
+            "Clicking active node latency pill must emit TestNodeDelay, got {delay_acts:?}"
+        );
+        assert!(
+            !delay_acts.iter().any(|a| matches!(
+                a,
+                DesktopWidgetUiAction::CoreWidget(WidgetAction::TestGroupDelay { .. })
+            )),
+            "Clicking active node latency pill must NEVER emit TestGroupDelay"
+        );
+    }
+
+    #[test]
+    fn headless_pin_toggle_button_works_across_small_medium_and_large() {
+        let ctx = Context::default();
+        install_system_fonts(&ctx);
+        let palette = apply_theme(&ctx, ThemeMode::Light);
+        let i18n = I18n::new(AppLanguage::ZhCn);
+
+        // Small: pin button sits directly left of the 22px size dots button in the top bar
+        let mut small_snap = build_widget_test_snapshot(DesktopWidgetSize::Small);
+        small_snap.app_config.desktop_widget_pin_desktop = false; // Default Always-on-Top
+        let _ = run_widget_frame(&ctx, &small_snap, &palette, i18n, Vec::new());
+        // inner.right() = 170 - 12 = 158; size_btn = 136..158; pin_btn = 115..133, y = 13..31
+        let small_pin_acts =
+            click_widget_point(&ctx, &small_snap, &palette, i18n, pos2(124.0, 22.0));
+        assert!(
+            small_pin_acts.contains(&DesktopWidgetUiAction::SetPinToDesktop(true)),
+            "Small pin button must toggle Always-on-Top -> Pin to Desktop, got {small_pin_acts:?}"
+        );
+
+        // Medium: pin button sits left of lock in the right-column utility footer
+        let mut med_snap = build_widget_test_snapshot(DesktopWidgetSize::Medium);
+        med_snap.app_config.desktop_widget_pin_desktop = true;
+        let _ = run_widget_frame(&ctx, &med_snap, &palette, i18n, Vec::new());
+        // right_col.right() = 364 - 14 = 350; open=330..350, size=305..327, lock=282..302, pin=259..279, y=138..158
+        let med_pin_acts = click_widget_point(&ctx, &med_snap, &palette, i18n, pos2(269.0, 148.0));
+        assert!(
+            med_pin_acts.contains(&DesktopWidgetUiAction::SetPinToDesktop(false)),
+            "Medium pin button must toggle Pin to Desktop -> Always-on-Top, got {med_pin_acts:?}"
+        );
+
+        // Large: pin button sits left of lock in the bottom footer bar
+        let mut large_snap = build_widget_test_snapshot(DesktopWidgetSize::Large);
+        large_snap.app_config.desktop_widget_pin_desktop = false;
+        let (large_out, _) = run_widget_frame(&ctx, &large_snap, &palette, i18n, Vec::new());
+        let l_rect = find_text_rect(&large_out, "L").expect("Large footer must render L tag");
+        // size_w=24, gap=4, lock_w=22, gap=4, pin_w=22 -> pin center is ~50px left of L center
+        let pin_pt = pos2(l_rect.center().x - 50.0, l_rect.center().y);
+        let large_pin_acts = click_widget_point(&ctx, &large_snap, &palette, i18n, pin_pt);
+        assert!(
+            large_pin_acts.contains(&DesktopWidgetUiAction::SetPinToDesktop(true)),
+            "Large pin button must toggle Always-on-Top -> Pin to Desktop, got {large_pin_acts:?}"
+        );
+    }
+
+    #[test]
+    fn headless_large_node_list_scrolls_through_many_nodes_and_selects_scrolled_node() {
+        let ctx = Context::default();
+        install_system_fonts(&ctx);
+        let palette = apply_theme(&ctx, ThemeMode::Light);
+        let i18n = I18n::new(AppLanguage::ZhCn);
+
+        let mut snap = build_widget_test_snapshot(DesktopWidgetSize::Large);
+        let many_nodes: Vec<ProxyNodeView> = (0..24)
+            .map(|idx| ProxyNodeView {
+                name: format!("Node Item {idx:02}"),
+                proxy_type: "VLESS".to_string(),
+                alive: true,
+                delay_ms: Some(30 + (idx as u32) * 5),
+                udp: true,
+                smart_weight: None,
+                provider_name: None,
+            })
+            .collect();
+        Arc::make_mut(&mut snap.groups)[0].now = "Node Item 00".to_string();
+        Arc::make_mut(&mut snap.groups)[0].all = many_nodes;
+
+        let (out_top, _) = run_widget_frame(&ctx, &snap, &palette, i18n, Vec::new());
+        assert!(
+            find_text_rect(&out_top, "Node Item 00").is_some(),
+            "Initial top viewport must show Node Item 00"
+        );
+        assert!(
+            find_text_rect(&out_top, "Node Item 15").is_none(),
+            "Virtualized ScrollArea must not render offscreen Node Item 15 before scrolling"
+        );
+
+        // Scroll downward over the middle of the node list (`y ~ 250`)
+        let list_center = pos2(180.0, 250.0);
+        for _ in 0..3 {
+            let _ = run_widget_frame(
+                &ctx,
+                &snap,
+                &palette,
+                i18n,
+                vec![
+                    egui::Event::PointerMoved(list_center),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -100.0),
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let (out_settled, _) = run_widget_frame(&ctx, &snap, &palette, i18n, Vec::new());
+
+        let visible_list_rect =
+            large_node_list_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(364.0, 364.0)));
+        let mut target_candidate: Option<(String, Rect)> = None;
+        for idx in 8..24 {
+            let name = format!("Node Item {idx:02}");
+            if let Some(rect) = find_text_rect(&out_settled, &name) {
+                if visible_list_rect.contains(rect.center()) {
+                    target_candidate = Some((name, rect));
+                    break;
+                }
+            }
+        }
+        let (expected_name, target_rect) = target_candidate
+            .expect("Scrolling Large node list must bring later nodes cleanly inside list_rect");
+        let click_acts = click_widget_point(&ctx, &snap, &palette, i18n, target_rect.center());
+        assert!(
+            click_acts.contains(&DesktopWidgetUiAction::CoreWidget(
+                WidgetAction::SelectProxy {
+                    group: "PROXY".to_string(),
+                    proxy: expected_name.clone(),
+                }
+            )),
+            "Clicking scrolled node '{expected_name}' must emit SelectProxy, got {click_acts:?}"
+        );
+    }
+
+    #[test]
+    fn headless_compact_context_menu_opens_on_right_click_fits_small_and_dispatches_actions() {
+        for lang in [AppLanguage::ZhCn, AppLanguage::EnUs] {
+            let ctx = Context::default();
+            install_system_fonts(&ctx);
+            let palette = apply_theme(&ctx, ThemeMode::Light);
+            let i18n = I18n::new(lang);
+            let snap = build_widget_test_snapshot(DesktopWidgetSize::Small);
+            let (w, h) = DesktopWidgetSize::Small.dimensions();
+
+            // Warm frame, then trigger real Secondary (right-click) on blank card background
+            let _ = run_widget_frame(&ctx, &snap, &palette, i18n, Vec::new());
+            let rclick_pt = pos2(14.0, 50.0);
+            for pressed in [true, false] {
+                let _ = run_widget_frame(
+                    &ctx,
+                    &snap,
+                    &palette,
+                    i18n,
+                    vec![
+                        egui::Event::PointerMoved(rclick_pt),
+                        egui::Event::PointerButton {
+                            pos: rclick_pt,
+                            button: PointerButton::Secondary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            let (menu_out, _) = run_widget_frame(&ctx, &snap, &palette, i18n, Vec::new());
+            let pin_label = if lang == AppLanguage::ZhCn {
+                "贴靠桌面"
+            } else {
+                "Desktop"
+            };
+            let close_label = if lang == AppLanguage::ZhCn {
+                "关闭"
+            } else {
+                "Close"
+            };
+            let pin_rect = find_text_rect(&menu_out, pin_label)
+                .expect("Real right-click must open compact context menu with Desktop pin pill");
+            let close_rect = find_text_rect(&menu_out, close_label)
+                .expect("Compact context menu bottom row must render inside Small viewport");
+            assert!(
+                pin_rect.max.x <= w && close_rect.max.y <= h,
+                "Real context menu items ({pin_rect:?}, {close_rect:?}) must fit completely inside Small ({w}x{h}) for {lang:?}"
+            );
+
+            // Click "贴靠桌面" / "Desktop" inside the live popup menu and verify action dispatch
+            let menu_acts = click_widget_point(&ctx, &snap, &palette, i18n, pin_rect.center());
+            assert!(
+                menu_acts.contains(&DesktopWidgetUiAction::SetPinToDesktop(true)),
+                "Clicking {pin_label} inside right-click menu must emit SetPinToDesktop(true), got {menu_acts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_active_node_summary_follows_nested_subgroup_handles_dead_leaf_and_cycles() {
+        let mut snap = build_widget_test_snapshot(DesktopWidgetSize::Medium);
+        snap.groups = Arc::new(vec![
+            ProxyGroupView {
+                name: "MESL".to_string(),
+                group_type: "Selector".to_string(),
+                now: "Auto".to_string(),
+                all: vec![ProxyNodeView {
+                    name: "Auto".to_string(),
+                    proxy_type: "URLTest".to_string(),
+                    alive: true,
+                    delay_ms: None,
+                    udp: true,
+                    smart_weight: None,
+                    provider_name: None,
+                }],
+                hidden: false,
+                ..ProxyGroupView::default()
+            },
+            ProxyGroupView {
+                name: "Auto".to_string(),
+                group_type: "URLTest".to_string(),
+                now: "QA 卡塔尔".to_string(),
+                all: vec![ProxyNodeView {
+                    name: "QA 卡塔尔".to_string(),
+                    proxy_type: "Trojan".to_string(),
+                    alive: true,
+                    delay_ms: Some(170),
+                    udp: true,
+                    smart_weight: None,
+                    provider_name: None,
+                }],
+                hidden: false,
+                ..ProxyGroupView::default()
+            },
+        ]);
+        let i18n = I18n::new(AppLanguage::ZhCn);
+        let summary = resolve_active_node_summary(&snap, i18n, None);
+        assert_eq!(summary.group_name.as_deref(), Some("MESL"));
+        assert_eq!(summary.display_name, "Auto");
+        assert_eq!(summary.test_node_name.as_deref(), Some("QA 卡塔尔"));
+        assert_eq!(summary.delay_ms, Some(170));
+
+        // Clicking rendered delay pill on nested subgroup must test the leaf node ("QA 卡塔尔"), not "Auto"
+        let ctx = Context::default();
+        install_system_fonts(&ctx);
+        let palette = apply_theme(&ctx, ThemeMode::Light);
+        let (out, _) = run_widget_frame(&ctx, &snap, &palette, i18n, Vec::new());
+        let pill_rect = find_text_rect(&out, "170 ms").expect("Must render leaf delay 170 ms");
+        let acts = click_widget_point(&ctx, &snap, &palette, i18n, pill_rect.center());
+        assert!(
+            acts.contains(&DesktopWidgetUiAction::CoreWidget(
+                WidgetAction::TestNodeDelay {
+                    group: "MESL".to_string(),
+                    node: "QA 卡塔尔".to_string(),
+                }
+            )),
+            "Nested subgroup delay pill must dispatch leaf TestNodeDelay, got {acts:?}"
+        );
+
+        // Dead leaf & cycle protection must preserve real alive=false without hanging
+        Arc::make_mut(&mut snap.groups)[1].all[0].alive = false;
+        Arc::make_mut(&mut snap.groups)[1].all[0].delay_ms = None;
+        let dead_summary = resolve_active_node_summary(&snap, i18n, None);
+        assert!(!dead_summary.alive);
+        assert_eq!(dead_summary.delay_ms, None);
+
+        snap.groups = Arc::new(vec![
+            ProxyGroupView {
+                name: "LoopA".to_string(),
+                group_type: "Selector".to_string(),
+                now: "LoopB".to_string(),
+                all: vec![ProxyNodeView {
+                    name: "LoopB".to_string(),
+                    proxy_type: "Selector".to_string(),
+                    alive: false,
+                    delay_ms: None,
+                    udp: true,
+                    smart_weight: None,
+                    provider_name: None,
+                }],
+                hidden: false,
+                ..ProxyGroupView::default()
+            },
+            ProxyGroupView {
+                name: "LoopB".to_string(),
+                group_type: "Selector".to_string(),
+                now: "LoopA".to_string(),
+                all: vec![ProxyNodeView {
+                    name: "LoopA".to_string(),
+                    proxy_type: "Selector".to_string(),
+                    alive: false,
+                    delay_ms: None,
+                    udp: true,
+                    smart_weight: None,
+                    provider_name: None,
+                }],
+                hidden: false,
+                ..ProxyGroupView::default()
+            },
+        ]);
+        let cyc_summary = resolve_active_node_summary(&snap, i18n, None);
+        assert!(!cyc_summary.alive);
+    }
+
+    #[test]
+    fn settle_debounce_position_persistence_blocks_mid_drag_dedups_and_flushes() {
+        let dir = std::env::temp_dir().join(format!(
+            "cp_desktop_widget_debounce_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut rt = DesktopWidgetRuntime::default();
+        let t0 = Instant::now();
+
+        // Invalid minimized Win32 coordinates must be rejected
+        assert!(!rt.observe_position(&dir, -32_000, -32_000, t0));
+        assert!(rt.pending_pos.is_none());
+
+        // Even when coordinates stay stationary past 600ms WHILE active_drag_anchor is Some,
+        // disk persistence MUST stay blocked until drag finishes.
+        rt.active_drag_anchor = Some((100, 100, 200, 200));
+        assert!(!rt.observe_position(&dir, 280, 310, t0));
+        assert!(
+            !rt.observe_position(&dir, 280, 310, t0 + Duration::from_millis(900)),
+            "active_drag_anchor guard must block disk writes even after >=600ms stationary hold"
+        );
+        assert!(
+            !dir.join(WIDGET_STATE_FILE_NAME).exists(),
+            "must not write desktop-widget.yaml while active_drag_anchor is held"
+        );
+
+        // Releasing drag at settled coordinate (>=600ms elapsed) writes once, then dedups
+        rt.active_drag_anchor = None;
+        assert!(rt.observe_position(&dir, 280, 310, t0 + Duration::from_millis(950)));
+        assert!(
+            !rt.observe_position(&dir, 280, 310, t0 + Duration::from_millis(2000)),
+            "duplicate settled coordinate must not rewrite desktop-widget.yaml"
+        );
+        let loaded = load_saved_widget_state(&dir);
+        assert_eq!(loaded.x, Some(280));
+        assert_eq!(loaded.y, Some(310));
+
+        // New unsettled move + explicit flush_pending_position (close path) persists immediately
+        assert!(!rt.observe_position(&dir, 520, 440, t0 + Duration::from_millis(2100)));
+        rt.flush_pending_position(&dir);
+        let flushed = load_saved_widget_state(&dir);
+        assert_eq!(flushed.x, Some(520));
+        assert_eq!(flushed.y, Some(440));
+
+        // Verify default Always-on-Top window level and explicit Pin-to-Desktop window level
+        assert_eq!(resolve_window_level(false), WindowLevel::AlwaysOnTop);
+        if cfg!(target_os = "macos") {
+            assert_eq!(resolve_window_level(true), WindowLevel::Normal);
+        } else {
+            assert_eq!(resolve_window_level(true), WindowLevel::AlwaysOnBottom);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

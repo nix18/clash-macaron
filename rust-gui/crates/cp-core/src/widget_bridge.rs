@@ -3,7 +3,7 @@ use cp_types::{AppLanguage, OutboundMode, ProxyGroupView, ThemeMode, UiSnapshot,
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 use std::path::PathBuf;
 
 pub const WIDGET_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
@@ -335,6 +335,14 @@ pub fn parse_widget_action_url(raw: &str) -> Option<WidgetAction> {
             }
             Some(WidgetAction::TestGroupDelay { group })
         }
+        "test-node" => {
+            let group = find_query_param(&parsed, "group")?.trim().to_string();
+            let node = find_query_param(&parsed, "node")?.trim().to_string();
+            if group.is_empty() || node.is_empty() {
+                return None;
+            }
+            Some(WidgetAction::TestNodeDelay { group, node })
+        }
         _ => None,
     }
 }
@@ -483,6 +491,15 @@ mod tests {
             })
         );
         assert_eq!(
+            parse_widget_action_url(
+                "clash-macaron://widget/test-node?group=MESL&node=QA%20%E5%8D%A1%E5%A1%94%E5%B0%94"
+            ),
+            Some(WidgetAction::TestNodeDelay {
+                group: "MESL".to_string(),
+                node: "QA 卡塔尔".to_string(),
+            })
+        );
+        assert_eq!(
             parse_widget_action_url("clash-macaron://widget/open"),
             Some(WidgetAction::OpenMainWindow)
         );
@@ -503,6 +520,9 @@ mod tests {
             "clash-macaron://widget/select?group=Proxy",
             "clash-macaron://widget/test-delay",
             "clash-macaron://widget/test-delay?group=%20",
+            "clash-macaron://widget/test-node?group=MESL",
+            "clash-macaron://widget/test-node?group=MESL&node=%20",
+            "clash-macaron://widget/test-node?group=&node=QA",
         ] {
             assert_eq!(
                 parse_widget_action_url(invalid),
@@ -515,7 +535,7 @@ mod tests {
     #[test]
     fn build_widget_snapshot_selects_groups_keeps_selected_node_and_serializes_exact_camel_case() {
         let mut snap = UiSnapshot {
-            display_version: "2.0.5.7".to_string(),
+            display_version: "2.0.5.8".to_string(),
             core_running: true,
             ..UiSnapshot::default()
         };
@@ -598,7 +618,7 @@ mod tests {
         let rule_payload = build_widget_snapshot(&snap, 1_734_440_000_000);
         assert_eq!(rule_payload.schema_version, WIDGET_SNAPSHOT_SCHEMA_VERSION);
         assert_eq!(rule_payload.updated_at_ms, 1_734_440_000_000);
-        assert_eq!(rule_payload.app_version, "2.0.5.7");
+        assert_eq!(rule_payload.app_version, "2.0.5.8");
         assert!(rule_payload.core_running);
         assert!(rule_payload.proxy_active);
         assert!(rule_payload.sys_proxy_enabled);

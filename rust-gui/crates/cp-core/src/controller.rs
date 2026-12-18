@@ -4187,6 +4187,42 @@ impl ControllerState {
         }
     }
 
+    fn test_single_proxy_delay(&mut self, group: String, proxy: String) {
+        let Some(client) = self.process_mgr.client().cloned() else {
+            self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法测试节点延迟");
+            return;
+        };
+
+        let provider_opt = {
+            let snap = self.snapshot.read();
+            snap.groups
+                .iter()
+                .filter(|g| g.name == group)
+                .chain(snap.groups.iter())
+                .flat_map(|g| g.all.iter())
+                .find(|n| n.name == proxy)
+                .and_then(|n| n.provider_name.clone())
+        };
+
+        let test_url = self.app_cfg.delay_test_url.clone();
+        let timeout_ms = self.app_cfg.delay_test_timeout;
+        let snap_clone = Arc::clone(&self.snapshot);
+        let notify_clone = Arc::clone(&self.repaint_notify);
+        let widget_pub = self.widget_publisher.clone();
+
+        tokio::spawn(run_single_proxy_delay_test(
+            client,
+            group,
+            proxy,
+            provider_opt,
+            test_url,
+            timeout_ms,
+            snap_clone,
+            notify_clone,
+            widget_pub,
+        ));
+    }
+
     fn test_group_delay(&mut self, group: String) {
         let Some(client) = self.process_mgr.client().cloned() else {
             self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法执行组测速");
@@ -4679,82 +4715,7 @@ impl ControllerState {
             }
 
             CoreCommand::TestSingleProxyDelay { group, proxy } => {
-                let Some(client) = self.process_mgr.client().cloned() else {
-                    self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法测试节点延迟");
-                    return true;
-                };
-
-                let provider_opt = {
-                    let snap = self.snapshot.read();
-                    snap.groups
-                        .iter()
-                        .filter(|g| g.name == group)
-                        .chain(snap.groups.iter())
-                        .flat_map(|g| g.all.iter())
-                        .find(|n| n.name == proxy)
-                        .and_then(|n| n.provider_name.clone())
-                };
-
-                let test_url = self.app_cfg.delay_test_url.clone();
-                let timeout_ms = self.app_cfg.delay_test_timeout;
-                let snap_clone = Arc::clone(&self.snapshot);
-                let notify_clone = Arc::clone(&self.repaint_notify);
-                let widget_pub = self.widget_publisher.clone();
-
-                tokio::spawn(async move {
-                    match client
-                        .test_proxy_delay_with_provider(
-                            &proxy,
-                            provider_opt.as_deref(),
-                            &test_url,
-                            timeout_ms,
-                        )
-                        .await
-                    {
-                        Ok(ms) => {
-                            {
-                                let mut snap = snap_clone.write();
-                                snap.delay_update_seq = snap.delay_update_seq.wrapping_add(1);
-                                for g in Arc::make_mut(&mut snap.groups).iter_mut() {
-                                    for node in &mut g.all {
-                                        if node.name == proxy {
-                                            node.delay_ms = Some(ms);
-                                            node.alive = true;
-                                        }
-                                    }
-                                }
-                            }
-                            widget_pub.notify_immediate();
-                            push_toast_and_notify(
-                                &snap_clone,
-                                &notify_clone,
-                                ToastLevel::Success,
-                                format!("[{group}] {proxy}: {ms} ms"),
-                            );
-                        }
-                        Err(err) => {
-                            {
-                                let mut snap = snap_clone.write();
-                                snap.delay_update_seq = snap.delay_update_seq.wrapping_add(1);
-                                for g in Arc::make_mut(&mut snap.groups).iter_mut() {
-                                    for node in &mut g.all {
-                                        if node.name == proxy {
-                                            node.delay_ms = None;
-                                            node.alive = false;
-                                        }
-                                    }
-                                }
-                            }
-                            widget_pub.notify_immediate();
-                            push_toast_and_notify(
-                                &snap_clone,
-                                &notify_clone,
-                                ToastLevel::Warning,
-                                format!("[{group}] {proxy} 测速不可用: {err}"),
-                            );
-                        }
-                    }
-                });
+                self.test_single_proxy_delay(group, proxy);
             }
 
             CoreCommand::ToggleSystemProxy(enable) => {
@@ -7826,6 +7787,9 @@ impl ControllerState {
                     WidgetAction::TestGroupDelay { group } => {
                         self.test_group_delay(group);
                     }
+                    WidgetAction::TestNodeDelay { group, node } => {
+                        self.test_single_proxy_delay(group, node);
+                    }
                     WidgetAction::OpenMainWindow => {
                         self.snapshot.write().show_window_requested = true;
                         (self.repaint_notify)();
@@ -8284,6 +8248,67 @@ pub async fn start_core_runtime(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_single_proxy_delay_test(
+    client: MihomoClient,
+    group: String,
+    proxy: String,
+    provider_opt: Option<String>,
+    test_url: String,
+    timeout_ms: u32,
+    snap_clone: Arc<RwLock<UiSnapshot>>,
+    notify_clone: Arc<dyn Fn() + Send + Sync>,
+    widget_pub: WidgetSnapshotPublisher,
+) {
+    match client
+        .test_proxy_delay_with_provider(&proxy, provider_opt.as_deref(), &test_url, timeout_ms)
+        .await
+    {
+        Ok(ms) => {
+            {
+                let mut snap = snap_clone.write();
+                snap.delay_update_seq = snap.delay_update_seq.wrapping_add(1);
+                for g in Arc::make_mut(&mut snap.groups).iter_mut() {
+                    for node in &mut g.all {
+                        if node.name == proxy {
+                            node.delay_ms = Some(ms);
+                            node.alive = true;
+                        }
+                    }
+                }
+            }
+            widget_pub.notify_immediate();
+            push_toast_and_notify(
+                &snap_clone,
+                &notify_clone,
+                ToastLevel::Success,
+                format!("[{group}] {proxy}: {ms} ms"),
+            );
+        }
+        Err(err) => {
+            {
+                let mut snap = snap_clone.write();
+                snap.delay_update_seq = snap.delay_update_seq.wrapping_add(1);
+                for g in Arc::make_mut(&mut snap.groups).iter_mut() {
+                    for node in &mut g.all {
+                        if node.name == proxy {
+                            node.delay_ms = None;
+                            node.alive = false;
+                        }
+                    }
+                }
+            }
+            widget_pub.notify_immediate();
+            push_toast_and_notify(
+                &snap_clone,
+                &notify_clone,
+                ToastLevel::Warning,
+                format!("[{group}] {proxy} 测速不可用: {err}"),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;
@@ -8488,5 +8513,129 @@ mod unit_tests {
             snap.network_probe.latency_results.get("https://slow.test"),
             Some(&Some(64))
         );
+    }
+
+    #[tokio::test]
+    async fn single_proxy_delay_test_pings_only_target_node_and_leaves_group_untouched() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_paths = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen_paths_srv = Arc::clone(&seen_paths);
+
+        let srv = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let Ok(n) = socket.read(&mut buf).await else {
+                return;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            seen_paths_srv.lock().push(path);
+            let body = r#"{"delay":88}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let client = MihomoClient::new(crate::ipc::IpcEndpoint::Http {
+            base_url: format!("http://{addr}"),
+            secret: None,
+        });
+        let mut initial = UiSnapshot {
+            core_running: true,
+            ..UiSnapshot::default()
+        };
+        Arc::make_mut(&mut initial.groups).push(ProxyGroupView {
+            name: "MESL".to_string(),
+            group_type: "Selector".to_string(),
+            now: "QA 卡塔尔".to_string(),
+            all: vec![
+                ProxyNodeView {
+                    name: "QA 卡塔尔".to_string(),
+                    proxy_type: "Trojan".to_string(),
+                    alive: true,
+                    delay_ms: Some(170),
+                    udp: true,
+                    smart_weight: None,
+                    provider_name: None,
+                },
+                ProxyNodeView {
+                    name: "HK 01".to_string(),
+                    proxy_type: "VLESS".to_string(),
+                    alive: true,
+                    delay_ms: Some(32),
+                    udp: true,
+                    smart_weight: None,
+                    provider_name: None,
+                },
+            ],
+            hidden: false,
+            testing: false,
+            tested_count: 0,
+            total_test_count: 0,
+        });
+        let snap = Arc::new(RwLock::new(initial));
+        let repaints = Arc::new(AtomicU64::new(0));
+        let repaints_c = Arc::clone(&repaints);
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            repaints_c.fetch_add(1, Ordering::Relaxed);
+        });
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cp_single_node_delay_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let widget_pub =
+            WidgetSnapshotPublisher::spawn(tmp_dir.clone(), Arc::clone(&snap), shutdown_rx);
+
+        run_single_proxy_delay_test(
+            client,
+            "MESL".to_string(),
+            "QA 卡塔尔".to_string(),
+            None,
+            "https://www.gstatic.com/generate_204".to_string(),
+            3000,
+            Arc::clone(&snap),
+            notify,
+            widget_pub,
+        )
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+
+        let paths = seen_paths.lock().clone();
+        assert_eq!(
+            paths.len(),
+            1,
+            "TestNodeDelay must issue exactly 1 HTTP delay request, got {paths:?}"
+        );
+        assert!(
+            paths[0].starts_with("/proxies/QA%20%E5%8D%A1%E5%A1%94%E5%B0%94/delay?"),
+            "unexpected delay endpoint path: {}",
+            paths[0]
+        );
+        let guard = snap.read();
+        assert_eq!(guard.delay_update_seq, 1);
+        assert!(!guard.groups[0].testing, "group.testing must remain false");
+        assert_eq!(guard.groups[0].all[0].delay_ms, Some(88));
+        assert!(guard.groups[0].all[0].alive);
+        assert_eq!(
+            guard.groups[0].all[1].delay_ms,
+            Some(32),
+            "sibling node latency must remain untouched"
+        );
+        assert!(repaints.load(Ordering::Relaxed) >= 1);
+        let _ = shutdown_tx.send(true);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

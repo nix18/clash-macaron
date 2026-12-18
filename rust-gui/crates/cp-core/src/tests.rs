@@ -4910,7 +4910,7 @@ async fn core_runtime_executes_widget_actions_and_persists_widget_snapshot() {
         ..
     } = start_core_runtime(
         CoreInitOptions {
-            display_version: "2.0.5.7".to_string(),
+            display_version: "2.0.5.8".to_string(),
             upstream_version: "2.0.5".to_string(),
             force_portable: true,
             startup_instant: Instant::now(),
@@ -4957,6 +4957,14 @@ async fn core_runtime_executes_widget_actions_and_persists_widget_snapshot() {
         .unwrap();
     cmd_tx
         .send(CoreCommand::ExecuteWidgetAction(
+            WidgetAction::TestNodeDelay {
+                group: "MESL".to_string(),
+                node: "QA 卡塔尔".to_string(),
+            },
+        ))
+        .unwrap();
+    cmd_tx
+        .send(CoreCommand::ExecuteWidgetAction(
             WidgetAction::OpenMainWindow,
         ))
         .unwrap();
@@ -4983,6 +4991,20 @@ async fn core_runtime_executes_widget_actions_and_persists_widget_snapshot() {
         assert!(snap.app_config.desktop_widget_locked);
         assert_eq!(snap.mihomo_config.mode, OutboundMode::Global);
         assert!(snap.show_window_requested);
+        assert!(
+            snap.toasts
+                .iter()
+                .any(|t| t.text.contains("无法测试节点延迟")),
+            "WidgetAction::TestNodeDelay must route to single-node delay test handler, toasts={:?}",
+            snap.toasts
+        );
+        assert!(
+            !snap
+                .toasts
+                .iter()
+                .any(|t| t.text.contains("无法执行组测速")),
+            "WidgetAction::TestNodeDelay must NOT route to group delay test handler"
+        );
     }
 
     let persisted_cfg = dirs::load_or_init_app_config(tmp.path()).expect("reload app config");
@@ -4999,7 +5021,7 @@ async fn core_runtime_executes_widget_actions_and_persists_widget_snapshot() {
         parsed_snap.schema_version,
         widget_bridge::WIDGET_SNAPSHOT_SCHEMA_VERSION
     );
-    assert_eq!(parsed_snap.app_version, "2.0.5.7");
+    assert_eq!(parsed_snap.app_version, "2.0.5.8");
     assert_eq!(parsed_snap.mode, "global");
     assert_eq!(parsed_snap.theme, "dark");
     assert_eq!(parsed_snap.language, "en-US");
@@ -5165,7 +5187,7 @@ async fn add_remote_profile_unwraps_subscription_deep_link_and_fetches_mock_http
         ..
     } = start_core_runtime(
         CoreInitOptions {
-            display_version: "2.0.5.7".to_string(),
+            display_version: "2.0.5.8".to_string(),
             upstream_version: "2.0.5".to_string(),
             force_portable: true,
             startup_instant: Instant::now(),

@@ -1462,7 +1462,7 @@ mod tests {
                 } => {
                     assert!(show_desktop_widget);
                     assert_eq!(desktop_widget_size, cp_types::DesktopWidgetSize::Medium);
-                    assert!(desktop_widget_pin_desktop);
+                    assert!(!desktop_widget_pin_desktop);
                     assert!(!desktop_widget_locked);
                 }
                 other => panic!("unexpected command: {other:?}"),
