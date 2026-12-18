@@ -349,7 +349,18 @@ fn execute_deferred_widget_actions(
     }
 
     if wake_root {
+        // On Windows, avoid direct `request_repaint_of(ROOT)` from a secondary viewport because
+        // `eframe` enters `ControlFlow::Poll` if the root HWND is `SW_HIDE`/`IsIconic`; instead
+        // route through `win_ctrl.request_repaint()`, which wakes visible roots normally and
+        // posts `WM_PAINT` directly to suppressed roots only on open/close transitions.
+        #[cfg(not(windows))]
         vp_ctx.request_repaint_of(ViewportId::ROOT);
+        #[cfg(windows)]
+        win_ctrl.request_repaint();
+        #[cfg(not(windows))]
+        if closing {
+            win_ctrl.request_repaint();
+        }
     }
 }
 
@@ -431,7 +442,9 @@ pub fn show_desktop_widget(
             }
             vp_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             vp_ctx.send_viewport_cmd(ViewportCommand::Close);
+            #[cfg(not(windows))]
             vp_ctx.request_repaint_of(ViewportId::ROOT);
+            win_ctrl_clone.request_repaint();
             return;
         }
         let is_dark = resolve_is_dark(live_snap.app_config.app_theme, vp_ctx.system_theme());

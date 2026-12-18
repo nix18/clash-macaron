@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR=""
 ARCH=""
-VERSION="2.0.5.8"
+VERSION="2.0.5.9"
 SIGNING_IDENTITY=""
 APP_GROUP="group.org.nix18.clash-macaron"
 TYPECHECK_ONLY=0
@@ -19,7 +19,7 @@ Compile, assemble, and sign the native macOS SwiftUI WidgetKit extension
 Options:
   --app-dir <path>             Path to assembled "Clash Macaron.app" bundle (required for full build)
   --arch <arm64|x86_64|x64>    Target Apple architecture (defaults to host `uname -m`)
-  --version <ver>              Bundle version string injected into Info.plist (default: 2.0.5.8)
+  --version <ver>              Bundle version string injected into Info.plist (default: 2.0.5.9)
   --signing-identity <id>      Apple Developer codesign identity (required for full build)
   --app-group <group-id>       Shared App Group ID (default: group.org.nix18.clash-macaron)
   --typecheck-only             Run `swiftc -typecheck` only (zero certificate required)

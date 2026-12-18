@@ -593,6 +593,13 @@ pub trait WindowController: Send + Sync {
     /// Requests the OS allocator / VM layer to reclaim idle working-set pages immediately
     /// (e.g. `malloc_zone_pressure_relief` on macOS, `K32EmptyWorkingSet` on Windows, `malloc_trim` on Linux).
     fn trim_memory(&self) {}
+    /// Tracks whether the secondary desktop-widget viewport is currently registered on the UI
+    /// thread so Windows hidden-root wake checks stay lock-free without cross-thread Win32 queries.
+    fn set_desktop_widget_open(&self, _open: bool) {}
+    /// Schedules post-hibernation font/texture flush pulses (for hidden Windows root windows)
+    /// and delayed OS working-set trims when entering deep hibernation (e.g. after closing the
+    /// last secondary desktop widget while the main window is already hidden in the system tray).
+    fn schedule_hibernation_trim(&self, _release_window_on_close: bool) {}
     /// Tracks whether the hidden macOS main window has been temporarily shrunk for hibernation
     /// so external Dock/Tray wakes defer `makeKeyAndOrderFront:` until the saved size is restored.
     fn set_hibernated_shrink(&self, _shrunk: bool) {}
@@ -2601,7 +2608,7 @@ pub struct UiSnapshot {
 impl Default for UiSnapshot {
     fn default() -> Self {
         Self {
-            display_version: "2.0.5.8".to_string(),
+            display_version: "2.0.5.9".to_string(),
             upstream_version: "2.0.5".to_string(),
             release_repo: "nix18/clash-macaron".to_string(),
             core_version: String::new(),

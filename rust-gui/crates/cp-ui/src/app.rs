@@ -44,6 +44,13 @@ const fn has_active_secondary_viewport(
     show_desktop_widget || (!cfg!(windows) && show_floating_window)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HibernationPurgeLevel {
+    None,
+    MainWindowHiddenOnly,
+    FullHibernation,
+}
+
 struct LocalUiToast {
     text: String,
     expires_unix_ms: u64,
@@ -61,7 +68,7 @@ pub struct ClashPartyNativeApp {
     floating_pill_was_visible: bool,
     floating_pill_layer_sync_frames: u8,
     fonts_purged_for_hibernation: bool,
-    hibernation_memory_purged: bool,
+    hibernation_purge_level: HibernationPurgeLevel,
     hibernation_purge_flush_frames: u8,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     macos_pre_hibernate_size: Option<egui::Vec2>,
@@ -129,7 +136,7 @@ impl ClashPartyNativeApp {
             floating_pill_was_visible: false,
             floating_pill_layer_sync_frames: 0,
             fonts_purged_for_hibernation: false,
-            hibernation_memory_purged: false,
+            hibernation_purge_level: HibernationPurgeLevel::None,
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
@@ -204,15 +211,56 @@ impl ClashPartyNativeApp {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn shrink_macos_main_window_if_needed(&mut self, ctx: &egui::Context) {
+        if self.macos_pre_hibernate_size.is_none() {
+            let cur_size = ctx.input(|i| {
+                i.viewport()
+                    .inner_rect
+                    .map(|r| r.size())
+                    .unwrap_or_else(|| i.screen_rect().size())
+            });
+            if cur_size.x >= 320.0 && cur_size.y >= 240.0 {
+                self.macos_pre_hibernate_size = Some(cur_size);
+            }
+        }
+        // Lower min_inner_size first so AppKit does not clamp 64x64 back to 840x560,
+        // shrinking the hidden macOS Retina OpenGL/IOSurface backing store from ~45 MB to ~64 KB.
+        self.win_ctrl.set_hibernated_shrink(true);
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(64.0, 64.0)));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(64.0, 64.0)));
+    }
+
+    /// Releases main-window image/layout caches and triggers a soft working-set trim when the
+    /// main window hides to tray while a secondary viewport (such as the Desktop Widget) stays
+    /// open. Preserves the loaded CJK font atlas so the active widget keeps rendering cleanly.
+    fn purge_main_window_resources(&mut self, ctx: &egui::Context, release_window_on_close: bool) {
+        if self.hibernation_purge_level != HibernationPurgeLevel::None {
+            return;
+        }
+        self.hibernation_purge_level = HibernationPurgeLevel::MainWindowHiddenOnly;
+        ctx.forget_all_images();
+        ctx.memory_mut(|mem| {
+            let _ = std::mem::take(&mut mem.caches);
+        });
+        #[cfg(target_os = "macos")]
+        if release_window_on_close {
+            self.shrink_macos_main_window_if_needed(ctx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = release_window_on_close;
+        self.win_ctrl.trim_memory();
+    }
+
     fn purge_resources_for_hibernation(
         &mut self,
         ctx: &egui::Context,
         release_window_on_close: bool,
     ) {
-        if self.hibernation_memory_purged {
+        if self.hibernation_purge_level == HibernationPurgeLevel::FullHibernation {
             return;
         }
-        self.hibernation_memory_purged = true;
+        self.hibernation_purge_level = HibernationPurgeLevel::FullHibernation;
         ctx.forget_all_images();
         ctx.memory_mut(|mem| {
             let _ = std::mem::take(&mut mem.caches);
@@ -226,30 +274,93 @@ impl ClashPartyNativeApp {
                 self.fonts_purged_for_hibernation = true;
             }
             #[cfg(target_os = "macos")]
-            {
-                let cur_size = ctx.input(|i| {
-                    i.viewport()
-                        .inner_rect
-                        .map(|r| r.size())
-                        .unwrap_or_else(|| i.screen_rect().size())
-                });
-                if self.macos_pre_hibernate_size.is_none()
-                    && cur_size.x >= 320.0
-                    && cur_size.y >= 240.0
-                {
-                    self.macos_pre_hibernate_size = Some(cur_size);
-                }
-                // Lower min_inner_size first so AppKit does not clamp 64x64 back to 840x560,
-                // shrinking the hidden macOS Retina OpenGL/IOSurface backing store from ~45 MB to ~64 KB.
-                self.win_ctrl.set_hibernated_shrink(true);
-                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(64.0, 64.0)));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(64.0, 64.0)));
-            }
+            self.shrink_macos_main_window_if_needed(ctx);
             self.hibernation_purge_flush_frames = 2;
+            // On Windows, `NativeWindowWaker` drives the 2 hidden flush frames via explicit
+            // `PostMessageW(WM_PAINT)` pulses so `eframe` never enters `ControlFlow::Poll`.
+            #[cfg(not(windows))]
             ctx.request_repaint_after(Duration::from_millis(80));
         } else {
             self.win_ctrl.trim_memory();
         }
+    }
+
+    fn step_hibernation_flush_frame(&mut self, ctx: &egui::Context) {
+        if self.hibernation_purge_flush_frames > 0 {
+            self.hibernation_purge_flush_frames -= 1;
+            if self.hibernation_purge_flush_frames == 0 {
+                self.win_ctrl.trim_memory();
+            } else {
+                #[cfg(not(windows))]
+                ctx.request_repaint_after(Duration::from_millis(80));
+                #[cfg(windows)]
+                let _ = ctx;
+            }
+        }
+    }
+
+    fn prepare_active_frame_resources(
+        &mut self,
+        ctx: &egui::Context,
+        woke_this_frame: bool,
+        show_desktop_widget_enabled: bool,
+        show_floating_window: bool,
+    ) {
+        let active_secondary_now =
+            has_active_secondary_viewport(show_desktop_widget_enabled, show_floating_window);
+        if woke_this_frame || !self.hidden_to_tray || active_secondary_now {
+            self.ensure_fonts_loaded(ctx);
+        }
+        if woke_this_frame || !self.hidden_to_tray {
+            self.hibernation_purge_level = HibernationPurgeLevel::None;
+        } else if self.hibernation_purge_level == HibernationPurgeLevel::FullHibernation {
+            self.hibernation_purge_level = HibernationPurgeLevel::MainWindowHiddenOnly;
+        }
+        self.hibernation_purge_flush_frames = 0;
+        self.ui_hibernating.store(false, Ordering::Release);
+    }
+
+    fn finish_hidden_or_minimized_frame(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &UiSnapshot,
+        is_minimized: bool,
+        woke_this_frame: bool,
+    ) -> bool {
+        let effective_minimized = self.is_minimized_for_hibernation(is_minimized);
+        if woke_this_frame || !(self.hidden_to_tray || effective_minimized) {
+            return false;
+        }
+
+        if has_active_secondary_viewport(
+            snap.app_config.show_desktop_widget,
+            snap.app_config.show_floating_window,
+        ) {
+            if self.hidden_to_tray {
+                self.purge_main_window_resources(ctx, snap.app_config.release_window_on_close);
+            }
+            // Desktop widget runs as an independent `ViewportClass::Deferred` viewport with its
+            // own 1s timer; only non-Windows immediate floating pill requires periodic root ticks.
+            if !cfg!(windows) && snap.app_config.show_floating_window {
+                ctx.request_repaint_after(Duration::from_millis(1000));
+            }
+        } else {
+            let entering_full_hibernation =
+                self.hibernation_purge_level != HibernationPurgeLevel::FullHibernation;
+            if self.hidden_to_tray {
+                self.purge_resources_for_hibernation(ctx, snap.app_config.release_window_on_close);
+            }
+            let was_hibernating = self.ui_hibernating.swap(true, Ordering::AcqRel);
+            if self.hidden_to_tray && entering_full_hibernation {
+                self.win_ctrl
+                    .schedule_hibernation_trim(snap.app_config.release_window_on_close);
+            } else if cfg!(windows) && effective_minimized && !was_hibernating {
+                // Drain `ROOT.outstanding` from secondary-viewport `Close` commands on a
+                // minimized (`IsIconic`) Windows root without trimming working set.
+                self.win_ctrl.schedule_hibernation_trim(false);
+            }
+        }
+        true
     }
 
     fn handle_close_action(
@@ -278,6 +389,8 @@ impl ClashPartyNativeApp {
             );
             if should_hibernate {
                 self.purge_resources_for_hibernation(ctx, snap.app_config.release_window_on_close);
+            } else {
+                self.purge_main_window_resources(ctx, snap.app_config.release_window_on_close);
             }
             self.ui_hibernating
                 .store(should_hibernate, Ordering::Release);
@@ -295,7 +408,7 @@ impl ClashPartyNativeApp {
 
     fn wake_main_window(&mut self, ctx: &egui::Context) {
         self.ensure_fonts_loaded(ctx);
-        self.hibernation_memory_purged = false;
+        self.hibernation_purge_level = HibernationPurgeLevel::None;
         self.hibernation_purge_flush_frames = 0;
 
         #[cfg(target_os = "macos")]
@@ -390,7 +503,10 @@ impl ClashPartyNativeApp {
                         prefs_dirty = true;
                     }
                     self.desktop_widget.close_viewport(ctx, &self.data_dir);
-                    ctx.request_repaint();
+                    self.win_ctrl.set_desktop_widget_open(false);
+                    if !cfg!(windows) || !self.hidden_to_tray {
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -402,7 +518,9 @@ impl ClashPartyNativeApp {
                 w.app_config = next_cfg.clone();
             }
             let _ = self.cmd_tx.send(prefs_command_from_config(&next_cfg));
-            ctx.request_repaint();
+            if !cfg!(windows) || !self.hidden_to_tray {
+                ctx.request_repaint();
+            }
             if next_cfg.show_desktop_widget {
                 ctx.request_repaint_of(desktop_widget_viewport_id());
             }
@@ -430,6 +548,8 @@ impl ClashPartyNativeApp {
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         if !has_secondary {
             self.purge_resources_for_hibernation(ctx, release_window_on_close);
+        } else {
+            self.purge_main_window_resources(ctx, release_window_on_close);
         }
     }
 
@@ -588,7 +708,7 @@ impl ClashPartyNativeApp {
 
                     let raw_ver = snap.display_version.trim().trim_start_matches('v');
                     let ver_label = if raw_ver.is_empty() {
-                        "Rust v2.0.5.8".to_string()
+                        "Rust v2.0.5.9".to_string()
                     } else {
                         format!("Rust v{raw_ver}")
                     };
@@ -1429,21 +1549,16 @@ impl eframe::App for ClashPartyNativeApp {
             if self.hidden_to_tray {
                 self.purge_resources_for_hibernation(ctx, release_window_on_close);
             }
-            if self.hibernation_purge_flush_frames > 0 {
-                self.hibernation_purge_flush_frames -= 1;
-                if self.hibernation_purge_flush_frames == 0 {
-                    self.win_ctrl.trim_memory();
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(80));
-                }
-            }
+            self.step_hibernation_flush_frame(ctx);
             self.ui_hibernating.store(true, Ordering::Release);
             return;
         }
-        self.ensure_fonts_loaded(ctx);
-        self.hibernation_memory_purged = false;
-        self.hibernation_purge_flush_frames = 0;
-        self.ui_hibernating.store(false, Ordering::Release);
+        self.prepare_active_frame_resources(
+            ctx,
+            woke_this_frame,
+            show_desktop_widget_enabled,
+            show_floating_window,
+        );
 
         let mut snap = self.snapshot.read().clone();
         if snap.show_window_requested || snap.open_command_palette_requested {
@@ -1490,18 +1605,11 @@ impl eframe::App for ClashPartyNativeApp {
         {
             woke_this_frame = true;
         }
+        self.win_ctrl
+            .set_desktop_widget_open(self.desktop_widget.is_open());
 
         // Zero-repaint hibernation when main window is closed to tray or minimized
-        let effective_minimized = self.is_minimized_for_hibernation(is_minimized);
-        if !woke_this_frame && (self.hidden_to_tray || effective_minimized) {
-            if has_active_secondary_viewport(
-                snap.app_config.show_desktop_widget,
-                snap.app_config.show_floating_window,
-            ) {
-                ctx.request_repaint_after(Duration::from_millis(1000));
-            } else {
-                self.ui_hibernating.store(true, Ordering::Release);
-            }
+        if self.finish_hidden_or_minimized_frame(ctx, &snap, is_minimized, woke_this_frame) {
             return;
         }
 
@@ -2484,6 +2592,9 @@ mod tests {
         frame_chrome_syncs: parking_lot::Mutex<Vec<bool>>,
         floating_pill_sync_count: std::sync::atomic::AtomicUsize,
         trim_memory_count: std::sync::atomic::AtomicUsize,
+        hibernation_trim_schedule_count: std::sync::atomic::AtomicUsize,
+        last_hibernation_trim_release: AtomicBool,
+        desktop_widget_open: AtomicBool,
         hibernated_shrink: AtomicBool,
     }
 
@@ -2496,6 +2607,9 @@ mod tests {
                 frame_chrome_syncs: parking_lot::Mutex::new(Vec::new()),
                 floating_pill_sync_count: std::sync::atomic::AtomicUsize::new(0),
                 trim_memory_count: std::sync::atomic::AtomicUsize::new(0),
+                hibernation_trim_schedule_count: std::sync::atomic::AtomicUsize::new(0),
+                last_hibernation_trim_release: AtomicBool::new(false),
+                desktop_widget_open: AtomicBool::new(false),
                 hibernated_shrink: AtomicBool::new(false),
             }
         }
@@ -2534,6 +2648,15 @@ mod tests {
         }
         fn trim_memory(&self) {
             self.trim_memory_count.fetch_add(1, Ordering::AcqRel);
+        }
+        fn set_desktop_widget_open(&self, open: bool) {
+            self.desktop_widget_open.store(open, Ordering::Release);
+        }
+        fn schedule_hibernation_trim(&self, release_window_on_close: bool) {
+            self.last_hibernation_trim_release
+                .store(release_window_on_close, Ordering::Release);
+            self.hibernation_trim_schedule_count
+                .fetch_add(1, Ordering::AcqRel);
         }
         fn set_hibernated_shrink(&self, shrunk: bool) {
             self.hibernated_shrink.store(shrunk, Ordering::Release);
@@ -2680,7 +2803,7 @@ items:
             floating_pill_was_visible: false,
             floating_pill_layer_sync_frames: 0,
             fonts_purged_for_hibernation: false,
-            hibernation_memory_purged: false,
+            hibernation_purge_level: HibernationPurgeLevel::None,
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
@@ -2790,7 +2913,7 @@ items:
             floating_pill_was_visible: false,
             floating_pill_layer_sync_frames: 0,
             fonts_purged_for_hibernation: false,
-            hibernation_memory_purged: false,
+            hibernation_purge_level: HibernationPurgeLevel::None,
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
@@ -2961,7 +3084,7 @@ items:
             floating_pill_was_visible: false,
             floating_pill_layer_sync_frames: 0,
             fonts_purged_for_hibernation: false,
-            hibernation_memory_purged: false,
+            hibernation_purge_level: HibernationPurgeLevel::None,
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
@@ -3129,7 +3252,7 @@ items:
             floating_pill_was_visible: false,
             floating_pill_layer_sync_frames: 0,
             fonts_purged_for_hibernation: false,
-            hibernation_memory_purged: false,
+            hibernation_purge_level: HibernationPurgeLevel::None,
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
@@ -3354,7 +3477,7 @@ items:
             floating_pill_was_visible: false,
             floating_pill_layer_sync_frames: 0,
             fonts_purged_for_hibernation: false,
-            hibernation_memory_purged: false,
+            hibernation_purge_level: HibernationPurgeLevel::None,
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
@@ -3462,7 +3585,7 @@ items:
             floating_pill_was_visible: false,
             floating_pill_layer_sync_frames: 0,
             fonts_purged_for_hibernation: false,
-            hibernation_memory_purged: false,
+            hibernation_purge_level: HibernationPurgeLevel::None,
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
@@ -3492,20 +3615,20 @@ items:
             app.handle_close_action(ctx, &mut snap_copy, false);
         });
         assert!(app.hidden_to_tray);
-        assert!(app.hibernation_memory_purged);
+        assert_eq!(
+            app.hibernation_purge_level,
+            HibernationPurgeLevel::FullHibernation
+        );
         assert!(app.fonts_purged_for_hibernation);
         assert_eq!(app.hibernation_purge_flush_frames, 2);
         assert_eq!(ctrl_concrete.trim_memory_count.load(Ordering::Acquire), 0);
 
         // 2. Two idle hidden flush steps drain TexturesDelta and trigger trim_memory() exactly once.
-        for _ in 0..2 {
-            if app.hibernation_purge_flush_frames > 0 {
-                app.hibernation_purge_flush_frames -= 1;
-                if app.hibernation_purge_flush_frames == 0 {
-                    app.win_ctrl.trim_memory();
-                }
-            }
-        }
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.step_hibernation_flush_frame(ctx);
+            assert_eq!(ctrl_concrete.trim_memory_count.load(Ordering::Acquire), 0);
+            app.step_hibernation_flush_frame(ctx);
+        });
         assert_eq!(ctrl_concrete.trim_memory_count.load(Ordering::Acquire), 1);
 
         // 3. Re-calling purge while already purged is idempotent (no duplicate trim).
@@ -3520,8 +3643,164 @@ items:
         });
         assert!(!app.hidden_to_tray);
         assert!(!app.fonts_purged_for_hibernation);
-        assert!(!app.hibernation_memory_purged);
+        assert_eq!(app.hibernation_purge_level, HibernationPurgeLevel::None);
         assert!(!ctrl_concrete.hibernated_shrink.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn closing_main_with_widget_and_later_closing_widget_releases_memory_progressively() {
+        let mut snap = build_rich_test_snapshot();
+        snap.app_config.release_window_on_close = true;
+        snap.app_config.show_desktop_widget = true;
+        snap.app_config.show_floating_window = false;
+        let snapshot = Arc::new(RwLock::new(snap));
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel::<CoreCommand>();
+        let ui_hibernating = Arc::new(AtomicBool::new(false));
+        let ctrl_concrete = Arc::new(HeadlessWinCtrl::new(true));
+        let win_ctrl: Arc<dyn WindowController> = ctrl_concrete.clone();
+
+        let ctx = egui::Context::default();
+        let mut app = ClashPartyNativeApp {
+            snapshot: Arc::clone(&snapshot),
+            cmd_tx,
+            data_dir: PathBuf::from("."),
+            current_page: NavPage::Proxies,
+            palette: ThemePalette::studio_cream_light(),
+            applied_theme_key: Some((ThemeMode::Light, false)),
+            last_use_window_frame: None,
+            floating_pill_was_visible: false,
+            floating_pill_layer_sync_frames: 0,
+            fonts_purged_for_hibernation: false,
+            hibernation_purge_level: HibernationPurgeLevel::None,
+            hibernation_purge_flush_frames: 0,
+            macos_pre_hibernate_size: None,
+            macos_pending_show_after_resize: false,
+            tray_available: true,
+            hidden_to_tray: false,
+            last_wake_at: None,
+            ui_hibernating: Arc::clone(&ui_hibernating),
+            win_ctrl,
+            shutdown_dispatched: false,
+            desktop_widget: DesktopWidgetState::default(),
+            command_palette: CommandPaletteState::default(),
+            proxies_view: ProxiesViewState::default(),
+            profiles_view: ProfilesViewState::default(),
+            overrides_view: OverridesViewState::default(),
+            connections_view: ConnectionsViewState::default(),
+            rules_view: RulesViewState::default(),
+            network_view: NetworkViewState::default(),
+            traffic_logs_view: TrafficLogsViewState::default(),
+            settings_view: SettingsViewState::default(),
+            dismissed_toast_ids: HashSet::new(),
+            local_toast: None,
+        };
+
+        // 1. Close main window while Desktop Widget is open:
+        //    must purge main-window caches and trim working set while keeping CJK fonts warm.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut snap_copy = app.snapshot.read().clone();
+            app.handle_close_action(ctx, &mut snap_copy, false);
+        });
+        assert!(app.hidden_to_tray);
+        assert_eq!(
+            app.hibernation_purge_level,
+            HibernationPurgeLevel::MainWindowHiddenOnly
+        );
+        assert!(
+            !app.fonts_purged_for_hibernation,
+            "CJK fonts must remain loaded while Desktop Widget is still open"
+        );
+        assert!(!ui_hibernating.load(Ordering::Acquire));
+        assert_eq!(
+            ctrl_concrete.trim_memory_count.load(Ordering::Acquire),
+            1,
+            "closing main window with active widget must immediately trim working set"
+        );
+        assert!(
+            ctrl_concrete.last_trim.load(Ordering::Acquire),
+            "hide_to_tray must receive release_window_on_close=true to schedule delayed trims"
+        );
+
+        // 2. Later close Desktop Widget while main window remains hidden:
+        //    must upgrade purge level to FullHibernation, drop CJK fonts, arm 2 flush frames,
+        //    set ui_hibernating = true, and schedule post-teardown hibernation trim.
+        app.snapshot.write().app_config.show_desktop_widget = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let snap_copy = app.snapshot.read().clone();
+            let handled = app.finish_hidden_or_minimized_frame(ctx, &snap_copy, false, false);
+            assert!(handled);
+        });
+        assert_eq!(
+            app.hibernation_purge_level,
+            HibernationPurgeLevel::FullHibernation
+        );
+        assert!(
+            app.fonts_purged_for_hibernation,
+            "closing last Desktop Widget while hidden must purge heavy CJK font atlas"
+        );
+        assert_eq!(app.hibernation_purge_flush_frames, 2);
+        assert!(ui_hibernating.load(Ordering::Acquire));
+        assert_eq!(
+            ctrl_concrete
+                .hibernation_trim_schedule_count
+                .load(Ordering::Acquire),
+            1,
+            "entering deep hibernation after closing widget must schedule flush + delayed trim"
+        );
+        assert!(
+            ctrl_concrete
+                .last_hibernation_trim_release
+                .load(Ordering::Acquire),
+            "schedule_hibernation_trim must receive release_window_on_close=true"
+        );
+
+        // 3. Repeated hidden frames while already in FullHibernation must NOT duplicate trim scheduling.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let snap_copy = app.snapshot.read().clone();
+            assert!(app.finish_hidden_or_minimized_frame(ctx, &snap_copy, false, false));
+        });
+        assert_eq!(
+            ctrl_concrete
+                .hibernation_trim_schedule_count
+                .load(Ordering::Acquire),
+            1,
+            "repeated hidden frames in FullHibernation must not reschedule hibernation trim"
+        );
+
+        // 4. Reopening Desktop Widget from FullHibernation while main stays hidden restores CJK
+        //    fonts and downgrades purge level back to MainWindowHiddenOnly.
+        app.snapshot.write().app_config.show_desktop_widget = true;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.prepare_active_frame_resources(ctx, false, true, false);
+        });
+        assert!(
+            !app.fonts_purged_for_hibernation,
+            "reopening Desktop Widget while main stays hidden must reload CJK fonts"
+        );
+        assert_eq!(
+            app.hibernation_purge_level,
+            HibernationPurgeLevel::MainWindowHiddenOnly
+        );
+        assert!(!ui_hibernating.load(Ordering::Acquire));
+
+        // 5. External tray hide (`apply_external_hide_to_tray`) with Desktop Widget open also trims
+        //    main-window caches while keeping CJK fonts warm.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.wake_main_window(ctx);
+            app.snapshot.write().hide_window_requested = true;
+            app.apply_external_hide_to_tray(ctx);
+        });
+        assert!(app.hidden_to_tray);
+        assert_eq!(
+            app.hibernation_purge_level,
+            HibernationPurgeLevel::MainWindowHiddenOnly
+        );
+        assert!(!app.fonts_purged_for_hibernation);
+        assert_eq!(
+            ctrl_concrete.trim_memory_count.load(Ordering::Acquire),
+            2,
+            "external tray hide with active widget must trim main-window memory immediately"
+        );
     }
 
     #[test]

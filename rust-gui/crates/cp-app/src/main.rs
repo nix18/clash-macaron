@@ -20,6 +20,12 @@ const RELEASE_REPO: &str = match option_env!("CP_RELEASE_REPO") {
 };
 const DELAYED_TRIM_FIRST_MS: u64 = 450;
 const DELAYED_TRIM_SECOND_DELTA_MS: u64 = 1_550;
+#[cfg(windows)]
+const HIDDEN_FLUSH_FIRST_MS: u64 = 80;
+#[cfg(windows)]
+const HIDDEN_FLUSH_SECOND_DELTA_MS: u64 = 100;
+#[cfg(windows)]
+const HIDDEN_PAINT_RETRY_DEBOUNCE_MS: u64 = 40;
 
 #[derive(Debug, Default)]
 struct CliOptions {
@@ -356,32 +362,117 @@ fn now_unix_ms() -> u64 {
 
 fn should_execute_delayed_trim(
     trim_generation: &AtomicU64,
-    ui_hibernating: &AtomicBool,
+    main_window_hidden: &AtomicBool,
     expected_gen: u64,
 ) -> bool {
     trim_generation.load(Ordering::Acquire) == expected_gen
-        && ui_hibernating.load(Ordering::Acquire)
+        && main_window_hidden.load(Ordering::Acquire)
 }
 
 async fn run_delayed_trim_sequence<F: FnMut() + Send>(
     trim_generation: Arc<AtomicU64>,
-    ui_hibernating: Arc<AtomicBool>,
+    main_window_hidden: Arc<AtomicBool>,
     expected_gen: u64,
     first_delay: Duration,
     second_delay: Duration,
     mut trim_fn: F,
 ) {
     tokio::time::sleep(first_delay).await;
-    if !should_execute_delayed_trim(&trim_generation, &ui_hibernating, expected_gen) {
+    if !should_execute_delayed_trim(&trim_generation, &main_window_hidden, expected_gen) {
         return;
     }
     trim_fn();
 
     tokio::time::sleep(second_delay).await;
-    if !should_execute_delayed_trim(&trim_generation, &ui_hibernating, expected_gen) {
+    if !should_execute_delayed_trim(&trim_generation, &main_window_hidden, expected_gen) {
         return;
     }
     trim_fn();
+}
+
+#[cfg(windows)]
+fn is_hwnd_iconic(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    // SAFETY: Thread-safe read-only Win32 query of minimized (`WS_MINIMIZE`) state.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(
+            hwnd_raw as windows_sys::Win32::Foundation::HWND,
+        ) != 0
+    }
+}
+
+#[cfg(windows)]
+fn should_execute_hidden_flush(
+    trim_generation: &AtomicU64,
+    main_window_hidden: &AtomicBool,
+    hwnd_raw: &AtomicIsize,
+    ui_hibernating: &AtomicBool,
+    expected_gen: u64,
+    require_hibernating: bool,
+) -> bool {
+    let suppressed = main_window_hidden.load(Ordering::Acquire)
+        || is_hwnd_iconic(hwnd_raw.load(Ordering::Acquire));
+    trim_generation.load(Ordering::Acquire) == expected_gen
+        && suppressed
+        && (!require_hibernating || ui_hibernating.load(Ordering::Acquire))
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+async fn run_hidden_flush_sequence<F: FnMut() + Send>(
+    trim_generation: Arc<AtomicU64>,
+    main_window_hidden: Arc<AtomicBool>,
+    hwnd_raw: Arc<AtomicIsize>,
+    ui_hibernating: Arc<AtomicBool>,
+    expected_gen: u64,
+    require_hibernating: bool,
+    first_delay: Duration,
+    second_delay: Duration,
+    mut flush_fn: F,
+) {
+    tokio::time::sleep(first_delay).await;
+    if !should_execute_hidden_flush(
+        &trim_generation,
+        &main_window_hidden,
+        &hwnd_raw,
+        &ui_hibernating,
+        expected_gen,
+        require_hibernating,
+    ) {
+        return;
+    }
+    flush_fn();
+
+    tokio::time::sleep(second_delay).await;
+    if !should_execute_hidden_flush(
+        &trim_generation,
+        &main_window_hidden,
+        &hwnd_raw,
+        &ui_hibernating,
+        expected_gen,
+        require_hibernating,
+    ) {
+        return;
+    }
+    flush_fn();
+}
+
+#[cfg(windows)]
+fn post_hidden_root_paint(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
+    // SAFETY: Queues an explicit non-blocking `WM_PAINT` directly to the owning UI thread's
+    // message queue (`QS_POSTMESSAGE`), bypassing Win32's `QS_PAINT` visibility gate (`RedrawWindow`
+    // is ignored while `SW_HIDE`). `winit`'s `WM_PAINT` handler emits `WindowEvent::RedrawRequested`
+    // without showing or focusing the hidden main window (zero visual flash).
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_PAINT};
+        let _ = PostMessageW(hwnd, WM_PAINT, 0, 0);
+    }
 }
 
 #[cfg(windows)]
@@ -493,6 +584,7 @@ mod windows_desktop_widget {
 
     struct FindWidgetCtx {
         pid: u32,
+        ui_tid: u32,
         main_hwnd: isize,
         expected_title: Vec<u16>,
         found: isize,
@@ -504,8 +596,10 @@ mod windows_desktop_widget {
             return 1;
         }
         let mut pid: u32 = 0;
-        let _ = GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid != ctx.pid {
+        let tid = GetWindowThreadProcessId(hwnd, &mut pid);
+        // Strictly restrict `GetWindowTextW` to the main UI thread so we never issue a blocking
+        // cross-thread `WM_GETTEXT` to `cp-win32-tray` or `cp-floating-capsule` HWNDs.
+        if pid != ctx.pid || (ctx.ui_tid != 0 && tid != ctx.ui_tid) {
             return 1;
         }
         let mut buf = [0u16; 128];
@@ -519,16 +613,22 @@ mod windows_desktop_widget {
 
     fn find_widget_hwnd(main_hwnd_raw: isize) -> Option<HWND> {
         let expected_title: Vec<u16> = DESKTOP_WIDGET_WINDOW_TITLE.encode_utf16().collect();
+        let ui_tid = if main_hwnd_raw != 0 {
+            // SAFETY: Thread-safe read-only query of `main_hwnd`'s owning UI thread ID.
+            unsafe { GetWindowThreadProcessId(main_hwnd_raw as HWND, ptr::null_mut()) }
+        } else {
+            0
+        };
         let cached = CACHED_WIDGET_HWND.load(Ordering::Acquire);
         if cached != 0 && cached != main_hwnd_raw {
-            // SAFETY: Verifies cached HWND is still alive, owned by this process, and still
-            // carries the exact desktop-widget title (guards against Win32 handle recycling).
+            // SAFETY: Verifies cached HWND is still alive, owned by the UI thread of this process,
+            // and still carries the exact desktop-widget title (guards against handle recycling).
             unsafe {
                 let hwnd = cached as HWND;
                 if IsWindow(hwnd) != 0 {
                     let mut pid: u32 = 0;
-                    let _ = GetWindowThreadProcessId(hwnd, &mut pid);
-                    if pid == GetCurrentProcessId() {
+                    let tid = GetWindowThreadProcessId(hwnd, &mut pid);
+                    if pid == GetCurrentProcessId() && (ui_tid == 0 || tid == ui_tid) {
                         let mut buf = [0u16; 128];
                         let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
                         if len > 0 && buf[..len as usize] == expected_title[..] {
@@ -542,6 +642,7 @@ mod windows_desktop_widget {
 
         let mut ctx = FindWidgetCtx {
             pid: unsafe { GetCurrentProcessId() },
+            ui_tid,
             main_hwnd: main_hwnd_raw,
             expected_title,
             found: 0,
@@ -2153,11 +2254,13 @@ mod macos_native {
 /// Thread-safe native OS window & clipboard bridge solving Win32 hidden-window `WM_PAINT`
 /// wake deadlocks, close-from-tray hangs, working-set hibernation, and cross-thread clipboard copy.
 struct NativeWindowWaker {
-    hwnd_raw: AtomicIsize,
+    hwnd_raw: Arc<AtomicIsize>,
     egui_ctx: Mutex<Option<egui::Context>>,
     visible_flag: AtomicBool,
-    main_window_hidden: AtomicBool,
+    main_window_hidden: Arc<AtomicBool>,
     last_show_ms: AtomicU64,
+    #[cfg(windows)]
+    last_hidden_paint_ms: AtomicU64,
     ui_hibernating: Arc<AtomicBool>,
     trim_generation: Arc<AtomicU64>,
     cached_system_theme: AtomicU8,
@@ -2166,6 +2269,8 @@ struct NativeWindowWaker {
     #[cfg(not(any(windows, target_os = "linux")))]
     tray_sync_pending: AtomicBool,
     last_widget_visible: AtomicBool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    widget_viewport_open: AtomicBool,
     rt_handle: Option<tokio::runtime::Handle>,
     snapshot: cp_ui::tray::SharedUiSnapshot,
 }
@@ -2178,11 +2283,13 @@ impl NativeWindowWaker {
         rt_handle: Option<tokio::runtime::Handle>,
     ) -> Self {
         Self {
-            hwnd_raw: AtomicIsize::new(0),
+            hwnd_raw: Arc::new(AtomicIsize::new(0)),
             egui_ctx: Mutex::new(None),
             visible_flag: AtomicBool::new(initial_visible),
-            main_window_hidden: AtomicBool::new(!initial_visible),
+            main_window_hidden: Arc::new(AtomicBool::new(!initial_visible)),
             last_show_ms: AtomicU64::new(if initial_visible { now_unix_ms() } else { 0 }),
+            #[cfg(windows)]
+            last_hidden_paint_ms: AtomicU64::new(0),
             ui_hibernating,
             trim_generation: Arc::new(AtomicU64::new(0)),
             cached_system_theme: AtomicU8::new(0),
@@ -2191,9 +2298,27 @@ impl NativeWindowWaker {
             #[cfg(not(any(windows, target_os = "linux")))]
             tray_sync_pending: AtomicBool::new(false),
             last_widget_visible: AtomicBool::new(false),
+            widget_viewport_open: AtomicBool::new(false),
             rt_handle,
             snapshot,
         }
+    }
+
+    #[cfg(windows)]
+    fn post_hidden_root_paint_throttled(&self, immediate: bool) {
+        let raw = self.hwnd_raw.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        let now = now_unix_ms();
+        if !immediate {
+            let prev = self.last_hidden_paint_ms.load(Ordering::Acquire);
+            if now.saturating_sub(prev) < HIDDEN_PAINT_RETRY_DEBOUNCE_MS {
+                return;
+            }
+        }
+        self.last_hidden_paint_ms.store(now, Ordering::Release);
+        post_hidden_root_paint(raw);
     }
 
     fn is_main_window_hidden(&self) -> bool {
@@ -2266,19 +2391,87 @@ impl NativeWindowWaker {
         }
     }
 
-    fn schedule_delayed_trim(&self, expected_gen: u64) {
-        let trim_gen = Arc::clone(&self.trim_generation);
-        let hibernating = Arc::clone(&self.ui_hibernating);
-
+    fn schedule_hidden_settle_and_trim(
+        &self,
+        expected_gen: u64,
+        schedule_working_set_trim: bool,
+        require_hibernating_for_flush: bool,
+    ) {
         let rt = self
             .rt_handle
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok());
 
+        // On Windows, always schedule 2 short hidden `WM_PAINT` settle/flush pulses when a live
+        // main HWND is hidden so any pending `egui` `outstanding` repaint (e.g. from `CancelClose`,
+        // `Visible(false)`, `Close`, or `FontDefinitions::default()`) drains to `0` and restores
+        // `ControlFlow::Wait` (0% CPU) while flushing freed GPU textures before working-set trim.
+        #[cfg(windows)]
+        if self.hwnd_raw.load(Ordering::Acquire) != 0 {
+            let flush_gen = Arc::clone(&self.trim_generation);
+            let flush_hidden = Arc::clone(&self.main_window_hidden);
+            let flush_hib = Arc::clone(&self.ui_hibernating);
+            let hwnd_ref = Arc::clone(&self.hwnd_raw);
+            if let Some(handle) = rt.as_ref() {
+                let hwnd_for_fn = Arc::clone(&hwnd_ref);
+                handle.spawn(run_hidden_flush_sequence(
+                    flush_gen,
+                    flush_hidden,
+                    hwnd_ref,
+                    flush_hib,
+                    expected_gen,
+                    require_hibernating_for_flush,
+                    Duration::from_millis(HIDDEN_FLUSH_FIRST_MS),
+                    Duration::from_millis(HIDDEN_FLUSH_SECOND_DELTA_MS),
+                    move || {
+                        post_hidden_root_paint(hwnd_for_fn.load(Ordering::Acquire));
+                    },
+                ));
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("cp-win-flush".to_string())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_millis(HIDDEN_FLUSH_FIRST_MS));
+                        if !should_execute_hidden_flush(
+                            &flush_gen,
+                            &flush_hidden,
+                            &hwnd_ref,
+                            &flush_hib,
+                            expected_gen,
+                            require_hibernating_for_flush,
+                        ) {
+                            return;
+                        }
+                        post_hidden_root_paint(hwnd_ref.load(Ordering::Acquire));
+
+                        std::thread::sleep(Duration::from_millis(HIDDEN_FLUSH_SECOND_DELTA_MS));
+                        if !should_execute_hidden_flush(
+                            &flush_gen,
+                            &flush_hidden,
+                            &hwnd_ref,
+                            &flush_hib,
+                            expected_gen,
+                            require_hibernating_for_flush,
+                        ) {
+                            return;
+                        }
+                        post_hidden_root_paint(hwnd_ref.load(Ordering::Acquire));
+                    });
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = require_hibernating_for_flush;
+
+        if !schedule_working_set_trim {
+            return;
+        }
+
+        let trim_gen = Arc::clone(&self.trim_generation);
+        let main_hidden = Arc::clone(&self.main_window_hidden);
         if let Some(handle) = rt {
             handle.spawn(run_delayed_trim_sequence(
                 trim_gen,
-                hibernating,
+                main_hidden,
                 expected_gen,
                 Duration::from_millis(DELAYED_TRIM_FIRST_MS),
                 Duration::from_millis(DELAYED_TRIM_SECOND_DELTA_MS),
@@ -2289,13 +2482,13 @@ impl NativeWindowWaker {
                 .name("cp-ws-trim".to_string())
                 .spawn(move || {
                     std::thread::sleep(Duration::from_millis(DELAYED_TRIM_FIRST_MS));
-                    if !should_execute_delayed_trim(&trim_gen, &hibernating, expected_gen) {
+                    if !should_execute_delayed_trim(&trim_gen, &main_hidden, expected_gen) {
                         return;
                     }
                     cp_core::platform::trim_current_process_working_set();
 
                     std::thread::sleep(Duration::from_millis(DELAYED_TRIM_SECOND_DELTA_MS));
-                    if !should_execute_delayed_trim(&trim_gen, &hibernating, expected_gen) {
+                    if !should_execute_delayed_trim(&trim_gen, &main_hidden, expected_gen) {
                         return;
                     }
                     cp_core::platform::trim_current_process_working_set();
@@ -2384,20 +2577,25 @@ impl WindowController for NativeWindowWaker {
         self.visible_flag.store(false, Ordering::Release);
         self.main_window_hidden.store(true, Ordering::Release);
         self.last_show_ms.store(0, Ordering::Release);
-        let should_hibernate = {
+        // Perform atomic visibility/hibernation updates while holding the snapshot write lock so
+        // concurrent `request_repaint()` readers can never clobber `last_widget_visible` or
+        // `ui_hibernating` with stale pre-hide values (zero TOCTOU).
+        let (should_hibernate, trim_gen) = {
             let mut w = self.snapshot.write();
             w.show_window_requested = false;
             w.open_command_palette_requested = false;
             w.hide_window_requested = true;
-            !w.app_config.show_desktop_widget
-                && (cfg!(windows) || !w.app_config.show_floating_window)
+            let show_widget = w.app_config.show_desktop_widget;
+            let hibernate = !show_widget && (cfg!(windows) || !w.app_config.show_floating_window);
+            self.last_widget_visible
+                .store(show_widget, Ordering::Release);
+            self.ui_hibernating.store(hibernate, Ordering::Release);
+            let gen = self.trim_generation.fetch_add(1, Ordering::AcqRel) + 1;
+            (hibernate, gen)
         };
-        self.ui_hibernating
-            .store(should_hibernate, Ordering::Release);
-        let trim_gen = self.trim_generation.fetch_add(1, Ordering::AcqRel) + 1;
 
         #[cfg(windows)]
-        {
+        let handled_native_hide = {
             let raw = self.hwnd_raw.load(Ordering::Acquire);
             if raw != 0 {
                 let hwnd = raw as windows_sys::Win32::Foundation::HWND;
@@ -2406,22 +2604,32 @@ impl WindowController for NativeWindowWaker {
                     use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE};
                     let _ = ShowWindowAsync(hwnd, SW_HIDE);
                 }
+                // Drive the hidden root directly with `WM_PAINT` (without queuing a trailing
+                // `UserEvent::RequestRepaint` via `egui`, which would trigger `ControlFlow::Poll`
+                // once `WS_VISIBLE` is cleared).
+                post_hidden_root_paint(raw);
+                true
+            } else {
+                false
             }
-        }
+        };
 
         #[cfg(not(windows))]
-        let _ = &self.hwnd_raw;
+        let handled_native_hide = {
+            let _ = &self.hwnd_raw;
+            false
+        };
 
-        if let Ok(guard) = self.egui_ctx.lock() {
-            if let Some(ctx) = guard.as_ref() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                ctx.request_repaint();
+        if !handled_native_hide {
+            if let Ok(guard) = self.egui_ctx.lock() {
+                if let Some(ctx) = guard.as_ref() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    ctx.request_repaint();
+                }
             }
         }
 
-        if trim_working_set {
-            self.schedule_delayed_trim(trim_gen);
-        }
+        self.schedule_hidden_settle_and_trim(trim_gen, trim_working_set, should_hibernate);
     }
 
     fn toggle_visibility(&self, trim_working_set: bool) {
@@ -2468,60 +2676,111 @@ impl WindowController for NativeWindowWaker {
     }
 
     fn request_repaint(&self) {
-        let (
+        // Perform snapshot inspection and atomic visibility/hibernation updates inside the
+        // `snapshot.read()` guard so a concurrent writer (such as `hide_to_tray` or widget close)
+        // can never be clobbered by a stale reader thread (zero TOCTOU).
+        let dispatch = {
+            let s = self.snapshot.read();
+            let should_force_wake =
+                s.show_window_requested || s.open_command_palette_requested || s.quit_requested;
+            let show_desktop_widget = s.app_config.show_desktop_widget;
+            let show_floating_window = s.app_config.show_floating_window;
+            let needs_secondary_viewport =
+                show_desktop_widget || (!cfg!(windows) && show_floating_window);
+
+            let widget_vis_changed =
+                self.last_widget_visible.load(Ordering::Acquire) != show_desktop_widget;
+            if should_force_wake || widget_vis_changed {
+                self.ui_hibernating.store(false, Ordering::Release);
+                self.trim_generation.fetch_add(1, Ordering::AcqRel);
+            } else if needs_secondary_viewport {
+                self.ui_hibernating.store(false, Ordering::Release);
+            }
+
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let tray_sync_wake = self.ui_hibernating.load(Ordering::Acquire)
+                && !self.tray_sync_pending.swap(true, Ordering::AcqRel);
+            #[cfg(any(windows, target_os = "linux"))]
+            let tray_sync_wake = false;
+
+            if should_force_wake
+                || widget_vis_changed
+                || needs_secondary_viewport
+                || tray_sync_wake
+                || !self.ui_hibernating.load(Ordering::Acquire)
+            {
+                let prev_vis = self
+                    .last_widget_visible
+                    .swap(show_desktop_widget, Ordering::AcqRel);
+                let edge_changed = prev_vis != show_desktop_widget;
+                Some((
+                    should_force_wake,
+                    show_desktop_widget,
+                    show_floating_window,
+                    tray_sync_wake,
+                    edge_changed,
+                ))
+            } else {
+                None
+            }
+        };
+
+        let Some((
             should_force_wake,
             show_desktop_widget,
             show_floating_window,
-            needs_secondary_viewport,
-        ) = {
-            let s = self.snapshot.read();
-            (
-                s.show_window_requested || s.open_command_palette_requested || s.quit_requested,
-                s.app_config.show_desktop_widget,
-                s.app_config.show_floating_window,
-                s.app_config.show_desktop_widget
-                    || (!cfg!(windows) && s.app_config.show_floating_window),
-            )
+            tray_sync_wake,
+            edge_changed,
+        )) = dispatch
+        else {
+            return;
         };
-        let widget_vis_changed =
-            self.last_widget_visible.load(Ordering::Acquire) != show_desktop_widget;
-        if should_force_wake || widget_vis_changed {
-            self.ui_hibernating.store(false, Ordering::Release);
-            self.trim_generation.fetch_add(1, Ordering::AcqRel);
-        } else if needs_secondary_viewport {
-            self.ui_hibernating.store(false, Ordering::Release);
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let tray_sync_wake = self.ui_hibernating.load(Ordering::Acquire)
-            && !self.tray_sync_pending.swap(true, Ordering::AcqRel);
-        #[cfg(any(windows, target_os = "linux"))]
-        let tray_sync_wake = false;
 
-        if should_force_wake
-            || widget_vis_changed
-            || needs_secondary_viewport
-            || tray_sync_wake
-            || !self.ui_hibernating.load(Ordering::Acquire)
-        {
-            if let Ok(guard) = self.egui_ctx.lock() {
-                if let Some(ctx) = guard.as_ref() {
-                    let prev_vis = self
-                        .last_widget_visible
-                        .swap(show_desktop_widget, Ordering::AcqRel);
-                    let edge_changed = prev_vis != show_desktop_widget;
-                    if show_desktop_widget || edge_changed {
-                        ctx.request_repaint_of(cp_ui::desktop_widget::desktop_widget_viewport_id());
-                    }
-                    if should_force_wake
+        let hidden = self.main_window_hidden.load(Ordering::Acquire);
+        #[cfg(windows)]
+        let (raw, root_suppressed, need_hidden_root_paint) = {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw == 0 {
+                (0, hidden, false)
+            } else {
+                let suppressed = hidden || is_hwnd_iconic(raw);
+                // Use the UI-thread-updated `widget_viewport_open` atomic instead of cross-thread
+                // `GetWindowTextW` (which synchronously sends `WM_GETTEXT` and can AB-BA deadlock).
+                let widget_open = self.widget_viewport_open.load(Ordering::Acquire);
+                let need_paint = suppressed && (edge_changed || show_desktop_widget != widget_open);
+                (raw, suppressed, need_paint)
+            }
+        };
+        #[cfg(not(windows))]
+        let root_suppressed = hidden;
+
+        if let Ok(guard) = self.egui_ctx.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                if show_desktop_widget || edge_changed {
+                    ctx.request_repaint_of(cp_ui::desktop_widget::desktop_widget_viewport_id());
+                }
+                // On Windows, NEVER call `ctx.request_repaint()` for a suppressed (`SW_HIDE` or
+                // `IsIconic`) root HWND because `eframe` enters `ControlFlow::Poll` when Win32
+                // drops `RedrawWindow`; drive suppressed roots exclusively via `PostMessageW(WM_PAINT)`.
+                #[cfg(windows)]
+                let allow_egui_root_repaint = !root_suppressed || raw == 0;
+                #[cfg(not(windows))]
+                let allow_egui_root_repaint = true;
+
+                if allow_egui_root_repaint
+                    && (should_force_wake
                         || edge_changed
                         || tray_sync_wake
-                        || !self.main_window_hidden.load(Ordering::Acquire)
-                        || (!cfg!(windows) && show_floating_window)
-                    {
-                        ctx.request_repaint();
-                    }
+                        || !root_suppressed
+                        || (!cfg!(windows) && show_floating_window))
+                {
+                    ctx.request_repaint();
                 }
             }
+        }
+        #[cfg(windows)]
+        if need_hidden_root_paint {
+            self.post_hidden_root_paint_throttled(edge_changed);
         }
     }
 
@@ -2745,6 +3004,18 @@ impl WindowController for NativeWindowWaker {
 
     fn trim_memory(&self) {
         cp_core::trim_current_process_working_set();
+    }
+
+    fn set_desktop_widget_open(&self, open: bool) {
+        self.widget_viewport_open.store(open, Ordering::Release);
+    }
+
+    fn schedule_hibernation_trim(&self, release_window_on_close: bool) {
+        let trim_gen = self.trim_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        // Always schedule the 2 Windows hidden settle/flush `WM_PAINT` pulses (restoring
+        // `ControlFlow::Wait` and flushing purged fonts), and run delayed working-set trims
+        // when `release_window_on_close` is enabled.
+        self.schedule_hidden_settle_and_trim(trim_gen, release_window_on_close, true);
     }
 
     fn set_hibernated_shrink(&self, shrunk: bool) {
@@ -3392,6 +3663,9 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                     Ordering::Release,
                 );
                 win_ctrl_for_creator.hide_to_tray(init_release_on_close);
+                if init_desktop_widget {
+                    win_ctrl_for_creator.request_repaint();
+                }
             }
 
             Ok(Box::new(ClashPartyAppShell {
@@ -3611,20 +3885,20 @@ mod tests {
         assert!(waker.is_main_window_hidden());
         assert!(should_execute_delayed_trim(
             &waker.trim_generation,
-            &hib,
+            &waker.main_window_hidden,
             gen1
         ));
 
-        // 1. Genuinely drive the async 2-pass delayed trim while hibernating -> 2 passes execute
+        // 1. Genuinely drive the async 2-pass delayed trim while hidden -> 2 passes execute
         let executed_passes = Arc::new(AtomicUsize::new(0));
         rt.block_on({
             let passes = Arc::clone(&executed_passes);
             let trim_gen = Arc::clone(&waker.trim_generation);
-            let hib_ref = Arc::clone(&hib);
+            let hidden_ref = Arc::clone(&waker.main_window_hidden);
             async move {
                 run_delayed_trim_sequence(
                     trim_gen,
-                    hib_ref,
+                    hidden_ref,
                     gen1,
                     Duration::from_millis(10),
                     Duration::from_millis(20),
@@ -3638,7 +3912,7 @@ mod tests {
         assert_eq!(
             executed_passes.load(Ordering::Acquire),
             2,
-            "delayed trim sequence must execute both trim passes while hibernating"
+            "delayed trim sequence must execute both trim passes while main window is hidden"
         );
 
         // 2. Wake before first pass fires -> 0 passes execute (clean cancellation)
@@ -3650,13 +3924,13 @@ mod tests {
             let passes = Arc::clone(&cancelled_passes);
             let waker_ref = Arc::clone(&waker);
             let trim_gen = Arc::clone(&waker.trim_generation);
-            let hib_ref = Arc::clone(&hib);
+            let hidden_ref = Arc::clone(&waker.main_window_hidden);
             async move {
                 let handle = tokio::spawn(run_delayed_trim_sequence(
                     trim_gen,
-                    hib_ref,
+                    hidden_ref,
                     gen2,
-                    Duration::from_millis(20),
+                    Duration::from_millis(120),
                     Duration::from_millis(20),
                     move || {
                         passes.fetch_add(1, Ordering::AcqRel);
@@ -3676,7 +3950,7 @@ mod tests {
         assert!(!hib.load(Ordering::Acquire));
         assert!(!should_execute_delayed_trim(
             &waker.trim_generation,
-            &hib,
+            &waker.main_window_hidden,
             gen2
         ));
 
@@ -3688,11 +3962,11 @@ mod tests {
             let passes = Arc::clone(&partial_passes);
             let waker_ref = Arc::clone(&waker);
             let trim_gen = Arc::clone(&waker.trim_generation);
-            let hib_ref = Arc::clone(&hib);
+            let hidden_ref = Arc::clone(&waker.main_window_hidden);
             async move {
                 run_delayed_trim_sequence(
                     trim_gen,
-                    hib_ref,
+                    hidden_ref,
                     gen_between,
                     Duration::from_millis(10),
                     Duration::from_millis(20),
@@ -3717,12 +3991,12 @@ mod tests {
         assert!(waker.is_main_window_hidden());
         assert!(!should_execute_delayed_trim(
             &waker.trim_generation,
-            &hib,
+            &waker.main_window_hidden,
             gen1
         ));
         assert!(should_execute_delayed_trim(
             &waker.trim_generation,
-            &hib,
+            &waker.main_window_hidden,
             gen_rehide
         ));
 
@@ -3730,7 +4004,7 @@ mod tests {
         assert!(!hib.load(Ordering::Acquire));
         assert!(!should_execute_delayed_trim(
             &waker.trim_generation,
-            &hib,
+            &waker.main_window_hidden,
             gen_rehide
         ));
     }
@@ -4020,5 +4294,370 @@ mod tests {
         snap.write().app_config.show_desktop_widget = false;
         waker.hide_to_tray(false);
         assert!(hib.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn delayed_trim_runs_when_main_window_hidden_even_with_desktop_widget_open() {
+        use std::sync::atomic::AtomicUsize;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("build lightweight tokio runtime");
+        let snap = cp_ui::tray::SharedUiSnapshot::default();
+        snap.write().app_config.show_desktop_widget = true;
+        let hib = Arc::new(AtomicBool::new(false));
+        let waker = Arc::new(NativeWindowWaker::new(
+            true,
+            Arc::clone(&hib),
+            Arc::clone(&snap),
+            Some(rt.handle().clone()),
+        ));
+
+        // Close main window while Desktop Widget is open (trim_working_set = true):
+        // ui_hibernating stays false, yet main_window_hidden is true so delayed working-set
+        // trim STILL schedules and executes cleanly.
+        waker.hide_to_tray(true);
+        let gen_with_widget = waker.trim_generation.load(Ordering::Acquire);
+        assert!(waker.is_main_window_hidden());
+        assert!(!hib.load(Ordering::Acquire));
+        assert!(should_execute_delayed_trim(
+            &waker.trim_generation,
+            &waker.main_window_hidden,
+            gen_with_widget
+        ));
+
+        // Steady-state telemetry repaint while widget stays open must NOT cancel pending trim
+        waker.request_repaint();
+        assert_eq!(
+            waker.trim_generation.load(Ordering::Acquire),
+            gen_with_widget
+        );
+
+        let trim_passes = Arc::new(AtomicUsize::new(0));
+        rt.block_on({
+            let passes = Arc::clone(&trim_passes);
+            let trim_gen = Arc::clone(&waker.trim_generation);
+            let hidden_ref = Arc::clone(&waker.main_window_hidden);
+            async move {
+                run_delayed_trim_sequence(
+                    trim_gen,
+                    hidden_ref,
+                    gen_with_widget,
+                    Duration::from_millis(10),
+                    Duration::from_millis(15),
+                    move || {
+                        passes.fetch_add(1, Ordering::AcqRel);
+                    },
+                )
+                .await;
+            }
+        });
+        assert_eq!(
+            trim_passes.load(Ordering::Acquire),
+            2,
+            "delayed working-set trim must execute both passes when main window hides with widget open"
+        );
+
+        // Closing Desktop Widget afterwards and calling schedule_hibernation_trim(true) bumps
+        // generation and schedules the full post-teardown flush + trim sequence.
+        snap.write().app_config.show_desktop_widget = false;
+        hib.store(true, Ordering::Release);
+        waker.schedule_hibernation_trim(true);
+        let gen_after_widget = waker.trim_generation.load(Ordering::Acquire);
+        assert!(gen_after_widget > gen_with_widget);
+        assert!(should_execute_delayed_trim(
+            &waker.trim_generation,
+            &waker.main_window_hidden,
+            gen_after_widget
+        ));
+
+        // Cancel pending background timers before runtime drop
+        waker.show_and_focus();
+        assert!(!should_execute_delayed_trim(
+            &waker.trim_generation,
+            &waker.main_window_hidden,
+            gen_after_widget
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_hidden_root_receives_wm_paint_for_widget_open_and_close_without_flashing() {
+        use std::ptr::{null, null_mut};
+        use std::sync::atomic::AtomicUsize;
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IsWindowVisible,
+            PeekMessageW, RegisterClassExW, TranslateMessage, MSG, PM_REMOVE, WM_PAINT,
+            WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        struct HwndGuard(HWND);
+        impl Drop for HwndGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: Releases the test HWND even if an assertion panics mid-test.
+                    unsafe {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+        }
+
+        static PAINT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn paint_probe_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_PAINT {
+                PAINT_COUNT.fetch_add(1, Ordering::AcqRel);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe fn pump_messages(target: HWND) {
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, target, 0, 0, PM_REMOVE) != 0 {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+
+        PAINT_COUNT.store(0, Ordering::Release);
+        let class_name: Vec<u16> = "ClashMacaronHiddenPaintProbe\0".encode_utf16().collect();
+        let main_hwnd_raw = unsafe {
+            let hinst = GetModuleHandleW(null());
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(paint_probe_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: null_mut(),
+                hCursor: null_mut(),
+                hbrBackground: null_mut(),
+                lpszMenuName: null(),
+                lpszClassName: class_name.as_ptr(),
+                hIconSm: null_mut(),
+            };
+            let _ = RegisterClassExW(&wc);
+            // Created WITHOUT WS_VISIBLE (identical to SW_HIDE main window in tray)
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_name.as_ptr(),
+                null(),
+                WS_POPUP,
+                -24_000,
+                -24_000,
+                320,
+                200,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            )
+        };
+        assert!(
+            !main_hwnd_raw.is_null(),
+            "hidden offscreen Win32 probe HWND must be created"
+        );
+        let main_hwnd = HwndGuard(main_hwnd_raw);
+        unsafe {
+            pump_messages(main_hwnd.0);
+            assert_eq!(
+                IsWindowVisible(main_hwnd.0),
+                0,
+                "probe HWND must start strictly hidden (WS_VISIBLE == 0)"
+            );
+        }
+        PAINT_COUNT.store(0, Ordering::Release);
+
+        let snap = cp_ui::tray::SharedUiSnapshot::default();
+        let hib = Arc::new(AtomicBool::new(true));
+        let waker = Arc::new(NativeWindowWaker::new(
+            false,
+            Arc::clone(&hib),
+            Arc::clone(&snap),
+            None,
+        ));
+        waker.set_hwnd(main_hwnd.0 as isize);
+
+        // 1a. Cross-thread tray toggle: show_desktop_widget false -> true while main window hidden.
+        //     Must deliver WM_PAINT to hidden main_hwnd so eframe spawns Desktop Widget with ZERO flash.
+        {
+            let snap_bg = Arc::clone(&snap);
+            let waker_bg = Arc::clone(&waker);
+            std::thread::spawn(move || {
+                snap_bg.write().app_config.show_desktop_widget = true;
+                waker_bg.request_repaint();
+            })
+            .join()
+            .expect("tray thread enable desktop widget");
+        }
+        unsafe {
+            pump_messages(main_hwnd.0);
+            assert_eq!(
+                IsWindowVisible(main_hwnd.0),
+                0,
+                "waking hidden root for desktop widget must NEVER show/flash the main window"
+            );
+        }
+        assert!(
+            PAINT_COUNT.load(Ordering::Acquire) >= 1,
+            "PostMessageW(WM_PAINT) must reach hidden WndProc while WS_VISIBLE == 0"
+        );
+        assert!(!hib.load(Ordering::Acquire));
+
+        // 1b. Post-debounce retry: while `widget_viewport_open` is still false (widget not yet
+        //     registered by root), a subsequent repaint after debounce must STILL post WM_PAINT.
+        PAINT_COUNT.store(0, Ordering::Release);
+        waker.last_hidden_paint_ms.store(0, Ordering::Release);
+        {
+            let waker_bg = Arc::clone(&waker);
+            std::thread::spawn(move || waker_bg.request_repaint())
+                .join()
+                .expect("retry hidden wake before widget opens");
+        }
+        unsafe { pump_messages(main_hwnd.0) };
+        assert_eq!(
+            PAINT_COUNT.load(Ordering::Acquire),
+            1,
+            "unregistered widget viewport must retry hidden WM_PAINT after debounce window"
+        );
+
+        // 2. Once the UI thread marks `set_desktop_widget_open(true)`, steady-state cross-thread
+        //    telemetry ticks must NOT wake the hidden main window (even with debounce cleared!)
+        //    and must NEVER deadlock on cross-thread `WM_GETTEXT`.
+        waker.set_desktop_widget_open(true);
+        waker.last_hidden_paint_ms.store(0, Ordering::Release);
+        PAINT_COUNT.store(0, Ordering::Release);
+        {
+            let waker_bg = Arc::clone(&waker);
+            std::thread::spawn(move || waker_bg.request_repaint())
+                .join()
+                .expect("cross-thread steady-state repaint must never deadlock");
+        }
+        unsafe { pump_messages(main_hwnd.0) };
+        assert_eq!(
+            PAINT_COUNT.load(Ordering::Acquire),
+            0,
+            "steady-state telemetry repaint must not wake hidden main_hwnd while widget viewport is open"
+        );
+
+        // 3. Toggle show_desktop_widget true -> false from a background thread while main window is
+        //    hidden: must deliver WM_PAINT to hidden main_hwnd for viewport teardown & hibernation.
+        {
+            let snap_bg = Arc::clone(&snap);
+            let waker_bg = Arc::clone(&waker);
+            std::thread::spawn(move || {
+                snap_bg.write().app_config.show_desktop_widget = false;
+                waker_bg.request_repaint();
+            })
+            .join()
+            .expect("background thread disable desktop widget");
+        }
+        unsafe {
+            pump_messages(main_hwnd.0);
+            assert_eq!(IsWindowVisible(main_hwnd.0), 0);
+        }
+        assert!(
+            PAINT_COUNT.load(Ordering::Acquire) >= 1,
+            "disabling desktop widget while main window is hidden must deliver WM_PAINT for teardown"
+        );
+        waker.set_desktop_widget_open(false);
+
+        // 4. Hidden flush sequence: verifies 2-pulse completion, non-hibernating gating, and
+        //    deterministic wake cancellation.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("build lightweight tokio runtime");
+        hib.store(false, Ordering::Release);
+        let flush_gen = waker.trim_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        assert!(
+            !should_execute_hidden_flush(
+                &waker.trim_generation,
+                &waker.main_window_hidden,
+                &waker.hwnd_raw,
+                &hib,
+                flush_gen,
+                true,
+            ),
+            "require_hibernating=true must block flush when ui_hibernating is false"
+        );
+        assert!(
+            should_execute_hidden_flush(
+                &waker.trim_generation,
+                &waker.main_window_hidden,
+                &waker.hwnd_raw,
+                &hib,
+                flush_gen,
+                false,
+            ),
+            "require_hibernating=false must still allow hidden settle pulses while main window is hidden"
+        );
+
+        hib.store(true, Ordering::Release);
+        PAINT_COUNT.store(0, Ordering::Release);
+        let hwnd_raw_for_flush = main_hwnd.0 as isize;
+        rt.block_on(run_hidden_flush_sequence(
+            Arc::clone(&waker.trim_generation),
+            Arc::clone(&waker.main_window_hidden),
+            Arc::clone(&waker.hwnd_raw),
+            Arc::clone(&hib),
+            flush_gen,
+            true,
+            Duration::from_millis(10),
+            Duration::from_millis(15),
+            move || post_hidden_root_paint(hwnd_raw_for_flush),
+        ));
+        unsafe {
+            pump_messages(main_hwnd.0);
+            assert_eq!(IsWindowVisible(main_hwnd.0), 0);
+        }
+        assert_eq!(
+            PAINT_COUNT.load(Ordering::Acquire),
+            2,
+            "hidden hibernation flush sequence must deliver 2 WM_PAINT pulses to free CJK font texture"
+        );
+
+        // Wake before first flush pulse cancels both pulses deterministically
+        let cancel_gen = waker.trim_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        PAINT_COUNT.store(0, Ordering::Release);
+        rt.block_on({
+            let waker_ref = Arc::clone(&waker);
+            let trim_gen = Arc::clone(&waker.trim_generation);
+            let hidden_ref = Arc::clone(&waker.main_window_hidden);
+            let hwnd_ref = Arc::clone(&waker.hwnd_raw);
+            let hib_ref = Arc::clone(&hib);
+            async move {
+                let handle = tokio::spawn(run_hidden_flush_sequence(
+                    trim_gen,
+                    hidden_ref,
+                    hwnd_ref,
+                    hib_ref,
+                    cancel_gen,
+                    true,
+                    Duration::from_millis(120),
+                    Duration::from_millis(20),
+                    move || post_hidden_root_paint(hwnd_raw_for_flush),
+                ));
+                tokio::task::yield_now().await;
+                waker_ref.show_and_focus();
+                handle.await.expect("cancelled hidden flush task");
+            }
+        });
+        unsafe { pump_messages(main_hwnd.0) };
+        assert_eq!(
+            PAINT_COUNT.load(Ordering::Acquire),
+            0,
+            "waking main window before first flush delay must cancel both hidden WM_PAINT pulses"
+        );
     }
 }
