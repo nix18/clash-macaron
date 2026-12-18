@@ -708,7 +708,7 @@ impl ClashPartyNativeApp {
 
                     let raw_ver = snap.display_version.trim().trim_start_matches('v');
                     let ver_label = if raw_ver.is_empty() {
-                        "Rust v2.0.5.9".to_string()
+                        "Rust v2.0.5.11".to_string()
                     } else {
                         format!("Rust v{raw_ver}")
                     };

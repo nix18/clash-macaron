@@ -1,11 +1,11 @@
 ; Clash Macaron - Windows Unicode NSIS Installer Script
 ; Usage:
-;   makensis /NOCD /DVERSION=2.0.5.9 /DDIST_DIR=C:\path\to\stage /DOUT_FILE=C:\path\to\setup.exe /DARCH=x64 rust-gui\installer\clash-party-rust.nsi
+;   makensis /NOCD /DVERSION=2.0.5.11 /DDIST_DIR=C:\path\to\stage /DOUT_FILE=C:\path\to\setup.exe /DARCH=x64 rust-gui\installer\clash-party-rust.nsi
 
 Unicode True
 
 !ifndef VERSION
-  !define VERSION "2.0.5.9"
+  !define VERSION "2.0.5.11"
 !endif
 
 !ifndef ARCH
@@ -71,7 +71,7 @@ InstallDirRegKey HKLM "${INSTALL_REG_KEY}" "Install_Dir"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
-; Four-part Windows PE Version Info (e.g. 2.0.5.9)
+; Four-part Windows PE Version Info (e.g. 2.0.5.11)
 VIProductVersion "${VERSION}"
 VIFileVersion "${VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${APP_DISPLAY_NAME}"

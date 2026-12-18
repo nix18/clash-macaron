@@ -13,9 +13,11 @@ use crate::theme::{
 };
 use crate::views::{measure_macaron_pill_width, toggle_switch};
 use cp_types::{
-    format_bytes, AppLanguage, AppUpdateStatus, CoreCommand, CoreVariant, DesktopWidgetSize,
-    FindProcessMode, MihomoDnsConfig, MihomoSnifferConfig, OpenDirTarget, SmartCoreStrategy,
-    SysProxyConfig, ThemeMode, TunConfig, UiSnapshot, DEFAULT_PAC_SCRIPT,
+    format_bytes, format_nameserver_policy_text, normalize_route_exclude_cidr,
+    parse_nameserver_policy_text, AppLanguage, AppUpdateStatus, CoreCommand, CoreVariant,
+    DesktopWidgetSize, FindProcessMode, MihomoDnsConfig, MihomoSnifferConfig, OpenDirTarget,
+    SmartCoreStrategy, SysProxyConfig, ThemeMode, TunConfig, UiSnapshot, DEFAULT_PAC_SCRIPT,
+    DEFAULT_PRIVATE_ROUTE_EXCLUDES,
 };
 use egui::{
     pos2, vec2, Align, ComboBox, CornerRadius, DragValue, Frame, Layout, Margin, RichText,
@@ -113,15 +115,20 @@ pub struct SettingsViewState {
     pub tun_strict_route: bool,
     pub tun_auto_detect_interface: bool,
     pub tun_dns_hijack_text: String,
+    pub tun_route_exclude_text: String,
     // DNS & Sniffer
     last_ext_dns_sniff_sig: String,
     pub control_dns: bool,
+    pub use_nameserver_policy: bool,
     pub dns_enhanced_mode: String,
     pub dns_ipv6: bool,
     pub dns_fake_ip_range: String,
     pub dns_fake_ip_filter_text: String,
     pub dns_default_ns_text: String,
     pub dns_nameserver_text: String,
+    pub dns_nameserver_policy_text: String,
+    pub dns_policy_draft_domain: String,
+    pub dns_policy_draft_servers: String,
     pub control_sniff: bool,
     pub sniff_parse_pure_ip: bool,
     pub sniff_override_destination: bool,
@@ -165,14 +172,19 @@ impl Default for SettingsViewState {
             tun_strict_route: def_tun.strict_route,
             tun_auto_detect_interface: def_tun.auto_detect_interface,
             tun_dns_hijack_text: def_tun.dns_hijack.join(", "),
+            tun_route_exclude_text: def_tun.route_exclude_address.join("\n"),
             last_ext_dns_sniff_sig: String::new(),
             control_dns: false,
+            use_nameserver_policy: false,
             dns_enhanced_mode: def_dns.enhanced_mode,
             dns_ipv6: def_dns.ipv6,
             dns_fake_ip_range: def_dns.fake_ip_range,
             dns_fake_ip_filter_text: def_dns.fake_ip_filter.join(", "),
             dns_default_ns_text: def_dns.default_nameserver.join(", "),
             dns_nameserver_text: def_dns.nameserver.join("\n"),
+            dns_nameserver_policy_text: format_nameserver_policy_text(&def_dns.nameserver_policy),
+            dns_policy_draft_domain: String::new(),
+            dns_policy_draft_servers: "system".to_string(),
             control_sniff: true,
             sniff_parse_pure_ip: def_sniff.parse_pure_ip,
             sniff_override_destination: def_sniff.override_destination,
@@ -258,13 +270,14 @@ impl SettingsViewState {
 
         let tun = &snap.mihomo_config.tun;
         let tun_sig = format!(
-            "{}|{}|{}|{}|{}|{:?}",
+            "{}|{}|{}|{}|{}|{:?}|{:?}",
             tun.stack,
             tun.mtu,
             tun.auto_route,
             tun.strict_route,
             tun.auto_detect_interface,
-            tun.dns_hijack
+            tun.dns_hijack,
+            tun.route_exclude_address
         );
         if !self.initialized || self.last_ext_tun_sig != tun_sig {
             self.tun_stack = tun.stack.to_ascii_lowercase();
@@ -273,32 +286,44 @@ impl SettingsViewState {
             self.tun_strict_route = tun.strict_route;
             self.tun_auto_detect_interface = tun.auto_detect_interface;
             self.tun_dns_hijack_text = tun.dns_hijack.join(", ");
+            self.tun_route_exclude_text = tun.route_exclude_address.join("\n");
             self.last_ext_tun_sig = tun_sig;
         }
 
         let eff_dns = snap.mihomo_config.dns.clone().unwrap_or_default();
         let eff_sniff = snap.mihomo_config.sniffer.clone().unwrap_or_default();
+        let ext_use_ns_policy = snap
+            .app_config
+            .extra
+            .get("useNameserverPolicy")
+            .and_then(serde_yaml_ng::Value::as_bool)
+            .unwrap_or(snap.app_config.use_nameserver_policy);
         let dns_sig = format!(
-            "{}|{}|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}",
             snap.app_config.control_dns,
+            ext_use_ns_policy,
             eff_dns.enhanced_mode,
             eff_dns.ipv6,
             eff_dns.fake_ip_range,
             eff_dns.fake_ip_filter,
             eff_dns.default_nameserver,
             eff_dns.nameserver,
+            eff_dns.nameserver_policy,
             snap.app_config.control_sniff,
             eff_sniff.parse_pure_ip,
             eff_sniff.override_destination
         );
         if !self.initialized || self.last_ext_dns_sniff_sig != dns_sig {
             self.control_dns = snap.app_config.control_dns;
+            self.use_nameserver_policy = ext_use_ns_policy;
             self.dns_enhanced_mode = eff_dns.enhanced_mode;
             self.dns_ipv6 = eff_dns.ipv6;
             self.dns_fake_ip_range = eff_dns.fake_ip_range;
             self.dns_fake_ip_filter_text = eff_dns.fake_ip_filter.join(", ");
             self.dns_default_ns_text = eff_dns.default_nameserver.join(", ");
             self.dns_nameserver_text = eff_dns.nameserver.join("\n");
+            self.dns_nameserver_policy_text =
+                format_nameserver_policy_text(&eff_dns.nameserver_policy);
             self.control_sniff = snap.app_config.control_sniff;
             self.sniff_parse_pure_ip = eff_sniff.parse_pure_ip;
             self.sniff_override_destination = eff_sniff.override_destination;
@@ -2890,6 +2915,21 @@ impl SettingsViewState {
         };
         let apply_w = measure_btn_width(ui, false, apply_lbl, true);
 
+        let raw_excludes = split_list_tokens(&self.tun_route_exclude_text);
+        let mut normalized_excludes = Vec::new();
+        let mut invalid_excludes = Vec::new();
+        let mut seen_excludes = std::collections::HashSet::new();
+        for tok in raw_excludes {
+            if let Some(cidr) = normalize_route_exclude_cidr(&tok) {
+                if seen_excludes.insert(cidr.to_ascii_lowercase()) {
+                    normalized_excludes.push(cidr);
+                }
+            } else {
+                invalid_excludes.push(tok);
+            }
+        }
+        let tun_excludes_valid = invalid_excludes.is_empty();
+
         settings_section_header(
             ui,
             "sec_hdr_tun",
@@ -2901,22 +2941,26 @@ impl SettingsViewState {
             apply_w,
             palette,
             |ui| {
-                if icon_primary_button(ui, None, apply_lbl, palette).clicked() {
-                    let dns_hijack = split_list_tokens(&self.tun_dns_hijack_text);
-                    let _ = cmd_tx.send(CoreCommand::UpdateTunSettings {
-                        enable: snap.mihomo_config.tun.enable,
-                        stack: self.tun_stack.clone(),
-                        mtu: self.tun_mtu,
-                        auto_route: self.tun_auto_route,
-                        strict_route: self.tun_strict_route,
-                        auto_detect_interface: self.tun_auto_detect_interface,
-                        dns_hijack: if dns_hijack.is_empty() {
-                            vec!["any:53".to_string()]
-                        } else {
-                            dns_hijack
-                        },
-                    });
-                }
+                ui.add_enabled_ui(tun_excludes_valid, |ui| {
+                    if icon_primary_button(ui, None, apply_lbl, palette).clicked() {
+                        let dns_hijack = split_list_tokens(&self.tun_dns_hijack_text);
+                        self.tun_route_exclude_text = normalized_excludes.join("\n");
+                        let _ = cmd_tx.send(CoreCommand::UpdateTunSettings {
+                            enable: snap.mihomo_config.tun.enable,
+                            stack: self.tun_stack.clone(),
+                            mtu: self.tun_mtu,
+                            auto_route: self.tun_auto_route,
+                            strict_route: self.tun_strict_route,
+                            auto_detect_interface: self.tun_auto_detect_interface,
+                            dns_hijack: if dns_hijack.is_empty() {
+                                vec!["any:53".to_string()]
+                            } else {
+                                dns_hijack
+                            },
+                            route_exclude_address: normalized_excludes.clone(),
+                        });
+                    }
+                });
             },
         );
 
@@ -3024,7 +3068,7 @@ impl SettingsViewState {
                     "Intercepted DNS destination endpoints"
                 }),
                 hijack_w,
-                !has_win_fw,
+                false,
                 palette,
                 |ui| {
                     text_input_box(
@@ -3036,6 +3080,63 @@ impl SettingsViewState {
                     );
                 },
             );
+
+            let mut fill_private_cidrs = false;
+            let fill_private_lbl = if i18n.is_zh() {
+                "填入常见私网段"
+            } else {
+                "Fill Private CIDRs"
+            };
+            settings_multiline_row(
+                ui,
+                "row_tun_route_exclude",
+                if i18n.is_zh() {
+                    "排除私网/自定义网段 (route-exclude-address)"
+                } else {
+                    "Excluded CIDRs (route-exclude-address)"
+                },
+                Some(if i18n.is_zh() {
+                    "绕过 TUN 路由直走系统/公司 VPN 网卡（逗号或换行分隔，支持 CIDR 或单 IP）"
+                } else {
+                    "Bypass TUN routing for intranet or corporate VPN CIDRs (comma or newline separated)"
+                }),
+                &mut self.tun_route_exclude_text,
+                "10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16",
+                3,
+                true,
+                Some((fill_private_lbl, &mut fill_private_cidrs)),
+                !has_win_fw && invalid_excludes.is_empty(),
+                palette,
+            );
+            if fill_private_cidrs {
+                merge_private_route_excludes(&mut self.tun_route_exclude_text);
+            }
+            if !invalid_excludes.is_empty() {
+                Frame::new()
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 16,
+                        top: 0,
+                        bottom: 10,
+                    })
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(if i18n.is_zh() {
+                                format!(
+                                    "无效网段格式（请使用如 172.16.0.0/12）: {}",
+                                    invalid_excludes.join(", ")
+                                )
+                            } else {
+                                format!(
+                                    "Invalid CIDR entries (expected e.g. 172.16.0.0/12): {}",
+                                    invalid_excludes.join(", ")
+                                )
+                            })
+                            .size(FONT_MICRO)
+                            .color(palette.sakura.ink),
+                        );
+                    });
+            }
 
             if has_win_fw {
                 let fw_lbl = if i18n.is_zh() {
@@ -3088,6 +3189,9 @@ impl SettingsViewState {
         };
         let save_w = measure_btn_width(ui, false, save_lbl, true);
 
+        let parsed_ns_policy = parse_nameserver_policy_text(&self.dns_nameserver_policy_text);
+        let ns_policy_valid = !self.use_nameserver_policy || parsed_ns_policy.is_ok();
+
         settings_section_header(
             ui,
             "sec_hdr_dns_sniffer",
@@ -3099,39 +3203,46 @@ impl SettingsViewState {
             save_w,
             palette,
             |ui| {
-                if icon_primary_button(ui, None, save_lbl, palette).clicked() {
-                    let mut next_dns = snap.mihomo_config.dns.clone().unwrap_or_default();
-                    next_dns.enable = true;
-                    next_dns.enhanced_mode = self.dns_enhanced_mode.clone();
-                    next_dns.ipv6 = self.dns_ipv6;
-                    if !self.dns_fake_ip_range.trim().is_empty() {
-                        next_dns.fake_ip_range = self.dns_fake_ip_range.trim().to_string();
-                    }
-                    let filters = split_list_tokens(&self.dns_fake_ip_filter_text);
-                    if !filters.is_empty() {
-                        next_dns.fake_ip_filter = filters;
-                    }
-                    let boot_ns = split_list_tokens(&self.dns_default_ns_text);
-                    if !boot_ns.is_empty() {
-                        next_dns.default_nameserver = boot_ns;
-                    }
-                    let main_ns = split_list_tokens(&self.dns_nameserver_text);
-                    if !main_ns.is_empty() {
-                        next_dns.nameserver = main_ns;
-                    }
+                ui.add_enabled_ui(ns_policy_valid, |ui| {
+                    if icon_primary_button(ui, None, save_lbl, palette).clicked() {
+                        let mut next_dns = snap.mihomo_config.dns.clone().unwrap_or_default();
+                        next_dns.enable = true;
+                        next_dns.enhanced_mode = self.dns_enhanced_mode.clone();
+                        next_dns.ipv6 = self.dns_ipv6;
+                        if !self.dns_fake_ip_range.trim().is_empty() {
+                            next_dns.fake_ip_range = self.dns_fake_ip_range.trim().to_string();
+                        }
+                        let filters = split_list_tokens(&self.dns_fake_ip_filter_text);
+                        if !filters.is_empty() {
+                            next_dns.fake_ip_filter = filters;
+                        }
+                        let boot_ns = split_list_tokens(&self.dns_default_ns_text);
+                        if !boot_ns.is_empty() {
+                            next_dns.default_nameserver = boot_ns;
+                        }
+                        let main_ns = split_list_tokens(&self.dns_nameserver_text);
+                        if !main_ns.is_empty() {
+                            next_dns.nameserver = main_ns;
+                        }
+                        if let Ok(ref policy_map) = parsed_ns_policy {
+                            next_dns.nameserver_policy = policy_map.clone();
+                        }
 
-                    let mut next_sniffer = snap.mihomo_config.sniffer.clone().unwrap_or_default();
-                    next_sniffer.enable = self.control_sniff;
-                    next_sniffer.parse_pure_ip = self.sniff_parse_pure_ip;
-                    next_sniffer.override_destination = self.sniff_override_destination;
+                        let mut next_sniffer =
+                            snap.mihomo_config.sniffer.clone().unwrap_or_default();
+                        next_sniffer.enable = self.control_sniff;
+                        next_sniffer.parse_pure_ip = self.sniff_parse_pure_ip;
+                        next_sniffer.override_destination = self.sniff_override_destination;
 
-                    let _ = cmd_tx.send(CoreCommand::UpdateDnsSnifferSettings {
-                        control_dns: self.control_dns,
-                        dns: next_dns,
-                        control_sniff: self.control_sniff,
-                        sniffer: next_sniffer,
-                    });
-                }
+                        let _ = cmd_tx.send(CoreCommand::UpdateDnsSnifferSettings {
+                            control_dns: self.control_dns,
+                            use_nameserver_policy: self.use_nameserver_policy,
+                            dns: next_dns,
+                            control_sniff: self.control_sniff,
+                            sniffer: next_sniffer,
+                        });
+                    }
+                });
             },
         );
 
@@ -3293,6 +3404,144 @@ impl SettingsViewState {
                 false,
                 palette,
             );
+
+            settings_row(
+                ui,
+                "row_dns_use_ns_policy",
+                if i18n.is_zh() {
+                    "启用内网域名 DNS 策略 (nameserver-policy)"
+                } else {
+                    "Enable Intranet DNS Policy (nameserver-policy)"
+                },
+                Some(if i18n.is_zh() {
+                    "为指定公司/内网域名指定系统或内网 DNS（需同时开启「接管 DNS 配置」）"
+                } else {
+                    "Route corporate/intranet domains to system or private DNS (requires Override Profile DNS)"
+                }),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    toggle_switch(ui, &mut self.use_nameserver_policy, palette);
+                },
+            );
+
+            if self.use_nameserver_policy || !self.dns_nameserver_policy_text.trim().is_empty() {
+                Frame::new()
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 16,
+                        top: 8,
+                        bottom: 4,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                            let dom_w = ((col_w - 64.0) * 0.38).clamp(150.0, 240.0);
+                            let dns_w = ((col_w - 64.0) * 0.36).clamp(140.0, 220.0);
+                            text_input_box(
+                                ui,
+                                &mut self.dns_policy_draft_domain,
+                                if i18n.is_zh() {
+                                    "域名模式如 +.corp.local"
+                                } else {
+                                    "Domain e.g. +.corp.local"
+                                },
+                                dom_w,
+                                palette,
+                            );
+                            text_input_box(
+                                ui,
+                                &mut self.dns_policy_draft_servers,
+                                if i18n.is_zh() {
+                                    "DNS 如 system 或 172.16.0.1"
+                                } else {
+                                    "DNS e.g. system or 172.16.0.1"
+                                },
+                                dns_w,
+                                palette,
+                            );
+                            let add_lbl = if i18n.is_zh() {
+                                "添加策略"
+                            } else {
+                                "Add Policy"
+                            };
+                            let can_add = !self.dns_policy_draft_domain.trim().is_empty()
+                                && !self.dns_policy_draft_servers.trim().is_empty();
+                            ui.add_enabled_ui(can_add, |ui| {
+                                if compact_secondary_button(
+                                    ui,
+                                    Some(VectorIcon::Plus),
+                                    add_lbl,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    let dom = self.dns_policy_draft_domain.trim().to_string();
+                                    let srv = self.dns_policy_draft_servers.trim().to_string();
+                                    append_nameserver_policy_entry(
+                                        &mut self.dns_nameserver_policy_text,
+                                        &dom,
+                                        &srv,
+                                    );
+                                    self.use_nameserver_policy = true;
+                                    self.dns_policy_draft_domain.clear();
+                                }
+                            });
+                        });
+                    });
+
+                let mut sync_policy_to_fakeip = false;
+                let sync_fakeip_lbl = if i18n.is_zh() {
+                    "同步域名至 Fake-IP 豁免"
+                } else {
+                    "Sync to Fake-IP Filter"
+                };
+                settings_multiline_row(
+                    ui,
+                    "row_dns_ns_policy",
+                    if i18n.is_zh() {
+                        "域名分流解析列表"
+                    } else {
+                        "Domain Resolver Rules"
+                    },
+                    Some(if i18n.is_zh() {
+                        "每行一条：域名模式 = DNS（多台逗号分隔，例如 +.corp.local = system）"
+                    } else {
+                        "One rule per line: domain = resolver1, resolver2 (e.g. +.corp.local = system)"
+                    }),
+                    &mut self.dns_nameserver_policy_text,
+                    "+.intranet.example = system\n+.corp.local = 172.16.0.1, system",
+                    3,
+                    true,
+                    Some((sync_fakeip_lbl, &mut sync_policy_to_fakeip)),
+                    false,
+                    palette,
+                );
+                if sync_policy_to_fakeip {
+                    sync_policy_domains_to_fake_ip_filter(
+                        &self.dns_nameserver_policy_text,
+                        &mut self.dns_fake_ip_filter_text,
+                    );
+                }
+                if let Err(ref err_msg) = parsed_ns_policy {
+                    Frame::new()
+                        .inner_margin(Margin {
+                            left: 16,
+                            right: 16,
+                            top: 0,
+                            bottom: 8,
+                        })
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(err_msg)
+                                    .size(FONT_MICRO)
+                                    .color(palette.sakura.ink),
+                            );
+                        });
+                }
+            }
 
             settings_row(
                 ui,
@@ -3933,6 +4182,68 @@ fn split_list_tokens(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn merge_private_route_excludes(target_text: &mut String) {
+    let mut existing = split_list_tokens(target_text);
+    let mut seen: std::collections::HashSet<String> = existing
+        .iter()
+        .map(|s| {
+            normalize_route_exclude_cidr(s)
+                .unwrap_or_else(|| s.clone())
+                .to_ascii_lowercase()
+        })
+        .collect();
+    for cidr in DEFAULT_PRIVATE_ROUTE_EXCLUDES {
+        if seen.insert(cidr.to_ascii_lowercase()) {
+            existing.push((*cidr).to_string());
+        }
+    }
+    *target_text = existing.join("\n");
+}
+
+fn append_nameserver_policy_entry(target_text: &mut String, domain: &str, servers: &str) {
+    let clean_dom = domain.trim();
+    let clean_srv = servers.trim();
+    if clean_dom.is_empty() || clean_srv.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = parse_nameserver_policy_text(target_text) {
+        let resolvers: Vec<String> = clean_srv
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !resolvers.is_empty() {
+            map.insert(clean_dom.to_string(), resolvers);
+            *target_text = format_nameserver_policy_text(&map);
+            return;
+        }
+    }
+    if !target_text.trim().is_empty() && !target_text.ends_with('\n') {
+        target_text.push('\n');
+    }
+    target_text.push_str(&format!("{clean_dom} = {clean_srv}"));
+}
+
+fn sync_policy_domains_to_fake_ip_filter(policy_text: &str, fake_ip_filter_text: &mut String) {
+    let Ok(policy) = parse_nameserver_policy_text(policy_text) else {
+        return;
+    };
+    let mut filters = split_list_tokens(fake_ip_filter_text);
+    let mut seen: std::collections::HashSet<String> =
+        filters.iter().map(|s| s.to_ascii_lowercase()).collect();
+    for domain in policy.keys() {
+        // Skip Mihomo rule-set / geosite selectors (e.g. `geosite:cn`) which are not plain domain filters
+        if domain.contains(':') {
+            continue;
+        }
+        if seen.insert(domain.to_ascii_lowercase()) {
+            filters.push(domain.clone());
+        }
+    }
+    *fake_ip_filter_text = filters.join(", ");
+}
+
 fn dispatch_updated_prefs(
     snap: &UiSnapshot,
     snapshot_lock: &Arc<RwLock<UiSnapshot>>,
@@ -4097,7 +4408,7 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1040.0, 4200.0))),
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1040.0, 5200.0))),
             events,
             ..Default::default()
         };
@@ -4144,6 +4455,9 @@ mod tests {
         assert!(texts.iter().any(|t| t == "已是最新"));
         assert!(texts.iter().any(|t| t == "内置 sidecar"));
         assert!(texts.iter().any(|t| t.contains("resources/sidecar")));
+        assert!(texts.iter().any(|t| t.contains("route-exclude-address")));
+        assert!(texts.iter().any(|t| t == "填入常见私网段"));
+        assert!(texts.iter().any(|t| t.contains("nameserver-policy")));
 
         assert!(
             !texts.iter().any(|t| t.contains("历史版本选择")),
@@ -4455,5 +4769,80 @@ mod tests {
             other => panic!("expected UpdateAppPreferences, got {other:?}"),
         }
         assert!(snap_lock.read().app_config.desktop_widget_pin_desktop);
+    }
+
+    #[test]
+    fn tun_private_excludes_and_dns_policy_helpers_merge_and_sync_fake_ip_cleanly() {
+        let mut excludes = "172.16.0.0/12\n203.0.113.8".to_string();
+        merge_private_route_excludes(&mut excludes);
+        let tokens = split_list_tokens(&excludes);
+        for expected in DEFAULT_PRIVATE_ROUTE_EXCLUDES {
+            assert!(
+                tokens.iter().any(|t| t.eq_ignore_ascii_case(expected)),
+                "merged excludes must contain {expected}, got {tokens:?}"
+            );
+        }
+        assert!(tokens.contains(&"203.0.113.8".to_string()));
+        assert_eq!(
+            tokens
+                .iter()
+                .filter(|t| t.eq_ignore_ascii_case("172.16.0.0/12"))
+                .count(),
+            1,
+            "merging private CIDRs must deduplicate existing 172.16.0.0/12"
+        );
+
+        let mut policy_text = String::new();
+        append_nameserver_policy_entry(&mut policy_text, "+.intranet.example", "system");
+        append_nameserver_policy_entry(&mut policy_text, "+.corp.local", "172.16.0.1, system");
+        append_nameserver_policy_entry(&mut policy_text, "geosite:cn", "223.5.5.5");
+        assert!(policy_text.contains("+.intranet.example = system"));
+        assert!(policy_text.contains("+.corp.local = 172.16.0.1, system"));
+
+        let mut fake_ip_filter = "*.lan, *.local, +.INTRANET.EXAMPLE".to_string();
+        sync_policy_domains_to_fake_ip_filter(&policy_text, &mut fake_ip_filter);
+        let filters = split_list_tokens(&fake_ip_filter);
+        assert!(filters.contains(&"*.lan".to_string()));
+        assert!(filters.contains(&"*.local".to_string()));
+        assert_eq!(
+            filters
+                .iter()
+                .filter(|f| f.eq_ignore_ascii_case("+.intranet.example"))
+                .count(),
+            1,
+            "sync must deduplicate domain filters case-insensitively"
+        );
+        assert!(filters.contains(&"+.corp.local".to_string()));
+        assert!(
+            !filters.contains(&"geosite:cn".to_string()),
+            "geosite selectors must not be injected into fake-ip-filter"
+        );
+
+        // Headless render test: expanded `nameserver-policy` panel & invalid CIDR/policy hints
+        let ctx = egui::Context::default();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut snap = UiSnapshot::default();
+        snap.app_config.control_dns = true;
+        snap.app_config.use_nameserver_policy = true;
+        let mut dns = MihomoDnsConfig::default();
+        dns.nameserver_policy
+            .insert("+.intranet.example".to_string(), vec!["system".to_string()]);
+        snap.mihomo_config.dns = Some(dns);
+        let snap_lock = Arc::new(RwLock::new(snap.clone()));
+        let mut view = SettingsViewState::default();
+
+        let out = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts = collect_rendered_texts(&out);
+        assert!(texts.iter().any(|t| t == "添加策略"));
+        assert!(texts.iter().any(|t| t == "域名分流解析列表"));
+        assert!(texts.iter().any(|t| t == "同步域名至 Fake-IP 豁免"));
+
+        // Invalid CIDR and invalid policy line render inline sakura error warnings
+        view.tun_route_exclude_text = "bad-cidr/99".to_string();
+        view.dns_nameserver_policy_text = "invalid-line".to_string();
+        let out_err = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let err_texts = collect_rendered_texts(&out_err);
+        assert!(err_texts.iter().any(|t| t.contains("bad-cidr/99")));
+        assert!(err_texts.iter().any(|t| t.contains("invalid-line")));
     }
 }

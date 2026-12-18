@@ -3107,6 +3107,7 @@ async fn custom_rules_overrides_dns_sniffer_providers_and_connection_tracker_e2e
         .cmd_tx
         .send(CoreCommand::UpdateDnsSnifferSettings {
             control_dns: true,
+            use_nameserver_policy: false,
             dns: MihomoDnsConfig {
                 enable: true,
                 fake_ip_range: "198.18.0.1/16".to_string(),
@@ -4910,7 +4911,7 @@ async fn core_runtime_executes_widget_actions_and_persists_widget_snapshot() {
         ..
     } = start_core_runtime(
         CoreInitOptions {
-            display_version: "2.0.5.9".to_string(),
+            display_version: "2.0.5.11".to_string(),
             upstream_version: "2.0.5".to_string(),
             force_portable: true,
             startup_instant: Instant::now(),
@@ -5021,7 +5022,7 @@ async fn core_runtime_executes_widget_actions_and_persists_widget_snapshot() {
         parsed_snap.schema_version,
         widget_bridge::WIDGET_SNAPSHOT_SCHEMA_VERSION
     );
-    assert_eq!(parsed_snap.app_version, "2.0.5.9");
+    assert_eq!(parsed_snap.app_version, "2.0.5.11");
     assert_eq!(parsed_snap.mode, "global");
     assert_eq!(parsed_snap.theme, "dark");
     assert_eq!(parsed_snap.language, "en-US");
@@ -5187,7 +5188,7 @@ async fn add_remote_profile_unwraps_subscription_deep_link_and_fetches_mock_http
         ..
     } = start_core_runtime(
         CoreInitOptions {
-            display_version: "2.0.5.9".to_string(),
+            display_version: "2.0.5.11".to_string(),
             upstream_version: "2.0.5".to_string(),
             force_portable: true,
             startup_instant: Instant::now(),
@@ -5446,4 +5447,294 @@ async fn initial_connect_recovers_proxy_groups_when_first_poll_returns_empty() {
     assert!(groups_attached.is_empty());
 
     server.abort();
+}
+
+#[test]
+fn compile_runtime_config_persists_tun_route_excludes_and_intranet_nameserver_policy() {
+    let tmp = TempTestDir::new("tun-route-exclude-dns-policy");
+    let data_dir = tmp.path();
+    dirs::ensure_data_subdirs(data_dir).expect("ensure subdirs");
+
+    let profile_yaml = r#"
+proxies:
+  - name: HK-01
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [HK-01]
+tun:
+  route-exclude-address:
+    - 192.168.0.0/16
+rules:
+  - MATCH,Proxy
+"#;
+    fs::write(data_dir.join("profiles").join("p1.yaml"), profile_yaml).expect("write profile");
+
+    let profile_cfg = ProfileConfig {
+        current: Some("p1".to_string()),
+        ..Default::default()
+    };
+    let override_cfg = OverrideConfig::default();
+
+    let mut app_cfg = AppConfig {
+        control_dns: true,
+        use_nameserver_policy: true,
+        ..Default::default()
+    };
+
+    let mut mihomo_cfg = ControledMihomoConfig::default();
+    mihomo_cfg.tun.enable = true;
+    mihomo_cfg.tun.route_exclude_address = vec![
+        "10.0.0.0/8".to_string(),
+        "172.16.0.0/12".to_string(),
+        "192.168.0.0/16".to_string(),
+    ];
+    let mut dns = cp_types::MihomoDnsConfig::default();
+    dns.fake_ip_filter.push("+.intranet.example".to_string());
+    dns.nameserver_policy
+        .insert("+.intranet.example".to_string(), vec!["system".to_string()]);
+    dns.nameserver_policy.insert(
+        "+.corp.local".to_string(),
+        vec!["172.16.0.1".to_string(), "system".to_string()],
+    );
+    mihomo_cfg.dns = Some(dns);
+
+    let out_path = factory::compile_runtime_config(
+        data_dir,
+        &app_cfg,
+        &mihomo_cfg,
+        &profile_cfg,
+        &override_cfg,
+    )
+    .expect("compile runtime config");
+    let compiled_raw = fs::read_to_string(&out_path).expect("read compiled yaml");
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&compiled_raw).expect("parse compiled");
+
+    // 1. `tun.route-exclude-address` must merge & deduplicate profile + controlled CIDRs
+    let excludes: Vec<String> = doc["tun"]["route-exclude-address"]
+        .as_sequence()
+        .expect("route-exclude-address sequence")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        excludes,
+        vec![
+            "192.168.0.0/16".to_string(),
+            "10.0.0.0/8".to_string(),
+            "172.16.0.0/12".to_string(),
+        ]
+    );
+
+    // 2. `dns.nameserver-policy` and `fake-ip-filter` are emitted when `use_nameserver_policy = true`
+    let compiled_fake_ip: Vec<String> = doc["dns"]["fake-ip-filter"]
+        .as_sequence()
+        .expect("fake-ip-filter sequence")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert!(compiled_fake_ip.contains(&"+.intranet.example".to_string()));
+    assert_eq!(
+        doc["dns"]["nameserver-policy"]["+.intranet.example"],
+        serde_yaml_ng::Value::from("system")
+    );
+    let corp_seq = doc["dns"]["nameserver-policy"]["+.corp.local"]
+        .as_sequence()
+        .expect("+.corp.local resolver sequence");
+    assert_eq!(corp_seq.len(), 2);
+    assert_eq!(corp_seq[0], serde_yaml_ng::Value::from("172.16.0.1"));
+    assert_eq!(corp_seq[1], serde_yaml_ng::Value::from("system"));
+
+    // 3. Disabling `use_nameserver_policy` strips controlled `nameserver-policy` cleanly
+    app_cfg.use_nameserver_policy = false;
+    let out_path2 = factory::compile_runtime_config(
+        data_dir,
+        &app_cfg,
+        &mihomo_cfg,
+        &profile_cfg,
+        &override_cfg,
+    )
+    .expect("compile runtime config without policy");
+    let doc2: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(&out_path2).expect("read compiled 2"))
+            .expect("parse compiled 2");
+    assert!(
+        doc2["dns"]
+            .as_mapping()
+            .and_then(|m| m.get("nameserver-policy"))
+            .is_none(),
+        "use_nameserver_policy=false must omit controlled nameserver-policy"
+    );
+}
+
+#[tokio::test]
+async fn controller_update_tun_and_dns_policy_validates_persists_and_compiles() {
+    use cp_types::{CoreCommand, MihomoDnsConfig, MihomoSnifferConfig, ToastLevel};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let tmp = TempTestDir::new("ctrl-tun-dns-policy");
+    let data_dir = tmp.path();
+    dirs::ensure_data_subdirs(data_dir).expect("ensure subdirs");
+
+    // Seed legacy `extra` keys to verify UpdateTunSettings & UpdateDnsSnifferSettings clear them cleanly
+    let mut seed_app = AppConfig::default();
+    seed_app
+        .extra
+        .insert("useNameserverPolicy".to_string(), Value::Bool(true));
+    dirs::save_app_config(data_dir, &seed_app).expect("save seed app config");
+    let mut seed_mihomo = ControledMihomoConfig::default();
+    seed_mihomo.tun.extra.insert(
+        "route-exclude-address".to_string(),
+        Value::Sequence(vec![Value::String("192.168.100.0/24".to_string())]),
+    );
+    dirs::save_mihomo_config(data_dir, &seed_mihomo).expect("save seed mihomo config");
+
+    let handle = crate::start_core_runtime(
+        crate::CoreInitOptions {
+            display_version: "2.0.5.11".to_string(),
+            upstream_version: "2.0.5".to_string(),
+            release_repo: "nix18/clash-macaron".to_string(),
+            force_portable: false,
+            startup_instant: std::time::Instant::now(),
+            data_dir_override: Some(data_dir.to_path_buf()),
+            allow_external_attach: false,
+            ui_hibernating: Arc::new(AtomicBool::new(false)),
+        },
+        Arc::new(|| {}),
+    )
+    .await
+    .expect("start core runtime");
+
+    // 1. Invalid CIDR must emit a Warning toast and leave mihomo.yaml untouched
+    handle
+        .cmd_tx
+        .send(CoreCommand::UpdateTunSettings {
+            enable: false,
+            stack: "mixed".to_string(),
+            mtu: 1500,
+            auto_route: true,
+            strict_route: false,
+            auto_detect_interface: true,
+            dns_hijack: vec!["any:53".to_string()],
+            route_exclude_address: vec!["not-a-cidr/99".to_string()],
+        })
+        .unwrap();
+
+    for _ in 0..50 {
+        if handle
+            .snapshot
+            .read()
+            .toasts
+            .iter()
+            .any(|t| t.level == ToastLevel::Warning && t.text.contains("not-a-cidr/99"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(handle
+        .snapshot
+        .read()
+        .toasts
+        .iter()
+        .any(|t| t.level == ToastLevel::Warning && t.text.contains("not-a-cidr/99")));
+
+    // 2. Valid CIDRs normalize bare IPs, dedup, persist to mihomo.yaml & clear legacy extra key
+    handle
+        .cmd_tx
+        .send(CoreCommand::UpdateTunSettings {
+            enable: false,
+            stack: "mixed".to_string(),
+            mtu: 1500,
+            auto_route: true,
+            strict_route: false,
+            auto_detect_interface: true,
+            dns_hijack: vec!["any:53".to_string()],
+            route_exclude_address: vec![
+                "172.16.0.0/12".to_string(),
+                "203.0.113.8".to_string(),
+                "172.16.0.0/12".to_string(),
+            ],
+        })
+        .unwrap();
+
+    let mut policy = BTreeMap::new();
+    policy.insert("+.intranet.example".to_string(), vec!["system".to_string()]);
+    let mut dns = MihomoDnsConfig {
+        enable: true,
+        nameserver_policy: policy,
+        ..Default::default()
+    };
+    dns.fake_ip_filter.push("+.intranet.example".to_string());
+    dns.extra.insert(
+        "nameserver-policy".to_string(),
+        Value::Mapping(serde_yaml_ng::Mapping::new()),
+    );
+    handle
+        .cmd_tx
+        .send(CoreCommand::UpdateDnsSnifferSettings {
+            control_dns: true,
+            use_nameserver_policy: true,
+            dns,
+            control_sniff: true,
+            sniffer: MihomoSnifferConfig::default(),
+        })
+        .unwrap();
+
+    for _ in 0..80 {
+        let synced = {
+            let s = handle.snapshot.read();
+            s.app_config.use_nameserver_policy
+                && s.mihomo_config.tun.route_exclude_address
+                    == vec!["172.16.0.0/12".to_string(), "203.0.113.8/32".to_string()]
+        };
+        if synced {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let persisted_app = dirs::load_or_init_app_config(data_dir).expect("reload app config");
+    assert!(persisted_app.control_dns);
+    assert!(persisted_app.use_nameserver_policy);
+    assert!(!persisted_app.extra.contains_key("useNameserverPolicy"));
+
+    let persisted_mihomo = dirs::load_or_init_mihomo_config(data_dir).expect("reload mihomo cfg");
+    assert_eq!(
+        persisted_mihomo.tun.route_exclude_address,
+        vec!["172.16.0.0/12".to_string(), "203.0.113.8/32".to_string()]
+    );
+    assert!(!persisted_mihomo
+        .tun
+        .extra
+        .contains_key("route-exclude-address"));
+    let persisted_dns = persisted_mihomo.dns.expect("persisted dns");
+    assert_eq!(
+        persisted_dns.nameserver_policy.get("+.intranet.example"),
+        Some(&vec!["system".to_string()])
+    );
+    assert!(!persisted_dns.extra.contains_key("nameserver-policy"));
+
+    let work_yaml =
+        fs::read_to_string(dirs::work_config_path(data_dir)).expect("read compiled work config");
+    let compiled: Value = serde_yaml_ng::from_str(&work_yaml).expect("parse work config");
+    assert_eq!(
+        compiled["dns"]["nameserver-policy"]["+.intranet.example"],
+        Value::from("system")
+    );
+    assert_eq!(
+        compiled["tun"]["route-exclude-address"][1],
+        Value::from("203.0.113.8/32")
+    );
+
+    let _ = handle.cmd_tx.send(CoreCommand::Shutdown);
+    let mut done_rx = handle.shutdown_done_rx.clone();
+    let _ = tokio::time::timeout(Duration::from_secs(3), done_rx.wait_for(|d| *d)).await;
 }

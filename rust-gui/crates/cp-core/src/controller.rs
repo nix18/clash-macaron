@@ -7469,6 +7469,7 @@ impl ControllerState {
                 strict_route,
                 auto_detect_interface,
                 dns_hijack,
+                route_exclude_address,
             } => {
                 #[cfg(target_os = "macos")]
                 let mut macos_core_just_authorized = false;
@@ -7521,6 +7522,27 @@ impl ControllerState {
                 let prev_tun = self.mihomo_cfg.tun.clone();
                 let prev_live_tun = self.live_tun_enabled;
 
+                let mut normalized_excludes = Vec::new();
+                let mut seen_excludes = std::collections::HashSet::new();
+                for raw in route_exclude_address {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Some(cidr) = cp_types::normalize_route_exclude_cidr(trimmed) else {
+                        self.toast(
+                            ToastLevel::Warning,
+                            format!(
+                                "无效的排除网段（请使用 CIDR 格式，例如 172.16.0.0/12）: {trimmed}"
+                            ),
+                        );
+                        return true;
+                    };
+                    if seen_excludes.insert(cidr.to_ascii_lowercase()) {
+                        normalized_excludes.push(cidr);
+                    }
+                }
+
                 self.mihomo_cfg.tun.enable = enable;
                 self.mihomo_cfg.tun.stack = if stack.trim().is_empty() {
                     "mixed".to_string()
@@ -7536,6 +7558,8 @@ impl ControllerState {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
+                self.mihomo_cfg.tun.route_exclude_address = normalized_excludes;
+                self.mihomo_cfg.tun.extra.remove("route-exclude-address");
 
                 if let Err(err) = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg) {
                     self.mihomo_cfg.tun = prev_tun;
@@ -7571,7 +7595,8 @@ impl ControllerState {
 
             CoreCommand::UpdateDnsSnifferSettings {
                 control_dns,
-                dns,
+                use_nameserver_policy,
+                mut dns,
                 control_sniff,
                 sniffer,
             } => {
@@ -7580,9 +7605,12 @@ impl ControllerState {
 
                 self.app_cfg.control_dns = control_dns;
                 self.app_cfg.extra.remove("controlDns");
+                self.app_cfg.use_nameserver_policy = use_nameserver_policy;
+                self.app_cfg.extra.remove("useNameserverPolicy");
                 self.app_cfg.control_sniff = control_sniff;
                 self.app_cfg.extra.remove("controlSniff");
 
+                dns.extra.remove("nameserver-policy");
                 self.mihomo_cfg.dns = Some(dns);
                 self.mihomo_cfg.extra.remove("dns");
                 self.mihomo_cfg.sniffer = Some(sniffer);

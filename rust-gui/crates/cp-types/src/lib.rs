@@ -5,6 +5,159 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
+/// Standard RFC1918 / link-local / ULA private CIDR ranges excluded from TUN routing so
+/// intranet services and corporate VPN routes remain directly reachable when TUN is enabled.
+pub const DEFAULT_PRIVATE_ROUTE_EXCLUDES: &[&str] = &[
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+/// Resolves the target HiDPI scale factor from the primary display's physical resolution and live
+/// OS DPI scale (`dpi / 96.0` on Windows, `backingScaleFactor` on macOS):
+/// - When the OS already reports HiDPI scaling (`> 1.05`, e.g. 125%–400%), honors the exact live
+///   OS scale clamped to `1.0..=4.0` (zero double-scaling).
+/// - When the OS reports 100% (`<= 1.05`) on a high-resolution primary monitor, automatically
+///   enables HiDPI scaling based on both physical axes (correctly distinguishing ultrawide 2K
+///   `3440×1440` and ultrawide 1080p `2560×1080` from true 4K):
+///   - 4K / UHD / 5K (`long >= 3200 && short >= 1800`): `2.0`
+///   - 2K / QHD / 2.5K / 2K UW (`long >= 2560 && short >= 1400`): `1.25`
+///   - 1080p / 1200p or below: `1.0`
+pub fn resolve_auto_hidpi_scale(
+    primary_phys_w: u32,
+    primary_phys_h: u32,
+    os_dpi_scale: f32,
+) -> f32 {
+    let os = if os_dpi_scale.is_finite() {
+        os_dpi_scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    if os > 1.05 {
+        return os;
+    }
+    let long_edge = primary_phys_w.max(primary_phys_h);
+    let short_edge = primary_phys_w.min(primary_phys_h);
+    if long_edge >= 3_200 && short_edge >= 1_800 {
+        2.0
+    } else if long_edge >= 2_560 && short_edge >= 1_400 {
+        1.25
+    } else {
+        1.0
+    }
+}
+
+/// Computes the extra logical UI multiplier for `egui` secondary viewports (Desktop Widget /
+/// non-Windows Floating Pill) when the primary monitor is an unscaled 4K/2.5K display (`os_scale
+/// <= 1.05`). Always returns `1.0` when OS HiDPI scaling (`> 1.05`) is already active.
+pub fn resolve_unscaled_hidpi_multiplier(
+    primary_phys_w: u32,
+    primary_phys_h: u32,
+    os_dpi_scale: f32,
+) -> f32 {
+    let os = if os_dpi_scale.is_finite() {
+        os_dpi_scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let target = resolve_auto_hidpi_scale(primary_phys_w, primary_phys_h, os);
+    (target / os).clamp(1.0, 2.5)
+}
+
+/// Validates and normalizes a TUN `route-exclude-address` entry (`IP/prefix`, or bare IPv4/IPv6
+/// normalized to `/32` or `/128`). Returns `None` for invalid syntax or out-of-range prefixes.
+pub fn normalize_route_exclude_cidr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip: std::net::IpAddr = ip_part.trim().parse().ok()?;
+        let prefix: u8 = prefix_part.trim().parse().ok()?;
+        let max_prefix = match ip {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            return None;
+        }
+        Some(format!("{ip}/{prefix}"))
+    } else {
+        let ip: std::net::IpAddr = trimmed.parse().ok()?;
+        let prefix = match ip {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        Some(format!("{ip}/{prefix}"))
+    }
+}
+
+/// Parses multi-line `nameserver-policy` entries (`domain = resolver1, resolver2` or YAML-style
+/// `domain: resolver1, resolver2`), ignoring blank lines and `#` comments.
+pub fn parse_nameserver_policy_text(raw: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let mut out = BTreeMap::new();
+    for (idx, raw_line) in raw.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let split_pair = match (line.find('='), line.find(": ")) {
+            (Some(eq_idx), Some(col_idx)) => {
+                if eq_idx < col_idx {
+                    Some((&line[..eq_idx], &line[eq_idx + 1..]))
+                } else {
+                    Some((&line[..col_idx], &line[col_idx + 2..]))
+                }
+            }
+            (Some(eq_idx), None) => Some((&line[..eq_idx], &line[eq_idx + 1..])),
+            (None, Some(col_idx)) => Some((&line[..col_idx], &line[col_idx + 2..])),
+            (None, None) => None,
+        };
+        let Some((lhs, rhs)) = split_pair else {
+            return Err(format!(
+                "第 {} 行格式无效（请使用 域名 = DNS，例如 +.corp.local = system）: {}",
+                idx + 1,
+                line
+            ));
+        };
+        let domain = lhs
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim()
+            .to_string();
+        if domain.is_empty() || domain.chars().any(char::is_whitespace) {
+            return Err(format!("第 {} 行域名模式无效: {}", idx + 1, lhs.trim()));
+        }
+        let resolvers: Vec<String> = rhs
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split([',', ';'])
+            .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if resolvers.is_empty() {
+            return Err(format!("第 {} 行缺少 DNS 服务器地址: {}", idx + 1, domain));
+        }
+        out.insert(domain, resolvers);
+    }
+    Ok(out)
+}
+
+/// Formats a `nameserver-policy` map back to clean editable `domain = resolver1, resolver2` lines.
+pub fn format_nameserver_policy_text(policy: &BTreeMap<String, Vec<String>>) -> String {
+    policy
+        .iter()
+        .filter(|(k, v)| !k.trim().is_empty() && !v.is_empty())
+        .map(|(k, v)| format!("{} = {}", k.trim(), v.join(", ")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Four-part version representation tracking upstream Clash Party (`X.Y.Z`) plus Rust edition patch (`.N`).
 /// Example: upstream `2.0.5` + fork patch `1` => display `2.0.5.1`, Cargo SemVer `2.0.5+1`, Windows PE `(2, 0, 5, 1)`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -567,6 +720,30 @@ pub trait WindowController: Send + Sync {
     /// vs floating panel, and Windows DPI-scaled rounded window region clipping). Default no-op
     /// on platforms without custom native window-level hooks.
     fn sync_desktop_widget_layer(&self, _pin_to_desktop: bool) {}
+    /// Variant of [`Self::sync_desktop_widget_layer`] passing the active logical HiDPI scale
+    /// multiplier (`>= 1.0`) and whether work-area clamping is safe (`false` while actively dragging).
+    fn sync_desktop_widget_layer_scaled(
+        &self,
+        pin_to_desktop: bool,
+        _ui_scale: f32,
+        _allow_work_area_clamp: bool,
+    ) {
+        self.sync_desktop_widget_layer(pin_to_desktop);
+    }
+    /// Queries live primary display physical resolution `(width, height)` and OS DPI scale
+    /// (`dpi / 96.0` on Windows, backing scale on macOS) so secondary viewports auto-adapt to 4K
+    /// HiDPI and display resolution switches.
+    fn query_primary_display_metrics(&self) -> Option<(u32, u32, f32)> {
+        None
+    }
+    /// Sets the active unscaled-4K logical multiplier (`>= 1.0`) for the desktop widget viewport
+    /// (seeded on initial open and kept in sync per-frame by `raw_input_hook`).
+    fn set_desktop_widget_ui_scale(&self, _ui_scale: f32) {}
+    /// Returns the active unscaled-4K logical multiplier (`>= 1.0`) synchronized by the root
+    /// event loop's `raw_input_hook` for the secondary desktop-widget viewport.
+    fn active_desktop_widget_ui_scale(&self) -> f32 {
+        1.0
+    }
     /// Captures the physical cursor and desktop-widget window origin when starting a smooth
     /// native drag on platforms whose default `StartDrag` stutters (Windows). Returns
     /// `Some((cursor_x, cursor_y, win_x, win_y))` when supported.
@@ -1040,6 +1217,8 @@ pub struct AppConfig {
     pub env_type: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub control_dns: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub use_nameserver_policy: bool,
     #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
     pub control_sniff: bool,
     #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
@@ -1217,6 +1396,7 @@ impl Default for AppConfig {
             trigger_main_window_behavior: default_trigger_window_behavior(),
             env_type: default_env_types(),
             control_dns: false,
+            use_nameserver_policy: false,
             control_sniff: true,
             auto_close_connection_only_group: true,
             disable_app_log: false,
@@ -1259,6 +1439,12 @@ pub struct TunConfig {
         deserialize_with = "deserialize_dns_hijack"
     )]
     pub dns_hijack: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub route_exclude_address: Vec<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -1305,6 +1491,7 @@ impl Default for TunConfig {
             auto_detect_interface: true,
             strict_route: false,
             dns_hijack: default_dns_hijack(),
+            route_exclude_address: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -1349,8 +1536,76 @@ pub struct MihomoDnsConfig {
     pub direct_nameserver: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub proxy_server_nameserver: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nameserver_policy",
+        serialize_with = "serialize_nameserver_policy",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub nameserver_policy: BTreeMap<String, Vec<String>>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+fn deserialize_nameserver_policy<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Vec<String>>, D::Error> {
+    let raw = Option::<BTreeMap<String, serde_yaml_ng::Value>>::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    let Some(map) = raw else {
+        return Ok(out);
+    };
+    for (k, v) in map {
+        let key = k.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        let vals: Vec<String> = match v {
+            serde_yaml_ng::Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![t.to_string()]
+                }
+            }
+            serde_yaml_ng::Value::Sequence(seq) => seq
+                .into_iter()
+                .filter_map(|item| match item {
+                    serde_yaml_ng::Value::String(s) => {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !vals.is_empty() {
+            out.insert(key, vals);
+        }
+    }
+    Ok(out)
+}
+
+fn serialize_nameserver_policy<S: serde::Serializer>(
+    policy: &BTreeMap<String, Vec<String>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let mut map = serializer.serialize_map(Some(policy.len()))?;
+    for (k, vals) in policy {
+        if vals.len() == 1 {
+            map.serialize_entry(k, &vals[0])?;
+        } else {
+            map.serialize_entry(k, vals)?;
+        }
+    }
+    map.end()
 }
 
 fn default_dns_enhanced_mode() -> String {
@@ -1421,6 +1676,7 @@ impl Default for MihomoDnsConfig {
             nameserver: default_main_ns(),
             direct_nameserver: Vec::new(),
             proxy_server_nameserver: Vec::new(),
+            nameserver_policy: BTreeMap::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -2508,9 +2764,11 @@ pub enum CoreCommand {
         strict_route: bool,
         auto_detect_interface: bool,
         dns_hijack: Vec<String>,
+        route_exclude_address: Vec<String>,
     },
     UpdateDnsSnifferSettings {
         control_dns: bool,
+        use_nameserver_policy: bool,
         dns: MihomoDnsConfig,
         control_sniff: bool,
         sniffer: MihomoSnifferConfig,
@@ -2608,7 +2866,7 @@ pub struct UiSnapshot {
 impl Default for UiSnapshot {
     fn default() -> Self {
         Self {
-            display_version: "2.0.5.9".to_string(),
+            display_version: "2.0.5.11".to_string(),
             upstream_version: "2.0.5".to_string(),
             release_repo: "nix18/clash-macaron".to_string(),
             core_version: String::new(),
@@ -2929,5 +3187,94 @@ items:
             "https://install-config?url=https%3A%2F%2Fexample.com"
         )
         .is_none());
+    }
+
+    #[test]
+    fn auto_hidpi_scale_handles_1080p_2k_ultrawide_4k_5k_and_os_scaling() {
+        // 1080p & ultrawide 1080p at 100% -> 1.0x
+        assert_eq!(resolve_auto_hidpi_scale(1920, 1080, 1.0), 1.0);
+        assert_eq!(resolve_auto_hidpi_scale(2560, 1080, 1.0), 1.0);
+        assert_eq!(resolve_unscaled_hidpi_multiplier(1920, 1080, 1.0), 1.0);
+
+        // 2K / 2.5K / 2K Ultrawide at 100% -> 1.25x auto HiDPI
+        assert_eq!(resolve_auto_hidpi_scale(2560, 1440, 1.0), 1.25);
+        assert_eq!(resolve_auto_hidpi_scale(2560, 1600, 1.0), 1.25);
+        assert_eq!(resolve_auto_hidpi_scale(3440, 1440, 1.0), 1.25);
+        assert_eq!(resolve_auto_hidpi_scale(1440, 2560, 1.0), 1.25);
+        assert_eq!(resolve_unscaled_hidpi_multiplier(2560, 1440, 1.0), 1.25);
+
+        // 4K / 5K (landscape & portrait) at 100% -> 2.0x auto HiDPI
+        assert_eq!(resolve_auto_hidpi_scale(3840, 2160, 1.0), 2.0);
+        assert_eq!(resolve_auto_hidpi_scale(3840, 2400, 1.0), 2.0);
+        assert_eq!(resolve_auto_hidpi_scale(2160, 3840, 1.0), 2.0);
+        assert_eq!(resolve_auto_hidpi_scale(5120, 2880, 1.0), 2.0);
+        assert_eq!(resolve_unscaled_hidpi_multiplier(3840, 2160, 1.0), 2.0);
+
+        // OS-scaled displays (125% - 400%) honor OS DPI directly with zero double-scaling
+        for &os in &[1.25_f32, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0] {
+            assert_eq!(resolve_auto_hidpi_scale(3840, 2160, os), os);
+            assert_eq!(resolve_unscaled_hidpi_multiplier(3840, 2160, os), 1.0);
+        }
+        assert_eq!(resolve_auto_hidpi_scale(3840, 2160, 5.0), 4.0);
+        assert_eq!(resolve_auto_hidpi_scale(3840, 2160, f32::NAN), 2.0);
+        assert_eq!(resolve_auto_hidpi_scale(1920, 1080, f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn route_exclude_cidr_and_nameserver_policy_roundtrip() {
+        assert_eq!(
+            normalize_route_exclude_cidr("172.16.0.0/12").as_deref(),
+            Some("172.16.0.0/12")
+        );
+        assert_eq!(
+            normalize_route_exclude_cidr("203.0.113.8").as_deref(),
+            Some("203.0.113.8/32")
+        );
+        assert_eq!(
+            normalize_route_exclude_cidr("fc00::/7").as_deref(),
+            Some("fc00::/7")
+        );
+        assert_eq!(
+            normalize_route_exclude_cidr("::1").as_deref(),
+            Some("::1/128")
+        );
+        assert!(normalize_route_exclude_cidr("").is_none());
+        assert!(normalize_route_exclude_cidr("172.16.0.0/33").is_none());
+        assert!(normalize_route_exclude_cidr("fc00::/129").is_none());
+        assert!(normalize_route_exclude_cidr("not-an-ip/24").is_none());
+
+        let policy = parse_nameserver_policy_text(
+            "# intranet dns\n+.intranet.example = system\n'+.corp.local': 172.16.0.1, https://dns.alidns.com/dns-query#h3=true\n",
+        )
+        .expect("parse valid policy lines including URL query/fragment '='");
+        assert_eq!(
+            policy.get("+.intranet.example"),
+            Some(&vec!["system".to_string()])
+        );
+        assert_eq!(
+            policy.get("+.corp.local"),
+            Some(&vec![
+                "172.16.0.1".to_string(),
+                "https://dns.alidns.com/dns-query#h3=true".to_string()
+            ])
+        );
+        assert!(parse_nameserver_policy_text("invalid-line-without-sep").is_err());
+        assert!(parse_nameserver_policy_text("bad domain = system").is_err());
+        assert!(parse_nameserver_policy_text("+.corp.local = ").is_err());
+        assert!(format_nameserver_policy_text(&policy).contains("+.intranet.example = system"));
+
+        let dns = MihomoDnsConfig {
+            nameserver_policy: policy.clone(),
+            ..Default::default()
+        };
+        let yaml = serde_yaml_ng::to_string(&dns).expect("serialize dns with policy");
+        assert!(yaml.contains("nameserver-policy:"));
+        assert!(
+            yaml.contains("'+.intranet.example': system")
+                || yaml.contains("+.intranet.example: system")
+        );
+        let decoded: MihomoDnsConfig =
+            serde_yaml_ng::from_str(&yaml).expect("deserialize dns with policy");
+        assert_eq!(decoded.nameserver_policy, policy);
     }
 }

@@ -535,7 +535,7 @@ mod tests {
     #[test]
     fn build_widget_snapshot_selects_groups_keeps_selected_node_and_serializes_exact_camel_case() {
         let mut snap = UiSnapshot {
-            display_version: "2.0.5.9".to_string(),
+            display_version: "2.0.5.11".to_string(),
             core_running: true,
             ..UiSnapshot::default()
         };
@@ -618,7 +618,7 @@ mod tests {
         let rule_payload = build_widget_snapshot(&snap, 1_734_440_000_000);
         assert_eq!(rule_payload.schema_version, WIDGET_SNAPSHOT_SCHEMA_VERSION);
         assert_eq!(rule_payload.updated_at_ms, 1_734_440_000_000);
-        assert_eq!(rule_payload.app_version, "2.0.5.9");
+        assert_eq!(rule_payload.app_version, "2.0.5.11");
         assert!(rule_payload.core_running);
         assert!(rule_payload.proxy_active);
         assert!(rule_payload.sys_proxy_enabled);

@@ -64,6 +64,7 @@ struct DesktopWidgetRuntime {
     last_applied_pin: Option<bool>,
     hidden_while_root_idle: bool,
     last_dpi_bits: u32,
+    last_ui_scale_bits: u32,
     native_layer_sync_frames: u8,
     testing_single_node: Option<(String, u64, Instant)>,
 }
@@ -173,6 +174,8 @@ impl DesktopWidgetState {
             rt.last_applied_size = None;
             rt.last_applied_pin = None;
             rt.hidden_while_root_idle = false;
+            rt.last_dpi_bits = 0;
+            rt.last_ui_scale_bits = 0;
             rt.native_layer_sync_frames = 0;
             rt.pending_actions.clear();
             drop(rt);
@@ -412,13 +415,22 @@ pub fn show_desktop_widget(
         .with_transparent(true)
         .with_resizable(false)
         .with_taskbar(false)
-        .with_inner_size(vec2(w, h))
-        .with_min_inner_size(vec2(w, h))
-        .with_max_inner_size(vec2(w, h))
         .with_window_level(window_level);
-    // Only supply an explicit position on initial open so ViewportBuilder::patch never fights
-    // live OS drag coordinates on subsequent frames.
+    // Only supply explicit size & position on initial open so `ViewportBuilder::patch` never
+    // fights the deferred viewport's unlocked HiDPI / S-M-L resize sequence or live drag coords.
     if just_opened {
+        let init_ui_scale = match win_ctrl.query_primary_display_metrics() {
+            Some((pw, ph, os_scale)) => {
+                cp_types::resolve_unscaled_hidpi_multiplier(pw, ph, os_scale)
+            }
+            None => win_ctrl.active_desktop_widget_ui_scale().clamp(1.0, 2.5),
+        };
+        win_ctrl.set_desktop_widget_ui_scale(init_ui_scale);
+        let init_target = vec2((w * init_ui_scale).round(), (h * init_ui_scale).round());
+        builder = builder
+            .with_inner_size(init_target)
+            .with_min_inner_size(init_target)
+            .with_max_inner_size(init_target);
         if let Some(pos) = state.initial_pos {
             builder = builder.with_position(pos);
         }
@@ -499,20 +511,26 @@ pub fn show_desktop_widget(
             }
 
             let dpi_bits = vp_ctx.pixels_per_point().to_bits();
-            let (prev_size, sync_size, sync_pin, restore_visible, testing_node, should_sync_native) = {
+            let ui_scale = win_ctrl_clone
+                .active_desktop_widget_ui_scale()
+                .clamp(1.0, 2.5);
+            let ui_scale_bits = ui_scale.to_bits();
+            let (sync_size, sync_pin, restore_visible, testing_node, should_sync_native) = {
                 let mut rt = runtime_clone.lock();
-                let prev_sz = rt.last_applied_size;
-                let need_size = prev_sz != Some(live_size);
+                let need_size = rt.last_applied_size != Some(live_size);
                 let need_pin = rt.last_applied_pin != Some(live_pin);
                 let need_dpi = rt.last_dpi_bits != 0 && rt.last_dpi_bits != dpi_bits;
+                let need_ui_scale =
+                    rt.last_ui_scale_bits != 0 && rt.last_ui_scale_bits != ui_scale_bits;
                 let need_show = rt.hidden_while_root_idle;
-                if need_size || need_pin || need_dpi || need_show {
+                if need_size || need_pin || need_dpi || need_ui_scale || need_show {
                     rt.native_layer_sync_frames = rt.native_layer_sync_frames.max(6);
                 }
                 rt.hidden_while_root_idle = false;
                 rt.last_applied_size = Some(live_size);
                 rt.last_applied_pin = Some(live_pin);
                 rt.last_dpi_bits = dpi_bits;
+                rt.last_ui_scale_bits = ui_scale_bits;
 
                 let testing = rt.active_single_node_testing(&live_snap, now);
                 let do_sync = if rt.native_layer_sync_frames > 0 {
@@ -521,28 +539,27 @@ pub fn show_desktop_widget(
                 } else {
                     false
                 };
-                (prev_sz, need_size, need_pin, need_show, testing, do_sync)
+                (
+                    need_size || need_dpi || need_ui_scale,
+                    need_pin,
+                    need_show,
+                    testing,
+                    do_sync,
+                )
             };
 
             if restore_visible {
                 vp_ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             }
             if sync_size {
-                let target = vec2(lw, lh);
-                let growing = prev_size.is_some_and(|prev| {
-                    let (pw, ph) = prev.dimensions();
-                    lw > pw || lh > ph
-                });
-                if growing {
-                    // Expand MaxInnerSize before raising MinInnerSize to avoid transient min > max
-                    vp_ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(target));
-                    vp_ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
-                    vp_ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(target));
-                } else {
-                    vp_ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(target));
-                    vp_ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
-                    vp_ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(target));
-                }
+                let target = vec2((lw * ui_scale).round(), (lh * ui_scale).round());
+                // Unlock min/max physical bounds first so DPI jumps (1080p <-> 2K <-> 4K) and
+                // S/M/L size switches never clamp against the previous monitor's physical limits.
+                vp_ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(64.0, 64.0)));
+                vp_ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(vec2(2048.0, 2048.0)));
+                vp_ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
+                vp_ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(target));
+                vp_ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(target));
             }
             if sync_pin {
                 vp_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(live_level));
@@ -577,9 +594,12 @@ pub fn show_desktop_widget(
                 }
             }
 
-            if should_sync_native {
-                win_ctrl_clone.sync_desktop_widget_layer(live_pin);
-                if runtime_clone.lock().native_layer_sync_frames > 0 {
+            let is_dragging = runtime_clone.lock().active_drag_anchor.is_some();
+            if should_sync_native || (cfg!(windows) && !is_dragging) {
+                // Keep Windows native layer & work-area bounds checked (cached O(1) when unchanged)
+                // without snapping mid-drag, while macOS runs uncached AppKit sync only on transitions.
+                win_ctrl_clone.sync_desktop_widget_layer_scaled(live_pin, ui_scale, !is_dragging);
+                if should_sync_native && runtime_clone.lock().native_layer_sync_frames > 0 {
                     vp_ctx.request_repaint_after(Duration::from_millis(60));
                 }
             }

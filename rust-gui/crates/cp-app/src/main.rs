@@ -8,7 +8,7 @@ use cp_types::{CoreCommand, WindowController, WindowSavedState};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -555,20 +555,113 @@ mod windows_desktop_widget {
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
+        SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::HiDpi::{
+        GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, IsWindow, SetWindowPos, HWND_BOTTOM, HWND_NOTOPMOST,
-        HWND_TOPMOST, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER,
     };
 
     const WIDGET_CARD_CORNER_RADIUS_PT: f32 = 22.0;
     const DWMWCP_DONOTROUND: u32 = 1;
+
+    /// Queries physical resolution `(width, height)` and OS DPI scale (`dpi / 96.0`) for `target_hwnd`'s
+    /// active monitor (or the primary monitor when `target_hwnd` is `None`).
+    fn query_monitor_metrics_for_hwnd(
+        main_hwnd_raw: isize,
+        target_hwnd: Option<HWND>,
+    ) -> Option<(u32, u32, f32)> {
+        // SAFETY: Read-only thread-safe Win32 display/DPI queries.
+        unsafe {
+            let primary_mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let active_mon = target_hwnd
+                .map(|h| MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST))
+                .filter(|m| !m.is_null())
+                .unwrap_or(primary_mon);
+            let mut phys_w = GetSystemMetrics(SM_CXSCREEN).max(0) as u32;
+            let mut phys_h = GetSystemMetrics(SM_CYSCREEN).max(0) as u32;
+            let mut dpi: u32 = 0;
+
+            if !active_mon.is_null() {
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    rcMonitor: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    },
+                    rcWork: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    },
+                    dwFlags: 0,
+                };
+                if GetMonitorInfoW(active_mon, &mut mi) != 0 {
+                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+                    if mw > 0 && mh > 0 {
+                        phys_w = mw;
+                        phys_h = mh;
+                    }
+                }
+                let mut dx: u32 = 0;
+                let mut dy: u32 = 0;
+                if GetDpiForMonitor(active_mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0
+                {
+                    dpi = dx;
+                }
+            }
+            if dpi == 0 {
+                if let Some(h) = target_hwnd {
+                    let d = GetDpiForWindow(h);
+                    if d > 0 {
+                        dpi = d;
+                    }
+                }
+            }
+            if dpi == 0 && main_hwnd_raw != 0 {
+                let d = GetDpiForWindow(main_hwnd_raw as HWND);
+                if d > 0 {
+                    dpi = d;
+                }
+            }
+            if dpi == 0 {
+                let d = GetDpiForSystem();
+                dpi = if d > 0 { d } else { 96 };
+            }
+
+            if phys_w == 0 || phys_h == 0 {
+                return None;
+            }
+            let os_scale = (dpi as f32 / 96.0).clamp(1.0, 4.0);
+            Some((phys_w, phys_h, os_scale))
+        }
+    }
+
+    pub(super) fn query_primary_display_metrics(main_hwnd_raw: isize) -> Option<(u32, u32, f32)> {
+        query_monitor_metrics_for_hwnd(main_hwnd_raw, None)
+    }
+
+    /// Queries the live monitor containing the Desktop Widget HWND (falling back to the primary
+    /// monitor before the widget HWND exists) so mixed-resolution dual monitors scale accurately.
+    pub(super) fn query_widget_display_metrics(main_hwnd_raw: isize) -> Option<(u32, u32, f32)> {
+        let widget_hwnd = find_widget_hwnd(main_hwnd_raw);
+        query_monitor_metrics_for_hwnd(main_hwnd_raw, widget_hwnd)
+    }
 
     #[derive(Clone, Copy)]
     struct WidgetSyncCache {
@@ -576,6 +669,7 @@ mod windows_desktop_widget {
         width: i32,
         height: i32,
         dpi: u32,
+        ui_scale_bits: u32,
         pin_to_desktop: bool,
     }
 
@@ -663,13 +757,21 @@ mod windows_desktop_widget {
     }
 
     /// Clips the Windows desktop-widget secondary viewport to an exact DPI-scaled 22px rounded
-    /// region so zero opaque black corners appear outside the Macaron card, and enforces the
-    /// requested Z-order (`HWND_TOPMOST` vs `HWND_BOTTOM`).
-    pub(super) fn sync_window(main_hwnd_raw: isize, pin_to_desktop: bool) {
+    /// region so zero opaque black corners appear outside the Macaron card, clamps off-screen
+    /// coordinates when not actively dragging (including same-DPI resolution drops / monitor
+    /// unplugs), and enforces the requested Z-order.
+    pub(super) fn sync_window(
+        main_hwnd_raw: isize,
+        pin_to_desktop: bool,
+        ui_scale: f32,
+        allow_work_area_clamp: bool,
+    ) {
         let Some(hwnd) = find_widget_hwnd(main_hwnd_raw) else {
             return;
         };
         let hwnd_raw = hwnd as isize;
+        let clamped_ui_scale = ui_scale.clamp(1.0, 2.5);
+        let ui_scale_bits = clamped_ui_scale.to_bits();
 
         let (w, h, dpi) = unsafe {
             let mut rc = RECT {
@@ -693,15 +795,20 @@ mod windows_desktop_widget {
 
         let cache = LAST_SYNC_STATE.get_or_init(|| Mutex::new(None));
         let prev = cache.lock().ok().and_then(|g| *g);
-        let region_dirty = prev
-            .is_none_or(|c| c.hwnd != hwnd_raw || c.width != w || c.height != h || c.dpi != dpi);
+        let region_dirty = prev.is_none_or(|c| {
+            c.hwnd != hwnd_raw
+                || c.width != w
+                || c.height != h
+                || c.dpi != dpi
+                || c.ui_scale_bits != ui_scale_bits
+        });
         let z_dirty = prev.is_none_or(|c| c.hwnd != hwnd_raw || c.pin_to_desktop != pin_to_desktop);
 
         let mut region_ok = true;
         if region_dirty {
             // Prevent Win11 DWM 8px rounding from conflicting with our exact 22px rounded HRGN.
             set_dwm_window_corner_preference(hwnd_raw, DWMWCP_DONOTROUND);
-            let scale = (dpi as f32) / 96.0;
+            let scale = ((dpi as f32) / 96.0) * clamped_ui_scale;
             let diam = ((WIDGET_CARD_CORNER_RADIUS_PT * scale) * 2.0)
                 .round()
                 .max(2.0) as i32;
@@ -714,6 +821,60 @@ mod windows_desktop_widget {
                 } else if SetWindowRgn(hwnd, rgn, 1) == 0 {
                     let _ = DeleteObject(rgn);
                     region_ok = false;
+                }
+            }
+        }
+
+        // Keep widget inside live monitor work area whenever not actively dragging (handles
+        // same-DPI resolution drops and monitor unplugs without snapping mid-drag).
+        if allow_work_area_clamp {
+            // SAFETY: Read-only monitor/rect queries followed by no-activate position clamp.
+            unsafe {
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if !mon.is_null() {
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        rcMonitor: RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        },
+                        rcWork: RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        },
+                        dwFlags: 0,
+                    };
+                    let mut wrc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    if GetMonitorInfoW(mon, &mut mi) != 0 && GetWindowRect(hwnd, &mut wrc) != 0 {
+                        let win_w = (wrc.right - wrc.left).max(w);
+                        let win_h = (wrc.bottom - wrc.top).max(h);
+                        let min_x = mi.rcWork.left;
+                        let min_y = mi.rcWork.top;
+                        let max_x = (mi.rcWork.right - win_w).max(min_x);
+                        let max_y = (mi.rcWork.bottom - win_h).max(min_y);
+                        let cx = wrc.left.clamp(min_x, max_x);
+                        let cy = wrc.top.clamp(min_y, max_y);
+                        if cx != wrc.left || cy != wrc.top {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                ptr::null_mut(),
+                                cx,
+                                cy,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -739,6 +900,7 @@ mod windows_desktop_widget {
                     width: w,
                     height: h,
                     dpi,
+                    ui_scale_bits,
                     pin_to_desktop,
                 });
             }
@@ -2271,6 +2433,7 @@ struct NativeWindowWaker {
     last_widget_visible: AtomicBool,
     #[cfg_attr(not(windows), allow(dead_code))]
     widget_viewport_open: AtomicBool,
+    widget_ui_scale_bits: AtomicU32,
     rt_handle: Option<tokio::runtime::Handle>,
     snapshot: cp_ui::tray::SharedUiSnapshot,
 }
@@ -2299,8 +2462,22 @@ impl NativeWindowWaker {
             tray_sync_pending: AtomicBool::new(false),
             last_widget_visible: AtomicBool::new(false),
             widget_viewport_open: AtomicBool::new(false),
+            widget_ui_scale_bits: AtomicU32::new(1.0_f32.to_bits()),
             rt_handle,
             snapshot,
+        }
+    }
+
+    fn query_widget_display_metrics(&self) -> Option<(u32, u32, f32)> {
+        #[cfg(windows)]
+        {
+            windows_desktop_widget::query_widget_display_metrics(
+                self.hwnd_raw.load(Ordering::Acquire),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            None
         }
     }
 
@@ -2947,12 +3124,60 @@ impl WindowController for NativeWindowWaker {
     }
 
     fn sync_desktop_widget_layer(&self, pin_to_desktop: bool) {
+        self.sync_desktop_widget_layer_scaled(
+            pin_to_desktop,
+            self.active_desktop_widget_ui_scale(),
+            true,
+        );
+    }
+
+    fn sync_desktop_widget_layer_scaled(
+        &self,
+        pin_to_desktop: bool,
+        ui_scale: f32,
+        allow_work_area_clamp: bool,
+    ) {
         #[cfg(target_os = "macos")]
-        macos_native::sync_desktop_widget_window(pin_to_desktop);
+        {
+            let _ = (ui_scale, allow_work_area_clamp);
+            macos_native::sync_desktop_widget_window(pin_to_desktop);
+        }
         #[cfg(windows)]
-        windows_desktop_widget::sync_window(self.hwnd_raw.load(Ordering::Acquire), pin_to_desktop);
+        windows_desktop_widget::sync_window(
+            self.hwnd_raw.load(Ordering::Acquire),
+            pin_to_desktop,
+            ui_scale,
+            allow_work_area_clamp,
+        );
         #[cfg(not(any(target_os = "macos", windows)))]
-        let _ = pin_to_desktop;
+        let _ = (pin_to_desktop, ui_scale, allow_work_area_clamp);
+    }
+
+    fn query_primary_display_metrics(&self) -> Option<(u32, u32, f32)> {
+        #[cfg(windows)]
+        {
+            windows_desktop_widget::query_primary_display_metrics(
+                self.hwnd_raw.load(Ordering::Acquire),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn set_desktop_widget_ui_scale(&self, ui_scale: f32) {
+        let clamped = if ui_scale.is_finite() {
+            ui_scale.clamp(1.0, 2.5)
+        } else {
+            1.0
+        };
+        self.widget_ui_scale_bits
+            .store(clamped.to_bits(), Ordering::Release);
+    }
+
+    fn active_desktop_widget_ui_scale(&self) -> f32 {
+        f32::from_bits(self.widget_ui_scale_bits.load(Ordering::Acquire)).clamp(1.0, 2.5)
     }
 
     fn desktop_widget_drag_begin(&self) -> Option<(i32, i32, i32, i32)> {
@@ -3128,6 +3353,48 @@ impl Drop for ClashPartyAppShell {
     }
 }
 
+/// Applies automatic unscaled-4K/2K HiDPI scaling to secondary-viewport `egui::RawInput`
+/// (native_pixels_per_point, screen_rect, and pointer/touch/wheel-point coordinates) without
+/// mutating global `Context::zoom_factor` or affecting the main window.
+fn apply_secondary_viewport_auto_hidpi(
+    raw_input: &mut egui::RawInput,
+    raw_os_ppp: f32,
+    ui_scale: f32,
+) {
+    if !ui_scale.is_finite() || ui_scale <= 1.01 {
+        return;
+    }
+    let scale = ui_scale.clamp(1.0, 2.5);
+    let target_ppp = (raw_os_ppp * scale).clamp(1.0, 4.0);
+    if let Some(vp) = raw_input.viewports.get_mut(&raw_input.viewport_id) {
+        vp.native_pixels_per_point = Some(target_ppp);
+    }
+    if let Some(rect) = raw_input.screen_rect.as_mut() {
+        *rect = egui::Rect::from_min_max(
+            egui::pos2(rect.min.x / scale, rect.min.y / scale),
+            egui::pos2(rect.max.x / scale, rect.max.y / scale),
+        );
+    }
+    for event in &mut raw_input.events {
+        match event {
+            egui::Event::PointerMoved(pos) => {
+                *pos = egui::pos2(pos.x / scale, pos.y / scale);
+            }
+            egui::Event::PointerButton { pos, .. } | egui::Event::Touch { pos, .. } => {
+                *pos = egui::pos2(pos.x / scale, pos.y / scale);
+            }
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta,
+                ..
+            } => {
+                *delta /= scale;
+            }
+            _ => {}
+        }
+    }
+}
+
 impl eframe::App for ClashPartyAppShell {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         eframe::App::update(&mut self.inner, ctx, frame);
@@ -3217,6 +3484,21 @@ impl eframe::App for ClashPartyAppShell {
             if !edit_events.is_empty() {
                 raw_input.events.extend(edit_events);
             }
+        }
+        if raw_input.viewport_id == cp_ui::desktop_widget::desktop_widget_viewport_id() {
+            let raw_os_ppp = raw_input
+                .viewport()
+                .native_pixels_per_point
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.0);
+            let ui_scale = match self.win_waker.query_widget_display_metrics() {
+                Some((pw, ph, _)) => {
+                    cp_types::resolve_unscaled_hidpi_multiplier(pw, ph, raw_os_ppp)
+                }
+                None => 1.0,
+            };
+            self.win_waker.set_desktop_widget_ui_scale(ui_scale);
+            apply_secondary_viewport_auto_hidpi(raw_input, raw_os_ppp, ui_scale);
         }
         eframe::App::raw_input_hook(&mut self.inner, ctx, raw_input);
     }
@@ -4658,6 +4940,123 @@ mod tests {
             PAINT_COUNT.load(Ordering::Acquire),
             0,
             "waking main window before first flush delay must cancel both hidden WM_PAINT pulses"
+        );
+    }
+
+    #[test]
+    fn secondary_viewport_auto_hidpi_scales_ppp_rect_and_pointer_events() {
+        let vp_id = cp_ui::desktop_widget::desktop_widget_viewport_id();
+        let mut raw = egui::RawInput {
+            viewport_id: vp_id,
+            screen_rect: Some(egui::Rect::from_min_max(
+                egui::pos2(20.0, 10.0),
+                egui::pos2(748.0, 350.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(egui::pos2(200.0, 100.0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(240.0, 120.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(2),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(300.0, 140.0),
+                    force: None,
+                },
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -40.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, -2.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        raw.viewports.insert(
+            vp_id,
+            egui::ViewportInfo {
+                native_pixels_per_point: Some(1.0),
+                ..Default::default()
+            },
+        );
+
+        // Unscaled 4K (2.0x) transforms rect min/max and all point-based events at 2.0 native_pixels_per_point
+        apply_secondary_viewport_auto_hidpi(&mut raw, 1.0, 2.0);
+        assert_eq!(raw.viewports[&vp_id].native_pixels_per_point, Some(2.0));
+        assert_eq!(
+            raw.screen_rect,
+            Some(egui::Rect::from_min_max(
+                egui::pos2(10.0, 5.0),
+                egui::pos2(374.0, 175.0),
+            ))
+        );
+        assert_eq!(
+            raw.events[0],
+            egui::Event::PointerMoved(egui::pos2(100.0, 50.0))
+        );
+        assert!(matches!(
+            raw.events[1],
+            egui::Event::PointerButton { pos, .. } if pos == egui::pos2(120.0, 60.0)
+        ));
+        assert!(matches!(
+            raw.events[2],
+            egui::Event::Touch { pos, .. } if pos == egui::pos2(150.0, 70.0)
+        ));
+        assert!(matches!(
+            raw.events[3],
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta,
+                ..
+            } if delta == egui::vec2(0.0, -20.0)
+        ));
+        // Line-unit wheel delta stays untouched
+        assert!(matches!(
+            raw.events[4],
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta,
+                ..
+            } if delta == egui::vec2(0.0, -2.0)
+        ));
+
+        // OS-scaled HiDPI (`ui_scale == 1.0`) is a strict no-op (rect AND events untouched)
+        let mut raw_os = egui::RawInput {
+            viewport_id: vp_id,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(10.0, 5.0),
+                egui::vec2(364.0, 170.0),
+            )),
+            events: vec![egui::Event::PointerMoved(egui::pos2(120.0, 60.0))],
+            ..Default::default()
+        };
+        raw_os.viewports.insert(
+            vp_id,
+            egui::ViewportInfo {
+                native_pixels_per_point: Some(2.0),
+                ..Default::default()
+            },
+        );
+        apply_secondary_viewport_auto_hidpi(&mut raw_os, 2.0, 1.0);
+        assert_eq!(raw_os.viewports[&vp_id].native_pixels_per_point, Some(2.0));
+        assert_eq!(
+            raw_os.screen_rect,
+            Some(egui::Rect::from_min_size(
+                egui::pos2(10.0, 5.0),
+                egui::vec2(364.0, 170.0),
+            ))
+        );
+        assert_eq!(
+            raw_os.events[0],
+            egui::Event::PointerMoved(egui::pos2(120.0, 60.0))
         );
     }
 }

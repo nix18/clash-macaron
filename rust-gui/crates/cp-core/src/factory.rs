@@ -567,7 +567,7 @@ fn merge_controlled_mihomo_config(
         .extra
         .get("useNameserverPolicy")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(app_cfg.use_nameserver_policy);
 
     let mut controlled_val = serde_yaml_ng::to_value(mihomo_cfg)
         .context("failed to convert ControledMihomoConfig to YAML Value")?;

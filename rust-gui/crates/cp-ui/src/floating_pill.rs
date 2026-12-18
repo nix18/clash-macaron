@@ -450,6 +450,23 @@ pub fn show_floating_pill(
                 action.closed = true;
                 return;
             }
+            // Unlock & re-apply fixed logical dimensions on DPI changes (e.g. moving between
+            // 1080p and 4K/Retina displays) so physical Min/MaxInnerSize never clamps the pill.
+            let dpi_bits = vp_ctx.pixels_per_point().to_bits();
+            let dpi_id = Id::new("cp_macaron_pill_last_dpi_bits");
+            let prev_dpi_bits = vp_ctx.data_mut(|d| {
+                let prev = d.get_temp::<u32>(dpi_id).unwrap_or(0);
+                d.insert_temp(dpi_id, dpi_bits);
+                prev
+            });
+            if prev_dpi_bits != 0 && prev_dpi_bits != dpi_bits {
+                let target = vec2(PILL_WIDTH, PILL_HEIGHT);
+                vp_ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(64.0, 24.0)));
+                vp_ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(vec2(1024.0, 256.0)));
+                vp_ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
+                vp_ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(target));
+                vp_ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(target));
+            }
             egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(Color32::TRANSPARENT))
                 .show(vp_ctx, |ui| {
@@ -855,7 +872,7 @@ pub fn apply_pill_action(
 #[cfg(windows)]
 mod win32_capsule {
     use super::*;
-    use cp_types::{format_speed, FloatingWindowSavedState};
+    use cp_types::{format_speed, resolve_auto_hidpi_scale, FloatingWindowSavedState};
     use std::cell::RefCell;
     use std::path::Path;
     use std::ptr::{null, null_mut};
@@ -865,27 +882,32 @@ mod win32_capsule {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-        SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+        GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, SelectObject,
+        SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
         DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-        FF_DONTCARE, FW_BOLD, FW_MEDIUM, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS,
-        RGBQUAD, TRANSPARENT,
+        FF_DONTCARE, FW_BOLD, FW_MEDIUM, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, OUT_TT_PRECIS, RGBQUAD, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows_sys::Win32::UI::HiDpi::{
+        GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, SetThreadDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, EndMenu, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect,
         KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-        SetForegroundWindow, SetTimer, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
-        TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA, HTCAPTION, IDC_ARROW,
-        MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
-        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CANCELMODE, WM_DESTROY,
-        WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-        WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
+        TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA,
+        HTCAPTION, IDC_ARROW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN,
+        SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_NONOTIFY,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CANCELMODE, WM_DESTROY,
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     const LOGICAL_CAPSULE_W: f32 = PILL_WIDTH;
@@ -959,6 +981,94 @@ mod win32_capsule {
                 let _ = std::fs::remove_file(&tmp);
             }
         }
+    }
+
+    /// Queries the live target HiDPI scale and work-area rectangle for the floating capsule,
+    /// combining Per-Monitor V2 DPI (`GetDpiForWindow` / `GetDpiForMonitor`) with automatic
+    /// monitor resolution detection (1080p / 2K / 4K auto-HiDPI even when OS scale is 100%).
+    /// When `suggested_rect` is provided (from `WM_DPICHANGED`), resolves the TARGET monitor via
+    /// `MonitorFromRect` instead of the stale pre-move source monitor.
+    unsafe fn query_capsule_display_metrics(
+        hwnd: Option<HWND>,
+        explicit_dpi: Option<u32>,
+        suggested_rect: Option<RECT>,
+    ) -> (f32, RECT) {
+        let mut work_rect = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work_rect as *mut RECT).cast(), 0);
+
+        let primary_mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let active_mon = suggested_rect
+            .map(|sr| MonitorFromRect(&sr, MONITOR_DEFAULTTONEAREST))
+            .filter(|m| !m.is_null())
+            .or_else(|| {
+                hwnd.map(|h| MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST))
+                    .filter(|m| !m.is_null())
+            })
+            .unwrap_or(primary_mon);
+
+        let mut phys_w = GetSystemMetrics(SM_CXSCREEN).max(0) as u32;
+        let mut phys_h = GetSystemMetrics(SM_CYSCREEN).max(0) as u32;
+
+        if !active_mon.is_null() {
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                rcMonitor: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                rcWork: work_rect,
+                dwFlags: 0,
+            };
+            if GetMonitorInfoW(active_mon, &mut mi) != 0 {
+                work_rect = mi.rcWork;
+                let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+                let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+                if mw > 0 && mh > 0 {
+                    phys_w = mw;
+                    phys_h = mh;
+                }
+            }
+        }
+
+        let mut dpi = explicit_dpi.filter(|&d| d > 0).unwrap_or(0);
+        if dpi == 0 {
+            if let Some(h) = hwnd {
+                let d = GetDpiForWindow(h);
+                if d > 0 {
+                    dpi = d;
+                }
+            }
+        }
+        if dpi == 0 && !active_mon.is_null() {
+            let mut dx: u32 = 0;
+            let mut dy: u32 = 0;
+            if GetDpiForMonitor(active_mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0 {
+                dpi = dx;
+            }
+        }
+        if dpi == 0 {
+            let d = GetDpiForSystem();
+            dpi = if d > 0 { d } else { 96 };
+        }
+
+        let os_scale = (dpi as f32 / 96.0).clamp(1.0, 4.0);
+        let target_scale = resolve_auto_hidpi_scale(phys_w, phys_h, os_scale);
+        (target_scale, work_rect)
+    }
+
+    fn clamp_rect_to_work_area(x: i32, y: i32, w: i32, h: i32, work: RECT) -> (i32, i32) {
+        let min_x = work.left;
+        let min_y = work.top;
+        let max_x = (work.right - w).max(min_x);
+        let max_y = (work.bottom - h).max(min_y);
+        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
     }
 
     fn resolve_initial_position(
@@ -1864,11 +1974,107 @@ mod win32_capsule {
             }
         }
 
+        unsafe fn reconcile_dpi_and_display(
+            &mut self,
+            hwnd: HWND,
+            explicit_dpi: Option<u32>,
+            suggested_rect: Option<RECT>,
+        ) {
+            let (target_scale, work_rect) =
+                query_capsule_display_metrics(Some(hwnd), explicit_dpi, suggested_rect);
+            let scale_changed = (target_scale - self.surface.scale).abs() >= 0.02;
+
+            if scale_changed {
+                if let Ok(new_surface) = GdiCapsuleSurface::create(target_scale) {
+                    let new_w = new_surface.phys_w;
+                    let new_h = new_surface.phys_h;
+                    self.surface = new_surface;
+                    self.last_render_key = None;
+
+                    let (next_x, next_y) = if let Some(sr) = suggested_rect {
+                        // Clamp against the TARGET monitor resolved via `MonitorFromRect` so
+                        // cross-monitor `WM_DPICHANGED` drags never bounce back to the source monitor.
+                        clamp_rect_to_work_area(sr.left, sr.top, new_w, new_h, work_rect)
+                    } else {
+                        let mut cur_rc = RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        };
+                        let (raw_x, raw_y) = if GetWindowRect(hwnd, &mut cur_rc) != 0 {
+                            (cur_rc.left, cur_rc.top)
+                        } else {
+                            resolve_initial_position(&self.saved_state, new_w, new_h, target_scale)
+                        };
+                        clamp_rect_to_work_area(raw_x, raw_y, new_w, new_h, work_rect)
+                    };
+                    let _ = SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        next_x,
+                        next_y,
+                        new_w,
+                        new_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    if self.is_shown || self.want_visible.load(Ordering::Acquire) {
+                        let snap = self.snapshot.read().clone();
+                        let is_dark = self.want_dark.load(Ordering::Acquire);
+                        self.paint_if_dirty(hwnd, &snap, is_dark);
+                    }
+                    if suggested_rect.is_none() {
+                        self.persist_current_rect(hwnd);
+                    }
+                }
+                return;
+            }
+
+            // Skip work-area clamping during active cross-monitor `WM_DPICHANGED` drags; clamp on
+            // `WM_EXITSIZEMOVE`, `WM_DISPLAYCHANGE`, and show transitions.
+            if suggested_rect.is_some() {
+                return;
+            }
+
+            // Even when DPI scale is unchanged (e.g. resolution drop or monitor unplug), keep the
+            // capsule visible inside the live work area.
+            let mut cur_rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut cur_rc) != 0 {
+                let (clamped_x, clamped_y) = clamp_rect_to_work_area(
+                    cur_rc.left,
+                    cur_rc.top,
+                    self.surface.phys_w,
+                    self.surface.phys_h,
+                    work_rect,
+                );
+                if clamped_x != cur_rc.left || clamped_y != cur_rc.top {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        clamped_x,
+                        clamped_y,
+                        self.surface.phys_w,
+                        self.surface.phys_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    self.persist_current_rect(hwnd);
+                }
+            }
+        }
+
         unsafe fn sync_visibility_and_paint(&mut self, hwnd: HWND) {
             let should_show = self.want_visible.load(Ordering::Acquire);
             let is_dark = self.want_dark.load(Ordering::Acquire);
 
             if should_show {
+                if !self.is_shown {
+                    self.reconcile_dpi_and_display(hwnd, None, None);
+                }
                 let snap = self.snapshot.read().clone();
                 let omega = compute_mascot_angular_velocity(
                     snap.traffic_current.up,
@@ -2028,10 +2234,11 @@ mod win32_capsule {
                 ))
             } else {
                 // Stationary double-click on speed column also toggles main window
+                let click_tol = (6.0 * ctx.surface.scale).round().max(6.0) as i32;
                 let is_dbl = ctx.last_body_click_at.is_some_and(|prev_at| {
                     prev_at.elapsed() <= Duration::from_millis(400)
-                        && (cursor_pt.x - ctx.last_body_click_pt.x).abs() <= 6
-                        && (cursor_pt.y - ctx.last_body_click_pt.y).abs() <= 6
+                        && (cursor_pt.x - ctx.last_body_click_pt.x).abs() <= click_tol
+                        && (cursor_pt.y - ctx.last_body_click_pt.y).abs() <= click_tol
                 });
                 if is_dbl {
                     ctx.last_body_click_at = None;
@@ -2287,7 +2494,26 @@ mod win32_capsule {
                 }
                 WM_EXITSIZEMOVE => {
                     if let Ok(mut ctx) = cell.try_borrow_mut() {
+                        ctx.reconcile_dpi_and_display(hwnd, None, None);
                         ctx.persist_current_rect(hwnd);
+                    }
+                    return 0;
+                }
+                WM_DPICHANGED => {
+                    let new_dpi = (wparam & 0xFFFF) as u32;
+                    let suggested = if lparam != 0 {
+                        Some(*(lparam as *const RECT))
+                    } else {
+                        None
+                    };
+                    if let Ok(mut ctx) = cell.try_borrow_mut() {
+                        ctx.reconcile_dpi_and_display(hwnd, Some(new_dpi), suggested);
+                    }
+                    return 0;
+                }
+                WM_DISPLAYCHANGE => {
+                    if let Ok(mut ctx) = cell.try_borrow_mut() {
+                        ctx.reconcile_dpi_and_display(hwnd, None, None);
                     }
                     return 0;
                 }
@@ -2407,16 +2633,15 @@ mod win32_capsule {
             if let Ok(handle) = std::thread::Builder::new()
                 .name("cp-win32-capsule".to_string())
                 .spawn(move || {
+                    // Ensure this dedicated Win32 capsule thread uses Per-Monitor V2 DPI coordinates
+                    // even if spawned before `winit` finishes process-wide DPI initialization.
+                    unsafe {
+                        let _ = SetThreadDpiAwarenessContext(
+                            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                        );
+                    }
                     let _ = ensure_capsule_class();
-                    let dpi = unsafe {
-                        let d = GetDpiForSystem();
-                        if d == 0 {
-                            96
-                        } else {
-                            d
-                        }
-                    };
-                    let scale = (dpi as f32 / 96.0).clamp(1.0, 3.0);
+                    let (scale, _) = unsafe { query_capsule_display_metrics(None, None, None) };
 
                     let surface = match unsafe { GdiCapsuleSurface::create(scale) } {
                         Ok(s) => s,
@@ -2489,6 +2714,7 @@ mod win32_capsule {
                             (&*wnd_ctx as *const RefCell<CapsuleWndContext>) as isize,
                         );
                         if let Ok(mut guard) = wnd_ctx.try_borrow_mut() {
+                            guard.reconcile_dpi_and_display(hwnd, None, None);
                             guard.sync_visibility_and_paint(hwnd);
                         }
                     }

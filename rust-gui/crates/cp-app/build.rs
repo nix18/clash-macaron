@@ -166,6 +166,19 @@ fn inject_windows_pe_resources(manifest_dir: &Path, ver: &ResolvedVersion) {
         res.set_icon("../../../build/icon.ico");
     }
 
+    // Omit `<?xml ...?>` declaration because `winresource` prepends a space to each line
+    // (leading whitespace before `<?xml` violates XML 1.0 §2.8).
+    res.set_manifest(
+        r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>"#,
+    );
+
     res.set_version_info(winresource::VersionInfo::FILEVERSION, packed_version)
         .set_version_info(winresource::VersionInfo::PRODUCTVERSION, packed_version)
         .set("FileVersion", &ver.release_version)
