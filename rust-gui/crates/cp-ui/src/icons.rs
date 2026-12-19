@@ -64,6 +64,7 @@ pub enum VectorIcon {
     Send,
     Inbox,
     Target,
+    Locate,
     ArrowRight,
     ArrowUp,
     ArrowDown,
@@ -124,6 +125,7 @@ impl VectorIcon {
         Self::Send,
         Self::Inbox,
         Self::Target,
+        Self::Locate,
         Self::ArrowRight,
         Self::ArrowUp,
         Self::ArrowDown,
@@ -696,6 +698,14 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: VectorIcon, color: Color3
             painter.circle_stroke(pt(12.0, 12.0), 8.8 * scale, stroke);
             painter.circle_stroke(pt(12.0, 12.0), 5.0 * scale, stroke);
             painter.circle_filled(pt(12.0, 12.0), 1.9 * scale, color);
+        }
+        VectorIcon::Locate => {
+            painter.circle_stroke(pt(12.0, 12.0), 6.2 * scale, stroke);
+            painter.line_segment([pt(12.0, 2.6), pt(12.0, 5.8)], stroke);
+            painter.line_segment([pt(12.0, 18.2), pt(12.0, 21.4)], stroke);
+            painter.line_segment([pt(2.6, 12.0), pt(5.8, 12.0)], stroke);
+            painter.line_segment([pt(18.2, 12.0), pt(21.4, 12.0)], stroke);
+            painter.circle_filled(pt(12.0, 12.0), 2.1 * scale, color);
         }
         VectorIcon::ArrowRight => {
             painter.line_segment([pt(4.5, 12.0), pt(19.5, 12.0)], stroke);
@@ -1501,5 +1511,6 @@ mod tests {
         assert!(VectorIcon::ALL.contains(&VectorIcon::Download));
         assert!(VectorIcon::ALL.contains(&VectorIcon::CheckCircle));
         assert!(VectorIcon::ALL.contains(&VectorIcon::Sparkle));
+        assert!(VectorIcon::ALL.contains(&VectorIcon::Locate));
     }
 }

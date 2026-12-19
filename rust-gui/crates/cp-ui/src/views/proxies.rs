@@ -18,14 +18,23 @@ use crate::views::{
 };
 use cp_types::{CoreCommand, OutboundMode, ProxyGroupView, ProxyNodeView, UiSnapshot};
 use egui::{
-    pos2, vec2, Align, Color32, ComboBox, CornerRadius, CursorIcon, FontId, Label, Layout, Rect,
-    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
+    pos2, style::ScrollAnimation, vec2, Align, Color32, ComboBox, CornerRadius, CursorIcon, FontId,
+    Label, Layout, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextStyle, TextWrapMode,
+    Ui, WidgetText,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
 const DELAY_HIGHLIGHT_SECS: f64 = 0.28;
+const LOCATE_HIGHLIGHT_SECS: f64 = 0.90;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingLocate {
+    group: String,
+    node: String,
+    defer_frame: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProxySortOrder {
@@ -50,6 +59,8 @@ pub struct ProxiesViewState {
     last_delay_seq: u64,
     last_seen_delays: HashMap<(String, String), Option<u32>>,
     highlight_until: HashMap<(String, String), f64>,
+    pending_locate: Option<PendingLocate>,
+    locate_highlight: Option<(String, String, f64)>,
 }
 
 impl ProxiesViewState {
@@ -64,7 +75,21 @@ impl ProxiesViewState {
             self.collapse_initialized = true;
             self.last_structure_epoch = snap.groups_structure_epoch;
             self.last_outbound_mode = Some(snap.mihomo_config.mode);
+            self.pending_locate = None;
+            self.locate_highlight = None;
             self.seed_delay_baseline(snap);
+        }
+    }
+
+    fn sync_locate_highlight(&mut self, snap: &UiSnapshot, now: f64) {
+        if snap.app_config.disable_animations {
+            self.locate_highlight = None;
+            return;
+        }
+        if let Some((_, _, end)) = self.locate_highlight {
+            if end <= now {
+                self.locate_highlight = None;
+            }
         }
     }
 
@@ -153,6 +178,8 @@ impl ProxiesViewState {
         self.reconcile_group_collapse(&visible_group_names, snap);
 
         if visible_groups.is_empty() {
+            self.pending_locate = None;
+            self.locate_highlight = None;
             palette.card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
@@ -173,6 +200,7 @@ impl ProxiesViewState {
 
         let now = ui.input(|i| i.time);
         self.sync_delay_highlights(snap, now);
+        self.sync_locate_highlight(snap, now);
 
         // Validate active group tab
         if let Some(ref tab) = self.active_group_tab {
@@ -193,6 +221,7 @@ impl ProxiesViewState {
             .id_salt("cp_proxies_main_scroll")
             .drag_to_scroll(false)
             .auto_shrink([false, false])
+            .animated(!snap.app_config.disable_animations)
             .show(ui, |ui| {
                 ui.add_space(2.0);
                 for group in &visible_groups {
@@ -214,6 +243,15 @@ impl ProxiesViewState {
                     ui.add_space(10.0);
                 }
             });
+
+        if let Some(pending) = self.pending_locate.as_mut() {
+            if pending.defer_frame {
+                pending.defer_frame = false;
+                ui.ctx().request_repaint();
+            } else {
+                self.pending_locate = None;
+            }
+        }
 
         if any_active_highlight && !snap.app_config.disable_animations {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
@@ -590,23 +628,25 @@ impl ProxiesViewState {
         now: f64,
         any_active_highlight: &mut bool,
     ) {
-        let query = self.search_query.trim();
-        let force_expanded = self.active_group_tab.is_some() || !query.is_empty();
-        let is_expanded_initial = force_expanded || self.expanded_groups.contains(&group.name);
+        let has_search_query = !self.search_query.trim().is_empty();
+        let force_expanded = self.active_group_tab.is_some() || has_search_query;
         let hide_offline = snap.app_config.hide_unavailable_proxies;
 
-        let mut filtered_nodes: Vec<(&ProxyNodeView, i32)> = group
-            .all
-            .iter()
-            .filter(|n| !hide_offline || n.alive || n.name == group.now)
-            .filter_map(|n| fuzzy_score(query, &n.name).map(|sc| (n, sc)))
-            .collect();
+        let mut filtered_nodes: Vec<(&ProxyNodeView, i32)> = {
+            let query = self.search_query.trim();
+            group
+                .all
+                .iter()
+                .filter(|n| !hide_offline || n.alive || n.name == group.now)
+                .filter_map(|n| fuzzy_score(query, &n.name).map(|sc| (n, sc)))
+                .collect()
+        };
 
-        if !query.is_empty() && filtered_nodes.is_empty() && self.active_group_tab.is_none() {
+        if has_search_query && filtered_nodes.is_empty() && self.active_group_tab.is_none() {
             return;
         }
 
-        if !query.is_empty() {
+        if has_search_query {
             filtered_nodes.sort_by_key(|a| std::cmp::Reverse(a.1));
         } else {
             match self.sort_order {
@@ -624,6 +664,11 @@ impl ProxiesViewState {
             }
         }
 
+        let has_locatable_node =
+            !group.now.is_empty() && group.all.iter().any(|n| n.name == group.now);
+        let selected_in_filtered =
+            has_locatable_node && filtered_nodes.iter().any(|(n, _)| n.name == group.now);
+
         palette.card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
 
@@ -636,8 +681,18 @@ impl ProxiesViewState {
             };
 
             let btn_gap = 6.0;
-            let mut right_w =
-                measure_icon_btn_width(ui, true, bench_label, FONT_CAPTION, false, CONTROL_HEIGHT);
+            let locate_btn_w =
+                measure_icon_btn_width(ui, true, "", FONT_CAPTION, false, CONTROL_HEIGHT);
+            let mut right_w = locate_btn_w
+                + btn_gap
+                + measure_icon_btn_width(
+                    ui,
+                    true,
+                    bench_label,
+                    FONT_CAPTION,
+                    false,
+                    CONTROL_HEIGHT,
+                );
             if can_select {
                 right_w += btn_gap
                     + measure_icon_btn_width(
@@ -663,39 +718,55 @@ impl ProxiesViewState {
             right_w += 2.0;
 
             let count_txt = format!("{}/{}", filtered_nodes.len(), group.all.len());
+            let progress_txt = (group.testing && group.total_test_count > 0).then(|| {
+                format!(
+                    "{} {}/{}",
+                    if i18n.is_zh() { "测速" } else { "Testing" },
+                    group.tested_count,
+                    group.total_test_count
+                )
+            });
+            let count_w = measure_mono_width(ui, &count_txt, FONT_MICRO) + 6.0;
+            let type_tag_w = measure_mono_width(ui, &group.group_type, FONT_MICRO) + 16.0;
+            let progress_w = progress_txt.as_deref().map_or(0.0, |txt| {
+                crate::views::measure_macaron_pill_width(ui, txt) + 8.0
+            });
+            let reserved_w = type_tag_w + progress_w + count_w + 24.0;
+            let min_left_w = (72.0 + reserved_w).max(250.0);
+            let stack_below_w = (right_w + 10.0 + min_left_w).max(520.0);
+
             let mut toggle_collapse = false;
+            let mut trigger_locate = false;
+            let mut chevron_slot: Option<(Rect, bool)> = None;
 
             split_row(
                 ui,
                 ("cp_proxy_group_hdr", &group.name),
                 CONTROL_HEIGHT,
                 right_w,
-                520.0,
-                |ui, _left_w| {
+                stack_below_w,
+                |ui, left_w| {
                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                    let chevron = if is_expanded_initial {
-                        VectorIcon::ChevronDown
+                    let avail_for_trigger = (left_w - reserved_w).max(72.0);
+                    let max_trigger_w = if group.now.is_empty() {
+                        avail_for_trigger
                     } else {
-                        VectorIcon::ChevronRight
+                        avail_for_trigger.min((left_w * 0.55).max(72.0))
                     };
-                    if render_group_collapse_trigger(ui, chevron, &group.name, palette).clicked() {
+                    let (trigger_resp, slot) =
+                        render_group_collapse_trigger(ui, &group.name, max_trigger_w, palette);
+                    chevron_slot = slot;
+                    if trigger_resp.clicked() {
                         toggle_collapse = true;
                     }
 
                     neutral_tag(ui, None, &group.group_type, palette);
 
-                    if group.testing && group.total_test_count > 0 {
-                        let progress_txt = format!(
-                            "{} {}/{}",
-                            if i18n.is_zh() { "测速" } else { "Testing" },
-                            group.tested_count,
-                            group.total_test_count
-                        );
-                        macaron_pill_badge(ui, &progress_txt, palette.sky);
+                    if let Some(progress_txt) = &progress_txt {
+                        macaron_pill_badge(ui, progress_txt, palette.sky);
                     }
 
-                    let count_w = measure_mono_width(ui, &count_txt, FONT_MICRO) + 6.0;
                     if !group.now.is_empty() {
                         let rem_for_now = (ui.available_width() - count_w - 8.0).max(0.0);
                         if rem_for_now >= 36.0 {
@@ -727,6 +798,23 @@ impl ProxiesViewState {
                 },
                 |ui| {
                     ui.spacing_mut().item_spacing.x = btn_gap;
+
+                    ui.add_enabled_ui(has_locatable_node, |ui| {
+                        let locate_resp =
+                            icon_ghost_button(ui, Some(VectorIcon::Locate), "", palette);
+                        let locate_resp = if has_locatable_node {
+                            locate_resp.on_hover_text(format!(
+                                "{}: {}",
+                                i18n.tr(TextKey::LocateSelectedNode),
+                                group.now
+                            ))
+                        } else {
+                            locate_resp.on_disabled_hover_text(i18n.tr(TextKey::LocateSelectedNode))
+                        };
+                        if locate_resp.clicked() {
+                            trigger_locate = true;
+                        }
+                    });
 
                     ui.add_enabled_ui(!group.testing, |ui| {
                         if icon_secondary_button(ui, Some(VectorIcon::Zap), bench_label, palette)
@@ -766,7 +854,37 @@ impl ProxiesViewState {
                 }
             }
 
+            if trigger_locate {
+                self.expanded_groups.insert(group.name.clone());
+                let defer_frame = has_search_query && !selected_in_filtered;
+                if defer_frame {
+                    self.search_query.clear();
+                    ui.ctx().request_repaint();
+                }
+                self.pending_locate = Some(PendingLocate {
+                    group: group.name.clone(),
+                    node: group.now.clone(),
+                    defer_frame,
+                });
+            }
+
             let is_expanded = force_expanded || self.expanded_groups.contains(&group.name);
+            if let Some((icon_rect, hovered)) = chevron_slot {
+                paint_icon(
+                    ui.painter(),
+                    icon_rect,
+                    if is_expanded {
+                        VectorIcon::ChevronDown
+                    } else {
+                        VectorIcon::ChevronRight
+                    },
+                    if hovered {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    },
+                );
+            }
             if !is_expanded {
                 return;
             }
@@ -784,6 +902,11 @@ impl ProxiesViewState {
 
             let total_chunks = filtered_nodes.chunks(cols).len();
             let parent_spacing_y = ui.spacing().item_spacing.y;
+            let scroll_anim = if snap.app_config.disable_animations {
+                ScrollAnimation::none()
+            } else {
+                ui.style().scroll_animation
+            };
 
             for (chunk_idx, chunk) in filtered_nodes.chunks(cols).enumerate() {
                 ui.horizontal(|ui| {
@@ -802,6 +925,35 @@ impl ProxiesViewState {
                                 _ => 0.0_f32,
                             }
                         };
+                        let should_scroll = match self.pending_locate.as_ref() {
+                            Some(pending)
+                                if !pending.defer_frame
+                                    && pending.group == group.name
+                                    && pending.node == node.name =>
+                            {
+                                self.pending_locate = None;
+                                if !snap.app_config.disable_animations {
+                                    self.locate_highlight = Some((
+                                        group.name.clone(),
+                                        node.name.clone(),
+                                        now + LOCATE_HIGHLIGHT_SECS,
+                                    ));
+                                }
+                                true
+                            }
+                            _ => false,
+                        };
+                        let locate_t = match self.locate_highlight.as_ref() {
+                            Some((hl_group, hl_node, end))
+                                if hl_group == &group.name
+                                    && hl_node == &node.name
+                                    && *end > now =>
+                            {
+                                *any_active_highlight = true;
+                                smooth_step_01(((*end - now) / LOCATE_HIGHLIGHT_SECS) as f32)
+                            }
+                            _ => 0.0_f32,
+                        };
                         render_proxy_node_card(
                             ui,
                             group,
@@ -809,6 +961,8 @@ impl ProxiesViewState {
                             node_idx,
                             card_w,
                             highlight_t,
+                            locate_t,
+                            should_scroll.then_some(scroll_anim),
                             palette,
                             i18n,
                             cmd_tx,
@@ -825,28 +979,41 @@ impl ProxiesViewState {
 
 fn render_group_collapse_trigger(
     ui: &mut Ui,
-    chevron: VectorIcon,
     title: &str,
+    max_trigger_w: f32,
     palette: &ThemePalette,
-) -> egui::Response {
-    let galley = WidgetText::from(
-        RichText::new(title)
-            .size(FONT_TITLE)
-            .strong()
-            .color(palette.text_primary),
-    )
-    .into_galley(
-        ui,
-        Some(TextWrapMode::Truncate),
-        (ui.available_width() * 0.55).max(90.0),
-        TextStyle::Heading,
-    );
-
+) -> (egui::Response, Option<(Rect, bool)>) {
     let icon_sz = 14.0;
     let gap = 5.0;
     let pad_x = 4.0;
+    let max_text_w = (max_trigger_w - pad_x * 2.0 - icon_sz - gap).max(36.0);
+    let make_rt = || {
+        RichText::new(title)
+            .size(FONT_TITLE)
+            .strong()
+            .color(palette.text_primary)
+    };
+    let full_galley = WidgetText::from(make_rt()).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Heading,
+    );
+    let truncated = full_galley.size().x > max_text_w + 0.5;
+    let galley = if truncated {
+        WidgetText::from(make_rt()).into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            max_text_w,
+            TextStyle::Heading,
+        )
+    } else {
+        full_galley
+    };
+
     let w = (pad_x * 2.0 + icon_sz + gap + galley.size().x).ceil();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+    let mut chevron_slot = None;
 
     if ui.is_rect_visible(rect) {
         if resp.hovered() {
@@ -857,16 +1024,7 @@ fn render_group_collapse_trigger(
             pos2(rect.left() + pad_x, rect.center().y - icon_sz * 0.5),
             vec2(icon_sz, icon_sz),
         );
-        paint_icon(
-            ui.painter(),
-            icon_rect,
-            chevron,
-            if resp.hovered() {
-                palette.text_primary
-            } else {
-                palette.text_secondary
-            },
-        );
+        chevron_slot = Some((icon_rect, resp.hovered()));
         let text_pos = pos2(
             icon_rect.right() + gap,
             rect.center().y - galley.size().y * 0.5,
@@ -874,7 +1032,11 @@ fn render_group_collapse_trigger(
         ui.painter().galley(text_pos, galley, palette.text_primary);
     }
 
-    resp
+    if truncated {
+        resp = resp.on_hover_text(title);
+    }
+
+    (resp, chevron_slot)
 }
 
 fn render_group_tab_pill(
@@ -958,6 +1120,8 @@ fn render_proxy_node_card(
     node_idx: usize,
     card_w: f32,
     highlight_t: f32,
+    locate_t: f32,
+    scroll_to_me: Option<ScrollAnimation>,
     palette: &ThemePalette,
     i18n: I18n,
     cmd_tx: &UnboundedSender<CoreCommand>,
@@ -969,6 +1133,9 @@ fn render_proxy_node_card(
 
     let card_id = ui.make_persistent_id(("node_card", &group.name, node_idx, &node.name));
     let resp = ui.interact(rect, card_id, Sense::click());
+    if let Some(scroll_anim) = scroll_to_me {
+        resp.scroll_to_me_animation(Some(Align::Center), scroll_anim);
+    }
 
     // Compute Macaron latency pill styling (`delay_badge_colors` + tier hairline)
     let tier = classify_delay(node.alive, node.delay_ms);
@@ -1051,6 +1218,11 @@ fn render_proxy_node_card(
         bg = lerp_color32(bg, hl_triad.wash, highlight_t * 0.42);
         border_col = lerp_color32(border_col, hl_triad.ink, highlight_t * 0.78);
         stroke_w = 1.0 + 0.65 * highlight_t;
+    }
+    if locate_t > 0.0 {
+        bg = lerp_color32(bg, palette.accent_primary_soft, locate_t * 0.65);
+        border_col = lerp_color32(border_col, palette.accent_primary, locate_t * 0.92);
+        stroke_w = stroke_w.max(1.0 + 1.2 * locate_t);
     }
 
     if ui.is_rect_visible(rect) {
@@ -1494,5 +1666,510 @@ mod tests {
         assert_eq!(state.last_outbound_mode, Some(OutboundMode::Global));
         assert_eq!(state.expanded_groups.len(), 1);
         assert!(state.expanded_groups.contains("GLOBAL"));
+    }
+
+    fn collect_flat_shapes<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(children) => {
+                for ch in children {
+                    collect_flat_shapes(ch, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+
+    fn find_locate_button_centers(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Pos2> {
+        let mut flat = Vec::new();
+        for clipped in shapes {
+            collect_flat_shapes(&clipped.shape, &mut flat);
+        }
+        let mut rings = Vec::new();
+        let mut dots = Vec::new();
+        for s in flat {
+            if let egui::Shape::Circle(cs) = s {
+                if cs.stroke.width > 0.0 && cs.fill == Color32::TRANSPARENT {
+                    rings.push((cs.center, cs.radius));
+                } else if cs.fill != Color32::TRANSPARENT && cs.stroke.width == 0.0 {
+                    dots.push((cs.center, cs.radius));
+                }
+            }
+        }
+        let mut centers: Vec<egui::Pos2> = rings
+            .into_iter()
+            .filter_map(|(rc, rr)| {
+                dots.iter()
+                    .any(|&(dc, dr)| (rc - dc).length() < 0.5 && rr > dr)
+                    .then_some(rc)
+            })
+            .collect();
+        centers.sort_by(|a, b| a.y.total_cmp(&b.y));
+        centers
+    }
+
+    fn make_group_with_nodes(name: &str, node_names: Vec<String>, now: &str) -> ProxyGroupView {
+        ProxyGroupView {
+            name: name.to_string(),
+            group_type: "Selector".to_string(),
+            now: now.to_string(),
+            all: node_names
+                .into_iter()
+                .map(|node_name| ProxyNodeView {
+                    name: node_name,
+                    proxy_type: "vless".to_string(),
+                    alive: true,
+                    delay_ms: Some(45),
+                    udp: true,
+                    smart_weight: None,
+                    provider_name: None,
+                })
+                .collect(),
+            hidden: false,
+            testing: false,
+            tested_count: 0,
+            total_test_count: 0,
+        }
+    }
+
+    fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn render_proxies_frame(
+        ctx: &egui::Context,
+        state: &mut ProxiesViewState,
+        snap: &UiSnapshot,
+        palette: &ThemePalette,
+        tx: &UnboundedSender<CoreCommand>,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, f32) {
+        let mut scroll_offset_y = 0.0_f32;
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 500.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                state.show(ui, snap, palette, I18n::new(AppLanguage::EnUs), tx);
+                let scroll_id = ui.make_persistent_id(egui::Id::new("cp_proxies_main_scroll"));
+                scroll_offset_y = egui::scroll_area::State::load(ctx, scroll_id)
+                    .map(|s| s.offset.y)
+                    .unwrap_or(0.0);
+            });
+        });
+        (out, scroll_offset_y)
+    }
+
+    #[test]
+    fn locate_selected_expands_collapsed_group_scrolls_and_decays_to_zero_hz_idle() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let palette = ThemePalette::studio_cream_light();
+        let mut state = ProxiesViewState::default();
+        let ctx = egui::Context::default();
+
+        let first_nodes: Vec<String> = (0..8).map(|i| format!("First-Node-{i:02}")).collect();
+        let second_nodes: Vec<String> = (0..28).map(|i| format!("Second-Node-{i:02}")).collect();
+        let mut snap = UiSnapshot::default();
+        *Arc::make_mut(&mut snap.groups) = vec![
+            make_group_with_nodes("Proxy-First", first_nodes, "First-Node-00"),
+            make_group_with_nodes("Streaming-Second", second_nodes, "Second-Node-24"),
+        ];
+        snap.groups_structure_epoch = 1;
+
+        let (out1, offset1) =
+            render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, 1.0, Vec::new());
+        assert!(state.expanded_groups.contains("Proxy-First"));
+        assert!(!state.expanded_groups.contains("Streaming-Second"));
+        assert_eq!(offset1, 0.0);
+
+        let locate_centers = find_locate_button_centers(&out1.shapes);
+        assert_eq!(
+            locate_centers.len(),
+            2,
+            "every proxy group header must render a locate button"
+        );
+
+        // Click locate button on the collapsed second group
+        let (out_click, _) = render_proxies_frame(
+            &ctx,
+            &mut state,
+            &snap,
+            &palette,
+            &tx,
+            1.1,
+            click_events(locate_centers[1]),
+        );
+        assert!(
+            state.expanded_groups.contains("Streaming-Second"),
+            "locate must expand collapsed group"
+        );
+        assert!(
+            state.pending_locate.is_none(),
+            "non-deferred locate should be consumed on the same frame"
+        );
+        assert!(
+            matches!(
+                state.locate_highlight.as_ref(),
+                Some((g, n, end))
+                    if g == "Streaming-Second"
+                        && n == "Second-Node-24"
+                        && (*end - (1.1 + LOCATE_HIGHLIGHT_SECS)).abs() < 1e-6
+            ),
+            "locate must start bounded highlight on the selected node"
+        );
+        assert!(
+            out_click.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                <= Duration::from_millis(33)
+        );
+
+        // Step through scroll & highlight decay frames
+        let mut max_offset_y = 0.0_f32;
+        for step in 1..=12 {
+            let t = 1.1 + (step as f64) * 0.05;
+            let (_, y) =
+                render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, t, Vec::new());
+            max_offset_y = max_offset_y.max(y);
+        }
+        assert!(
+            max_offset_y > 100.0,
+            "locate must scroll down toward offscreen selected node, got offset_y={max_offset_y}"
+        );
+
+        // After LOCATE_HIGHLIGHT_SECS elapses, highlight prunes and view settles to 0 Hz idle
+        let _ = render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, 2.3, Vec::new());
+        assert!(state.locate_highlight.is_none());
+        let (out_idle, _) =
+            render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, 2.6, Vec::new());
+        assert_eq!(
+            out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "view must settle strictly to 0 Hz idle once locate highlight expires"
+        );
+    }
+
+    #[test]
+    fn locate_selected_clears_search_query_when_filter_hides_active_node() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let palette = ThemePalette::twilight_cocoa_dark();
+        let mut state = ProxiesViewState::default();
+        let ctx = egui::Context::default();
+
+        let top_nodes: Vec<String> = (0..12).map(|i| format!("Top-Node-{i:02}")).collect();
+        let mut bottom_nodes: Vec<String> = (0..24).map(|i| format!("HK-Active-{i:02}")).collect();
+        bottom_nodes[0] = "ZZ-Filter-Match".to_string();
+
+        let mut snap = UiSnapshot::default();
+        *Arc::make_mut(&mut snap.groups) = vec![
+            make_group_with_nodes("Alpha-Top", top_nodes, "Top-Node-00"),
+            make_group_with_nodes("Beta-Bottom", bottom_nodes, "HK-Active-21"),
+        ];
+        snap.groups_structure_epoch = 1;
+
+        // Filter hides Alpha-Top completely and hides Beta-Bottom's active node HK-Active-21
+        state.search_query = "ZZ-Filter".to_string();
+        let (out1, _) =
+            render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, 1.0, Vec::new());
+        let locate_centers = find_locate_button_centers(&out1.shapes);
+        assert_eq!(
+            locate_centers.len(),
+            1,
+            "only Beta-Bottom should match search query ZZ-Filter"
+        );
+
+        // Clicking Locate clears search_query and defers scroll by 1 frame so Alpha-Top relayouts first
+        let (out_click, _) = render_proxies_frame(
+            &ctx,
+            &mut state,
+            &snap,
+            &palette,
+            &tx,
+            1.1,
+            click_events(locate_centers[0]),
+        );
+        assert!(
+            state.search_query.is_empty(),
+            "locate must clear search query when filter hides active node"
+        );
+        assert!(state.expanded_groups.contains("Beta-Bottom"));
+        assert_eq!(
+            state.pending_locate,
+            Some(PendingLocate {
+                group: "Beta-Bottom".to_string(),
+                node: "HK-Active-21".to_string(),
+                defer_frame: false,
+            }),
+            "deferred locate must flip defer_frame=false for next frame execution"
+        );
+        assert!(state.locate_highlight.is_none());
+        assert_eq!(
+            out_click.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO,
+            "deferred locate must request an immediate next-frame repaint"
+        );
+
+        // Next frame executes the scroll with full layout restored and sets highlight
+        let _ = render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, 1.12, Vec::new());
+        assert!(state.pending_locate.is_none());
+        assert!(matches!(
+            state.locate_highlight.as_ref(),
+            Some((g, n, _)) if g == "Beta-Bottom" && n == "HK-Active-21"
+        ));
+
+        let mut max_offset_y = 0.0_f32;
+        for step in 1..=10 {
+            let t = 1.12 + (step as f64) * 0.05;
+            let (_, y) =
+                render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, t, Vec::new());
+            max_offset_y = max_offset_y.max(y);
+        }
+        assert!(
+            max_offset_y > 150.0,
+            "deferred locate must scroll down to HK-Active-21 after restoring groups above, got {max_offset_y}"
+        );
+
+        // When search query already includes the active node, search_query must be preserved.
+        // Run one layout frame first so ScrollArea clamps offset back to the shrunk filtered content.
+        state.search_query = "HK-Active-21".to_string();
+        let _ = render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, 3.0, Vec::new());
+        let (out_keep, _) =
+            render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, 3.05, Vec::new());
+        let keep_centers = find_locate_button_centers(&out_keep.shapes);
+        assert_eq!(keep_centers.len(), 1);
+        let _ = render_proxies_frame(
+            &ctx,
+            &mut state,
+            &snap,
+            &palette,
+            &tx,
+            3.1,
+            click_events(keep_centers[0]),
+        );
+        assert_eq!(state.search_query, "HK-Active-21");
+        assert!(state.pending_locate.is_none());
+    }
+
+    #[test]
+    fn locate_selected_respects_disable_animations_and_resets_on_epoch_change() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let palette = ThemePalette::studio_cream_light();
+        let mut state = ProxiesViewState::default();
+        let ctx = egui::Context::default();
+
+        let first_nodes: Vec<String> = (0..8).map(|i| format!("First-{i:02}")).collect();
+        let second_nodes: Vec<String> = (0..28).map(|i| format!("Second-{i:02}")).collect();
+        let mut snap = UiSnapshot::default();
+        snap.app_config.disable_animations = true;
+        *Arc::make_mut(&mut snap.groups) = vec![
+            make_group_with_nodes("Proxy-First", first_nodes, "First-00"),
+            make_group_with_nodes("Streaming-Second", second_nodes, "Second-24"),
+            make_group_with_nodes("Unlocatable-Third", vec!["Only-00".to_string()], ""),
+        ];
+        snap.groups_structure_epoch = 1;
+
+        let (out1, _) =
+            render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, 1.0, Vec::new());
+        let locate_centers = find_locate_button_centers(&out1.shapes);
+        assert_eq!(locate_centers.len(), 3);
+
+        // Disabled locate button (empty group.now) must not expand or trigger locate
+        let _ = render_proxies_frame(
+            &ctx,
+            &mut state,
+            &snap,
+            &palette,
+            &tx,
+            1.05,
+            click_events(locate_centers[2]),
+        );
+        assert!(!state.expanded_groups.contains("Unlocatable-Third"));
+        assert!(state.pending_locate.is_none());
+        assert!(state.locate_highlight.is_none());
+
+        // With disable_animations=true, locate snaps scroll immediately and never creates a highlight loop
+        let (_, offset_after_click) = render_proxies_frame(
+            &ctx,
+            &mut state,
+            &snap,
+            &palette,
+            &tx,
+            1.1,
+            click_events(locate_centers[1]),
+        );
+        assert!(state.expanded_groups.contains("Streaming-Second"));
+        assert!(state.pending_locate.is_none());
+        assert!(
+            state.locate_highlight.is_none(),
+            "disable_animations must suppress locate_highlight"
+        );
+        assert!(
+            offset_after_click > 100.0,
+            "disable_animations must snap scroll offset immediately, got {offset_after_click}"
+        );
+
+        let _ = render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, 1.2, Vec::new());
+        let (out_idle, _) =
+            render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, 1.6, Vec::new());
+        assert_eq!(
+            out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "disable_animations locate must settle directly to 0 Hz idle"
+        );
+
+        // Re-enable animations, start active locate highlight + pending_locate, then bump structure epoch
+        snap.app_config.disable_animations = false;
+        let _ = render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, 2.0, Vec::new());
+        state.pending_locate = Some(PendingLocate {
+            group: "Streaming-Second".to_string(),
+            node: "Second-24".to_string(),
+            defer_frame: true,
+        });
+        state.locate_highlight = Some((
+            "Streaming-Second".to_string(),
+            "Second-24".to_string(),
+            2.0 + LOCATE_HIGHLIGHT_SECS,
+        ));
+
+        snap.groups_structure_epoch = 2;
+        let _ = render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, 2.1, Vec::new());
+        assert!(
+            state.pending_locate.is_none(),
+            "structure epoch change must clear pending_locate"
+        );
+        assert!(
+            state.locate_highlight.is_none(),
+            "structure epoch change must clear locate_highlight"
+        );
+    }
+
+    #[test]
+    fn narrow_testing_headers_do_not_clip_counts_and_locate_updates_chevron_same_frame() {
+        let palette = ThemePalette::studio_cream_light();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // 1. Narrow 530px-585px inner widths (simulating 820px-880px window widths) with testing pill
+        //    must keep count_txt completely inside its clip rect across EN/ZH Smart/Selector groups.
+        for (lang, group_type) in [
+            (cp_types::AppLanguage::EnUs, "Smart"),
+            (cp_types::AppLanguage::ZhCn, "Smart"),
+            (cp_types::AppLanguage::EnUs, "Selector"),
+            (cp_types::AppLanguage::EnUs, "URLTest"),
+        ] {
+            for panel_w in [530.0_f32, 560.0_f32, 585.0_f32] {
+                let mut state = ProxiesViewState::default();
+                let ctx = egui::Context::default();
+                let nodes: Vec<String> = (0..128).map(|i| format!("Node-{i:03}")).collect();
+                let mut group =
+                    make_group_with_nodes("VeryLongStreamingProxyGroupTitle", nodes, "Node-042");
+                group.group_type = group_type.to_string();
+                group.testing = true;
+                group.tested_count = 100;
+                group.total_test_count = 128;
+
+                let mut snap = UiSnapshot::default();
+                snap.app_config.language = lang;
+                *Arc::make_mut(&mut snap.groups) = vec![group];
+                snap.groups_structure_epoch = 1;
+
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(panel_w, 560.0),
+                    )),
+                    time: Some(1.0),
+                    ..Default::default()
+                };
+                let out = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        state.show(ui, &snap, &palette, I18n::new(lang), &tx);
+                    });
+                });
+
+                let mut found_count = false;
+                for clipped in &out.shapes {
+                    if let egui::Shape::Text(text) = &clipped.shape {
+                        if text.galley.text() == "128/128" {
+                            found_count = true;
+                            let right_edge = text.pos.x + text.galley.size().x;
+                            assert!(
+                                right_edge <= clipped.clip_rect.right() + 0.5,
+                                "count_txt clipped for {lang:?} {group_type} at panel_w={panel_w}: right={right_edge} > clip={}",
+                                clipped.clip_rect.right()
+                            );
+                        }
+                    }
+                }
+                assert!(
+                    found_count,
+                    "expected 128/128 count label for {lang:?} {group_type} at panel_w={panel_w}"
+                );
+            }
+        }
+
+        // 2. Clicking Locate on a collapsed group updates its chevron from ChevronRight to ChevronDown on the SAME frame.
+        let mut state = ProxiesViewState::default();
+        let ctx = egui::Context::default();
+        let mut snap = UiSnapshot::default();
+        *Arc::make_mut(&mut snap.groups) = vec![
+            make_group_with_nodes("FirstGroup", vec!["A1".to_string()], "A1"),
+            make_group_with_nodes(
+                "CollapsedGroup",
+                (0..12).map(|i| format!("B-{i:02}")).collect(),
+                "B-09",
+            ),
+        ];
+        snap.groups_structure_epoch = 1;
+
+        let count_down_chevrons = |shapes: &[egui::epaint::ClippedShape]| -> usize {
+            shapes
+                .iter()
+                .filter(|cs| match &cs.shape {
+                    egui::Shape::Path(path) if path.points.len() == 3 && !path.closed => {
+                        let (p0, p1, p2) = (path.points[0], path.points[1], path.points[2]);
+                        // ChevronDown: left/right endpoints share y above the center apex p1.y
+                        (p0.y - p2.y).abs() < 0.5 && p1.y > p0.y + 1.5 && p2.x > p0.x + 2.0
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+
+        let (out1, _) =
+            render_proxies_frame(&ctx, &mut state, &snap, &palette, &tx, 1.0, Vec::new());
+        let before_down = count_down_chevrons(&out1.shapes);
+        let locate_centers = find_locate_button_centers(&out1.shapes);
+        assert_eq!(locate_centers.len(), 2);
+
+        let (out_click, _) = render_proxies_frame(
+            &ctx,
+            &mut state,
+            &snap,
+            &palette,
+            &tx,
+            1.1,
+            click_events(locate_centers[1]),
+        );
+        let after_down = count_down_chevrons(&out_click.shapes);
+        assert_eq!(
+            after_down,
+            before_down + 1,
+            "clicking Locate on a collapsed group must flip its chevron to ChevronDown on the exact same frame"
+        );
     }
 }
