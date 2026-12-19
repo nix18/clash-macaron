@@ -755,6 +755,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
@@ -848,36 +850,53 @@ jobs:
             ].join("\n");
             fs.writeFileSync(path.join(distDir, "latest-rust.yml"), latestYaml, "utf8");
 
+            const { execFileSync } = require("node:child_process");
+            const tag = `v${meta.releaseVersion}`;
+            const date = new Date().toISOString().slice(0, 10);
+            let changes = "";
+            try {
+              changes = execFileSync("git", ["tag", "-l", "--format=%(contents:body)", tag], {
+                encoding: "utf8"
+              }).trim();
+            } catch {}
+            if (!changes) {
+              try {
+                let prev = "";
+                try {
+                  prev = execFileSync("git", ["describe", "--tags", "--abbrev=0", `${tag}^`], {
+                    encoding: "utf8",
+                    stdio: ["ignore", "pipe", "ignore"]
+                  }).trim();
+                } catch {}
+                const range = prev ? `${prev}..HEAD` : "HEAD";
+                changes = execFileSync("git", ["log", "--no-merges", "--format=- %s", "-n", "20", range], {
+                  encoding: "utf8"
+                }).trim();
+              } catch {}
+            }
+            if (!changes) {
+              changes = "- 常规构建与维护 / Routine build and maintenance";
+            }
+
             const notes = [
-              `## Clash Macaron \`v${meta.releaseVersion}\``,
+              `## Clash Macaron ${tag}`,
               "",
-              "> 基于 [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) 的纯 Rust 原生马卡龙美学桌面客户端（`egui/eframe` + `glow` + `tokio`），零 Chromium/Electron 运行时开销，100% 兼容 Clash Party (`mihomo-party`) 配置目录与 `mihomo` / `mihomo-alpha` / `mihomo-smart` 三内核。",
+              `发布日期：\`${date}\` · Cargo 版本：\`${meta.cargoVersion}\` · 上游基线：\`v${meta.upstreamBase}\`（\`${meta.lastSyncedUpstreamCommit}\`）`,
               "",
-              "### 全平台多架构产物矩阵 / Supported Platforms & Package Formats",
+              "### 更新内容",
               "",
-              "- **Windows 10/11 (`x64` / `arm64` / `ia32`)**: NSIS 安装包 (`clash-macaron-windows-*-setup.exe`) + 便携包 (`clash-macaron-windows-*-portable.7z`)",
-              "- **macOS 11+ (`arm64` Apple Silicon / `x64` Intel)**: 磁盘映像 (`clash-macaron-macos-*.dmg`) + 应用归档 (`clash-macaron-macos-*.app.tar.gz`)",
-              "- **Linux (`amd64` / `arm64`)**: Debian/Ubuntu (`*.deb`)、Fedora/RHEL/openSUSE (`*.rpm`)、Arch Linux (`*.pkg.tar.zst`)、通用便携包 (`*.tar.gz`)",
+              changes,
               "",
-              "### 版本基线映射 / Version Baseline Mapping",
+              "### 兼容与说明",
               "",
-              `- **Clash Macaron 四段版本号**: \`v${meta.releaseVersion}\` (Cargo SemVer: \`${meta.cargoVersion}\`)`,
-              `- **对应上游 Clash Party \`smart_core\` 基线版本**: \`v${meta.upstreamBase}\` (同步基线提交: \`${meta.lastSyncedUpstreamCommit}\`)`,
-              "- **配置与数据目录互操作**: 默认 100% 兼容并共享 Clash Party 的 `mihomo-party` 用户配置目录（Windows `%APPDATA%\\mihomo-party` / macOS `~/Library/Application Support/mihomo-party` / Linux `~/.config/mihomo-party`），无损保留全部扩展 YAML 字段，支持与原版双向无缝切换；便携版内置 `PORTABLE` 标记自动隔离至 `./data`。",
+              "- 默认共享 Clash Party 的 `mihomo-party` 配置目录，保留原有 YAML 字段；便携版自动隔离至 `./data`。",
+              "- **Windows**：`x64` / `arm64` / `ia32`（`*-setup.exe` 安装包、`*-portable.7z` 便携包）。",
+              "- **macOS 11+**：`arm64` / `x64`（`*.dmg`、`*.app.tar.gz`）。",
+              "- **Linux**：`amd64` / `arm64`（`*.deb`、`*.rpm`、`*.pkg.tar.zst`、`*.tar.gz`）。",
               "",
-              "### 核心架构特性与资源占用对比 / Resource Optimization",
+              "### 产物与校验 (SHA-256)",
               "",
-              "| 维度 | 原版 Electron | Clash Macaron (`v" + meta.releaseVersion + "`) |",
-              "| :--- | :--- | :--- |",
-              "| GUI 核心可执行文件 | ~239 MB + 96 MB `app.asar` | **~8.8 MB 单文件原生二进制** |",
-              "| 前台活跃内存占用 | ~250–450 MB (多进程) | **~18–32 MB (单进程 60 FPS 即时渲染)** |",
-              "| 托盘静默驻留内存 | ~249 MB WorkingSet / 621 MB Private | **~4–6 MB (关闭休眠延迟工作集裁剪)** |",
-              "| 冷启动耗时 | ~1,200–2,800 ms | **< 80 ms 瞬时直启** |",
-              "| 悬浮流量窗 | 额外派生 `TrafficMonitor.exe` 进程 | **零额外子进程内置 `196×48` 代理状态悬浮胶囊** |",
-              "",
-              "### 构建产物与 SHA-256 校验摘要 / Checksums",
-              "",
-              "| 文件名 (Artifact) | 大小 (Size) | SHA-256 |",
+              "| 文件名 | 大小 | SHA-256 |",
               "| :--- | :---: | :--- |",
               ...rows.map((r) => `| \`${r.file}\` | ${r.sizeMb} MB | \`${r.sha256}\` |`),
               ""
