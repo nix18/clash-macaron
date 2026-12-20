@@ -749,10 +749,12 @@ impl I18n {
         match (self.lang, variant) {
             (AppLanguage::ZhCn, CoreVariant::Mihomo) => "Mihomo 稳定版",
             (AppLanguage::EnUs, CoreVariant::Mihomo) => "Mihomo Stable",
-            (AppLanguage::ZhCn, CoreVariant::MihomoSmart) => "Mihomo Smart",
-            (AppLanguage::EnUs, CoreVariant::MihomoSmart) => "Mihomo Smart",
+            (AppLanguage::ZhCn, CoreVariant::ClashRs) => "Clash RS (实验性)",
+            (AppLanguage::EnUs, CoreVariant::ClashRs) => "Clash RS (Experimental)",
             (AppLanguage::ZhCn, CoreVariant::MihomoAlpha) => "Mihomo Alpha",
             (AppLanguage::EnUs, CoreVariant::MihomoAlpha) => "Mihomo Alpha",
+            (AppLanguage::ZhCn, CoreVariant::MihomoSmart) => "Mihomo Smart",
+            (AppLanguage::EnUs, CoreVariant::MihomoSmart) => "Mihomo Smart",
             (AppLanguage::ZhCn, CoreVariant::MihomoSpecific) => "Mihomo 指定版本",
             (AppLanguage::EnUs, CoreVariant::MihomoSpecific) => "Mihomo Specific",
         }

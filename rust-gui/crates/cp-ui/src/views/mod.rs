@@ -20,49 +20,108 @@ use egui::{
     TextWrapMode, Ui, WidgetText,
 };
 
+/// Strips a leading core executable stem (e.g. `"clash-rs"` or `"mihomo"`) from a raw
+/// version string only when followed by a separator (`whitespace`, `-`, or `/`).
+/// Returns `None` when the raw version is empty or equals `stem` verbatim (avoiding duplicates).
+pub fn strip_core_version_prefix<'a>(stem: &str, raw_ver: &'a str) -> Option<&'a str> {
+    let trimmed = raw_ver.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(stem) {
+        return None;
+    }
+    if let Some(prefix) = trimmed.get(..stem.len()) {
+        if prefix.eq_ignore_ascii_case(stem) {
+            let rest = &trimmed[stem.len()..];
+            if rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '-' | '/')) {
+                let cleaned =
+                    rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '/'));
+                if !cleaned.is_empty() {
+                    return Some(cleaned);
+                }
+                return None;
+            }
+        }
+    }
+    Some(trimmed)
+}
+
 /// Smooth animated desktop pill toggle switch (`36 x 20 px`).
 pub fn toggle_switch(ui: &mut Ui, on: &mut bool, palette: &ThemePalette) -> Response {
     let desired_size = vec2(36.0, 20.0);
     let (rect, mut response) = ui.allocate_exact_size(desired_size, Sense::click());
-    if response.clicked() {
+    let enabled = ui.is_enabled();
+    if enabled && response.clicked() {
         *on = !*on;
         response.mark_changed();
     }
 
-    let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
-    if ui.is_rect_visible(rect) {
-        let bg_off = if palette.is_dark {
-            Color32::from_rgb(0x3D, 0x35, 0x50)
-        } else {
-            Color32::from_rgb(0xDC, 0xCF, 0xC1)
-        };
-        let bg = lerp_color(bg_off, palette.accent_primary, how_on);
+    let how_on = if enabled {
+        ui.ctx().animate_bool_responsive(response.id, *on)
+    } else if *on {
+        1.0
+    } else {
+        0.0
+    };
+    if ui.is_rect_visible(rect) && ui.is_visible() {
         let radius = (rect.height() * 0.5).round() as u8;
-        let stroke_col = if response.hovered() {
-            palette.border_strong
-        } else {
-            Color32::TRANSPARENT
-        };
-
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(radius),
-            bg,
-            Stroke::new(1.0_f32, stroke_col),
-            StrokeKind::Inside,
-        );
-
         let circle_r = rect.height() * 0.5 - 2.5;
         let left_x = rect.left() + rect.height() * 0.5;
         let right_x = rect.right() - rect.height() * 0.5;
         let center_x = egui::lerp(left_x..=right_x, how_on);
-        let knob_col = if palette.is_dark {
-            lerp_color(palette.text_primary, palette.accent_primary_fg, how_on)
+
+        if enabled {
+            let bg_off = if palette.is_dark {
+                Color32::from_rgb(0x3D, 0x35, 0x50)
+            } else {
+                Color32::from_rgb(0xDC, 0xCF, 0xC1)
+            };
+            let bg = lerp_color(bg_off, palette.accent_primary, how_on);
+            let stroke_col = if response.hovered() {
+                palette.border_strong
+            } else {
+                Color32::TRANSPARENT
+            };
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(radius),
+                bg,
+                Stroke::new(1.0_f32, stroke_col),
+                StrokeKind::Inside,
+            );
+            let knob_col = if palette.is_dark {
+                lerp_color(palette.text_primary, palette.accent_primary_fg, how_on)
+            } else {
+                palette.accent_primary_fg
+            };
+            ui.painter()
+                .circle_filled(pos2(center_x, rect.center().y), circle_r, knob_col);
         } else {
-            palette.accent_primary_fg
-        };
-        ui.painter()
-            .circle_filled(pos2(center_x, rect.center().y), circle_r, knob_col);
+            // Paint muted opaque disabled state directly (bypassing egui's 50% bg_panel fade)
+            let (bg, border, knob) = if palette.is_dark {
+                (
+                    Color32::from_rgb(0x3B, 0x34, 0x48),
+                    Color32::from_rgb(0x64, 0x59, 0x76),
+                    Color32::from_rgb(0x9A, 0x8F, 0xA8),
+                )
+            } else {
+                (
+                    Color32::from_rgb(0xDC, 0xD2, 0xC4),
+                    Color32::from_rgb(0xA9, 0x9B, 0x8B),
+                    Color32::from_rgb(0x6F, 0x64, 0x5B),
+                )
+            };
+            let painter = ui
+                .ctx()
+                .layer_painter(ui.layer_id())
+                .with_clip_rect(ui.clip_rect());
+            painter.rect(
+                rect,
+                CornerRadius::same(radius),
+                bg,
+                Stroke::new(1.0_f32, border),
+                StrokeKind::Inside,
+            );
+            painter.circle_filled(pos2(center_x, rect.center().y), circle_r, knob);
+        }
     }
     response
 }

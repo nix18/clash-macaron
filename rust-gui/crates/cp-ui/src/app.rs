@@ -1165,6 +1165,9 @@ impl ClashPartyNativeApp {
                 right_ui.add_space(10.0);
 
                 // TUN label + switch
+                let core_op_busy = snap.core_update.installing_clash_rs
+                    || snap.core_update.installing_tag.is_some()
+                    || snap.core_update.upgrading;
                 let mut tun_on = snap.mihomo_config.tun.enable;
                 right_ui.label(RichText::new("TUN").size(FONT_CAPTION).color(if tun_on {
                     palette.text_primary
@@ -1172,9 +1175,11 @@ impl ClashPartyNativeApp {
                     palette.text_secondary
                 }));
                 right_ui.add_space(6.0);
-                if toggle_switch(&mut right_ui, &mut tun_on, &palette).changed() {
-                    let _ = self.cmd_tx.send(CoreCommand::ToggleTun(tun_on));
-                }
+                right_ui.add_enabled_ui(!core_op_busy, |ui| {
+                    if toggle_switch(ui, &mut tun_on, &palette).changed() {
+                        let _ = self.cmd_tx.send(CoreCommand::ToggleTun(tun_on));
+                    }
+                });
 
                 right_ui.add_space(10.0);
 

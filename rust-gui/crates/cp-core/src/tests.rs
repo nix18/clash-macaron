@@ -656,9 +656,25 @@ fn locate_core_binary_prioritizes_sidecar_over_cores_dir() {
         Some(specific_bin.clone())
     );
     fs::remove_file(cores.join(format!("mihomo{ext}"))).unwrap();
+    // `Mihomo` never silently falls back to `clash-rs` (which needs explicit Clash RS config adaptations
+    // and UI gating); explicit `ClashRs` also returns `None` when `clash-rs` itself is absent.
+    assert_eq!(
+        manager::locate_core_binary_in_dirs(CoreVariant::ClashRs, &search),
+        None
+    );
+    assert_eq!(
+        manager::locate_core_binary_in_dirs(CoreVariant::Mihomo, &search),
+        Some(specific_bin.clone())
+    );
+    let clash_rs_bin = cores.join(format!("clash-rs{ext}"));
+    fs::write(&clash_rs_bin, b"dummy").unwrap();
     assert_eq!(
         manager::locate_core_binary_in_dirs(CoreVariant::Mihomo, &search),
         Some(specific_bin)
+    );
+    assert_eq!(
+        manager::locate_core_binary_in_dirs(CoreVariant::ClashRs, &search),
+        Some(clash_rs_bin)
     );
 }
 
@@ -5448,28 +5464,40 @@ fn macos_grant_core_osascript_sets_setuid_with_tcc_fallback_and_heals_root_data_
         "/Users/alice's/Library/Application Support/mihomo-party/cores/mihomo-specific",
     );
     let data_dir = PathBuf::from("/Users/alice's/Library/Application Support/mihomo-party/");
+    let dummy_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
 
     let script = platform::build_macos_grant_core_osascript(
-        &[sidecar_bin, specific_bin],
+        &[
+            (sidecar_bin, dummy_sha.clone()),
+            (specific_bin, dummy_sha.clone()),
+        ],
         &cores_dir,
         &data_dir,
         Some((501, 20)),
     );
     assert!(script.contains("with administrator privileges"));
-    assert!(script.contains("chown root:admin"));
-    assert!(script.contains("chmod 4755"));
+    assert!(script.contains("/usr/bin/perl"));
+    assert!(script.contains("/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/perl"));
+    assert!(script.contains("O_NOFOLLOW"));
+    assert!(script.contains("Digest::SHA->new(256)->addfile($fh)"));
+    assert!(script.contains("$copy_sha->hexdigest"));
+    assert!(script.contains("$st[3] != 1"));
+    assert!(script.contains("chown(0, $gid, $fh)"));
+    assert!(script.contains("chmod(04755, $fh)"));
     assert!(
-        script.contains("rm -f")
-            && script.contains("/usr/bin/install -o root -g admin -m 4755")
+        script.contains("O_EXCL | O_NOFOLLOW")
+            && script.contains("syswrite")
+            && script.contains("rename($tmp, $fb)")
             && script.contains("cores/mihomo"),
-        "bundle sidecar must stage via atomic rm -f + install -m 4755 if macOS TCC blocks .app: {script}"
+        "bundle sidecar must stage via exclusive fd-based write + rename if macOS TCC blocks .app: {script}"
     );
     assert!(
-        !script.contains("install -o root -g admin -m 4755 '/Users/alice'\\''s/Library/Application Support/mihomo-party/cores/mihomo-specific'"),
-        "core already in cores_dir must grant in place without redundant install fallback: {script}"
+        script.contains(&dummy_sha),
+        "expected SHA-256 digest must be passed into privileged helper: {script}"
     );
     assert!(
-        script.contains("-prune -o -user 0 -exec chown -h 501:20")
+        script.contains("/usr/bin/find -P --")
+            && script.contains("-prune -o \\\\( -type f -links 1 -o -type d -o -type l \\\\) -user 0 -exec /usr/sbin/chown -h 501:20")
             && !script.contains("mihomo-party//cores"),
         "must trim trailing slash so find -prune protects cores_dir while healing root-owned data_dir files: {script}"
     );

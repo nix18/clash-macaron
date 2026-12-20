@@ -918,8 +918,9 @@ pub fn reset_windows_firewall_for_cores(data_dir: &Path) -> Result<()> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CORE_EXE_NAMES: &[&str] = &[
             "mihomo.exe",
-            "mihomo-smart.exe",
+            "clash-rs.exe",
             "mihomo-alpha.exe",
+            "mihomo-smart.exe",
             "mihomo-specific.exe",
         ];
 
@@ -932,18 +933,38 @@ pub fn reset_windows_firewall_for_cores(data_dir: &Path) -> Result<()> {
 
         let exe_path = std::env::current_exe().ok();
         let exe_dir = exe_path.as_deref().and_then(Path::parent);
-        let cwd = std::env::current_dir().ok();
         let search_dirs =
-            crate::manager::collect_sidecar_candidate_dirs(exe_dir, cwd.as_deref(), data_dir);
+            crate::manager::collect_privileged_sidecar_candidate_dirs(exe_dir, data_dir);
+
+        let netsh_prog = std::env::var_os("SystemRoot")
+            .map(|sr| {
+                std::path::PathBuf::from(sr)
+                    .join("System32")
+                    .join("netsh.exe")
+            })
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\netsh.exe"));
 
         let mut target_binaries: Vec<std::path::PathBuf> = Vec::new();
         for dir in search_dirs {
+            if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
+                continue;
+            }
+            let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
+                continue;
+            };
             for &exe_name in CORE_EXE_NAMES {
                 let candidate = dir.join(exe_name);
-                if !candidate.is_file() {
+                // Reject symlinks/reparse points before canonicalizing.
+                if !std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_file()) {
                     continue;
                 }
-                let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                let Ok(resolved) = std::fs::canonicalize(&candidate) else {
+                    continue;
+                };
+                if !resolved.starts_with(&canon_dir) {
+                    continue;
+                }
                 let resolved_lossy = resolved.to_string_lossy();
                 let clean_str = resolved_lossy
                     .strip_prefix(r"\\?\")
@@ -962,13 +983,14 @@ pub fn reset_windows_firewall_for_cores(data_dir: &Path) -> Result<()> {
 
         for legacy_name in [
             "mihomo",
-            "mihomo-smart",
+            "clash-rs",
             "mihomo-alpha",
+            "mihomo-smart",
             "mihomo-specific",
             LEGACY_WIN_FIREWALL_RULE_NAME,
             WIN_FIREWALL_RULE_NAME,
         ] {
-            let _ = std::process::Command::new("netsh")
+            let _ = std::process::Command::new(&netsh_prog)
                 .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "advfirewall",
@@ -984,7 +1006,7 @@ pub fn reset_windows_firewall_for_cores(data_dir: &Path) -> Result<()> {
         for bin_path in &target_binaries {
             let prog_arg = format!("program={}", bin_path.display());
 
-            let _ = std::process::Command::new("netsh")
+            let _ = std::process::Command::new(&netsh_prog)
                 .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "advfirewall",
@@ -996,7 +1018,7 @@ pub fn reset_windows_firewall_for_cores(data_dir: &Path) -> Result<()> {
                 ])
                 .output();
 
-            let out = std::process::Command::new("netsh")
+            let out = std::process::Command::new(&netsh_prog)
                 .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "advfirewall",
@@ -1111,31 +1133,45 @@ fn quote_windows_arg(arg: &str) -> String {
 
 /// Grants `cap_net_admin,cap_net_bind_service=+ep` to the Mihomo core binary via `pkexec setcap` on Linux
 /// so TUN mode works without running the GUI as root (preserving `$DISPLAY` and `$XDG_CONFIG_HOME`).
-pub fn grant_linux_core_capabilities(core_bin: &Path) -> Result<()> {
+pub fn grant_linux_core_capabilities(data_dir: &Path, core_bin: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let resolved_bin =
-            std::fs::canonicalize(core_bin).unwrap_or_else(|_| core_bin.to_path_buf());
-        if !resolved_bin.is_file() {
+        use std::os::unix::fs::MetadataExt;
+        if !std::fs::symlink_metadata(core_bin)
+            .is_ok_and(|m| m.file_type().is_file() && m.nlink() == 1)
+        {
             anyhow::bail!(
-                "未找到需要授权的 Mihomo 内核文件: {}",
+                "拒绝为符号链接、硬链接或非常规文件授予权限: {}",
+                core_bin.display()
+            );
+        }
+        let resolved_bin = std::fs::canonicalize(core_bin)
+            .with_context(|| format!("解析内核路径失败: {}", core_bin.display()))?;
+        let exe_path = std::env::current_exe().ok();
+        let exe_dir = exe_path.as_deref().and_then(Path::parent);
+        let allowed_dirs =
+            crate::manager::collect_privileged_sidecar_candidate_dirs(exe_dir, data_dir);
+        let inside_app_dir = allowed_dirs
+            .iter()
+            .filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir()))
+            .filter_map(|d| std::fs::canonicalize(d).ok())
+            .any(|d| resolved_bin.starts_with(&d));
+        if !inside_app_dir {
+            anyhow::bail!(
+                "拒绝为应用受控目录外的二进制授予网络权限: {}",
                 resolved_bin.display()
             );
         }
 
-        let setcap_prog = if std::env::var_os("PATH").is_some_and(|paths| {
-            std::env::split_paths(&paths).any(|dir| dir.join("setcap").is_file())
-        }) {
-            "setcap"
-        } else if Path::new("/usr/sbin/setcap").is_file() {
+        let setcap_prog = if Path::new("/usr/sbin/setcap").is_file() {
             "/usr/sbin/setcap"
         } else if Path::new("/sbin/setcap").is_file() {
             "/sbin/setcap"
         } else {
-            "setcap"
+            anyhow::bail!("未找到 /usr/sbin/setcap 或 /sbin/setcap，请安装 libcap2-bin");
         };
 
-        let output = std::process::Command::new("pkexec")
+        let output = std::process::Command::new("/usr/bin/pkexec")
             .arg(setcap_prog)
             .arg("cap_net_admin,cap_net_bind_service=+ep")
             .arg(&resolved_bin)
@@ -1165,7 +1201,7 @@ pub fn grant_linux_core_capabilities(core_bin: &Path) -> Result<()> {
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = core_bin;
+        let _ = (data_dir, core_bin);
         anyhow::bail!("当前平台不支持 Linux setcap 内核能力授权")
     }
 }
@@ -1258,7 +1294,7 @@ pub fn is_core_tun_authorized(data_dir: &Path, variant: cp_types::CoreVariant) -
 
     #[cfg(target_os = "macos")]
     {
-        crate::manager::locate_core_binary(data_dir, variant)
+        crate::manager::locate_core_binary_app_dirs_only(data_dir, variant)
             .is_some_and(|bin| is_macos_binary_setuid_root(&bin))
     }
 
@@ -1269,21 +1305,23 @@ pub fn is_core_tun_authorized(data_dir: &Path, variant: cp_types::CoreVariant) -
     }
 }
 
-/// Builds a single macOS AppleScript `do shell script ... with administrator privileges` command
-/// that grants persistent `setuid root` (`chown root:admin && chmod 4755`) to Mihomo core binaries
-/// (falling back to `<cores_dir>/<filename>` if macOS App Management TCC blocks modifying files
-/// inside `.app/Contents/Resources/sidecar/`), and repairs any leftover root-owned files in
-/// `data_dir` (excluding `cores_dir`) left behind by previous root-GUI sessions.
+/// Builds the `osascript` command that grants persistent `setuid root` (`04755 root:admin`) to
+/// app-controlled core binaries using fd-based `/usr/bin/perl` (`O_RDONLY | O_NOFOLLOW`, hardlink
+/// `st_nlink == 1`, streaming SHA-256 verification on the open descriptor, and `fchown`/`fchmod`
+/// directly on that descriptor), avoiding pathname TOCTOU symlink/binary-swap races. Falls back to
+/// exclusive temp-write via `syswrite` + `rename` into `<cores_dir>/<filename>` if macOS App
+/// Management TCC blocks modifying `.app` bundles, and repairs leftover root-owned files in
+/// `data_dir` (excluding `cores_dir`).
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn build_macos_grant_core_osascript(
-    target_bins: &[std::path::PathBuf],
+    target_bins: &[(std::path::PathBuf, String)],
     cores_dir: &Path,
     data_dir: &Path,
     owner_uid_gid: Option<(u32, u32)>,
 ) -> String {
     let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let norm_posix = |p: &Path| -> String {
-        let s = p.to_string_lossy().replace('\\', "/");
+        let s = p.to_string_lossy();
         let trimmed = s.trim_end_matches('/');
         if trimmed.is_empty() && s.starts_with('/') {
             "/".to_string()
@@ -1308,34 +1346,83 @@ pub(crate) fn build_macos_grant_core_osascript(
     let cores_dir_glob_q = sq(&escape_find_glob(&cores_dir_norm));
     let data_dir_q = sq(&data_dir_norm);
 
-    let mut steps: Vec<String> = Vec::new();
-    for bin in target_bins {
+    let perl_prog = concat!(
+        "use strict; use warnings; use Errno qw(EINTR); use Fcntl qw(:DEFAULT SEEK_SET); use Digest::SHA (); ",
+        "my $gid = getgrnam(\"admin\"); die \"admin group not found\" unless defined $gid; ",
+        "my ($cores, $data) = splice(@ARGV, 0, 2); ",
+        "die \"data/cores dir is symlink\" if (-l $data || -l $cores); ",
+        "while (@ARGV) { ",
+        "my ($bin, $want, $fb) = splice(@ARGV, 0, 3); ",
+        "die \"invalid sha256\" unless $want =~ /^[0-9a-fA-F]{64}$/; ",
+        "sysopen(my $fh, $bin, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or die \"open failed for $bin\"; ",
+        "my @st = stat($fh); ",
+        "if (!(-f $fh) || !@st || $st[3] != 1) { close $fh; die \"refusing non-regular or hardlinked file $bin\"; } ",
+        "binmode $fh; ",
+        "my $sha = Digest::SHA->new(256)->addfile($fh)->hexdigest; ",
+        "if (lc($sha) ne lc($want)) { close $fh; die \"sha256 mismatch for $bin\"; } ",
+        "if (chown(0, $gid, $fh) == 1 && chmod(04755, $fh) == 1) { close $fh; next; } ",
+        "if ($bin eq $fb) { close $fh; die \"fchown/fchmod failed for $bin\"; } ",
+        "die \"data/cores dir is symlink\" if (-l $data || -l $cores); ",
+        "if (!-d $cores) { mkdir($cores, 0755) or die \"mkdir $cores failed\"; } ",
+        "die \"cores dir is symlink\" if -l $cores; ",
+        "seek($fh, 0, SEEK_SET) or do { close $fh; die \"seek failed for $bin\"; }; ",
+        "my $tmp = \"$fb.\" . time() . \".$$.\" . int(rand(1000000000)) . \".suidtmp\"; ",
+        "sysopen(my $out, $tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0700) or do { close $fh; die \"open $tmp failed\"; }; ",
+        "binmode $out; ",
+        "my $copy_sha = Digest::SHA->new(256); ",
+        "my $chunk; ",
+        "while (1) { ",
+        "my $n = sysread($fh, $chunk, 65536); ",
+        "if (!defined $n) { next if $!{EINTR}; close $out; close $fh; unlink $tmp; die \"read failed for $bin\"; } ",
+        "last if $n == 0; ",
+        "$copy_sha->add(substr($chunk, 0, $n)); ",
+        "my $off = 0; ",
+        "while ($off < $n) { my $w = syswrite($out, $chunk, $n - $off, $off); ",
+        "if (!defined $w) { next if $!{EINTR}; close $out; close $fh; unlink $tmp; die \"write failed for $fb\"; } ",
+        "if ($w == 0) { close $out; close $fh; unlink $tmp; die \"write failed for $fb\"; } $off += $w; } } ",
+        "close $fh; ",
+        "if (lc($copy_sha->hexdigest) ne lc($want)) { close $out; unlink $tmp; die \"copied sha256 mismatch for $fb\"; } ",
+        "if (chown(0, $gid, $out) != 1 || chmod(04755, $out) != 1 || !close($out)) ",
+        "{ close $out; unlink $tmp; die \"stage failed for $fb\"; } ",
+        "rename($tmp, $fb) or do { unlink $tmp; die \"rename failed for $fb\"; }; ",
+        "}"
+    );
+
+    let mut perl_args: Vec<String> = vec![
+        "/usr/bin/env".to_string(),
+        "-i".to_string(),
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
+        "/usr/bin/perl".to_string(),
+        "-e".to_string(),
+        sq(perl_prog),
+        "--".to_string(),
+        cores_dir_q.clone(),
+        data_dir_q.clone(),
+    ];
+    for (bin, sha256_hex) in target_bins {
+        debug_assert!(
+            sha256_hex.len() == 64 && sha256_hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "sha256_hex must be 64 ASCII hex digits"
+        );
         let bin_norm = norm_posix(bin);
-        let bin_q = sq(&bin_norm);
         let fname = bin_norm
             .rsplit('/')
             .next()
             .filter(|n| !n.is_empty())
             .unwrap_or("mihomo");
         let fallback_str = format!("{cores_dir_norm}/{fname}");
-        if bin_norm == fallback_str {
-            steps.push(format!("chown root:admin {bin_q} && chmod 4755 {bin_q}"));
-        } else {
-            let fallback_q = sq(&fallback_str);
-            // Use `rm -f` + `/usr/bin/install -o root -g admin -m 4755` so fallback staging never
-            // follows pre-existing symlinks or truncates a live executing binary inode.
-            steps.push(format!(
-                "if chown root:admin {bin_q} 2>/dev/null && chmod 4755 {bin_q} 2>/dev/null; then true; else mkdir -p {cores_dir_q} && rm -f {fallback_q} && /usr/bin/install -o root -g admin -m 4755 {bin_q} {fallback_q}; fi"
-            ));
-        }
+        perl_args.push(sq(&bin_norm));
+        perl_args.push(sq(sha256_hex));
+        perl_args.push(sq(&fallback_str));
     }
 
+    let mut steps: Vec<String> = vec![perl_args.join(" ")];
     if let Some((uid, gid)) = owner_uid_gid.filter(|(uid, _)| *uid != 0) {
         steps.push(format!(
-            "if [ -d {cores_dir_q} ]; then chown -h {uid}:{gid} {cores_dir_q} 2>/dev/null || true; fi"
+            "if [ ! -L {cores_dir_q} ] && [ -d {cores_dir_q} ]; then /usr/sbin/chown -h {uid}:{gid} {cores_dir_q} 2>/dev/null || true; fi"
         ));
         steps.push(format!(
-            "if [ -d {data_dir_q} ]; then find {data_dir_q} -path {cores_dir_glob_q} -prune -o -user 0 -exec chown -h {uid}:{gid} {{}} + 2>/dev/null || true; fi"
+            "if [ ! -L {data_dir_q} ] && [ -d {data_dir_q} ]; then /usr/bin/find -P -- {data_dir_q} -path {cores_dir_glob_q} -prune -o \\( -type f -links 1 -o -type d -o -type l \\) -user 0 -exec /usr/sbin/chown -h {uid}:{gid} {{}} + 2>/dev/null || true; fi"
         ));
     }
 
@@ -1347,7 +1434,7 @@ pub(crate) fn build_macos_grant_core_osascript(
     )
 }
 
-/// Grants persistent `setuid root` TUN privileges to macOS Mihomo core binaries without ever
+/// Grants persistent `setuid root` TUN privileges to the active macOS core binary without ever
 /// restarting the Cocoa GUI process as `root`. Returns `Ok(true)` if authorization was applied
 /// now, or `Ok(false)` if the active core binary was already `setuid root`.
 pub fn grant_macos_core_privileges(
@@ -1356,30 +1443,56 @@ pub fn grant_macos_core_privileges(
 ) -> Result<bool> {
     #[cfg(target_os = "macos")]
     {
-        let mut target_bins: Vec<std::path::PathBuf> = Vec::new();
-        for variant in [
-            active_variant,
-            cp_types::CoreVariant::Mihomo,
-            cp_types::CoreVariant::MihomoSmart,
-            cp_types::CoreVariant::MihomoAlpha,
-            cp_types::CoreVariant::MihomoSpecific,
-        ] {
-            if let Some(bin) = crate::manager::locate_core_binary(data_dir, variant) {
-                if !target_bins.contains(&bin) {
-                    target_bins.push(bin);
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let mut target_bins: Vec<(std::path::PathBuf, String)> = Vec::new();
+        // Least privilege: authorize only the currently active core binary (never implicitly
+        // elevating other variants sitting in user-writable `<data_dir>/cores`).
+        if let Some(bin) =
+            crate::manager::locate_core_binary_app_dirs_only(data_dir, active_variant)
+        {
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&bin)
+            {
+                if file
+                    .metadata()
+                    .is_ok_and(|meta| meta.file_type().is_file() && meta.nlink() == 1)
+                {
+                    let mut hasher = Sha256::new();
+                    let mut buf = [0u8; 64 * 1024];
+                    let mut read_ok = true;
+                    loop {
+                        match file.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => hasher.update(&buf[..n]),
+                            Err(_) => {
+                                read_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if read_ok {
+                        target_bins.push((bin, format!("{:x}", hasher.finalize())));
+                    }
                 }
             }
         }
 
         if target_bins.is_empty() {
-            anyhow::bail!("未找到可授权的 Mihomo 内核文件，请检查应用包内 sidecar 或 cores 目录");
+            anyhow::bail!("未找到可授权的内置或 cores 目录内核文件（不授权 PATH 中的外部二进制）");
         }
 
-        let active_bin = crate::manager::locate_core_binary(data_dir, active_variant);
+        let active_bin = crate::manager::locate_core_binary_app_dirs_only(data_dir, active_variant);
         let active_already_suid = active_bin
             .as_deref()
             .is_some_and(is_macos_binary_setuid_root);
-        let all_already_suid = target_bins.iter().all(|p| is_macos_binary_setuid_root(p));
+        let all_already_suid = target_bins
+            .iter()
+            .all(|(p, _)| is_macos_binary_setuid_root(p));
         if active_already_suid && all_already_suid {
             return Ok(false);
         }
@@ -1390,6 +1503,10 @@ pub fn grant_macos_core_privileges(
         let script =
             build_macos_grant_core_osascript(&target_bins, &cores_dir, data_dir, owner_uid_gid);
         let output = std::process::Command::new("/usr/bin/osascript")
+            .env_remove("PERLLIB")
+            .env_remove("PERL5LIB")
+            .env_remove("PERL5OPT")
+            .env_remove("PERL_USE_UNSAFE_INC")
             .args(["-e", &script])
             .output()
             .context("调用 osascript 请求 macOS 内核权限授权失败")?;
@@ -1402,7 +1519,8 @@ pub fn grant_macos_core_privileges(
             anyhow::bail!("macOS 内核权限授权失败: {detail}");
         }
 
-        let post_active = crate::manager::locate_core_binary(data_dir, active_variant);
+        let post_active =
+            crate::manager::locate_core_binary_app_dirs_only(data_dir, active_variant);
         if !post_active
             .as_deref()
             .is_some_and(is_macos_binary_setuid_root)

@@ -184,7 +184,7 @@ impl Default for SettingsViewState {
             dns_nameserver_text: def_dns.nameserver.join("\n"),
             dns_nameserver_policy_text: format_nameserver_policy_text(&def_dns.nameserver_policy),
             dns_policy_draft_domain: String::new(),
-            dns_policy_draft_servers: "system".to_string(),
+            dns_policy_draft_servers: String::new(),
             control_sniff: true,
             sniff_parse_pure_ip: def_sniff.parse_pure_ip,
             sniff_override_destination: def_sniff.override_destination,
@@ -463,11 +463,11 @@ impl SettingsViewState {
             .filter(|s| !s.trim().is_empty());
 
         let core_ver = if !snap.core_version.is_empty() {
-            format!(
-                "{} {}",
-                snap.app_config.core.executable_stem(),
-                snap.core_version
-            )
+            let stem = snap.app_config.core.executable_stem();
+            match super::strip_core_version_prefix(stem, &snap.core_version) {
+                Some(clean_ver) => format!("{stem} {clean_ver}"),
+                None => stem.to_string(),
+            }
         } else if snap.app_config.core == CoreVariant::MihomoSpecific {
             match specific_tag {
                 Some(tag) => format!("mihomo-specific {tag}"),
@@ -609,9 +609,9 @@ impl SettingsViewState {
                 ),
                 (
                     if i18n.is_zh() {
-                        "Mihomo 内核"
+                        "运行内核"
                     } else {
-                        "Mihomo Core"
+                        "Active Core"
                     },
                     core_ver.as_str(),
                 ),
@@ -1220,22 +1220,27 @@ impl SettingsViewState {
         let reload_lbl = i18n.tr(TextKey::ReloadCore);
         let hdr_right_w = measure_btn_width(ui, true, reload_lbl, false);
 
+        let core_op_busy = snap.core_update.installing_clash_rs
+            || snap.core_update.installing_tag.is_some()
+            || snap.core_update.upgrading;
         settings_section_header(
             ui,
             "sec_hdr_core_smart",
             if i18n.is_zh() {
-                "Mihomo 内核管理"
+                "内核管理"
             } else {
-                "Mihomo Core Management"
+                "Core Management"
             },
             hdr_right_w,
             palette,
             |ui| {
-                if icon_secondary_button(ui, Some(VectorIcon::Refresh), reload_lbl, palette)
-                    .clicked()
-                {
-                    let _ = cmd_tx.send(CoreCommand::RestartCore);
-                }
+                ui.add_enabled_ui(!core_op_busy, |ui| {
+                    if icon_secondary_button(ui, Some(VectorIcon::Refresh), reload_lbl, palette)
+                        .clicked()
+                    {
+                        let _ = cmd_tx.send(CoreCommand::RestartCore);
+                    }
+                });
             },
         );
 
@@ -1253,10 +1258,15 @@ impl SettingsViewState {
 
         let specific_seg_lbl = match installed_specific {
             Some(tag) => {
-                if i18n.is_zh() {
-                    format!("指定历史版本 ({tag})")
+                let short_tag = if tag.chars().count() > 14 {
+                    format!("{}...", tag.chars().take(12).collect::<String>())
                 } else {
-                    format!("Specific ({tag})")
+                    tag.to_string()
+                };
+                if i18n.is_zh() {
+                    format!("指定历史版本 ({short_tag})")
+                } else {
+                    format!("Specific ({short_tag})")
                 }
             }
             None => {
@@ -1381,54 +1391,60 @@ impl SettingsViewState {
                             },
                         );
 
-                        let wide_seg = ui.available_width() >= 540.0;
-                        let variant_opts = if wide_seg {
-                            [
-                                (
-                                    CoreVariant::Mihomo,
-                                    if i18n.is_zh() {
-                                        "Mihomo 稳定版 (Stable)"
-                                    } else {
-                                        "Mihomo Stable"
-                                    },
-                                ),
-                                (CoreVariant::MihomoAlpha, "Mihomo Alpha"),
-                                (CoreVariant::MihomoSmart, "Mihomo Smart"),
-                                (CoreVariant::MihomoSpecific, specific_seg_lbl.as_str()),
-                            ]
-                        } else {
-                            [
-                                (
-                                    CoreVariant::Mihomo,
-                                    if i18n.is_zh() { "稳定版" } else { "Stable" },
-                                ),
-                                (CoreVariant::MihomoAlpha, "Alpha"),
-                                (CoreVariant::MihomoSmart, "Smart"),
-                                (
-                                    CoreVariant::MihomoSpecific,
-                                    if i18n.is_zh() {
-                                        "指定版本"
-                                    } else {
-                                        "Specific"
-                                    },
-                                ),
-                            ]
-                        };
-                        if let Some(next_var) =
-                            segmented_control(ui, displayed_core, &variant_opts, palette)
-                        {
-                            self.core_notice_tracker.reset();
-                            if next_var == CoreVariant::MihomoSpecific
-                                && installed_specific.is_none()
+                        let wide_opts = [
+                            (
+                                CoreVariant::Mihomo,
+                                if i18n.is_zh() {
+                                    "Mihomo 稳定版 (Stable)"
+                                } else {
+                                    "Mihomo Stable"
+                                },
+                            ),
+                            (CoreVariant::ClashRs, "Clash RS"),
+                            (CoreVariant::MihomoAlpha, "Mihomo Alpha"),
+                            (CoreVariant::MihomoSmart, "Mihomo Smart"),
+                            (CoreVariant::MihomoSpecific, specific_seg_lbl.as_str()),
+                        ];
+                        let narrow_opts = [
+                            (
+                                CoreVariant::Mihomo,
+                                if i18n.is_zh() { "稳定版" } else { "Stable" },
+                            ),
+                            (CoreVariant::ClashRs, "Clash RS"),
+                            (CoreVariant::MihomoAlpha, "Alpha"),
+                            (CoreVariant::MihomoSmart, "Smart"),
+                            (
+                                CoreVariant::MihomoSpecific,
+                                if i18n.is_zh() {
+                                    "指定版本"
+                                } else {
+                                    "Specific"
+                                },
+                            ),
+                        ];
+                        let wide_seg = measure_segmented_width(ui, displayed_core, &wide_opts)
+                            <= ui.available_width() - 2.0;
+                        let variant_opts = if wide_seg { wide_opts } else { narrow_opts };
+                        ui.add_enabled_ui(!core_op_busy, |ui| {
+                            if let Some(next_var) =
+                                segmented_control(ui, displayed_core, &variant_opts, palette)
                             {
-                                self.selected_core_panel = Some(CoreVariant::MihomoSpecific);
-                            } else {
-                                self.selected_core_panel = None;
-                                if next_var != snap.app_config.core {
-                                    let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(next_var));
+                                self.core_notice_tracker.reset();
+                                if (next_var == CoreVariant::MihomoSpecific
+                                    && installed_specific.is_none())
+                                    || (next_var == CoreVariant::ClashRs
+                                        && !snap.core_update.clash_rs_installed)
+                                {
+                                    self.selected_core_panel = Some(next_var);
+                                } else {
+                                    self.selected_core_panel = None;
+                                    if next_var != snap.app_config.core {
+                                        let _ =
+                                            cmd_tx.send(CoreCommand::SwitchCoreVariant(next_var));
+                                    }
                                 }
                             }
-                        }
+                        });
                     });
             paint_row_hairline(ui, variant_resp.response.rect, palette);
 
@@ -1458,12 +1474,203 @@ impl SettingsViewState {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 8.0;
 
-                    if displayed_core != CoreVariant::MihomoSpecific {
+                    if displayed_core == CoreVariant::ClashRs {
+                        let installed = snap.core_update.clash_rs_installed;
+                        let installing = snap.core_update.installing_clash_rs;
+                        let active_is_clash_rs = snap.app_config.core == CoreVariant::ClashRs;
+                        let remote_opt = snap.core_update.latest_clash_rs.as_deref();
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                            ui.label(
+                                RichText::new(if i18n.is_zh() {
+                                    "Clash RS 内核（第二优先可选 · 实验性）"
+                                } else {
+                                    "Clash RS Core (2nd Priority · Experimental)"
+                                })
+                                .size(FONT_BODY)
+                                .strong()
+                                .color(palette.text_primary),
+                            );
+                            if installed {
+                                macaron_pill_badge(
+                                    ui,
+                                    if active_is_clash_rs {
+                                        if i18n.is_zh() { "运行中" } else { "Active" }
+                                    } else if i18n.is_zh() {
+                                        "已安装"
+                                    } else {
+                                        "Installed"
+                                    },
+                                    palette.mint,
+                                );
+                            } else {
+                                macaron_pill_badge(
+                                    ui,
+                                    if i18n.is_zh() {
+                                        "未安装"
+                                    } else {
+                                        "Not Installed"
+                                    },
+                                    palette.peach,
+                                );
+                            }
+                            if let Some(remote) = remote_opt {
+                                let local_ver = snap.core_version.trim();
+                                let local_norm = normalize_core_version(local_ver);
+                                let remote_is_latest_tag = remote.eq_ignore_ascii_case("latest");
+                                if installed
+                                    && active_is_clash_rs
+                                    && !remote_is_latest_tag
+                                    && core_versions_match(local_ver, remote)
+                                {
+                                    macaron_pill_badge(
+                                        ui,
+                                        if i18n.is_zh() {
+                                            "已是最新"
+                                        } else {
+                                            "Up to date"
+                                        },
+                                        palette.mint,
+                                    );
+                                } else if installed
+                                    && active_is_clash_rs
+                                    && !remote_is_latest_tag
+                                    && !local_norm.is_empty()
+                                    && local_norm != "unknown"
+                                {
+                                    macaron_pill_badge(
+                                        ui,
+                                        &format!(
+                                            "{} {remote}",
+                                            if i18n.is_zh() {
+                                                "可升级至"
+                                            } else {
+                                                "Upgrade to"
+                                            }
+                                        ),
+                                        palette.peach,
+                                    );
+                                } else if remote_is_latest_tag {
+                                    macaron_pill_badge(
+                                        ui,
+                                        if i18n.is_zh() {
+                                            "最新发行版 (latest)"
+                                        } else {
+                                            "Latest release (nightly)"
+                                        },
+                                        palette.sky,
+                                    );
+                                } else {
+                                    macaron_pill_badge(
+                                        ui,
+                                        &format!(
+                                            "{}: {remote}",
+                                            if i18n.is_zh() { "最新" } else { "Latest" }
+                                        ),
+                                        palette.sky,
+                                    );
+                                }
+                            }
+                        });
+
+                        ui.label(
+                            RichText::new(if i18n.is_zh() {
+                                "来源: oxi-proxy/clash-rs Releases（SHA-256 校验，自动注入兼容模式与 mcp.enable=false）。启用后将自动置灰或隐藏 Clash RS 不支持的选项（进程识别、域名嗅探、TUN 协议栈、动态禁用规则、Smart 参数与取消固定节点）。"
+                            } else {
+                                "Source: oxi-proxy/clash-rs Releases (SHA-256 verified, auto compatibility mode & mcp.enable=false). Unsupported controls (process lookup, sniffer, TUN stack picker, rule toggle, Smart settings, unfix node) are disabled or hidden while active."
+                            })
+                            .size(FONT_CAPTION)
+                            .color(palette.text_secondary),
+                        );
+
+                        let install_lbl = if installing {
+                            if i18n.is_zh() {
+                                "下载校验中..."
+                            } else {
+                                "Downloading..."
+                            }
+                        } else if installed {
+                            if i18n.is_zh() {
+                                "更新 / 重装 Clash RS"
+                            } else {
+                                "Update / Reinstall Clash RS"
+                            }
+                        } else if i18n.is_zh() {
+                            "下载并安装 Clash RS"
+                        } else {
+                            "Download & Install Clash RS"
+                        };
+                        let check_lbl = if snap.core_update.checking {
+                            if i18n.is_zh() {
+                                "检查中..."
+                            } else {
+                                "Checking..."
+                            }
+                        } else if i18n.is_zh() {
+                            "检查内核版本"
+                        } else {
+                            "Check Versions"
+                        };
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                            ui.add_enabled_ui(!snap.core_update.checking, |ui| {
+                                if icon_secondary_button(
+                                    ui,
+                                    Some(VectorIcon::Refresh),
+                                    check_lbl,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    self.core_notice_tracker.reset();
+                                    let _ = cmd_tx.send(CoreCommand::CheckCoreVersions);
+                                }
+                            });
+                            ui.add_enabled_ui(!core_op_busy, |ui| {
+                                if icon_primary_button(
+                                    ui,
+                                    Some(VectorIcon::Download),
+                                    install_lbl,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    self.core_notice_tracker.reset();
+                                    let _ = cmd_tx.send(CoreCommand::InstallClashRsCore);
+                                }
+                                },
+                            );
+                            if installed && !active_is_clash_rs {
+                                ui.add_enabled_ui(!core_op_busy, |ui| {
+                                    if icon_secondary_button(
+                                        ui,
+                                        Some(VectorIcon::Play),
+                                        if i18n.is_zh() {
+                                            "切换至 Clash RS"
+                                        } else {
+                                            "Activate Clash RS"
+                                        },
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.core_notice_tracker.reset();
+                                        self.selected_core_panel = None;
+                                        let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(
+                                            CoreVariant::ClashRs,
+                                        ));
+                                    }
+                                });
+                            }
+                        });
+                    } else if displayed_core != CoreVariant::MihomoSpecific {
                         let active_channel_remote = match displayed_core {
                             CoreVariant::Mihomo => snap.core_update.latest_stable.as_deref(),
                             CoreVariant::MihomoAlpha => snap.core_update.latest_alpha.as_deref(),
                             CoreVariant::MihomoSmart => snap.core_update.latest_smart.as_deref(),
-                            CoreVariant::MihomoSpecific => None,
+                            CoreVariant::ClashRs | CoreVariant::MihomoSpecific => None,
                         };
 
                         ui.horizontal_wrapped(|ui| {
@@ -1548,7 +1755,7 @@ impl SettingsViewState {
                                     let _ = cmd_tx.send(CoreCommand::CheckCoreVersions);
                                 }
                             });
-                            ui.add_enabled_ui(!snap.core_update.upgrading, |ui| {
+                            ui.add_enabled_ui(!core_op_busy, |ui| {
                                 if icon_primary_button(
                                     ui,
                                     Some(VectorIcon::Download),
@@ -1564,6 +1771,7 @@ impl SettingsViewState {
                         });
 
                         let has_any_latest = snap.core_update.latest_stable.is_some()
+                            || snap.core_update.latest_clash_rs.is_some()
                             || snap.core_update.latest_alpha.is_some()
                             || snap.core_update.latest_smart.is_some();
                         if has_any_latest {
@@ -1571,6 +1779,9 @@ impl SettingsViewState {
                                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                                 if let Some(ref v) = snap.core_update.latest_stable {
                                     macaron_pill_badge(ui, &format!("Stable: {v}"), palette.mint);
+                                }
+                                if let Some(ref v) = snap.core_update.latest_clash_rs {
+                                    macaron_pill_badge(ui, &format!("Clash RS: {v}"), palette.peach);
                                 }
                                 if let Some(ref v) = snap.core_update.latest_alpha {
                                     macaron_pill_badge(ui, &format!("Alpha: {v}"), palette.sky);
@@ -1654,7 +1865,6 @@ impl SettingsViewState {
                             "Fetch Tags"
                         };
 
-                        let installing_now = snap.core_update.installing_tag.is_some();
                         let install_lbl = match snap.core_update.installing_tag.as_deref() {
                             Some(t) => {
                                 if i18n.is_zh() {
@@ -1759,7 +1969,7 @@ impl SettingsViewState {
                                 });
 
                             let selected_clean = self.selected_mihomo_tag.trim().to_string();
-                            let can_install = !installing_now && !selected_clean.is_empty();
+                            let can_install = !core_op_busy && !selected_clean.is_empty();
                             ui.add_enabled_ui(can_install, |ui| {
                                 if icon_primary_button(
                                     ui,
@@ -1783,21 +1993,23 @@ impl SettingsViewState {
                                     } else {
                                         "Use Installed Version"
                                     };
-                                    if icon_secondary_button(
-                                        ui,
-                                        Some(VectorIcon::Play),
-                                        use_lbl,
-                                        palette,
-                                    )
-                                    .on_hover_text(installed_tag)
-                                    .clicked()
-                                    {
-                                        self.core_notice_tracker.reset();
-                                        self.selected_core_panel = None;
-                                        let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(
-                                            CoreVariant::MihomoSpecific,
-                                        ));
-                                    }
+                                    ui.add_enabled_ui(!core_op_busy, |ui| {
+                                        if icon_secondary_button(
+                                            ui,
+                                            Some(VectorIcon::Play),
+                                            use_lbl,
+                                            palette,
+                                        )
+                                        .on_hover_text(installed_tag)
+                                        .clicked()
+                                        {
+                                            self.core_notice_tracker.reset();
+                                            self.selected_core_panel = None;
+                                            let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(
+                                                CoreVariant::MihomoSpecific,
+                                            ));
+                                        }
+                                    });
                                 }
                             }
                         });
@@ -2080,7 +2292,7 @@ impl SettingsViewState {
                             "GitHub Download Mirror / Proxy"
                         },
                         Some(if i18n.is_zh() {
-                            "加速应用更新包与 Mihomo 历史内核下载，留空则优先使用本地代理或直连"
+                            "加速应用更新包、Clash RS 与历史内核下载，留空则优先使用本地代理或直连"
                         } else {
                             "Speeds up release & core downloads; leave empty for local proxy or direct"
                         }),
@@ -2668,16 +2880,29 @@ impl SettingsViewState {
                 palette,
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    if !snap.metrics.is_elevated
-                        && icon_secondary_button(ui, Some(VectorIcon::Shield), admin_lbl, palette)
+                    let core_op_busy = snap.core_update.installing_clash_rs
+                        || snap.core_update.installing_tag.is_some()
+                        || snap.core_update.upgrading;
+                    if !snap.metrics.is_elevated {
+                        ui.add_enabled_ui(!core_op_busy, |ui| {
+                            if icon_secondary_button(
+                                ui,
+                                Some(VectorIcon::Shield),
+                                admin_lbl,
+                                palette,
+                            )
                             .clicked()
-                    {
-                        let _ = cmd_tx.send(CoreCommand::RequestAdminRestart);
+                            {
+                                let _ = cmd_tx.send(CoreCommand::RequestAdminRestart);
+                            }
+                        });
                     }
                     let mut tun_on = snap.mihomo_config.tun.enable;
-                    if toggle_switch(ui, &mut tun_on, palette).changed() {
-                        let _ = cmd_tx.send(CoreCommand::ToggleTun(tun_on));
-                    }
+                    ui.add_enabled_ui(!core_op_busy, |ui| {
+                        if toggle_switch(ui, &mut tun_on, palette).changed() {
+                            let _ = cmd_tx.send(CoreCommand::ToggleTun(tun_on));
+                        }
+                    });
                 },
             );
 
@@ -2695,6 +2920,7 @@ impl SettingsViewState {
                     if i18n.is_zh() { "关闭" } else { "Off" },
                 ),
             ];
+            let supports_proc = snap.app_config.core.supports_find_process_mode();
             let proc_w =
                 measure_segmented_width(ui, snap.mihomo_config.find_process_mode, &proc_opts);
             settings_row(
@@ -2705,7 +2931,13 @@ impl SettingsViewState {
                 } else {
                     "Process Lookup Mode"
                 },
-                Some(if i18n.is_zh() {
+                Some(if !supports_proc {
+                    if i18n.is_zh() {
+                        "当前 Clash RS 内核不支持 find-process-mode（已置灰）"
+                    } else {
+                        "Unavailable under Clash RS (find-process-mode is unsupported)"
+                    }
+                } else if i18n.is_zh() {
                     "匹配本地连接发起进程与路径 (find-process-mode)"
                 } else {
                     "Resolve local process names for active connections"
@@ -2714,14 +2946,18 @@ impl SettingsViewState {
                 false,
                 palette,
                 |ui| {
-                    if let Some(next_mode) = segmented_control(
-                        ui,
-                        snap.mihomo_config.find_process_mode,
-                        &proc_opts,
-                        palette,
-                    ) {
-                        let _ = cmd_tx.send(CoreCommand::SetFindProcessMode(next_mode));
-                    }
+                    ui.add_enabled_ui(supports_proc, |ui| {
+                        if let Some(next_mode) = segmented_control(
+                            ui,
+                            snap.mihomo_config.find_process_mode,
+                            &proc_opts,
+                            palette,
+                        ) {
+                            if supports_proc {
+                                let _ = cmd_tx.send(CoreCommand::SetFindProcessMode(next_mode));
+                            }
+                        }
+                    });
                 },
             );
 
@@ -2980,6 +3216,9 @@ impl SettingsViewState {
         }
         let tun_excludes_valid = invalid_excludes.is_empty();
 
+        let core_op_busy = snap.core_update.installing_clash_rs
+            || snap.core_update.installing_tag.is_some()
+            || snap.core_update.upgrading;
         settings_section_header(
             ui,
             "sec_hdr_tun",
@@ -2991,7 +3230,7 @@ impl SettingsViewState {
             apply_w,
             palette,
             |ui| {
-                ui.add_enabled_ui(tun_excludes_valid, |ui| {
+                ui.add_enabled_ui(tun_excludes_valid && !core_op_busy, |ui| {
                     if icon_primary_button(ui, None, apply_lbl, palette).clicked() {
                         let dns_hijack = split_list_tokens(&self.tun_dns_hijack_text);
                         self.tun_route_exclude_text = normalized_excludes.join("\n");
@@ -3023,6 +3262,7 @@ impl SettingsViewState {
                 (TunStackChoice::Gvisor, "gvisor"),
                 (TunStackChoice::System, "system"),
             ];
+            let supports_tun_stack = snap.app_config.core.supports_tun_stack_selection();
             let stack_w = measure_segmented_width(ui, cur_stack, &stack_opts);
             settings_row(
                 ui,
@@ -3032,7 +3272,13 @@ impl SettingsViewState {
                 } else {
                     "Network Stack"
                 },
-                Some(if i18n.is_zh() {
+                Some(if !supports_tun_stack {
+                    if i18n.is_zh() {
+                        "Clash RS 统一使用内置 smoltcp 协议栈，此选项已置灰"
+                    } else {
+                        "Clash RS always uses its built-in smoltcp stack"
+                    }
+                } else if i18n.is_zh() {
                     "推荐使用 mixed（TCP system + UDP gvisor）兼顾吞吐与兼容性"
                 } else {
                     "Recommended: mixed (system TCP + gVisor UDP)"
@@ -3041,9 +3287,15 @@ impl SettingsViewState {
                 false,
                 palette,
                 |ui| {
-                    if let Some(next_st) = segmented_control(ui, cur_stack, &stack_opts, palette) {
-                        self.tun_stack = next_st.as_str().to_string();
-                    }
+                    ui.add_enabled_ui(supports_tun_stack, |ui| {
+                        if let Some(next_st) =
+                            segmented_control(ui, cur_stack, &stack_opts, palette)
+                        {
+                            if supports_tun_stack {
+                                self.tun_stack = next_st.as_str().to_string();
+                            }
+                        }
+                    });
                 },
             );
 
@@ -3081,12 +3333,22 @@ impl SettingsViewState {
                 } else {
                     "Strict Route"
                 },
-                None,
+                if snap.app_config.core.is_clash_rs() && !cfg!(windows) {
+                    Some(if i18n.is_zh() {
+                        "Clash RS 中该选项仅在 Windows 生效"
+                    } else {
+                        "Effective on Windows only under Clash RS"
+                    })
+                } else {
+                    None
+                },
                 36.0,
                 false,
                 palette,
                 |ui| {
-                    toggle_switch(ui, &mut self.tun_strict_route, palette);
+                    ui.add_enabled_ui(!snap.app_config.core.is_clash_rs() || cfg!(windows), |ui| {
+                        toggle_switch(ui, &mut self.tun_strict_route, palette);
+                    });
                 },
             );
 
@@ -3206,7 +3468,7 @@ impl SettingsViewState {
                     Some(if i18n.is_zh() {
                         "重新注册内核进程在 Windows 防火墙中的入站放行规则"
                     } else {
-                        "Re-register Windows Firewall inbound rules for the Mihomo binary"
+                        "Re-register Windows Firewall inbound rules for installed proxy cores"
                     }),
                     fw_w,
                     true,
@@ -3232,23 +3494,63 @@ impl SettingsViewState {
         i18n: I18n,
         cmd_tx: &UnboundedSender<CoreCommand>,
     ) {
-        let save_lbl = if i18n.is_zh() {
-            "应用 DNS/Sniffer 配置"
+        let is_clash_rs = snap.app_config.core.is_clash_rs();
+        let supports_sniffer = snap.app_config.core.supports_sniffer();
+        let save_lbl = if supports_sniffer {
+            if i18n.is_zh() {
+                "应用 DNS/Sniffer 配置"
+            } else {
+                "Apply DNS & Sniffer"
+            }
+        } else if i18n.is_zh() {
+            "应用 DNS 配置"
         } else {
-            "Apply DNS & Sniffer"
+            "Apply DNS"
         };
         let save_w = measure_btn_width(ui, false, save_lbl, true);
 
         let parsed_ns_policy = parse_nameserver_policy_text(&self.dns_nameserver_policy_text);
-        let ns_policy_valid = !self.use_nameserver_policy || parsed_ns_policy.is_ok();
+        let has_doq_token = |tokens: &[String]| {
+            tokens
+                .iter()
+                .any(|s| s.trim().to_ascii_lowercase().starts_with("quic://"))
+        };
+        let clash_rs_has_doq = is_clash_rs
+            && self.control_dns
+            && (has_doq_token(&split_list_tokens(&self.dns_nameserver_text))
+                || has_doq_token(&split_list_tokens(&self.dns_default_ns_text))
+                || (self.use_nameserver_policy
+                    && parsed_ns_policy
+                        .as_ref()
+                        .is_ok_and(|m| m.values().any(|vals| has_doq_token(vals)))));
+        let is_system_token = |tokens: &[String]| {
+            tokens
+                .iter()
+                .any(|s| s.trim().eq_ignore_ascii_case("system"))
+        };
+        let clash_rs_policy_has_system = is_clash_rs
+            && self.control_dns
+            && (is_system_token(&split_list_tokens(&self.dns_nameserver_text))
+                || is_system_token(&split_list_tokens(&self.dns_default_ns_text))
+                || (self.use_nameserver_policy
+                    && parsed_ns_policy
+                        .as_ref()
+                        .is_ok_and(|m| m.values().any(|vals| is_system_token(vals)))));
+        let ns_policy_valid = (!self.use_nameserver_policy || parsed_ns_policy.is_ok())
+            && !clash_rs_has_doq
+            && !clash_rs_policy_has_system;
 
         settings_section_header(
             ui,
             "sec_hdr_dns_sniffer",
-            if i18n.is_zh() {
-                "DNS 与域名嗅探"
+            if supports_sniffer {
+                if i18n.is_zh() {
+                    "DNS 与域名嗅探"
+                } else {
+                    "DNS & Sniffer"
+                }
             } else {
-                "DNS & Sniffer"
+                "DNS"
             },
             save_w,
             palette,
@@ -3332,14 +3634,24 @@ impl SettingsViewState {
                 } else {
                     "Enhanced Mode"
                 },
-                None,
+                if is_clash_rs {
+                    Some(if i18n.is_zh() {
+                        "Clash RS 不支持 redir-host（按 normal 模式运行）；保存值保留用于切回 Mihomo"
+                    } else {
+                        "Clash RS ignores redir-host (runs in normal mode); saved value is preserved for Mihomo"
+                    })
+                } else {
+                    None
+                },
                 em_w,
                 false,
                 palette,
                 |ui| {
-                    if let Some(next_em) = segmented_control(ui, cur_em, &em_opts, palette) {
-                        self.dns_enhanced_mode = next_em.as_str().to_string();
-                    }
+                    ui.add_enabled_ui(!is_clash_rs, |ui| {
+                        if let Some(next_em) = segmented_control(ui, cur_em, &em_opts, palette) {
+                            self.dns_enhanced_mode = next_em.as_str().to_string();
+                        }
+                    });
                 },
             );
 
@@ -3392,7 +3704,13 @@ impl SettingsViewState {
                 } else {
                     "Bootstrap DNS"
                 },
-                Some(if i18n.is_zh() {
+                Some(if is_clash_rs {
+                    if i18n.is_zh() {
+                        "用于解析加密 DNS 服务器域名的纯 IP 地址（不支持 quic://）"
+                    } else {
+                        "Plain-IP resolvers used to bootstrap DoH / DoT (quic:// unsupported)"
+                    }
+                } else if i18n.is_zh() {
                     "用于解析加密 DNS 服务器域名的纯 IP 地址"
                 } else {
                     "Plain-IP resolvers used to bootstrap encrypted DoH / DoT servers"
@@ -3441,7 +3759,13 @@ impl SettingsViewState {
                 } else {
                     "Primary Nameservers"
                 },
-                Some(if i18n.is_zh() {
+                Some(if is_clash_rs {
+                    if i18n.is_zh() {
+                        "逗号或换行分隔，支持 UDP / TCP / DoT / DoH（不支持 quic:// DoQ）"
+                    } else {
+                        "Comma or newline separated (UDP / TCP / DoT / DoH; quic:// DoQ unsupported)"
+                    }
+                } else if i18n.is_zh() {
                     "逗号或换行分隔，支持 UDP / TCP / DoT / DoH / DoQ"
                 } else {
                     "Comma or newline separated (UDP / TCP / DoT / DoH / DoQ)"
@@ -3451,9 +3775,44 @@ impl SettingsViewState {
                 3,
                 true,
                 None,
-                false,
+                clash_rs_has_doq || clash_rs_policy_has_system,
                 palette,
             );
+            if clash_rs_has_doq || clash_rs_policy_has_system {
+                let err_resp = Frame::new()
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 16,
+                        top: 0,
+                        bottom: 8,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if clash_rs_has_doq {
+                            ui.label(
+                                RichText::new(if i18n.is_zh() {
+                                    "Clash RS 不支持 quic:// (DoQ) 上游 DNS（含引导 DNS 与分流策略），请改用 UDP / TCP / tls:// / https://"
+                                } else {
+                                    "Clash RS does not support quic:// (DoQ) upstreams (primary, bootstrap, or policy); use UDP / TCP / tls:// / https://"
+                                })
+                                .size(FONT_MICRO)
+                                .color(palette.danger),
+                            );
+                        }
+                        if clash_rs_policy_has_system {
+                            ui.label(
+                                RichText::new(if i18n.is_zh() {
+                                    "Clash RS 不支持 system 上游 DNS（含引导 DNS、主 DNS 与分流策略），请替换为具体 IP 或 DoH/DoT 地址"
+                                } else {
+                                    "Clash RS does not support 'system' DNS (primary, bootstrap, or policy); replace with an IP or DoH/DoT resolver"
+                                })
+                                .size(FONT_MICRO)
+                                .color(palette.danger),
+                            );
+                        }
+                    });
+                paint_row_hairline(ui, err_resp.response.rect, palette);
+            }
 
             settings_row(
                 ui,
@@ -3463,7 +3822,13 @@ impl SettingsViewState {
                 } else {
                     "Enable Intranet DNS Policy (nameserver-policy)"
                 },
-                Some(if i18n.is_zh() {
+                Some(if is_clash_rs {
+                    if i18n.is_zh() {
+                        "为指定公司/内网域名指定内网 DNS（不支持 system，需同时开启「接管 DNS 配置」）"
+                    } else {
+                        "Route corporate/intranet domains to private DNS (no 'system'; requires Override Profile DNS)"
+                    }
+                } else if i18n.is_zh() {
                     "为指定公司/内网域名指定系统或内网 DNS（需同时开启「接管 DNS 配置」）"
                 } else {
                     "Route corporate/intranet domains to system or private DNS (requires Override Profile DNS)"
@@ -3504,7 +3869,13 @@ impl SettingsViewState {
                             text_input_box(
                                 ui,
                                 &mut self.dns_policy_draft_servers,
-                                if i18n.is_zh() {
+                                if is_clash_rs {
+                                    if i18n.is_zh() {
+                                        "DNS 如 172.16.0.1 或 https://..."
+                                    } else {
+                                        "DNS e.g. 172.16.0.1 or https://..."
+                                    }
+                                } else if i18n.is_zh() {
                                     "DNS 如 system 或 172.16.0.1"
                                 } else {
                                     "DNS e.g. system or 172.16.0.1"
@@ -3556,17 +3927,27 @@ impl SettingsViewState {
                     } else {
                         "Domain Resolver Rules"
                     },
-                    Some(if i18n.is_zh() {
+                    Some(if is_clash_rs {
+                        if i18n.is_zh() {
+                            "每行一条：域名模式 = DNS（不支持 system，请填 IP / DoH / DoT，例如 +.corp.local = 172.16.0.1）"
+                        } else {
+                            "One rule per line: domain = resolver (no 'system'; use IP / DoH / DoT e.g. +.corp.local = 172.16.0.1)"
+                        }
+                    } else if i18n.is_zh() {
                         "每行一条：域名模式 = DNS（多台逗号分隔，例如 +.corp.local = system）"
                     } else {
                         "One rule per line: domain = resolver1, resolver2 (e.g. +.corp.local = system)"
                     }),
                     &mut self.dns_nameserver_policy_text,
-                    "+.intranet.example = system\n+.corp.local = 172.16.0.1, system",
+                    if is_clash_rs {
+                        "+.intranet.example = 172.16.0.1\n+.corp.local = 172.16.0.1, https://doh.pub/dns-query"
+                    } else {
+                        "+.intranet.example = system\n+.corp.local = 172.16.0.1, system"
+                    },
                     3,
                     true,
                     Some((sync_fakeip_lbl, &mut sync_policy_to_fakeip)),
-                    false,
+                    parsed_ns_policy.is_err(),
                     palette,
                 );
                 if sync_policy_to_fakeip {
@@ -3576,7 +3957,7 @@ impl SettingsViewState {
                     );
                 }
                 if let Err(ref err_msg) = parsed_ns_policy {
-                    Frame::new()
+                    let err_resp = Frame::new()
                         .inner_margin(Margin {
                             left: 16,
                             right: 16,
@@ -3584,15 +3965,18 @@ impl SettingsViewState {
                             bottom: 8,
                         })
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.label(
                                 RichText::new(err_msg)
                                     .size(FONT_MICRO)
                                     .color(palette.sakura.ink),
                             );
                         });
+                    paint_row_hairline(ui, err_resp.response.rect, palette);
                 }
             }
 
+            let supports_sniffer = snap.app_config.core.supports_sniffer();
             settings_row(
                 ui,
                 "row_sniff_enable",
@@ -3601,7 +3985,13 @@ impl SettingsViewState {
                 } else {
                     "Enable Domain Sniffer"
                 },
-                Some(if i18n.is_zh() {
+                Some(if !supports_sniffer {
+                    if i18n.is_zh() {
+                        "当前 Clash RS 内核不支持域名嗅探 (sniffer)，已置灰"
+                    } else {
+                        "Unavailable under Clash RS (domain sniffer is unsupported)"
+                    }
+                } else if i18n.is_zh() {
                     "从 TLS SNI 与 HTTP Host 提取目标域名"
                 } else {
                     "Extract target hostnames from TLS SNI and HTTP Host headers"
@@ -3610,7 +4000,9 @@ impl SettingsViewState {
                 false,
                 palette,
                 |ui| {
-                    toggle_switch(ui, &mut self.control_sniff, palette);
+                    ui.add_enabled_ui(supports_sniffer, |ui| {
+                        toggle_switch(ui, &mut self.control_sniff, palette);
+                    });
                 },
             );
 
@@ -3622,12 +4014,18 @@ impl SettingsViewState {
                 } else {
                     "Sniff Pure-IP Connections"
                 },
-                None,
+                (!supports_sniffer).then_some(if i18n.is_zh() {
+                    "Clash RS 不支持（已置灰）"
+                } else {
+                    "Unavailable under Clash RS"
+                }),
                 36.0,
                 false,
                 palette,
                 |ui| {
-                    toggle_switch(ui, &mut self.sniff_parse_pure_ip, palette);
+                    ui.add_enabled_ui(supports_sniffer, |ui| {
+                        toggle_switch(ui, &mut self.sniff_parse_pure_ip, palette);
+                    });
                 },
             );
 
@@ -3639,12 +4037,18 @@ impl SettingsViewState {
                 } else {
                     "Override Connection Destination"
                 },
-                None,
+                (!supports_sniffer).then_some(if i18n.is_zh() {
+                    "Clash RS 不支持（已置灰）"
+                } else {
+                    "Unavailable under Clash RS"
+                }),
                 36.0,
                 true,
                 palette,
                 |ui| {
-                    toggle_switch(ui, &mut self.sniff_override_destination, palette);
+                    ui.add_enabled_ui(supports_sniffer, |ui| {
+                        toggle_switch(ui, &mut self.sniff_override_destination, palette);
+                    });
                 },
             );
         });
@@ -3782,6 +4186,12 @@ fn normalize_core_version(raw: &str) -> String {
     let mut s = lower.as_str();
     loop {
         if let Some(rest) = s.strip_prefix("mihomo ") {
+            s = rest.trim();
+        } else if let Some(rest) = s
+            .strip_prefix("clash-rs ")
+            .or_else(|| s.strip_prefix("clash-rs-"))
+            .or_else(|| s.strip_prefix("clash-rs/"))
+        {
             s = rest.trim();
         } else if let Some(rest) = s.strip_prefix("meta ") {
             s = rest.trim();
@@ -4894,5 +5304,68 @@ mod tests {
         let err_texts = collect_rendered_texts(&out_err);
         assert!(err_texts.iter().any(|t| t.contains("bad-cidr/99")));
         assert!(err_texts.iter().any(|t| t.contains("invalid-line")));
+    }
+
+    #[test]
+    fn clash_rs_mode_shows_experimental_panel_and_disables_unsupported_controls() {
+        let ctx = egui::Context::default();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut snap = UiSnapshot {
+            core_running: true,
+            core_version: "v1.19.10".to_string(),
+            ..Default::default()
+        };
+        snap.app_config.core = CoreVariant::Mihomo;
+        snap.core_update.clash_rs_installed = false;
+
+        let snap_lock = Arc::new(RwLock::new(snap.clone()));
+        let mut view = SettingsViewState::default();
+
+        // Click "Clash RS" when uninstalled -> expand panel locally, do NOT dispatch SwitchCoreVariant
+        let out1 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let rect = find_text_rect(&out1, "Clash RS").expect("Clash RS segment must render");
+        let click_pos = rect.center();
+        for pressed in [true, false] {
+            let _ = run_settings_frame(
+                &ctx,
+                &mut view,
+                &snap,
+                &snap_lock,
+                &cmd_tx,
+                vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(view.selected_core_panel, Some(CoreVariant::ClashRs));
+        assert!(cmd_rx.try_recv().is_err());
+
+        let out2 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts2 = collect_rendered_texts(&out2);
+        assert!(texts2.iter().any(|t| t.contains("第二优先可选")));
+        assert!(texts2.iter().any(|t| t == "下载并安装 Clash RS"));
+
+        // When Clash RS is active, unsupported options display explicit disabled subtitles & Smart stays hidden
+        snap.app_config.core = CoreVariant::ClashRs;
+        snap.core_version = "clash-rs 0.13.0".to_string();
+        snap.core_update.clash_rs_installed = true;
+        snap.core_update.latest_clash_rs = Some("v0.13.0".to_string());
+        view.selected_core_panel = None;
+
+        let out3 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts3 = collect_rendered_texts(&out3);
+        assert!(texts3.iter().any(|t| t == "已是最新"));
+        assert!(texts3
+            .iter()
+            .any(|t| t.contains("find-process-mode（已置灰）")));
+        assert!(texts3.iter().any(|t| t.contains("smoltcp 协议栈")));
+        assert!(texts3.iter().any(|t| t.contains("不支持域名嗅探")));
+        assert!(!texts3.iter().any(|t| t == "Smart 智能选路参数"));
     }
 }

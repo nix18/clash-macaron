@@ -267,6 +267,7 @@ pub struct TrayMenuData {
     pub floating: bool,
     pub desktop_widget: bool,
     pub is_elevated: bool,
+    pub core_op_busy: bool,
     pub proxy_in_tray: bool,
     pub show_current_proxy_in_tray: bool,
     pub proxy_group_style: TrayProxyGroupStyle,
@@ -336,6 +337,9 @@ impl TrayMenuData {
             floating: snap.app_config.show_floating_window,
             desktop_widget: snap.app_config.show_desktop_widget,
             is_elevated: snap.metrics.is_elevated,
+            core_op_busy: snap.core_update.installing_clash_rs
+                || snap.core_update.installing_tag.is_some()
+                || snap.core_update.upgrading,
             proxy_in_tray: snap.app_config.proxy_in_tray,
             show_current_proxy_in_tray: snap.app_config.show_current_proxy_in_tray,
             proxy_group_style: TrayProxyGroupStyle::parse(&snap.app_config.tray_proxy_group_style),
@@ -537,7 +541,7 @@ pub fn build_native_menu_plan(data: &TrayMenuData) -> (Vec<MenuEntry>, Vec<TrayA
             "TUN Virtual NIC"
         }
         .to_string(),
-        enabled: tun_id.is_some(),
+        enabled: !data.core_op_busy && tun_id.is_some(),
         check_state: Some(data.tun),
     });
 
@@ -802,7 +806,7 @@ pub fn build_native_menu_plan(data: &TrayMenuData) -> (Vec<MenuEntry>, Vec<TrayA
     entries.push(MenuEntry::Item {
         command_id: reload_cmd,
         label: if zh { "重载内核" } else { "Restart Core" }.to_string(),
-        enabled: reload_cmd.is_some(),
+        enabled: !data.core_op_busy && reload_cmd.is_some(),
         check_state: None,
     });
 
@@ -845,7 +849,7 @@ pub fn build_native_menu_plan(data: &TrayMenuData) -> (Vec<MenuEntry>, Vec<TrayA
         entries.push(MenuEntry::Item {
             command_id: admin_cmd,
             label: admin_label.to_string(),
-            enabled: admin_cmd.is_some(),
+            enabled: !data.core_op_busy && admin_cmd.is_some(),
             check_state: None,
         });
     }
@@ -1203,6 +1207,7 @@ struct TraySyncKey {
     floating: bool,
     desktop_widget: bool,
     is_elevated: bool,
+    core_op_busy: bool,
     proxy_in_tray: bool,
     show_current_proxy_in_tray: bool,
     proxy_group_style: TrayProxyGroupStyle,
@@ -1227,6 +1232,9 @@ impl TraySyncKey {
             floating: snap.app_config.show_floating_window,
             desktop_widget: snap.app_config.show_desktop_widget,
             is_elevated: snap.metrics.is_elevated,
+            core_op_busy: snap.core_update.installing_clash_rs
+                || snap.core_update.installing_tag.is_some()
+                || snap.core_update.upgrading,
             proxy_in_tray: snap.app_config.proxy_in_tray,
             show_current_proxy_in_tray: snap.app_config.show_current_proxy_in_tray,
             proxy_group_style: TrayProxyGroupStyle::parse(&snap.app_config.tray_proxy_group_style),

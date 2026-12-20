@@ -351,6 +351,9 @@ enum InternalEvent {
         tag: String,
         result: Result<updater::StagedSpecificCore>,
     },
+    ClashRsCoreStaged {
+        result: Result<updater::StagedSpecificCore>,
+    },
     AppUpdateChecked {
         manual: bool,
         result: Result<updater::CheckedAppUpdate>,
@@ -2491,9 +2494,11 @@ impl ControllerState {
     fn sync_active_core_path_to_snapshot(&self) {
         let active_path = crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core);
         let is_elevated = platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core);
+        let clash_rs_installed = crate::manager::has_installed_clash_rs_core(&self.data_dir);
         let mut snap = self.snapshot.write();
         snap.active_core_path = active_path;
         snap.metrics.is_elevated = is_elevated;
+        snap.core_update.clash_rs_installed = clash_rs_installed;
     }
 
     fn sync_configs_to_snapshot(&self) {
@@ -3081,6 +3086,9 @@ impl ControllerState {
                 self.sync_exit_cleanup_state();
 
                 if !was_attached {
+                    if self.app_cfg.core.is_clash_rs() {
+                        self.warn_if_clash_rs_non_loopback_controller();
+                    }
                     let _ = self.reconcile_enabled_system_proxy(None, true).await;
                 }
 
@@ -3110,7 +3118,19 @@ impl ControllerState {
     }
 
     async fn apply_compiled_config(&mut self, force_process_restart: bool) -> Result<()> {
-        let prev_sys_port = self.active_system_proxy_port();
+        let _ = self
+            .apply_compiled_config_with_prev_port(force_process_restart, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn apply_compiled_config_with_prev_port(
+        &mut self,
+        force_process_restart: bool,
+        prev_sys_port_override: Option<Option<u16>>,
+    ) -> Result<bool> {
+        let prev_sys_port =
+            prev_sys_port_override.unwrap_or_else(|| self.active_system_proxy_port());
         let compiled_path = self.compile_work_config()?;
         let (client, version) = abort_on_shutdown!(
             self.shutdown_req_rx,
@@ -3138,10 +3158,61 @@ impl ControllerState {
         self.restart_realtime_streams(&client);
         self.refresh_core_views(&client).await;
         self.sync_exit_cleanup_state();
-        let _ = self
+        let auto_disabled = self
             .reconcile_enabled_system_proxy(prev_sys_port, false)
             .await;
-        Ok(())
+        Ok(auto_disabled)
+    }
+
+    fn warn_if_clash_rs_non_loopback_controller(&mut self) {
+        let compiled_path = dirs::work_config_path(&self.data_dir);
+        let Ok(raw_yaml) = std::fs::read_to_string(&compiled_path) else {
+            return;
+        };
+        let Ok(serde_yaml_ng::Value::Mapping(root)) = serde_yaml_ng::from_str(&raw_yaml) else {
+            return;
+        };
+        let ext_ctl = root
+            .get("external-controller")
+            .and_then(serde_yaml_ng::Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let is_loopback_ctl = if ext_ctl.is_empty() || ext_ctl.starts_with(':') {
+            // `clash-rs` rewrites leading `:` (e.g. `:9090`) to `127.0.0.1:9090`.
+            true
+        } else if let Ok(sa) = ext_ctl.parse::<std::net::SocketAddr>() {
+            sa.ip().is_loopback()
+        } else if let Ok(ip) = ext_ctl
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+        {
+            ip.is_loopback()
+        } else {
+            let host = ext_ctl
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(ext_ctl)
+                .trim();
+            host.eq_ignore_ascii_case("localhost")
+        };
+        if is_loopback_ctl {
+            return;
+        }
+        let has_secret = root
+            .get("secret")
+            .and_then(serde_yaml_ng::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_cors = root
+            .get("external-controller-cors")
+            .is_some_and(|v| !v.is_null())
+            || root.get("cors-allow-origins").is_some_and(|v| !v.is_null());
+        if !has_secret || !has_cors {
+            self.toast(
+                ToastLevel::Warning,
+                "Clash RS 对非回环 external-controller 要求同时配置 secret 与 external-controller-cors（可为空列表以禁止跨域），否则 TCP API 不会启动",
+            );
+        }
     }
 
     async fn refresh_core_views(&mut self, client: &MihomoClient) {
@@ -3893,31 +3964,267 @@ impl ControllerState {
                 }
             },
 
-            InternalEvent::SpecificCoreStaged { tag, result } => match result {
+            InternalEvent::ClashRsCoreStaged { result } => match result {
                 Ok(staged) => {
+                    if self.is_shutdown_requested() {
+                        let _ = std::fs::remove_file(&staged.tmp_path);
+                        self.snapshot.write().core_update.installing_clash_rs = false;
+                        return true;
+                    }
+                    if self.process_mgr.is_attached_external() {
+                        let _ = std::fs::remove_file(&staged.tmp_path);
+                        let msg =
+                            "当前已附着到外部运行中的内核，请先停止外部内核或重启后再安装并切换至 Clash RS"
+                                .to_string();
+                        {
+                            let mut snap = self.snapshot.write();
+                            snap.core_update.installing_clash_rs = false;
+                            snap.core_update.last_error = Some(msg.clone());
+                            snap.core_update.status_message = None;
+                        }
+                        (self.repaint_notify)();
+                        self.toast(ToastLevel::Warning, msg);
+                        return true;
+                    }
+
                     let prev_core = self.app_cfg.core;
                     let prev_smart = self.app_cfg.enable_smart_core;
-                    let prev_specific = self.app_cfg.specific_core_version.clone();
+                    let prev_is_elevated = self.snapshot.read().metrics.is_elevated;
+                    #[cfg(target_os = "macos")]
+                    let prev_was_setuid =
+                        platform::is_macos_binary_setuid_root(&staged.target_path);
+                    #[cfg(not(target_os = "macos"))]
+                    let prev_was_setuid = false;
+                    let installed_tag = staged.tag.clone();
 
-                    // Stop managed core first so Windows releases file locks on `mihomo-specific.exe`
-                    if !self.process_mgr.is_attached_external() {
-                        if let Some(guard) = self.streams_guard.take() {
-                            guard.stop();
-                        }
-                        self.process_mgr.stop_managed().await;
+                    if let Some(guard) = self.streams_guard.take() {
+                        guard.stop();
+                    }
+                    self.process_mgr.stop_managed().await;
+
+                    if self.is_shutdown_requested() {
+                        let _ = std::fs::remove_file(&staged.tmp_path);
+                        self.snapshot.write().core_update.installing_clash_rs = false;
+                        return true;
                     }
 
                     let had_backup = match updater::commit_staged_core_binary(&staged) {
                         Ok(had_bak) => had_bak,
                         Err(err) => {
                             let msg = format!("{err:#}");
+                            let restart_ok = self.apply_compiled_config(true).await.is_ok();
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.core_update.installing_clash_rs = false;
+                                snap.core_update.last_error = Some(msg.clone());
+                                snap.core_update.status_message = None;
+                                if !restart_ok {
+                                    snap.core_running = false;
+                                }
+                            }
+                            (self.repaint_notify)();
+                            self.toast(ToastLevel::Error, format!("安装 Clash RS 失败: {msg}"));
+                            return true;
+                        }
+                    };
+
+                    self.app_cfg.core = CoreVariant::ClashRs;
+                    self.app_cfg.enable_smart_core = false;
+                    if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
+                        let rollback_err = if had_backup {
+                            updater::rollback_core_binary_backup(&staged).err()
+                        } else {
+                            let _ = std::fs::remove_file(&staged.target_path);
+                            None
+                        };
+                        self.app_cfg.core = prev_core;
+                        self.app_cfg.enable_smart_core = prev_smart;
+                        let restart_ok = if !self.is_shutdown_requested() {
+                            self.apply_compiled_config(true).await.is_ok()
+                        } else {
+                            false
+                        };
+                        let msg = match rollback_err {
+                            Some(rb_err) => format!("{err:#}；二进制回滚失败: {rb_err:#}"),
+                            None => format!("{err:#}"),
+                        };
+                        {
+                            let mut snap = self.snapshot.write();
+                            snap.core_update.installing_clash_rs = false;
+                            snap.core_update.last_error = Some(msg.clone());
+                            snap.core_update.status_message = None;
+                            if !restart_ok {
+                                snap.core_running = false;
+                            }
+                        }
+                        (self.repaint_notify)();
+                        self.toast(ToastLevel::Error, format!("保存 Clash RS 配置失败: {msg}"));
+                        return true;
+                    }
+                    self.sync_configs_to_snapshot();
+                    self.sync_active_core_path_to_snapshot();
+
+                    match self.apply_compiled_config(true).await {
+                        Ok(()) => {
+                            updater::cleanup_core_binary_backup(&staged);
+                            self.sync_active_core_path_to_snapshot();
+                            let new_is_elevated = self.snapshot.read().metrics.is_elevated;
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.core_update.installing_clash_rs = false;
+                                snap.core_update.clash_rs_installed = true;
+                                if installed_tag == "latest" {
+                                    let smoke_ver = staged
+                                        .smoke_version
+                                        .trim()
+                                        .strip_prefix("clash-rs ")
+                                        .or_else(|| {
+                                            staged.smoke_version.trim().strip_prefix("clash-rs")
+                                        })
+                                        .map(|s| s.trim().trim_start_matches('-').trim())
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string);
+                                    if let Some(ver) = smoke_ver {
+                                        snap.core_update.latest_clash_rs = Some(ver);
+                                    }
+                                } else {
+                                    snap.core_update.latest_clash_rs = Some(installed_tag.clone());
+                                }
+                                snap.core_update.last_error = None;
+                                snap.core_update.status_message = Some(format!(
+                                    "已安装并切换至 Clash RS {installed_tag}（兼容模式已自动启用）"
+                                ));
+                            }
+                            (self.repaint_notify)();
+                            self.warn_if_clash_rs_non_loopback_controller();
+                            self.toast(
+                                ToastLevel::Success,
+                                format!("已安装并切换至 Clash RS {installed_tag}"),
+                            );
+                            if cfg!(target_os = "macos")
+                                && (prev_was_setuid || prev_is_elevated)
+                                && !new_is_elevated
+                            {
+                                self.toast(
+                                    ToastLevel::Warning,
+                                    "Clash RS 二进制已更新，如需 TUN 请重新授权内核权限",
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let shutdown_hit = self.is_shutdown_requested();
+                            let mut notes = vec![format!("{err:#}")];
+                            if had_backup {
+                                if let Err(rb_err) = updater::rollback_core_binary_backup(&staged) {
+                                    notes.push(format!("二进制回滚失败: {rb_err:#}"));
+                                }
+                            } else {
+                                let _ = std::fs::remove_file(&staged.target_path);
+                            }
+                            self.app_cfg.core = prev_core;
+                            self.app_cfg.enable_smart_core = prev_smart;
+                            if let Err(save_err) =
+                                dirs::save_app_config(&self.data_dir, &self.app_cfg)
+                            {
+                                notes.push(format!("配置回滚保存失败: {save_err:#}"));
+                            }
+                            self.sync_configs_to_snapshot();
+                            self.sync_active_core_path_to_snapshot();
+                            if shutdown_hit {
+                                self.snapshot.write().core_update.installing_clash_rs = false;
+                                return true;
+                            }
+                            let restart_ok = self.apply_compiled_config(true).await.is_ok();
+                            let msg = notes.join("；");
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.core_update.installing_clash_rs = false;
+                                snap.core_update.status_message = None;
+                                if !restart_ok {
+                                    snap.core_running = false;
+                                }
+                                snap.core_update.last_error = Some(format!(
+                                    "Clash RS {installed_tag} 启动失败，已回滚至 {}: {msg}",
+                                    prev_core.executable_stem()
+                                ));
+                            }
+                            (self.repaint_notify)();
+                            self.toast(
+                                ToastLevel::Error,
+                                format!("Clash RS 启动失败，已自动回滚: {msg}"),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    {
+                        let mut snap = self.snapshot.write();
+                        snap.core_update.installing_clash_rs = false;
+                        snap.core_update.last_error = Some(msg.clone());
+                        snap.core_update.status_message = None;
+                    }
+                    (self.repaint_notify)();
+                    self.toast(
+                        ToastLevel::Error,
+                        format!("下载或校验 Clash RS 失败: {msg}"),
+                    );
+                }
+            },
+
+            InternalEvent::SpecificCoreStaged { tag, result } => match result {
+                Ok(staged) => {
+                    if self.is_shutdown_requested() {
+                        let _ = std::fs::remove_file(&staged.tmp_path);
+                        self.snapshot.write().core_update.installing_tag = None;
+                        return true;
+                    }
+                    if self.process_mgr.is_attached_external() {
+                        let _ = std::fs::remove_file(&staged.tmp_path);
+                        let msg =
+                            "当前已附着到外部运行中的内核，请先停止外部内核或重启后再安装指定历史版本"
+                                .to_string();
+                        {
+                            let mut snap = self.snapshot.write();
+                            snap.core_update.installing_tag = None;
+                            snap.core_update.last_error = Some(msg.clone());
+                            snap.core_update.status_message = None;
+                        }
+                        (self.repaint_notify)();
+                        self.toast(ToastLevel::Warning, msg);
+                        return true;
+                    }
+
+                    let prev_core = self.app_cfg.core;
+                    let prev_smart = self.app_cfg.enable_smart_core;
+                    let prev_specific = self.app_cfg.specific_core_version.clone();
+
+                    // Stop managed core first so Windows releases file locks on `mihomo-specific.exe`
+                    if let Some(guard) = self.streams_guard.take() {
+                        guard.stop();
+                    }
+                    self.process_mgr.stop_managed().await;
+
+                    if self.is_shutdown_requested() {
+                        let _ = std::fs::remove_file(&staged.tmp_path);
+                        self.snapshot.write().core_update.installing_tag = None;
+                        return true;
+                    }
+
+                    let had_backup = match updater::commit_staged_core_binary(&staged) {
+                        Ok(had_bak) => had_bak,
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            let restart_ok = self.apply_compiled_config(true).await.is_ok();
                             {
                                 let mut snap = self.snapshot.write();
                                 snap.core_update.installing_tag = None;
                                 snap.core_update.last_error = Some(msg.clone());
                                 snap.core_update.status_message = None;
+                                if !restart_ok {
+                                    snap.core_running = false;
+                                }
                             }
-                            let _ = self.apply_compiled_config(true).await;
                             self.toast(
                                 ToastLevel::Error,
                                 format!("安装指定内核 {tag} 失败: {msg}"),
@@ -3930,17 +4237,32 @@ impl ControllerState {
                     self.app_cfg.core = CoreVariant::MihomoSpecific;
                     self.app_cfg.enable_smart_core = false;
                     if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
-                        if had_backup {
-                            updater::rollback_core_binary_backup(&staged);
-                        }
+                        let rollback_err = if had_backup {
+                            updater::rollback_core_binary_backup(&staged).err()
+                        } else {
+                            let _ = std::fs::remove_file(&staged.target_path);
+                            None
+                        };
                         self.app_cfg.core = prev_core;
                         self.app_cfg.enable_smart_core = prev_smart;
                         self.app_cfg.specific_core_version = prev_specific;
-                        let msg = format!("{err:#}");
+                        let restart_ok = if !self.is_shutdown_requested() {
+                            self.apply_compiled_config(true).await.is_ok()
+                        } else {
+                            false
+                        };
+                        let msg = match rollback_err {
+                            Some(rb_err) => format!("{err:#}；二进制回滚失败: {rb_err:#}"),
+                            None => format!("{err:#}"),
+                        };
                         {
                             let mut snap = self.snapshot.write();
                             snap.core_update.installing_tag = None;
                             snap.core_update.last_error = Some(msg.clone());
+                            snap.core_update.status_message = None;
+                            if !restart_ok {
+                                snap.core_running = false;
+                            }
                         }
                         self.toast(ToastLevel::Error, format!("保存指定内核配置失败: {msg}"));
                         return true;
@@ -3968,23 +4290,40 @@ impl ControllerState {
                             );
                         }
                         Err(err) => {
+                            let shutdown_hit = self.is_shutdown_requested();
+                            let mut notes = vec![format!("{err:#}")];
                             if had_backup {
-                                updater::rollback_core_binary_backup(&staged);
+                                if let Err(rb_err) = updater::rollback_core_binary_backup(&staged) {
+                                    notes.push(format!("二进制回滚失败: {rb_err:#}"));
+                                }
+                            } else {
+                                let _ = std::fs::remove_file(&staged.target_path);
                             }
                             self.app_cfg.core = prev_core;
                             self.app_cfg.enable_smart_core = prev_smart;
                             self.app_cfg.specific_core_version = prev_specific;
-                            let _ = dirs::save_app_config(&self.data_dir, &self.app_cfg);
+                            if let Err(save_err) =
+                                dirs::save_app_config(&self.data_dir, &self.app_cfg)
+                            {
+                                notes.push(format!("配置回滚保存失败: {save_err:#}"));
+                            }
                             self.sync_configs_to_snapshot();
                             self.sync_active_core_path_to_snapshot();
-                            let _ = self.apply_compiled_config(true).await;
+                            if shutdown_hit {
+                                self.snapshot.write().core_update.installing_tag = None;
+                                return true;
+                            }
+                            let restart_ok = self.apply_compiled_config(true).await.is_ok();
 
-                            let msg = format!("{err:#}");
+                            let msg = notes.join("；");
                             {
                                 let mut snap = self.snapshot.write();
                                 snap.core_update.installing_tag = None;
                                 snap.core_update.last_error = Some(msg.clone());
                                 snap.core_update.status_message = None;
+                                if !restart_ok {
+                                    snap.core_running = false;
+                                }
                             }
                             self.toast(
                                 ToastLevel::Error,
@@ -4490,6 +4829,20 @@ impl ControllerState {
     }
 
     async fn toggle_tun(&mut self, enable: bool) {
+        {
+            let snap = self.snapshot.read();
+            if snap.core_update.upgrading
+                || snap.core_update.installing_clash_rs
+                || snap.core_update.installing_tag.is_some()
+            {
+                drop(snap);
+                self.toast(
+                    ToastLevel::Warning,
+                    "内核正在下载、校验或升级中，请等待完成后再切换 TUN",
+                );
+                return;
+            }
+        }
         #[cfg(target_os = "macos")]
         let mut macos_core_just_authorized = false;
         #[cfg(target_os = "macos")]
@@ -4576,13 +4929,37 @@ impl ControllerState {
             .cloned()
             .filter(|_| !self.is_shutdown_requested())
         {
+            if self.app_cfg.core.is_clash_rs() && self.process_mgr.is_attached_external() {
+                self.mihomo_cfg.tun.enable = prev;
+                self.live_tun_enabled = prev_live_tun;
+                let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
+                let _ = self.compile_work_config();
+                self.sync_configs_to_snapshot();
+                self.toast(
+                    ToastLevel::Warning,
+                    "外部运行的 Clash RS 不支持通过 PATCH /configs 动态切换 TUN，请停止外部内核或修改外部配置后重启",
+                );
+                return;
+            }
             let prev_sys_port = self.active_system_proxy_port();
             let compiled_opt = self.compile_work_config().ok();
+            if self.app_cfg.core.is_clash_rs() && compiled_opt.is_none() {
+                self.mihomo_cfg.tun.enable = prev;
+                self.live_tun_enabled = prev_live_tun;
+                let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
+                self.sync_configs_to_snapshot();
+                self.toast(
+                    ToastLevel::Error,
+                    "编译 Clash RS 运行配置失败，已回滚 TUN 状态",
+                );
+                return;
+            }
             let is_full_reload = !self.process_mgr.is_attached_external()
                 && compiled_opt.is_some()
-                && enable
-                && self.app_cfg.core == CoreVariant::MihomoSmart
-                && self.app_cfg.enable_smart_override;
+                && (self.app_cfg.core.is_clash_rs()
+                    || (enable
+                        && self.app_cfg.core == CoreVariant::MihomoSmart
+                        && self.app_cfg.enable_smart_override));
             let apply_res = abort_on_shutdown!(self.shutdown_req_rx, async {
                 match compiled_opt.as_deref().filter(|_| is_full_reload) {
                     Some(compiled_path) => client.reload_configs(true, compiled_path).await,
@@ -4678,14 +5055,54 @@ impl ControllerState {
                 self.initial_connect_or_start().await;
             }
 
-            CoreCommand::RestartCore => match self.apply_compiled_config(true).await {
-                Ok(()) => self.toast(ToastLevel::Success, "Mihomo 内核已完成配置重载与重启"),
-                Err(err) => {
-                    self.snapshot.write().core_running = false;
-                    self.widget_publisher.notify_immediate();
-                    self.toast(ToastLevel::Error, format!("重启 Mihomo 内核失败: {err:#}"));
+            CoreCommand::RestartCore => {
+                {
+                    let snap = self.snapshot.read();
+                    if snap.core_update.upgrading
+                        || snap.core_update.installing_clash_rs
+                        || snap.core_update.installing_tag.is_some()
+                    {
+                        drop(snap);
+                        self.toast(
+                            ToastLevel::Warning,
+                            "内核正在下载、校验或升级中，请等待完成后再重启",
+                        );
+                        return true;
+                    }
                 }
-            },
+                if self.app_cfg.core.is_clash_rs() && self.process_mgr.is_attached_external() {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "外部运行的 Clash RS 不支持通过重启热重载覆盖配置，请停止外部内核或修改外部配置后重启",
+                    );
+                    return true;
+                }
+                match self.apply_compiled_config(true).await {
+                    Ok(()) => {
+                        if self.app_cfg.core.is_clash_rs() {
+                            self.warn_if_clash_rs_non_loopback_controller();
+                        }
+                        self.toast(
+                            ToastLevel::Success,
+                            format!(
+                                "{} 内核已完成配置重载与重启",
+                                self.app_cfg.core.executable_stem()
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        self.snapshot.write().core_running = false;
+                        self.widget_publisher.notify_immediate();
+                        self.toast(
+                            ToastLevel::Error,
+                            format!(
+                                "重启 {} 内核失败: {err:#}",
+                                self.app_cfg.core.executable_stem()
+                            ),
+                        );
+                    }
+                }
+            }
 
             CoreCommand::SetOutboundMode(mode) => {
                 self.set_outbound_mode(mode).await;
@@ -4696,6 +5113,13 @@ impl ControllerState {
             }
 
             CoreCommand::UnfixProxy { group } => {
+                if !self.app_cfg.core.supports_unfix_proxy() {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "Clash RS 内核暂不支持取消固定节点 (DELETE /proxies)",
+                    );
+                    return true;
+                }
                 let Some(client) = self.process_mgr.client().cloned() else {
                     self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法恢复自动选路");
                     return true;
@@ -4910,29 +5334,45 @@ impl ControllerState {
             }
 
             CoreCommand::RequestAdminRestart => {
+                {
+                    let snap = self.snapshot.read();
+                    if snap.core_update.upgrading
+                        || snap.core_update.installing_clash_rs
+                        || snap.core_update.installing_tag.is_some()
+                    {
+                        drop(snap);
+                        self.toast(
+                            ToastLevel::Warning,
+                            "内核正在下载、校验或升级中，请等待完成后再执行权限授权",
+                        );
+                        return true;
+                    }
+                }
                 #[cfg(target_os = "linux")]
                 {
                     if platform::is_process_elevated() {
                         self.toast(ToastLevel::Info, "当前进程已具备 Root 权限");
                         return true;
                     }
-                    let Some(core_bin) =
-                        crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core)
-                    else {
+                    let Some(core_bin) = crate::manager::locate_core_binary_app_dirs_only(
+                        &self.data_dir,
+                        self.app_cfg.core,
+                    ) else {
                         self.toast(
                             ToastLevel::Warning,
-                            "未找到本地 Mihomo 内核可执行文件，无法执行 cap_net_admin 授权",
+                            "未找到本地内核可执行文件，无法执行 cap_net_admin 授权",
                         );
                         return true;
                     };
 
                     self.toast(
                         ToastLevel::Info,
-                        "正在请求为 Mihomo 内核授予网络管理权限 (cap_net_admin)...",
+                        "正在请求为内核授予网络管理权限 (cap_net_admin)...",
                     );
+                    let data_dir_for_cap = self.data_dir.clone();
                     let bin_for_cap = core_bin.clone();
                     let cap_res = tokio::task::spawn_blocking(move || {
-                        platform::grant_linux_core_capabilities(&bin_for_cap)
+                        platform::grant_linux_core_capabilities(&data_dir_for_cap, &bin_for_cap)
                     })
                     .await;
 
@@ -5068,6 +5508,40 @@ impl ControllerState {
             }
 
             CoreCommand::SwitchCoreVariant(variant) => {
+                {
+                    let snap = self.snapshot.read();
+                    if snap.core_update.upgrading
+                        || snap.core_update.installing_clash_rs
+                        || snap.core_update.installing_tag.is_some()
+                    {
+                        drop(snap);
+                        self.toast(
+                            ToastLevel::Warning,
+                            "内核正在下载、校验或升级中，请等待完成后再切换内核",
+                        );
+                        return true;
+                    }
+                }
+                if variant == CoreVariant::ClashRs {
+                    if self.process_mgr.is_attached_external() {
+                        self.toast(
+                            ToastLevel::Warning,
+                            "当前已附着到外部运行中的内核，请先停止外部内核或重启后再切换至 Clash RS",
+                        );
+                        return true;
+                    }
+                    if !crate::manager::has_installed_clash_rs_core(&self.data_dir) {
+                        let msg = "尚未安装 Clash RS 内核，请在下方点击下载安装".to_string();
+                        {
+                            let mut snap = self.snapshot.write();
+                            snap.core_update.clash_rs_installed = false;
+                            snap.core_update.last_error = None;
+                            snap.core_update.status_message = Some(msg.clone());
+                        }
+                        self.toast(ToastLevel::Info, msg);
+                        return true;
+                    }
+                }
                 if variant == CoreVariant::MihomoSpecific
                     && !crate::manager::has_installed_specific_core(&self.data_dir)
                 {
@@ -5097,16 +5571,53 @@ impl ControllerState {
                 self.sync_active_core_path_to_snapshot();
 
                 match self.apply_compiled_config(true).await {
-                    Ok(()) => self.toast(
-                        ToastLevel::Success,
-                        format!("已切换至 {} 内核并完成热重载", variant.executable_stem()),
-                    ),
+                    Ok(()) => {
+                        if variant.is_clash_rs() {
+                            self.warn_if_clash_rs_non_loopback_controller();
+                        }
+                        self.toast(
+                            ToastLevel::Success,
+                            format!("已切换至 {} 内核并完成热重载", variant.executable_stem()),
+                        );
+                    }
                     Err(err) => {
+                        self.app_cfg.core = prev_core;
+                        self.app_cfg.enable_smart_core = prev_smart;
+                        let mut save_note = String::new();
+                        if let Err(save_err) = dirs::save_app_config(&self.data_dir, &self.app_cfg)
+                        {
+                            save_note = format!("（回滚配置保存失败: {save_err:#}）");
+                        }
+                        self.sync_configs_to_snapshot();
+                        self.sync_active_core_path_to_snapshot();
+                        let shutdown_hit = self.is_shutdown_requested();
+                        let restart_ok = if !shutdown_hit {
+                            let ok = self.apply_compiled_config(true).await.is_ok();
+                            if !ok {
+                                self.snapshot.write().core_running = false;
+                            }
+                            ok
+                        } else {
+                            false
+                        };
+                        let status_note = if shutdown_hit {
+                            format!(
+                                "已回滚配置为 {}（应用正在退出，未重启）",
+                                prev_core.executable_stem()
+                            )
+                        } else if restart_ok {
+                            format!("已恢复为 {}", prev_core.executable_stem())
+                        } else {
+                            format!(
+                                "回滚启动 {} 亦失败，内核已停止",
+                                prev_core.executable_stem()
+                            )
+                        };
                         self.toast(
                             ToastLevel::Warning,
                             format!(
-                                "已记录内核偏好 {}，但启动该内核失败: {err:#}",
-                                variant.executable_stem()
+                                "切换至 {} 失败，{status_note}{save_note}: {err:#}",
+                                variant.executable_stem(),
                             ),
                         );
                     }
@@ -5131,8 +5642,10 @@ impl ControllerState {
                 let notify_clone = Arc::clone(&self.repaint_notify);
                 tokio::spawn(async move {
                     let latest = updater::check_latest_core_versions(&net).await;
-                    let any_ok =
-                        latest.stable.is_some() || latest.alpha.is_some() || latest.smart.is_some();
+                    let any_ok = latest.stable.is_some()
+                        || latest.clash_rs.is_some()
+                        || latest.alpha.is_some()
+                        || latest.smart.is_some();
                     let err_summary = if !latest.errors.is_empty() {
                         Some(latest.errors.join("; "))
                     } else {
@@ -5144,6 +5657,9 @@ impl ControllerState {
                         if latest.stable.is_some() {
                             snap.core_update.latest_stable = latest.stable.clone();
                         }
+                        if latest.clash_rs.is_some() {
+                            snap.core_update.latest_clash_rs = latest.clash_rs.clone();
+                        }
                         if latest.alpha.is_some() {
                             snap.core_update.latest_alpha = latest.alpha.clone();
                         }
@@ -5153,8 +5669,9 @@ impl ControllerState {
                         if any_ok {
                             snap.core_update.last_error = None;
                             snap.core_update.status_message = Some(format!(
-                                "Stable: {} / Alpha: {} / Smart: {}",
+                                "Stable: {} / Clash RS: {} / Alpha: {} / Smart: {}",
                                 snap.core_update.latest_stable.as_deref().unwrap_or("-"),
+                                snap.core_update.latest_clash_rs.as_deref().unwrap_or("-"),
                                 snap.core_update.latest_alpha.as_deref().unwrap_or("-"),
                                 snap.core_update.latest_smart.as_deref().unwrap_or("-"),
                             ));
@@ -5169,7 +5686,7 @@ impl ControllerState {
                             &snap_clone,
                             &notify_clone,
                             ToastLevel::Success,
-                            "已获取最新 Mihomo 内核版本信息",
+                            "已获取最新内核版本信息",
                         );
                     } else {
                         push_toast_and_notify(
@@ -5186,13 +5703,23 @@ impl ControllerState {
             }
 
             CoreCommand::UpgradeActiveCore => {
+                if self.app_cfg.core.is_clash_rs() {
+                    self.toast(
+                        ToastLevel::Info,
+                        "Clash RS 请使用「更新 / 重装 Clash RS」按钮进行 SHA-256 校验更新",
+                    );
+                    return true;
+                }
                 let Some(client) = self.process_mgr.client().cloned() else {
-                    self.toast(ToastLevel::Warning, "Mihomo 内核未运行，无法执行在线升级");
+                    self.toast(ToastLevel::Warning, "当前内核未运行，无法执行在线升级");
                     return true;
                 };
                 {
                     let mut snap = self.snapshot.write();
-                    if snap.core_update.upgrading {
+                    if snap.core_update.upgrading
+                        || snap.core_update.installing_clash_rs
+                        || snap.core_update.installing_tag.is_some()
+                    {
                         return true;
                     }
                     snap.core_update.upgrading = true;
@@ -5201,12 +5728,20 @@ impl ControllerState {
                         Some("正在在线升级当前运行内核 (POST /upgrade)...".to_string());
                 }
                 (self.repaint_notify)();
-                self.toast(ToastLevel::Info, "已发起 Mihomo 内核在线升级，请稍候...");
+                self.toast(ToastLevel::Info, "已发起当前内核在线升级，请稍候...");
 
                 let tx = self.internal_tx.clone();
-                tokio::spawn(async move {
+                let tx_err = tx.clone();
+                let handle = tokio::spawn(async move {
                     let res = client.upgrade_core().await;
                     let _ = tx.send(InternalEvent::CoreUpgradeFinished(res));
+                });
+                tokio::spawn(async move {
+                    if let Err(join_err) = handle.await {
+                        let _ = tx_err.send(InternalEvent::CoreUpgradeFinished(Err(
+                            anyhow::anyhow!("在线升级任务异常退出: {join_err}"),
+                        )));
+                    }
                 });
             }
 
@@ -5257,6 +5792,13 @@ impl ControllerState {
             }
 
             CoreCommand::InstallSpecificCore { tag } => {
+                if self.process_mgr.is_attached_external() {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "当前已附着到外部运行中的内核，请先停止外部内核或重启后再安装指定历史版本",
+                    );
+                    return true;
+                }
                 let clean_tag = match updater::validate_mihomo_tag(&tag) {
                     Ok(t) => t,
                     Err(err) => {
@@ -5266,7 +5808,10 @@ impl ControllerState {
                 };
                 {
                     let mut snap = self.snapshot.write();
-                    if snap.core_update.installing_tag.is_some() {
+                    if snap.core_update.installing_tag.is_some()
+                        || snap.core_update.installing_clash_rs
+                        || snap.core_update.upgrading
+                    {
                         return true;
                     }
                     snap.core_update.installing_tag = Some(clean_tag.clone());
@@ -5283,12 +5828,22 @@ impl ControllerState {
                 let data_dir = self.data_dir.clone();
                 let net = self.updater_network_config();
                 let tx = self.internal_tx.clone();
-                tokio::spawn(async move {
+                let tx_err = tx.clone();
+                let tag_for_err = clean_tag.clone();
+                let handle = tokio::spawn(async move {
                     let result = updater::stage_specific_core(&clean_tag, &data_dir, &net).await;
                     let _ = tx.send(InternalEvent::SpecificCoreStaged {
                         tag: clean_tag,
                         result,
                     });
+                });
+                tokio::spawn(async move {
+                    if let Err(join_err) = handle.await {
+                        let _ = tx_err.send(InternalEvent::SpecificCoreStaged {
+                            tag: tag_for_err,
+                            result: Err(anyhow::anyhow!("下载任务异常退出: {join_err}")),
+                        });
+                    }
                 });
             }
 
@@ -5566,7 +6121,53 @@ impl ControllerState {
                 });
             }
 
+            CoreCommand::InstallClashRsCore => {
+                if self.process_mgr.is_attached_external() {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "当前已附着到外部运行中的内核，请先停止外部内核或重启后再安装 Clash RS",
+                    );
+                    return true;
+                }
+                {
+                    let mut snap = self.snapshot.write();
+                    if snap.core_update.installing_clash_rs
+                        || snap.core_update.installing_tag.is_some()
+                        || snap.core_update.upgrading
+                    {
+                        return true;
+                    }
+                    snap.core_update.installing_clash_rs = true;
+                    snap.core_update.last_error = None;
+                    snap.core_update.status_message =
+                        Some("正在从 oxi-proxy/clash-rs 下载并校验 Clash RS 内核...".to_string());
+                }
+                (self.repaint_notify)();
+                let data_dir = self.data_dir.clone();
+                let net = self.updater_network_config();
+                let tx = self.internal_tx.clone();
+                let tx_err = tx.clone();
+                let handle = tokio::spawn(async move {
+                    let result = updater::stage_clash_rs_core(&data_dir, &net).await;
+                    let _ = tx.send(InternalEvent::ClashRsCoreStaged { result });
+                });
+                tokio::spawn(async move {
+                    if let Err(join_err) = handle.await {
+                        let _ = tx_err.send(InternalEvent::ClashRsCoreStaged {
+                            result: Err(anyhow::anyhow!("下载任务异常退出: {join_err}")),
+                        });
+                    }
+                });
+            }
+
             CoreCommand::FlushSmartCache => {
+                if !self.app_cfg.core.supports_smart_features() {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "仅 Mihomo Smart 内核支持清空 Smart 缓存",
+                    );
+                    return true;
+                }
                 let Some(client) = self.process_mgr.client().cloned() else {
                     self.toast(
                         ToastLevel::Warning,
@@ -6350,6 +6951,10 @@ impl ControllerState {
             }
 
             CoreCommand::SetRuleDisabled { index, disabled } => {
+                if !self.app_cfg.core.supports_rule_disable() {
+                    self.toast(ToastLevel::Warning, "Clash RS 内核暂不支持动态禁用单条规则");
+                    return true;
+                }
                 let Some(client) = self.process_mgr.client().cloned() else {
                     self.toast(
                         ToastLevel::Warning,
@@ -6404,6 +7009,13 @@ impl ControllerState {
             }
 
             CoreCommand::SetFindProcessMode(mode) => {
+                if !self.app_cfg.core.supports_find_process_mode() {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "Clash RS 内核不支持 find-process-mode 进程匹配",
+                    );
+                    return true;
+                }
                 let prev_mode = self.mihomo_cfg.find_process_mode;
                 self.mihomo_cfg.find_process_mode = mode;
                 if let Err(err) = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg) {
@@ -7535,6 +8147,8 @@ impl ControllerState {
                     return true;
                 }
 
+                let prev_mihomo = self.mihomo_cfg.clone();
+                let prev_live_ports = self.live_listener_ports;
                 let prev_sys_port = self.active_system_proxy_port();
                 self.mihomo_cfg.mixed_port = mixed_port;
                 self.mihomo_cfg.socks_port = socks_port;
@@ -7542,38 +8156,89 @@ impl ControllerState {
                 self.mihomo_cfg.allow_lan = allow_lan;
 
                 if let Err(err) = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg) {
+                    self.mihomo_cfg = prev_mihomo;
                     self.toast(ToastLevel::Error, format!("保存端口设置失败: {err:#}"));
                     return true;
                 }
-                let _ = self.compile_work_config();
 
+                let mut reconciled_by_reload = false;
                 if let Some(client) = self
                     .process_mgr
                     .client()
                     .cloned()
                     .filter(|_| !self.is_shutdown_requested())
                 {
-                    let patch = serde_json::json!({
-                        "mixed-port": mixed_port,
-                        "socks-port": socks_port,
-                        "port": http_port,
-                        "allow-lan": allow_lan,
-                    });
-                    if let Err(err) =
-                        abort_on_shutdown!(self.shutdown_req_rx, client.patch_configs(&patch))
-                    {
-                        self.toast(ToastLevel::Error, format!("应用新端口到内核失败: {err:#}"));
-                        return true;
+                    if self.app_cfg.core.is_clash_rs() {
+                        if self.process_mgr.is_attached_external() {
+                            self.mihomo_cfg = prev_mihomo;
+                            self.live_listener_ports = prev_live_ports;
+                            let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
+                            let _ = self.compile_work_config();
+                            self.sync_configs_to_snapshot();
+                            self.toast(
+                                ToastLevel::Warning,
+                                "外部运行的 Clash RS 不支持通过 PUT /configs 覆盖端口设置，请停止外部内核或修改外部配置后重启",
+                            );
+                            return true;
+                        }
+                        // `clash-rs` treats `port: 0` as ephemeral bind and may tighten `bind-address` to
+                        // `127.0.0.1`; reload via compiled YAML (`PUT /configs`) instead of `PATCH /configs`,
+                        // forwarding the pre-mutation `prev_sys_port` so OS system proxy updates even if
+                        // live ports were unset.
+                        let auto_disabled = match self
+                            .apply_compiled_config_with_prev_port(false, Some(prev_sys_port))
+                            .await
+                        {
+                            Ok(disabled) => disabled,
+                            Err(err) => {
+                                self.mihomo_cfg = prev_mihomo;
+                                self.live_listener_ports = prev_live_ports;
+                                let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
+                                let _ = self.compile_work_config();
+                                self.sync_configs_to_snapshot();
+                                self.toast(
+                                    ToastLevel::Error,
+                                    format!("应用新端口到内核失败: {err:#}"),
+                                );
+                                return true;
+                            }
+                        };
+                        if auto_disabled {
+                            self.sync_configs_to_snapshot();
+                            return true;
+                        }
+                        reconciled_by_reload = true;
+                    } else {
+                        let _ = self.compile_work_config();
+                        let patch = serde_json::json!({
+                            "mixed-port": mixed_port,
+                            "socks-port": socks_port,
+                            "port": http_port,
+                            "allow-lan": allow_lan,
+                        });
+                        if let Err(err) =
+                            abort_on_shutdown!(self.shutdown_req_rx, client.patch_configs(&patch))
+                        {
+                            self.mihomo_cfg = prev_mihomo;
+                            self.live_listener_ports = prev_live_ports;
+                            let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
+                            let _ = self.compile_work_config();
+                            self.sync_configs_to_snapshot();
+                            self.toast(ToastLevel::Error, format!("应用新端口到内核失败: {err:#}"));
+                            return true;
+                        }
+                        self.live_listener_ports = Some((mixed_port, http_port, socks_port));
                     }
-                    self.live_listener_ports = Some((mixed_port, http_port, socks_port));
                 } else {
+                    let _ = self.compile_work_config();
                     self.live_listener_ports = None;
                 }
                 self.sync_configs_to_snapshot();
 
-                if self
-                    .reconcile_enabled_system_proxy(prev_sys_port, false)
-                    .await
+                if !reconciled_by_reload
+                    && self
+                        .reconcile_enabled_system_proxy(prev_sys_port, false)
+                        .await
                 {
                     return true;
                 }
@@ -7657,6 +8322,20 @@ impl ControllerState {
                 dns_hijack,
                 route_exclude_address,
             } => {
+                {
+                    let snap = self.snapshot.read();
+                    if snap.core_update.upgrading
+                        || snap.core_update.installing_clash_rs
+                        || snap.core_update.installing_tag.is_some()
+                    {
+                        drop(snap);
+                        self.toast(
+                            ToastLevel::Warning,
+                            "内核正在下载、校验或升级中，请等待完成后再应用 TUN 设置",
+                        );
+                        return true;
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 let mut macos_core_just_authorized = false;
                 #[cfg(target_os = "macos")]
@@ -7730,11 +8409,13 @@ impl ControllerState {
                 }
 
                 self.mihomo_cfg.tun.enable = enable;
-                self.mihomo_cfg.tun.stack = if stack.trim().is_empty() {
-                    "mixed".to_string()
-                } else {
-                    stack.trim().to_string()
-                };
+                if self.app_cfg.core.supports_tun_stack_selection() {
+                    self.mihomo_cfg.tun.stack = if stack.trim().is_empty() {
+                        "mixed".to_string()
+                    } else {
+                        stack.trim().to_string()
+                    };
+                }
                 self.mihomo_cfg.tun.mtu = mtu.clamp(576, 65535);
                 self.mihomo_cfg.tun.auto_route = auto_route;
                 self.mihomo_cfg.tun.strict_route = strict_route;
@@ -7747,6 +8428,16 @@ impl ControllerState {
                 self.mihomo_cfg.tun.route_exclude_address = normalized_excludes;
                 self.mihomo_cfg.tun.extra.remove("route-exclude-address");
 
+                if self.app_cfg.core.is_clash_rs() && self.process_mgr.is_attached_external() {
+                    self.mihomo_cfg.tun = prev_tun;
+                    self.live_tun_enabled = prev_live_tun;
+                    self.sync_configs_to_snapshot();
+                    self.toast(
+                        ToastLevel::Warning,
+                        "外部运行的 Clash RS 不支持热重载应用 TUN 高级设置，请停止外部内核或修改外部配置后重启",
+                    );
+                    return true;
+                }
                 if let Err(err) = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg) {
                     self.mihomo_cfg.tun = prev_tun;
                     self.toast(ToastLevel::Error, format!("保存 TUN 设置失败: {err:#}"));
@@ -7786,6 +8477,13 @@ impl ControllerState {
                 control_sniff,
                 sniffer,
             } => {
+                if self.app_cfg.core.is_clash_rs() && self.process_mgr.is_attached_external() {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "外部运行的 Clash RS 不支持热重载应用 DNS 设置，请停止外部内核或修改外部配置后重启",
+                    );
+                    return true;
+                }
                 let prev_app = self.app_cfg.clone();
                 let prev_mihomo = self.mihomo_cfg.clone();
 
@@ -7793,14 +8491,18 @@ impl ControllerState {
                 self.app_cfg.extra.remove("controlDns");
                 self.app_cfg.use_nameserver_policy = use_nameserver_policy;
                 self.app_cfg.extra.remove("useNameserverPolicy");
-                self.app_cfg.control_sniff = control_sniff;
-                self.app_cfg.extra.remove("controlSniff");
+                if self.app_cfg.core.supports_sniffer() {
+                    self.app_cfg.control_sniff = control_sniff;
+                    self.app_cfg.extra.remove("controlSniff");
+                }
 
                 dns.extra.remove("nameserver-policy");
                 self.mihomo_cfg.dns = Some(dns);
                 self.mihomo_cfg.extra.remove("dns");
-                self.mihomo_cfg.sniffer = Some(sniffer);
-                self.mihomo_cfg.extra.remove("sniffer");
+                if self.app_cfg.core.supports_sniffer() {
+                    self.mihomo_cfg.sniffer = Some(sniffer);
+                    self.mihomo_cfg.extra.remove("sniffer");
+                }
 
                 if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg)
                     .and_then(|()| dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg))
@@ -7832,7 +8534,14 @@ impl ControllerState {
                 } else {
                     let _ = self.compile_work_config();
                 }
-                self.toast(ToastLevel::Success, "DNS 与域名嗅探设置已保存生效");
+                self.toast(
+                    ToastLevel::Success,
+                    if self.app_cfg.core.supports_sniffer() {
+                        "DNS 与域名嗅探设置已保存生效"
+                    } else {
+                        "DNS 设置已保存生效"
+                    },
+                );
             }
 
             CoreCommand::ResetWindowsFirewall => {
@@ -8274,6 +8983,8 @@ pub async fn start_core_runtime(
         },
         ..UiSnapshot::default()
     };
+    initial_snapshot.core_update.clash_rs_installed =
+        crate::manager::has_installed_clash_rs_core(&data_dir);
     initial_snapshot.core_update.specific_version =
         if crate::manager::has_installed_specific_core(&data_dir) {
             app_cfg.specific_core_version.clone()

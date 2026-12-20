@@ -246,7 +246,7 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
                     if tun_on { "Disable" } else { "Enable" }
                 )
             },
-            "Mihomo TUN Stack".to_string(),
+            "TUN Stack".to_string(),
             Some(if tun_on { "ON" } else { "OFF" }),
             tun_on,
             "tun virtual nic 虚拟网卡 增强模式",
@@ -442,32 +442,40 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
         ),
         RawCommandSpec::new(
             if i18n.is_zh() {
-                "检查 Mihomo 内核版本更新".to_string()
+                "检查内核版本更新".to_string()
             } else {
-                "Check Mihomo Core Versions".to_string()
+                "Check Core Versions".to_string()
             },
             if snap.core_version.trim().is_empty() {
                 snap.app_config.core.executable_stem().to_string()
             } else {
-                format!(
-                    "{} ({})",
-                    snap.app_config.core.executable_stem(),
-                    snap.core_version.trim()
-                )
+                let stem = snap.app_config.core.executable_stem();
+                match crate::views::strip_core_version_prefix(stem, &snap.core_version) {
+                    Some(clean_ver) => format!("{stem} ({clean_ver})"),
+                    None => stem.to_string(),
+                }
             },
             Some("CORE"),
             false,
-            "check core version mihomo alpha smart upgrade 检查 内核 版本 更新 升级",
+            "check core version mihomo clash-rs alpha smart upgrade 检查 内核 版本 更新 升级",
             PaletteAction::CheckCoreVersions,
         ),
-        RawCommandSpec::new(
+    ];
+
+    let core_op_busy = snap.core_update.installing_clash_rs
+        || snap.core_update.installing_tag.is_some()
+        || snap.core_update.upgrading;
+    if !core_op_busy {
+        raw_commands.push(RawCommandSpec::new(
             i18n.tr(TextKey::TrayReloadCore).to_string(),
             snap.app_config.core.executable_stem().to_string(),
             Some("CORE"),
             false,
-            "reload restart core mihomo 重载 重启 内核",
+            "reload restart core mihomo clash-rs 重载 重启 内核",
             PaletteAction::RestartCore,
-        ),
+        ));
+    }
+    raw_commands.extend([
         RawCommandSpec::new(
             if i18n.is_zh() {
                 "更新全部远程订阅配置".to_string()
@@ -486,7 +494,7 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
             } else {
                 "Update GeoIP / GeoSite Databases".to_string()
             },
-            "Mihomo GeoData Updater".to_string(),
+            "GeoData Updater".to_string(),
             Some("GEO"),
             false,
             "update geo geodata geoip geosite 更新 数据库",
@@ -508,27 +516,33 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
             "update providers proxy rule 更新 代理集合 规则集合 外部资源",
             PaletteAction::UpdateAllProviders,
         ),
-        RawCommandSpec::new(
+    ]);
+
+    if snap.app_config.core.supports_find_process_mode() {
+        raw_commands.push(RawCommandSpec::new(
             if i18n.is_zh() {
                 "启用全量连接进程名匹配 (find-process-mode: always)".to_string()
             } else {
                 "Enable Full Process Matching (find-process-mode: always)".to_string()
             },
-            "Mihomo Process Lookup".to_string(),
+            "Process Lookup".to_string(),
             Some("PROC"),
             snap.mihomo_config.find_process_mode == FindProcessMode::Always,
             "process lookup find-process-mode 进程识别 开启",
             PaletteAction::EnableFullProcessLookup,
-        ),
-        RawCommandSpec::new(
+        ));
+    }
+
+    if snap.app_config.core.supports_smart_features() {
+        raw_commands.push(RawCommandSpec::new(
             i18n.tr(TextKey::FlushSmartCache).to_string(),
             "Smart Core LightGBM".to_string(),
             Some("SMART"),
             false,
             "flush clear smart cache 清空 缓存 权重",
             PaletteAction::FlushSmartCache,
-        ),
-    ];
+        ));
+    }
 
     // All 5 terminal proxy environment snippet exporters (`ShellEnvKind::ALL`)
     for shell in ShellEnvKind::ALL {
@@ -1528,5 +1542,21 @@ mod tests {
                 "forbidden symbol U+{cp:04X} ('{ch}') in command_palette.rs"
             );
         }
+    }
+
+    #[test]
+    fn clash_rs_hides_unsupported_process_lookup_and_smart_cache_commands() {
+        let mut snap = UiSnapshot::default();
+        snap.app_config.core = cp_types::CoreVariant::ClashRs;
+        let entries = build_palette_entries(&snap, ">", I18n::new(AppLanguage::ZhCn));
+        assert!(!entries
+            .iter()
+            .any(|e| e.action == PaletteAction::EnableFullProcessLookup));
+        assert!(!entries
+            .iter()
+            .any(|e| e.action == PaletteAction::FlushSmartCache));
+        assert!(entries
+            .iter()
+            .any(|e| e.action == PaletteAction::CheckCoreVersions));
     }
 }

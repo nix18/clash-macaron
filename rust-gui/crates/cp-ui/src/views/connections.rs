@@ -635,7 +635,8 @@ impl ConnectionsViewState {
         };
         let tab_opts = [(false, active_lbl.as_str()), (true, closed_lbl.as_str())];
 
-        let needs_proc_btn = snap.mihomo_config.find_process_mode != FindProcessMode::Always;
+        let needs_proc_btn = snap.app_config.core.supports_find_process_mode()
+            && snap.mihomo_config.find_process_mode != FindProcessMode::Always;
         let proc_lbl = if i18n.is_zh() {
             "开启进程识别"
         } else {

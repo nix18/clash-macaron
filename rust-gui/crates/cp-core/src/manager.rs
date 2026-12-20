@@ -26,6 +26,12 @@ fn binary_filename(stem: &str) -> String {
     }
 }
 
+pub fn is_clash_rs_binary(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("clash-rs"))
+}
+
 /// Pure helper searching an ordered list of directories for the requested `CoreVariant` binary.
 pub fn locate_core_binary_in_dirs(
     variant: CoreVariant,
@@ -39,9 +45,11 @@ pub fn locate_core_binary_in_dirs(
         }
     }
 
-    // Fallback to `mihomo-specific` or plain `mihomo` if specific variant binary is absent
+    // `Mihomo` falls back only to `mihomo-specific`; `ClashRs` is strictly opt-in
+    // (never silently hijacking `Mihomo` without Clash RS config adaptations and UI gating).
     let fallback_stems: &[&str] = match variant {
         CoreVariant::Mihomo => &["mihomo-specific"],
+        CoreVariant::ClashRs => &[],
         CoreVariant::MihomoSpecific | CoreVariant::MihomoAlpha | CoreVariant::MihomoSmart => {
             &["mihomo"]
         }
@@ -136,6 +144,58 @@ pub fn locate_core_binary(data_dir: &Path, variant: CoreVariant) -> Option<PathB
     locate_core_binary_in_dirs(variant, &candidate_dirs)
 }
 
+/// Builds strictly app-controlled candidate core binary directories (`<data_dir>/cores` and
+/// bundled `sidecar/` dirs directly adjacent to the executable or `.app/Contents/Resources/sidecar`).
+/// Never inspects `cwd`, arbitrary ancestor directories, or system `PATH`.
+/// Used for privileged operations (macOS `setuid root`, Linux `cap_net_admin`, Windows firewall)
+/// and opt-in core installation checks.
+pub(crate) fn collect_privileged_sidecar_candidate_dirs(
+    exe_dir: Option<&Path>,
+    data_dir: &Path,
+) -> Vec<PathBuf> {
+    let mut candidate_dirs = Vec::new();
+    fn push_unique_if_dir(out: &mut Vec<PathBuf>, p: PathBuf) {
+        if p.is_dir() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+
+    candidate_dirs.push(dirs::cores_dir(data_dir));
+
+    if let Some(dir) = exe_dir {
+        for sidecar in [dir.join("resources").join("sidecar"), dir.join("sidecar")] {
+            push_unique_if_dir(&mut candidate_dirs, sidecar);
+        }
+        // macOS `.app` bundle layout: `Contents/MacOS/clash-macaron` -> `Contents/Resources/sidecar`
+        if let Some(contents_dir) = dir.parent() {
+            if contents_dir
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("Contents"))
+            {
+                push_unique_if_dir(
+                    &mut candidate_dirs,
+                    contents_dir.join("Resources").join("sidecar"),
+                );
+            }
+        }
+    }
+
+    candidate_dirs
+}
+
+/// Searches ONLY strictly app-controlled directories (`<data_dir>/cores` and bundled `sidecar/`
+/// dirs next to the executable / inside `.app/Contents/Resources/sidecar`), never `cwd`,
+/// arbitrary ancestor directories, or system `PATH`.
+pub(crate) fn locate_core_binary_app_dirs_only(
+    data_dir: &Path,
+    variant: CoreVariant,
+) -> Option<PathBuf> {
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(Path::parent);
+    let candidate_dirs = collect_privileged_sidecar_candidate_dirs(exe_dir, data_dir);
+    locate_core_binary_in_dirs(variant, &candidate_dirs)
+}
+
 fn parent_dir_or_cores(data_dir: &Path, bin: Option<PathBuf>) -> PathBuf {
     bin.and_then(|p| {
         p.parent()
@@ -169,6 +229,12 @@ pub fn has_installed_specific_core(data_dir: &Path) -> bool {
         .is_file()
 }
 
+/// Returns `true` if a `clash-rs(.exe)` binary is installed in strictly app-controlled
+/// directories (`<data_dir>/cores` or bundled `sidecar/`), never `cwd` ancestors or `PATH`.
+pub fn has_installed_clash_rs_core(data_dir: &Path) -> bool {
+    locate_core_binary_app_dirs_only(data_dir, CoreVariant::ClashRs).is_some()
+}
+
 fn configure_hidden_command(cmd: &mut Command) {
     #[cfg(windows)]
     {
@@ -189,6 +255,9 @@ pub async fn validate_config_with_core_timeout(
 
     let mut cmd = Command::new(core_binary);
     configure_hidden_command(&mut cmd);
+    if is_clash_rs_binary(core_binary) {
+        cmd.env("CLASH_RS_COMPATIBILITY_MODE", "1");
+    }
     cmd.kill_on_drop(true)
         .arg("-t")
         .arg("-d")
@@ -864,7 +933,7 @@ impl CoreProcessManager {
     ) -> Result<(MihomoClient, String)> {
         let core_bin = locate_core_binary(data_dir, variant).with_context(|| {
             format!(
-                "未找到 Mihomo 内核可执行文件 '{}'（已检索 sidecar、cores 目录及系统 PATH）",
+                "未找到内核可执行文件 '{}'（已检索 sidecar、cores 目录及系统 PATH）",
                 variant.executable_stem()
             )
         })?;
@@ -895,6 +964,9 @@ impl CoreProcessManager {
 
         let mut cmd = Command::from(std_cmd);
         configure_hidden_command(&mut cmd);
+        if variant.is_clash_rs() || is_clash_rs_binary(&core_bin) {
+            cmd.env("CLASH_RS_COMPATIBILITY_MODE", "1");
+        }
         cmd.arg("-d").arg(&work_dir).arg("-f").arg(compiled_config);
 
         match &endpoint {

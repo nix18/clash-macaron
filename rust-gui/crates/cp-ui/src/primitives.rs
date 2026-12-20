@@ -1103,82 +1103,143 @@ pub fn segmented_control<T: Copy + PartialEq>(
     palette: &ThemePalette,
 ) -> Option<T> {
     let mut selected_next = None;
-    Frame::new()
-        .fill(palette.bg_panel)
-        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(2))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.allocate_ui_with_layout(
-                vec2(0.0, CONTROL_HEIGHT - 6.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    for &(val, label) in options {
-                        let active = current == val;
-                        let init_fg = if active {
+    let enabled = ui.is_enabled();
+    let visible = ui.is_visible();
+    let bg_slot = (!enabled).then(|| ui.painter().add(egui::Shape::Noop));
+    let frame = if enabled {
+        Frame::new()
+            .fill(palette.bg_panel)
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(2))
+    } else {
+        Frame::new().inner_margin(Margin::same(2))
+    };
+    let frame_resp = frame.show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.allocate_ui_with_layout(
+            vec2(0.0, CONTROL_HEIGHT - 6.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                for &(val, label) in options {
+                    let active = current == val;
+                    let init_fg = if active {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    };
+                    let build_galley = |ui: &Ui, color: Color32| {
+                        let rt = if active {
+                            RichText::new(label)
+                                .size(FONT_CAPTION)
+                                .strong()
+                                .color(color)
+                        } else {
+                            RichText::new(label).size(FONT_CAPTION).color(color)
+                        };
+                        egui::WidgetText::from(rt).into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::TextStyle::Button,
+                        )
+                    };
+
+                    let mut galley = build_galley(ui, init_fg);
+                    let seg_w = (galley.size().x + 20.0).ceil().max(48.0);
+                    let (seg_rect, resp) =
+                        ui.allocate_exact_size(vec2(seg_w, 24.0), Sense::click());
+                    if ui.is_rect_visible(seg_rect) && visible {
+                        let painter = if enabled {
+                            ui.painter().clone()
+                        } else {
+                            ui.ctx()
+                                .layer_painter(ui.layer_id())
+                                .with_clip_rect(ui.clip_rect())
+                        };
+                        if active {
+                            let (fill, stroke) = if enabled {
+                                (palette.bg_control, palette.border)
+                            } else if palette.is_dark {
+                                (
+                                    Color32::from_rgb(0x3B, 0x34, 0x47),
+                                    Color32::from_rgb(0x64, 0x59, 0x76),
+                                )
+                            } else {
+                                (
+                                    Color32::from_rgb(0xDC, 0xD3, 0xC6),
+                                    Color32::from_rgb(0xA8, 0x9A, 0x8A),
+                                )
+                            };
+                            painter.rect(
+                                seg_rect,
+                                CornerRadius::same(8),
+                                fill,
+                                Stroke::new(1.0_f32, stroke),
+                                StrokeKind::Inside,
+                            );
+                        } else if enabled && resp.hovered() {
+                            painter.rect_filled(
+                                seg_rect,
+                                CornerRadius::same(8),
+                                palette.bg_card_hover,
+                            );
+                        }
+                        let fg = if !enabled {
+                            if palette.is_dark {
+                                if active {
+                                    Color32::from_rgb(0xCB, 0xC3, 0xBC)
+                                } else {
+                                    Color32::from_rgb(0xA3, 0x9A, 0x94)
+                                }
+                            } else if active {
+                                Color32::from_rgb(0x4E, 0x46, 0x43)
+                            } else {
+                                Color32::from_rgb(0x6B, 0x61, 0x5D)
+                            }
+                        } else if active || resp.hovered() {
                             palette.text_primary
                         } else {
                             palette.text_secondary
                         };
-                        let build_galley = |ui: &Ui, color: Color32| {
-                            let rt = if active {
-                                RichText::new(label)
-                                    .size(FONT_CAPTION)
-                                    .strong()
-                                    .color(color)
-                            } else {
-                                RichText::new(label).size(FONT_CAPTION).color(color)
-                            };
-                            egui::WidgetText::from(rt).into_galley(
-                                ui,
-                                Some(egui::TextWrapMode::Extend),
-                                f32::INFINITY,
-                                egui::TextStyle::Button,
-                            )
-                        };
-
-                        let mut galley = build_galley(ui, init_fg);
-                        let seg_w = (galley.size().x + 20.0).ceil().max(48.0);
-                        let (seg_rect, resp) =
-                            ui.allocate_exact_size(vec2(seg_w, 24.0), Sense::click());
-                        if ui.is_rect_visible(seg_rect) {
-                            if active {
-                                ui.painter().rect(
-                                    seg_rect,
-                                    CornerRadius::same(8),
-                                    palette.bg_control,
-                                    Stroke::new(1.0_f32, palette.border),
-                                    StrokeKind::Inside,
-                                );
-                            } else if resp.hovered() {
-                                ui.painter().rect_filled(
-                                    seg_rect,
-                                    CornerRadius::same(8),
-                                    palette.bg_card_hover,
-                                );
-                            }
-                            let fg = if active || resp.hovered() {
-                                palette.text_primary
-                            } else {
-                                palette.text_secondary
-                            };
-                            if fg != init_fg {
-                                galley = build_galley(ui, fg);
-                            }
-                            let text_pos = pos2(
-                                seg_rect.center().x - galley.size().x * 0.5,
-                                seg_rect.center().y - galley.size().y * 0.5,
-                            );
-                            ui.painter().galley(text_pos, galley, fg);
+                        if fg != init_fg {
+                            galley = build_galley(ui, fg);
                         }
-                        if resp.clicked() && !active {
-                            selected_next = Some(val);
-                        }
+                        let text_pos = pos2(
+                            seg_rect.center().x - galley.size().x * 0.5,
+                            seg_rect.center().y - galley.size().y * 0.5,
+                        );
+                        painter.galley(text_pos, galley, fg);
                     }
-                },
-            );
-        });
+                    if enabled && resp.clicked() && !active {
+                        selected_next = Some(val);
+                    }
+                }
+            },
+        );
+    });
+    if let Some(slot) = bg_slot {
+        if visible && ui.is_rect_visible(frame_resp.response.rect) {
+            let outer_border = if palette.is_dark {
+                Color32::from_rgb(0x49, 0x41, 0x56)
+            } else {
+                Color32::from_rgb(0xCE, 0xC2, 0xB3)
+            };
+            ui.ctx()
+                .layer_painter(ui.layer_id())
+                .with_clip_rect(ui.clip_rect())
+                .set(
+                    slot,
+                    egui::Shape::from(egui::epaint::RectShape::new(
+                        frame_resp.response.rect,
+                        CornerRadius::same(10),
+                        palette.bg_panel,
+                        Stroke::new(1.0_f32, outer_border),
+                        StrokeKind::Inside,
+                    )),
+                );
+        }
+    }
     selected_next
 }
 

@@ -23,6 +23,11 @@ const MIHOMO_ALPHA_VERSION_URL: &str =
     "https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/version.txt";
 const MIHOMO_SMART_VERSION_URL: &str =
     "https://github.com/vernesong/mihomo/releases/download/Prerelease-Alpha/version.txt";
+const CLASH_RS_LATEST_API_URL: &str =
+    "https://api.github.com/repos/oxi-proxy/clash-rs/releases/latest";
+const CLASH_RS_VERSION_URL: &str =
+    "https://github.com/oxi-proxy/clash-rs/releases/latest/download/version.txt";
+const CLASH_RS_DOWNLOAD_BASE_URL: &str = "https://github.com/oxi-proxy/clash-rs/releases/download";
 const MIHOMO_TAGS_API_URL: &str = "https://api.github.com/repos/MetaCubeX/mihomo/tags?per_page=100";
 const TAGS_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_CORE_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -46,6 +51,7 @@ pub struct UpdaterNetworkConfig {
 #[derive(Debug, Clone, Default)]
 pub struct LatestCoreVersions {
     pub stable: Option<String>,
+    pub clash_rs: Option<String>,
     pub alpha: Option<String>,
     pub smart: Option<String>,
     pub errors: Vec<String>,
@@ -221,13 +227,49 @@ async fn fetch_text_with_fallback(
             req = req.header(reqwest::header::ACCEPT, accept);
         }
         match req.send().await {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 let status = resp.status();
                 if status.is_success() {
-                    match resp.text().await {
+                    const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+                    if let Some(len) = resp.content_length() {
+                        if len > MAX_TEXT_BYTES {
+                            last_err = Some(anyhow::anyhow!(
+                                "读取 {url} 响应大小 ({len} bytes) 超出上限 ({MAX_TEXT_BYTES} bytes)"
+                            ));
+                            continue;
+                        }
+                    }
+                    let mut buf = Vec::new();
+                    let mut stream_err = None;
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(chunk)) => {
+                                let next_len =
+                                    (buf.len() as u64).saturating_add(chunk.len() as u64);
+                                if next_len > MAX_TEXT_BYTES {
+                                    stream_err = Some(anyhow::anyhow!(
+                                        "读取 {url} 实际响应大小超出上限 ({MAX_TEXT_BYTES} bytes)"
+                                    ));
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk);
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                stream_err =
+                                    Some(anyhow::anyhow!("读取 {url} 响应正文失败: {err}"));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = stream_err {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    match String::from_utf8(buf) {
                         Ok(body) => return Ok(body),
                         Err(err) => {
-                            last_err = Some(anyhow::anyhow!("读取 {url} 响应正文失败: {err}"));
+                            last_err = Some(anyhow::anyhow!("响应正文非有效 UTF-8 ({url}): {err}"));
                         }
                     }
                 } else {
@@ -449,11 +491,100 @@ fn sanitize_version_token(raw: &str) -> Result<String> {
     Ok(first_line.to_string())
 }
 
-/// Fetches latest upstream version strings for Mihomo Stable, Alpha, and Smart cores concurrently.
+fn sanitize_clash_rs_version_token(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        anyhow::bail!("Clash RS 版本响应内容为空或长度异常");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<!doctype") || lower.starts_with("<html") {
+        anyhow::bail!("收到 HTML 页面而非版本号文本");
+    }
+    let first_line = trimmed.lines().next().unwrap_or("").trim();
+    if first_line.is_empty()
+        || first_line.contains("..")
+        || !first_line
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+    {
+        anyhow::bail!("Clash RS 版本字符串格式非法: '{first_line}'");
+    }
+    Ok(first_line.to_string())
+}
+
+/// Validates an `oxi-proxy/clash-rs` release tag (`latest` or `v*`/`V*`, allowing `+` for nightly builds).
+pub fn validate_clash_rs_tag(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let is_latest = trimmed == "latest";
+    let is_version_tag =
+        (trimmed.starts_with('v') || trimmed.starts_with('V')) && trimmed.len() >= 2;
+    if (!is_latest && !is_version_tag)
+        || trimmed.len() > 96
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+    {
+        anyhow::bail!("无效的 Clash RS 发布标签: '{raw}'");
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn resolve_clash_rs_latest_tag(net: &UpdaterNetworkConfig) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct LatestRelease {
+        tag_name: String,
+    }
+    if let Ok(json_text) = fetch_text_with_fallback(
+        CLASH_RS_LATEST_API_URL,
+        net,
+        false,
+        Some("application/vnd.github+json"),
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        if let Ok(rel) = serde_json::from_str::<LatestRelease>(&json_text) {
+            if let Ok(safe_tag) = validate_clash_rs_tag(&rel.tag_name) {
+                return Ok(safe_tag);
+            }
+        }
+    }
+
+    // Fallback when GitHub API is unreachable or rate-limited: fetch `version.txt` directly.
+    // Nightly/alpha builds include `+sha.*` and publish under tag `latest`.
+    let raw_ver = fetch_text_with_fallback(
+        CLASH_RS_VERSION_URL,
+        net,
+        false,
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+    .context("直连 GitHub 拉取 oxi-proxy/clash-rs 最新版本信息失败")?;
+    let clean_ver = sanitize_clash_rs_version_token(&raw_ver)?;
+    let tag = if clean_ver.contains('+') {
+        "latest".to_string()
+    } else if clean_ver.starts_with('v') || clean_ver.starts_with('V') {
+        clean_ver
+    } else {
+        format!("v{clean_ver}")
+    };
+    validate_clash_rs_tag(&tag)
+}
+
+/// Fetches latest upstream version strings for Mihomo Stable, Clash RS, Alpha, and Smart cores concurrently.
 pub async fn check_latest_core_versions(net: &UpdaterNetworkConfig) -> LatestCoreVersions {
-    let (stable_res, alpha_res, smart_res) = tokio::join!(
+    let (stable_res, clash_rs_res, alpha_res, smart_res) = tokio::join!(
         fetch_text_with_fallback(
             MIHOMO_STABLE_VERSION_URL,
+            net,
+            true,
+            None,
+            Duration::from_secs(15)
+        ),
+        fetch_text_with_fallback(
+            CLASH_RS_VERSION_URL,
             net,
             true,
             None,
@@ -481,6 +612,10 @@ pub async fn check_latest_core_versions(net: &UpdaterNetworkConfig) -> LatestCor
         Ok(ver) => out.stable = Some(ver),
         Err(err) => out.errors.push(format!("Stable: {err}")),
     }
+    match clash_rs_res.and_then(|s| sanitize_clash_rs_version_token(&s)) {
+        Ok(ver) => out.clash_rs = Some(ver),
+        Err(err) => out.errors.push(format!("Clash RS: {err}")),
+    }
     match alpha_res.and_then(|s| sanitize_version_token(&s)) {
         Ok(ver) => out.alpha = Some(ver),
         Err(err) => out.errors.push(format!("Alpha: {err}")),
@@ -491,6 +626,170 @@ pub async fn check_latest_core_versions(net: &UpdaterNetworkConfig) -> LatestCor
     }
 
     out
+}
+
+/// Maps `(os, arch)` to the official `oxi-proxy/clash-rs` release binary asset name.
+pub fn clash_rs_release_asset_name(os: &str, arch: &str) -> Result<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64") => Ok("clash-rs-x86_64-pc-windows-msvc.exe"),
+        ("windows", "aarch64") => Ok("clash-rs-aarch64-pc-windows-msvc.exe"),
+        ("windows", "x86") => Ok("clash-rs-i686-pc-windows-msvc.exe"),
+        ("macos", "aarch64") => Ok("clash-rs-aarch64-apple-darwin"),
+        ("macos", "x86_64") => Ok("clash-rs-x86_64-apple-darwin"),
+        ("linux", "x86_64") => Ok("clash-rs-x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Ok("clash-rs-aarch64-unknown-linux-gnu"),
+        _ => anyhow::bail!("暂不支持当前平台架构 ({os}/{arch}) 的 Clash RS 自动下载"),
+    }
+}
+
+/// Parses a `SHA256SUMS` file and returns the validated 64-hex SHA-256 digest matching `asset_name`.
+/// Rejects conflicting duplicate entries for the same asset name.
+pub fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Result<String> {
+    let target = asset_name.trim();
+    let mut found: Option<String> = None;
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(digest), Some(raw_name), None) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let clean_name = raw_name
+            .strip_prefix("*./")
+            .or_else(|| raw_name.strip_prefix("./*"))
+            .or_else(|| raw_name.strip_prefix("./"))
+            .or_else(|| raw_name.strip_prefix('*'))
+            .unwrap_or(raw_name);
+        if clean_name == target {
+            let lower = digest.to_ascii_lowercase();
+            if lower.len() != 64 || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+                anyhow::bail!("SHA256SUMS 中 {target} 的摘要格式无效");
+            }
+            if let Some(ref prev) = found {
+                if prev != &lower {
+                    anyhow::bail!("SHA256SUMS 中 {target} 存在冲突的重复摘要");
+                }
+            } else {
+                found = Some(lower);
+            }
+        }
+    }
+    found.with_context(|| format!("未在 SHA256SUMS 中找到 {target} 的校验摘要"))
+}
+
+/// Downloads the latest `oxi-proxy/clash-rs` binary, verifies its SHA-256 in memory against
+/// `SHA256SUMS` pinned to `{safe_tag}` fetched directly from GitHub (no third-party mirror trust
+/// for checksum metadata), writes to a unique non-symlink temp file, sets `0o755` on Unix,
+/// and smoke-tests `-v`.
+pub async fn stage_clash_rs_core(
+    data_dir: &Path,
+    net: &UpdaterNetworkConfig,
+) -> Result<StagedSpecificCore> {
+    let asset_name = clash_rs_release_asset_name(std::env::consts::OS, std::env::consts::ARCH)?;
+    // Resolve the authoritative release tag directly from GitHub (local proxy allowed, third-party
+    // mirrors skipped) and pin SHA256SUMS + binary download to that exact tag so `latest` nightly
+    // releases and version tags cannot skew across releases.
+    let safe_tag = resolve_clash_rs_latest_tag(net).await?;
+    let pinned_sums_url = format!("{CLASH_RS_DOWNLOAD_BASE_URL}/{safe_tag}/SHA256SUMS");
+    let sums_text =
+        fetch_text_with_fallback(&pinned_sums_url, net, false, None, Duration::from_secs(15))
+            .await
+            .context("直连 GitHub 拉取固定版本 SHA256SUMS 失败")?;
+    let expected_sha256 = parse_sha256sums_for_asset(&sums_text, asset_name)?;
+    let download_url = format!("{CLASH_RS_DOWNLOAD_BASE_URL}/{safe_tag}/{asset_name}");
+
+    let bin_bytes =
+        download_bytes_with_fallback(&download_url, net, Duration::from_secs(180)).await?;
+    if bin_bytes.is_empty() {
+        anyhow::bail!("下载的 Clash RS 二进制为空");
+    }
+
+    // Verify digest directly in memory before creating or chmod'ing any file on disk.
+    let computed_sha256 = {
+        let mut hasher = Sha256::new();
+        hasher.update(&bin_bytes);
+        format!("{:x}", hasher.finalize())
+    };
+    if !computed_sha256.eq_ignore_ascii_case(&expected_sha256) {
+        anyhow::bail!("Clash RS SHA-256 校验失败: 期望 {expected_sha256}，实际 {computed_sha256}");
+    }
+
+    let cores_dir = dirs::cores_dir(data_dir);
+    fs::create_dir_all(&cores_dir)
+        .with_context(|| format!("创建 cores 目录失败: {}", cores_dir.display()))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let (tmp_name, target_name, backup_name) = if cfg!(windows) {
+        (
+            format!("clash-rs.{pid}.{nonce}.tmp.exe"),
+            "clash-rs.exe",
+            "clash-rs.exe.bak",
+        )
+    } else {
+        (
+            format!("clash-rs.{pid}.{nonce}.tmp"),
+            "clash-rs",
+            "clash-rs.bak",
+        )
+    };
+    let tmp_path = cores_dir.join(tmp_name);
+    let target_path = cores_dir.join(target_name);
+    let backup_path = cores_dir.join(backup_name);
+
+    let tmp_for_write = tmp_path.clone();
+    let write_res = tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o755).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts
+            .open(&tmp_for_write)
+            .with_context(|| format!("创建 Clash RS 临时文件失败: {}", tmp_for_write.display()))?;
+        file.write_all(&bin_bytes)
+            .with_context(|| format!("写入 Clash RS 临时文件失败: {}", tmp_for_write.display()))?;
+        file.sync_all()
+            .with_context(|| format!("刷新 Clash RS 临时文件失败: {}", tmp_for_write.display()))?;
+        Ok(())
+    })
+    .await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Err(join_err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(anyhow::anyhow!(
+                "写入 Clash RS 临时文件任务异常中断: {join_err}"
+            ));
+        }
+    }
+
+    let smoke_version = match smoke_test_core_binary(&tmp_path).await {
+        Ok(ver) => ver,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    Ok(StagedSpecificCore {
+        tag: safe_tag,
+        tmp_path,
+        target_path,
+        backup_path,
+        smoke_version,
+    })
 }
 
 /// Validates a `MetaCubeX/mihomo` release tag (must start with `v` and contain only safe filename chars).
@@ -687,7 +986,7 @@ async fn smoke_test_core_binary(bin_path: &Path) -> Result<String> {
 
     let output = tokio::time::timeout(Duration::from_secs(8), cmd.output())
         .await
-        .context("执行 mihomo -v 冒烟校验超时")?
+        .context("执行内核 -v 冒烟校验超时")?
         .with_context(|| format!("执行内核冒烟校验失败: {}", bin_path.display()))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -776,21 +1075,24 @@ pub async fn stage_specific_core(
 /// and automatically rolling back from `.bak` if replacement fails.
 pub fn commit_staged_core_binary(staged: &StagedSpecificCore) -> Result<bool> {
     let mut had_backup = false;
-    if staged.target_path.exists() {
+    if fs::symlink_metadata(&staged.target_path).is_ok() {
         let _ = fs::remove_file(&staged.backup_path);
-        fs::rename(&staged.target_path, &staged.backup_path).with_context(|| {
-            format!(
-                "备份旧内核 {} 至 {} 失败",
-                staged.target_path.display(),
-                staged.backup_path.display()
-            )
-        })?;
+        if let Err(err) = fs::rename(&staged.target_path, &staged.backup_path) {
+            let _ = fs::remove_file(&staged.tmp_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "备份旧内核 {} 至 {} 失败",
+                    staged.target_path.display(),
+                    staged.backup_path.display()
+                )
+            });
+        }
         had_backup = true;
     }
 
     if let Err(err) = fs::rename(&staged.tmp_path, &staged.target_path) {
         let _ = fs::remove_file(&staged.tmp_path);
-        if had_backup && staged.backup_path.exists() {
+        if had_backup && fs::symlink_metadata(&staged.backup_path).is_ok() {
             let _ = fs::rename(&staged.backup_path, &staged.target_path);
         }
         return Err(err).with_context(|| {
@@ -804,12 +1106,25 @@ pub fn commit_staged_core_binary(staged: &StagedSpecificCore) -> Result<bool> {
     Ok(had_backup)
 }
 
-/// Rolls back `mihomo-specific` from `.bak` if starting the newly installed core fails.
-pub fn rollback_core_binary_backup(staged: &StagedSpecificCore) {
-    if staged.backup_path.exists() {
-        let _ = fs::remove_file(&staged.target_path);
-        let _ = fs::rename(&staged.backup_path, &staged.target_path);
+/// Rolls back the previous core binary from `.bak` if starting the newly installed core fails.
+/// Uses direct atomic `rename` on Unix to avoid leaving a missing-target gap.
+pub fn rollback_core_binary_backup(staged: &StagedSpecificCore) -> Result<()> {
+    if fs::symlink_metadata(&staged.backup_path).is_err() {
+        anyhow::bail!("回滚备份文件不存在: {}", staged.backup_path.display());
     }
+    #[cfg(windows)]
+    if fs::symlink_metadata(&staged.target_path).is_ok() {
+        fs::remove_file(&staged.target_path).with_context(|| {
+            format!("移除失败的新内核文件 {} 失败", staged.target_path.display())
+        })?;
+    }
+    fs::rename(&staged.backup_path, &staged.target_path).with_context(|| {
+        format!(
+            "回滚内核 {} 至 {} 失败",
+            staged.backup_path.display(),
+            staged.target_path.display()
+        )
+    })
 }
 
 /// Removes the `.bak` file after the newly installed specific core boots cleanly.
@@ -1548,7 +1863,7 @@ files:
         assert_eq!(fs::read(&target).unwrap(), b"new-specific-core");
         assert_eq!(fs::read(&bak).unwrap(), b"old-working-core");
 
-        rollback_core_binary_backup(&broken_stage);
+        rollback_core_binary_backup(&broken_stage).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"old-working-core");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1756,5 +2071,87 @@ files:
         let truncated = clean_release_notes_for_dialog(&long_cjk).expect("truncated notes");
         assert!(truncated.ends_with("\n..."));
         assert!(truncated.chars().count() <= 4005);
+    }
+
+    #[test]
+    fn clash_rs_asset_names_and_sha256sums_parser_work() {
+        assert_eq!(
+            clash_rs_release_asset_name("windows", "x86_64").unwrap(),
+            "clash-rs-x86_64-pc-windows-msvc.exe"
+        );
+        assert_eq!(
+            clash_rs_release_asset_name("windows", "aarch64").unwrap(),
+            "clash-rs-aarch64-pc-windows-msvc.exe"
+        );
+        assert_eq!(
+            clash_rs_release_asset_name("windows", "x86").unwrap(),
+            "clash-rs-i686-pc-windows-msvc.exe"
+        );
+        assert_eq!(
+            clash_rs_release_asset_name("macos", "aarch64").unwrap(),
+            "clash-rs-aarch64-apple-darwin"
+        );
+        assert_eq!(
+            clash_rs_release_asset_name("macos", "x86_64").unwrap(),
+            "clash-rs-x86_64-apple-darwin"
+        );
+        assert_eq!(
+            clash_rs_release_asset_name("linux", "x86_64").unwrap(),
+            "clash-rs-x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            clash_rs_release_asset_name("linux", "aarch64").unwrap(),
+            "clash-rs-aarch64-unknown-linux-gnu"
+        );
+        assert!(clash_rs_release_asset_name("freebsd", "x86_64").is_err());
+
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let other = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let sums = format!(
+            "{hash} *clash-rs-aarch64-apple-darwin\n\
+             {hash} ./*clash-rs-x86_64-unknown-linux-gnu\n\
+             {hash} clash-rs-aarch64-unknown-linux-gnu\n\
+             {other} clash-rs-aarch64-unknown-linux-gnu\n\
+             deadbeef  clash-rs-x86_64-apple-darwin\n"
+        );
+        assert_eq!(
+            parse_sha256sums_for_asset(&sums, "clash-rs-aarch64-apple-darwin").unwrap(),
+            hash
+        );
+        assert_eq!(
+            parse_sha256sums_for_asset(&sums, "clash-rs-x86_64-unknown-linux-gnu").unwrap(),
+            hash
+        );
+        assert!(parse_sha256sums_for_asset(&sums, "clash-rs-aarch64-unknown-linux-gnu").is_err());
+        assert!(parse_sha256sums_for_asset(&sums, "clash-rs-x86_64-apple-darwin").is_err());
+        assert!(parse_sha256sums_for_asset(&sums, "missing").is_err());
+
+        // Reject trailing extra fields and repeated prefixes
+        assert!(parse_sha256sums_for_asset(
+            &format!("{hash} clash-rs-aarch64-apple-darwin extra\n"),
+            "clash-rs-aarch64-apple-darwin"
+        )
+        .is_err());
+        assert!(parse_sha256sums_for_asset(
+            &format!("{hash} **clash-rs-aarch64-apple-darwin\n"),
+            "clash-rs-aarch64-apple-darwin"
+        )
+        .is_err());
+        assert!(parse_sha256sums_for_asset(
+            &format!("{hash} ././clash-rs-aarch64-apple-darwin\n"),
+            "clash-rs-aarch64-apple-darwin"
+        )
+        .is_err());
+
+        // Nightly `+sha.*` version tokens and `latest` / `v*` / `V*` release tags
+        assert_eq!(
+            sanitize_clash_rs_version_token("0.13.0-alpha+sha.07f2781\n").unwrap(),
+            "0.13.0-alpha+sha.07f2781"
+        );
+        assert_eq!(validate_clash_rs_tag("latest").unwrap(), "latest");
+        assert_eq!(validate_clash_rs_tag("v0.13.0").unwrap(), "v0.13.0");
+        assert_eq!(validate_clash_rs_tag("V0.13.0").unwrap(), "V0.13.0");
+        assert!(validate_clash_rs_tag("v1..2").is_err());
+        assert!(validate_clash_rs_tag("main").is_err());
     }
 }

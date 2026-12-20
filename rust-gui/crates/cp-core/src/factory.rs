@@ -769,7 +769,159 @@ fn merge_controlled_mihomo_config(
         }
     }
 
+    if app_cfg.core.is_clash_rs() {
+        apply_clash_rs_config_adaptations(doc);
+    }
+
     Ok(())
+}
+
+/// Applies runtime config adaptations required by `oxi-proxy/clash-rs` compatibility mode:
+/// - removes unsupported Mihomo-only keys (`tcp-concurrent`, `find-process-mode`, `sniffer`,
+///   `use-system-hosts`, `direct-nameserver`)
+/// - omits zero-valued/null/empty top-level inbound ports (int, float, or numeric string) so
+///   `clash-rs` does not bind random `0.0.0.0:0` ports or reject `""`
+/// - on macOS, strips non-`utun` named `tun.device` values so `clash-rs` falls back to `utun1989`
+/// - points `mmdb` to lowercase `country.mmdb` when unset (for case-sensitive Linux filesystems)
+/// - forces `mcp: { enable: false }` because `clash-rs` enables `/mcp` by default
+/// - strips brackets from IPv6 `bind-address` values (e.g. `"[::1]"` -> `"::1"`) because `clash-rs`
+///   only accepts unbracketed `IpAddr` literals (aside from `"[::]"`)
+/// - forces `bind-address: "127.0.0.1"` when `allow-lan` is false and `bind-address` is not loopback
+fn apply_clash_rs_config_adaptations(doc: &mut Value) {
+    apply_clash_rs_config_adaptations_for_os(doc, cfg!(target_os = "macos"));
+}
+
+fn apply_clash_rs_config_adaptations_for_os(doc: &mut Value, is_macos: bool) {
+    let Value::Mapping(root) = doc else {
+        return;
+    };
+
+    root.remove("tcp-concurrent");
+    root.remove("find-process-mode");
+    root.remove("sniffer");
+    if let Some(Value::Mapping(dns)) = root.get_mut("dns") {
+        dns.remove("use-system-hosts");
+        dns.remove("direct-nameserver");
+    }
+
+    for port_key in [
+        "port",
+        "socks-port",
+        "redir-port",
+        "tproxy-port",
+        "mixed-port",
+    ] {
+        let is_zero_null_or_empty = match root.get(port_key) {
+            Some(Value::Null) => true,
+            Some(Value::Number(n)) => n.as_u64() == Some(0) || n.as_f64() == Some(0.0),
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                trimmed.is_empty() || trimmed.parse::<f64>().is_ok_and(|v| v == 0.0)
+            }
+            _ => false,
+        };
+        if is_zero_null_or_empty {
+            root.remove(port_key);
+        }
+    }
+
+    if is_macos {
+        if let Some(Value::Mapping(tun)) = root.get_mut("tun") {
+            for dev_key in ["device", "device-id", "device-url"] {
+                let next_val = match tun.get(dev_key) {
+                    Some(Value::String(s)) => {
+                        let dev = s.trim();
+                        let valid_fd = dev.strip_prefix("fd://").is_some_and(|n| {
+                            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                        });
+                        if !dev.is_empty()
+                            && (dev.starts_with("utun")
+                                || dev.starts_with("dev://utun")
+                                || valid_fd)
+                        {
+                            if dev != s {
+                                Some(Some(dev.to_string()))
+                            } else {
+                                None
+                            }
+                        } else {
+                            Some(None)
+                        }
+                    }
+                    Some(Value::Null) => Some(None),
+                    _ => None,
+                };
+                match next_val {
+                    Some(Some(trimmed)) => {
+                        tun.insert(ykey(dev_key), Value::String(trimmed));
+                    }
+                    Some(None) => {
+                        tun.remove(dev_key);
+                    }
+                    None => {}
+                }
+            }
+        }
+    } else if let Some(Value::Mapping(tun)) = root.get_mut("tun") {
+        if cfg!(target_os = "linux")
+            && tun.get("auto-redirect").and_then(Value::as_bool) == Some(true)
+        {
+            tun.remove("auto-redirect");
+        }
+    }
+
+    let mmdb_unset = match root.get("mmdb") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        _ => false,
+    };
+    if mmdb_unset {
+        root.insert(ykey("mmdb"), Value::String("country.mmdb".to_string()));
+    }
+
+    let mut mcp_map = serde_yaml_ng::Mapping::new();
+    mcp_map.insert(ykey("enable"), Value::Bool(false));
+    root.insert(ykey("mcp"), Value::Mapping(mcp_map));
+
+    // Unconditionally trim, unbracket valid IP literals (e.g. `"[::1]"` -> `"::1"`), and fold
+    // `"LOCALHOST"` -> `"localhost"` because `clash-rs`'s `BindAddress` parser is exact and
+    // case-sensitive (and rejects bracketed IPv6 strings other than `"[::]"`).
+    if let Some(orig_bind) = root
+        .get("bind-address")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        let trimmed = orig_bind.trim();
+        let unbracketed = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .filter(|inner| inner.parse::<IpAddr>().is_ok())
+            .unwrap_or(trimmed);
+        let normalized = if unbracketed.eq_ignore_ascii_case("localhost") {
+            "localhost".to_string()
+        } else {
+            unbracketed.to_string()
+        };
+        if normalized != orig_bind {
+            root.insert(ykey("bind-address"), Value::String(normalized));
+        }
+    }
+
+    let allow_lan = root
+        .get("allow-lan")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !allow_lan {
+        let is_loopback = match root.get("bind-address") {
+            Some(Value::String(s)) => {
+                s == "localhost" || s.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+            }
+            _ => false,
+        };
+        if !is_loopback {
+            root.insert(ykey("bind-address"), Value::String("127.0.0.1".to_string()));
+        }
+    }
 }
 
 fn synthesize_runtime_doc(
@@ -871,4 +1023,117 @@ pub fn check_and_compile_runtime_config(data_dir: &Path) -> Result<PathBuf> {
     }
 
     Ok(out_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clash_rs_config_adaptations_strip_unsupported_keys_zero_ports_and_disable_mcp() {
+        let mut doc: Value = serde_yaml_ng::from_str(
+            r#"
+mixed-port: 7890
+port: 0
+socks-port: "0.0"
+redir-port: "-0"
+tproxy-port: ""
+allow-lan: false
+bind-address: "::0"
+tcp-concurrent: true
+find-process-mode: always
+dns:
+  use-system-hosts: true
+  direct-nameserver:
+    - 223.5.5.5
+sniffer:
+  enable: true
+tun:
+  enable: true
+  device: Mihomo
+  device-id: ""
+  device-url: "fd://abc"
+"#,
+        )
+        .unwrap();
+
+        apply_clash_rs_config_adaptations_for_os(&mut doc, true);
+        let root = doc.as_mapping().unwrap();
+        assert_eq!(root.get("mixed-port").and_then(Value::as_u64), Some(7890));
+        assert!(!root.contains_key("port"));
+        assert!(!root.contains_key("socks-port"));
+        assert!(!root.contains_key("redir-port"));
+        assert!(!root.contains_key("tproxy-port"));
+        assert!(!root.contains_key("tcp-concurrent"));
+        assert!(!root.contains_key("find-process-mode"));
+        assert!(root
+            .get("dns")
+            .and_then(Value::as_mapping)
+            .is_some_and(|d| {
+                !d.contains_key("use-system-hosts") && !d.contains_key("direct-nameserver")
+            }));
+        assert!(!root.contains_key("sniffer"));
+        assert!(root
+            .get("tun")
+            .and_then(Value::as_mapping)
+            .is_some_and(|t| {
+                !t.contains_key("device")
+                    && !t.contains_key("device-id")
+                    && !t.contains_key("device-url")
+            }));
+        assert_eq!(
+            root.get("mmdb").and_then(Value::as_str),
+            Some("country.mmdb")
+        );
+        assert_eq!(
+            root.get("bind-address").and_then(Value::as_str),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            root.get("mcp")
+                .and_then(|v| v.get("enable"))
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+
+        // Bracketed IPv6 loopback is unbracketed for `clash-rs`, and `utun*` device is preserved
+        let mut ipv6_doc: Value = serde_yaml_ng::from_str(
+            "allow-lan: false\nbind-address: \"[::1]\"\nmmdb: custom.mmdb\ntun:\n  device: utun1989\n",
+        )
+        .unwrap();
+        apply_clash_rs_config_adaptations_for_os(&mut ipv6_doc, true);
+        let r2 = ipv6_doc.as_mapping().unwrap();
+        assert_eq!(r2.get("bind-address").and_then(Value::as_str), Some("::1"));
+        assert_eq!(r2.get("mmdb").and_then(Value::as_str), Some("custom.mmdb"));
+        assert_eq!(
+            r2.get("tun")
+                .and_then(|v| v.get("device"))
+                .and_then(Value::as_str),
+            Some("utun1989")
+        );
+
+        // Bracketed IPv6 and `" LOCALHOST "` are also normalized when allow-lan is true
+        let mut lan_doc: Value =
+            serde_yaml_ng::from_str("allow-lan: true\nbind-address: \"[::0]\"\n").unwrap();
+        apply_clash_rs_config_adaptations_for_os(&mut lan_doc, false);
+        assert_eq!(
+            lan_doc
+                .as_mapping()
+                .unwrap()
+                .get("bind-address")
+                .and_then(Value::as_str),
+            Some("::0")
+        );
+        let mut lan_lh: Value =
+            serde_yaml_ng::from_str("allow-lan: true\nbind-address: \" LOCALHOST \"\n").unwrap();
+        apply_clash_rs_config_adaptations_for_os(&mut lan_lh, false);
+        assert_eq!(
+            lan_lh
+                .as_mapping()
+                .unwrap()
+                .get("bind-address")
+                .and_then(Value::as_str),
+            Some("localhost")
+        );
+    }
 }

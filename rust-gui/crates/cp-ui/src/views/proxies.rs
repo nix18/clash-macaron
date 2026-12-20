@@ -710,7 +710,8 @@ impl ProxiesViewState {
             ui.set_width(ui.available_width());
 
             let can_select = is_manual_selectable_group(&group.group_type);
-            let can_unpin = is_unfixable_group(&group.group_type);
+            let can_unpin = is_unfixable_group(&group.group_type)
+                && snap.app_config.core.supports_unfix_proxy();
             let bench_label = if group.testing {
                 i18n.tr(TextKey::TestingDelay)
             } else {

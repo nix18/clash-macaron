@@ -338,6 +338,7 @@ impl<'de> Deserialize<'de> for OutboundMode {
 pub enum CoreVariant {
     #[default]
     Mihomo,
+    ClashRs,
     MihomoAlpha,
     MihomoSmart,
     MihomoSpecific,
@@ -347,10 +348,39 @@ impl CoreVariant {
     pub const fn executable_stem(self) -> &'static str {
         match self {
             Self::Mihomo => "mihomo",
+            Self::ClashRs => "clash-rs",
             Self::MihomoAlpha => "mihomo-alpha",
             Self::MihomoSmart => "mihomo-smart",
             Self::MihomoSpecific => "mihomo-specific",
         }
+    }
+
+    pub const fn is_clash_rs(self) -> bool {
+        matches!(self, Self::ClashRs)
+    }
+
+    pub const fn supports_find_process_mode(self) -> bool {
+        !self.is_clash_rs()
+    }
+
+    pub const fn supports_sniffer(self) -> bool {
+        !self.is_clash_rs()
+    }
+
+    pub const fn supports_rule_disable(self) -> bool {
+        !self.is_clash_rs()
+    }
+
+    pub const fn supports_unfix_proxy(self) -> bool {
+        !self.is_clash_rs()
+    }
+
+    pub const fn supports_tun_stack_selection(self) -> bool {
+        !self.is_clash_rs()
+    }
+
+    pub const fn supports_smart_features(self) -> bool {
+        matches!(self, Self::MihomoSmart)
     }
 }
 
@@ -367,6 +397,7 @@ impl<'de> Deserialize<'de> for CoreVariant {
             return Ok(Self::default());
         };
         match raw.trim() {
+            "clash-rs" => Ok(Self::ClashRs),
             "mihomo-alpha" => Ok(Self::MihomoAlpha),
             "mihomo-smart" => Ok(Self::MihomoSmart),
             "mihomo-specific" => Ok(Self::MihomoSpecific),
@@ -2346,8 +2377,11 @@ pub struct CoreUpdateSnapshot {
     pub checking: bool,
     pub upgrading: bool,
     pub latest_stable: Option<String>,
+    pub latest_clash_rs: Option<String>,
     pub latest_alpha: Option<String>,
     pub latest_smart: Option<String>,
+    pub clash_rs_installed: bool,
+    pub installing_clash_rs: bool,
     pub tags_loading: bool,
     pub available_tags: Vec<String>,
     pub installing_tag: Option<String>,
@@ -2744,6 +2778,7 @@ pub enum CoreCommand {
     InstallSpecificCore {
         tag: String,
     },
+    InstallClashRsCore,
     CheckAppUpdate {
         manual: bool,
     },
