@@ -33,7 +33,7 @@
 Clash Macaron is a Rust native desktop rewrite of [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) (default branch `rust-native`), built with `eframe` / `egui` (`glow`) and `tokio`. Dropping Electron, Chromium, and Node.js cuts startup latency and background memory usage while keeping config compatibility with the upstream client.
 
 - **Clash Party config compatibility**: Uses the standard `mihomo-party` data directory (`%APPDATA%\mihomo-party` on Windows, `~/Library/Application Support/mihomo-party` on macOS, `~/.config/mihomo-party` on Linux), preserves unknown upstream YAML fields via `#[serde(flatten)]`, and registers `clash://`, `mihomo://`, and `clash-macaron://` URI handlers.
-- **Versioning**: Uses four-part versions `UPSTREAM.N` (e.g. `v2.0.5.20`) to track upstream `smart_core` releases alongside independent Rust-side updates.
+- **Versioning**: Uses four-part versions `UPSTREAM.N` (e.g. `v2.0.5.21`) to track upstream `smart_core` releases alongside independent Rust-side updates.
 - **Android companion**: See [Clash Macaron Android](https://github.com/nix18/clash-macaron-android) for the Android client sharing the same YAML config format.
 
 <p align="center">
@@ -81,7 +81,7 @@ Available since `v2.0.5.7` in `Small (170×170)`, `Medium (364×170)`, and `Larg
 - **Collapsed Groups, Node Locate & Streaming Latency Tests**: Opens with only the first visible group expanded, with a per-group "Locate Current Node" header button that expands and scrolls to the selected node; group delay tests and site connectivity probes stream results as each node completes.
 - **5-Tier Live Routing Topology**: Visualizes `Group → Proxy → Rule → Client → Port` chains with hover lineage highlighting, pan/zoom, and tier collapse controls.
 - **Route Match Preview & DNS Lookup**: Evaluates `Domain`, `DomainSuffix`, `DomainKeyword`, `DomainWildcard`, `DomainRegex`, `IPCIDR`, `GeoIP` (MaxMind MMDB & MetaDB), `RuleSet`, and `AND`/`OR`/`NOT` rules with deduplicated DNS records.
-- **Core Variants & Overrides**: Supports Mihomo Stable / Clash RS / Alpha / Smart (LightGBM), remote/local profiles, YAML overrides, per-profile custom rules, and GeoData updates. Release packages bundle Clash RS from [nix18/clash-rs](https://github.com/nix18/clash-rs) by default (with custom DoH path and zero-port fixes), and let you switch back to official [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs) releases anytime in Settings.
+- **Core Variants & Overrides**: Supports Mihomo Stable / Clash RS / Alpha / Smart (LightGBM), remote/local profiles, YAML overrides, per-profile custom rules, and GeoData updates. Release packages bundle Clash RS from [nix18/clash-rs](https://github.com/nix18/clash-rs) by default (with custom DoH paths, `hosts:` domain CNAME mapping, zero-port fixes, macOS `phys_footprint` accounting, and tuned low-memory TUN/AnyTLS buffers), and let you switch back to official [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs) releases anytime in Settings.
 
 ### Updaters, System Tray & Memory Usage
 

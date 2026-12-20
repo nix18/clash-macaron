@@ -33,7 +33,7 @@
 Clash Macaron 是 [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) 的 Rust 原生桌面重制版（默认分支 `rust-native`），使用 `eframe` / `egui` (`glow`) 和 `tokio` 构建，不依赖 Electron / Chromium / Node.js，启动更快、后台内存占用更低。
 
 - **配置与原版互通**：默认读写原版 `mihomo-party` 数据目录（Windows `%APPDATA%\mihomo-party`、macOS `~/Library/Application Support/mihomo-party`、Linux `~/.config/mihomo-party`），通过 `#[serde(flatten)]` 保留未知 YAML 字段，可随时切回原版 Clash Party。
-- **版本号规则**：采用四段式版本号 `上游版本.N`（如 `v2.0.5.20`），跟随上游 `smart_core` 更新，同时保持原生端独立迭代。
+- **版本号规则**：采用四段式版本号 `上游版本.N`（如 `v2.0.5.21`），跟随上游 `smart_core` 更新，同时保持原生端独立迭代。
 - **移动端配套**：Android 端见 [Clash Macaron Android](https://github.com/nix18/clash-macaron-android)，使用相同的配置格式。
 - **协议支持**：支持 `clash://`、`mihomo://` 与 `clash-macaron://` 订阅导入协议。
 
@@ -82,7 +82,7 @@ Clash Macaron 是 [mihomo-party-org/clash-party](https://github.com/mihomo-party
 - **策略组、当前节点定位与流式测速**：代理页默认仅展开首个策略组，各策略组标题栏提供「定位当前节点」按钮以展开并滚动至当前选中节点；组内测速与网站连通测试采用并发流式回传，完成一个即更新一个。
 - **5 阶实时路由拓扑**：展示 `策略组 → 代理节点 → 命中规则 → 来源客户端 → 端口` 的连接流向，支持链路高亮、平移缩放与按层折叠。
 - **路由推演与 DNS 查询**：内置规则匹配引擎，支持 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD`、`DOMAIN-REGEX`、`IP-CIDR`、`GeoIP`（MaxMind MMDB / MetaDB）、`RuleSet` 及 `AND`/`OR`/`NOT` 逻辑规则。
-- **多内核与覆写**：支持 Mihomo Stable / Clash RS / Alpha / Smart（LightGBM）切换、远程/本地订阅、YAML 覆写编辑器、单订阅规则增删与 GeoData 更新。发行包默认内置来自 [nix18/clash-rs](https://github.com/nix18/clash-rs) 的 Clash RS 内核（支持自定义路径 DoH 与零端口兼容），可在设置中随时切换回官方上游 [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs)。
+- **多内核与覆写**：支持 Mihomo Stable / Clash RS / Alpha / Smart（LightGBM）切换、远程/本地订阅、YAML 覆写编辑器、单订阅规则增删与 GeoData 更新。发行包默认内置来自 [nix18/clash-rs](https://github.com/nix18/clash-rs) 的 Clash RS 内核（支持自定义路径 DoH、`hosts` 域名 CNAME 映射、零端口兼容、macOS `phys_footprint` 内存统计与低内存缓冲优化），可在设置中随时切换回官方上游 [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs)。
 
 ### 更新、托盘与内存占用
 

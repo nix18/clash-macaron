@@ -787,6 +787,8 @@ fn merge_controlled_mihomo_config(
 /// - strips brackets from IPv6 `bind-address` values (e.g. `"[::1]"` -> `"::1"`) because `clash-rs`
 ///   only accepts unbracketed `IpAddr` literals (aside from `"[::]"`)
 /// - forces `bind-address: "127.0.0.1"` when `allow-lan` is false and `bind-address` is not loopback
+/// - injects smaller default `experimental.anytls-duplex-buffer-size` (64 KiB) and
+///   `experimental.anytls-relay-buffer-size` (16 KiB) when unset to curb per-stream memory usage
 fn apply_clash_rs_config_adaptations(doc: &mut Value) {
     apply_clash_rs_config_adaptations_for_os(doc, cfg!(target_os = "macos"));
 }
@@ -882,6 +884,33 @@ fn apply_clash_rs_config_adaptations_for_os(doc: &mut Value, is_macos: bool) {
     let mut mcp_map = serde_yaml_ng::Mapping::new();
     mcp_map.insert(ykey("enable"), Value::Bool(false));
     root.insert(ykey("mcp"), Value::Mapping(mcp_map));
+
+    // Apply compact desktop AnyTLS buffer defaults (64 KiB duplex / 16 KiB relay vs 256 KiB / 32 KiB
+    // upstream defaults) when unset, reducing per-stream memory 4x while preserving any user override.
+    let exp_entry = root
+        .entry(ykey("experimental"))
+        .or_insert_with(|| Value::Mapping(serde_yaml_ng::Mapping::new()));
+    if !matches!(exp_entry, Value::Mapping(_)) {
+        *exp_entry = Value::Mapping(serde_yaml_ng::Mapping::new());
+    }
+    if let Value::Mapping(exp) = exp_entry {
+        if !exp.contains_key("anytls-duplex-buffer-size")
+            || matches!(exp.get("anytls-duplex-buffer-size"), Some(Value::Null))
+        {
+            exp.insert(
+                ykey("anytls-duplex-buffer-size"),
+                Value::Number(serde_yaml_ng::Number::from(65_536u64)),
+            );
+        }
+        if !exp.contains_key("anytls-relay-buffer-size")
+            || matches!(exp.get("anytls-relay-buffer-size"), Some(Value::Null))
+        {
+            exp.insert(
+                ykey("anytls-relay-buffer-size"),
+                Value::Number(serde_yaml_ng::Number::from(16_384u64)),
+            );
+        }
+    }
 
     // Unconditionally trim, unbracket valid IP literals (e.g. `"[::1]"` -> `"::1"`), and fold
     // `"LOCALHOST"` -> `"localhost"` because `clash-rs`'s `BindAddress` parser is exact and
@@ -1094,6 +1123,39 @@ tun:
                 .and_then(|v| v.get("enable"))
                 .and_then(Value::as_bool),
             Some(false)
+        );
+        assert_eq!(
+            root.get("experimental")
+                .and_then(|v| v.get("anytls-duplex-buffer-size"))
+                .and_then(Value::as_u64),
+            Some(65_536)
+        );
+        assert_eq!(
+            root.get("experimental")
+                .and_then(|v| v.get("anytls-relay-buffer-size"))
+                .and_then(Value::as_u64),
+            Some(16_384)
+        );
+
+        // Explicit user experimental AnyTLS buffer sizes are preserved
+        let mut custom_exp: Value = serde_yaml_ng::from_str(
+            "experimental:\n  anytls-duplex-buffer-size: 131072\n  anytls-relay-buffer-size: 8192\n",
+        )
+        .unwrap();
+        apply_clash_rs_config_adaptations_for_os(&mut custom_exp, true);
+        assert_eq!(
+            custom_exp
+                .get("experimental")
+                .and_then(|v| v.get("anytls-duplex-buffer-size"))
+                .and_then(Value::as_u64),
+            Some(131_072)
+        );
+        assert_eq!(
+            custom_exp
+                .get("experimental")
+                .and_then(|v| v.get("anytls-relay-buffer-size"))
+                .and_then(Value::as_u64),
+            Some(8_192)
         );
 
         // Bracketed IPv6 loopback is unbracketed for `clash-rs`, and `utun*` device is preserved

@@ -1205,6 +1205,12 @@ impl CoreProcessManager {
         configure_hidden_command(&mut cmd);
         if is_clash_rs {
             cmd.env("CLASH_RS_COMPATIBILITY_MODE", "1");
+            // Tune smoltcp TUN per-connection TCP ring/socket buffers (64 KiB instead of 256 KiB)
+            // so desktop TUN workloads use ~4x less memory per active connection while sustaining
+            // multi-Gbps local utun throughput. Honor any explicit user override from the environment.
+            if std::env::var_os("CLASH_RS_NETSTACK_TCP_BUFFER_BYTES").is_none() {
+                cmd.env("CLASH_RS_NETSTACK_TCP_BUFFER_BYTES", "65536");
+            }
         }
         cmd.arg("-d").arg(&work_dir).arg("-f").arg(compiled_config);
 
