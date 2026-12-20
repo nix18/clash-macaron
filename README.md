@@ -33,7 +33,7 @@
 Clash Macaron 是 [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) 的 Rust 原生桌面重制版（默认分支 `rust-native`），使用 `eframe` / `egui` (`glow`) 和 `tokio` 构建，不依赖 Electron / Chromium / Node.js，启动更快、后台内存占用更低。
 
 - **配置与原版互通**：默认读写原版 `mihomo-party` 数据目录（Windows `%APPDATA%\mihomo-party`、macOS `~/Library/Application Support/mihomo-party`、Linux `~/.config/mihomo-party`），通过 `#[serde(flatten)]` 保留未知 YAML 字段，可随时切回原版 Clash Party。
-- **版本号规则**：采用四段式版本号 `上游版本.N`（如 `v2.0.5.13`），跟随上游 `smart_core` 更新，同时保持原生端独立迭代。
+- **版本号规则**：采用四段式版本号 `上游版本.N`（如 `v2.0.5.14`），跟随上游 `smart_core` 更新，同时保持原生端独立迭代。
 - **移动端配套**：Android 端见 [Clash Macaron Android](https://github.com/nix18/clash-macaron-android)，使用相同的配置格式。
 - **协议支持**：支持 `clash://`、`mihomo://` 与 `clash-macaron://` 订阅导入协议。
 
