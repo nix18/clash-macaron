@@ -38,7 +38,7 @@ rust-gui/
     └── cp-app/                 # [Layer 4] 程序入口、Windows PE 资源注入、CLI 参数与生命周期管理
 ```
 
-- **`cp-types`**：定义与上游 `config.yaml`、`mihomo.yaml`、`profile.yaml`、`override.yaml` 对应的无损结构体，以及四段版本类型 `FourPartVersion`（展示 `2.0.5.21`、Cargo SemVer `2.0.5+21`、Git Tag `v2.0.5.21`、订阅兼容前缀 `2.0.5`、Windows PE 64 位整数版本号）和 `UiSnapshot` / `CoreCommand`。
+- **`cp-types`**：定义与上游 `config.yaml`、`mihomo.yaml`、`profile.yaml`、`override.yaml` 对应的无损结构体，以及四段版本类型 `FourPartVersion`（展示 `2.0.5.22`、Cargo SemVer `2.0.5+22`、Git Tag `v2.0.5.22`、订阅兼容前缀 `2.0.5`、Windows PE 64 位整数版本号）和 `UiSnapshot` / `CoreCommand`。
 - **`cp-core`**：负责数据目录解析（标准目录 / `PORTABLE` 便携模式）、运行时配置编译（`check_and_compile_runtime_config`）、多内核 Sidecar 守护管理（`mihomo` / `clash-rs` / `mihomo-alpha` / `mihomo-smart` / `mihomo-specific`）、Named Pipe / Unix Socket / HTTP IPC 与 WebSocket 流量/内存/连接/日志消费、并发流式测速、纯 Rust MaxMind MMDB/MetaDB 路由推演、内核与应用自更新，以及系统代理控制。
 - **`cp-ui`**：基于 `eframe` (`glow`) 渲染浅色/深色双主题界面，包含代理、订阅、覆写与资源、连接、规则、网络诊断、流量与日志、设置 8 个页面；Windows 使用按需创建的原生 Win32 `HMENU` 托盘菜单与进程内 `196×48` 悬浮窗。
 - **`cp-app`**：`build.rs` 读取根目录 `rust-version.json` 注入版本变量，并在 Windows 目标写入 `build/icon.ico` 及四段式 `FILEVERSION` / `PRODUCTVERSION`；`main.rs` 负责 CLI 子命令、Tokio 运行时与窗体事件循环桥接。
@@ -69,9 +69,9 @@ Clash Macaron 与上游 Electron 版 Clash Party 共用 `mihomo-party` 数据目
   - **Track 2（SwiftUI `WidgetKit` + `AppIntents` 扩展）**：源码位于 [`rust-gui/macos-widget/`](./macos-widget/README.md)，通过 `widget-snapshot.json` 与静默 `clash-macaron://widget/...` 链接通信；CI 每次 macOS 发布均运行 `--typecheck-only`，配置 `APPLE_SIGNING_IDENTITY` 后自动签名嵌入 `.appex`。
 - **后台工作集裁剪（`releaseWindowOnClose`）**：主窗口隐藏至托盘后暂停重型采集，并在 `+450ms` / `+2000ms` 执行延迟工作集裁剪，托盘常驻约 `4–6 MB`。
 - **定时检查更新与更新日志弹窗（`v2.0.5.15`）**：支持启动检查与后台定时检查（默认 1 小时，可选 6 小时 / 1 天 / 1 周 / 永不），主窗口弹出 GitHub Release 更新日志（支持立即更新、跳过本周期与持久化忽略该版本），并在侧栏 Logo 右侧提供低打扰纯矢量检查更新按钮。
-- **Clash RS 内核与特权加固（`v2.0.5.16`–`v2.0.5.21`）**：
+- **Clash RS 内核与特权加固（`v2.0.5.16`–`v2.0.5.22`）**：
   - 自 `v2.0.5.17` 起发行包内置最新 Clash RS（经 `SHA256SUMS` 校验后随 `sidecar/` 打包并签名），自 `v2.0.5.20` 起默认指向衍生仓库 [`nix18/clash-rs`](https://github.com/nix18/clash-rs)（默认分支 `clash-macaron`，四段版本号 `v0.13.0.1`+，合并上游 PR #1908 / #1909 / #1910 / #1911），同时在设置页提供 `Fork (nix18)` / `官方 (oxi-proxy)` 发布源切换（持久化至 `config.yaml` 的 `clashRsSource`），并优化 Clash RS 界面与置灰提示文案。
-  - **Clash RS `hosts:` 域名映射与内存占用优化（`v2.0.5.21`）**：内置 `nix18/clash-rs` `v0.13.0.2`，新增 `hosts:` 域名→域名（CNAME）映射解析（修复中转/专线节点回落公网 IP 导致测速高延迟与 `UnrecognisedName` 失败），macOS `/memory` 改为 `ri_phys_footprint` 对齐活动监视器并每 30 秒通过 `malloc_zone_pressure_relief` 归还空闲堆页、共享 `GLOBAL_PKI_VERIFIER`；客户端启动 `clash-rs` 时自动注入 `CLASH_RS_NETSTACK_TCP_BUFFER_BYTES=65536` 与默认 `experimental.anytls-duplex-buffer-size: 65536` / `anytls-relay-buffer-size: 16384`（保留用户显式覆写），显著降低桌面端 TUN + AnyTLS 每连接内存占用。
+  - **Clash RS `hosts:` 域名映射与内存占用优化（`v2.0.5.21`–`v2.0.5.22`）**：内置 `nix18/clash-rs` `v0.13.0.3`，完整支持 `hosts:` 域名→域名（CNAME）映射解析（含 EDNS/ECS 与 `checking_disabled` 透传、陈旧反向查找缓存清理、`HTTPS`/`SVCB` 服务记录抑制、`ipv6: false` 下屏蔽映射 `AAAA` 以及非缓存查询统一，修复中转/专线节点回落公网 IP 导致测速高延迟与 `UnrecognisedName` 失败），macOS `/memory` 改为 `ri_phys_footprint` 对齐活动监视器并每 30 秒通过 `malloc_zone_pressure_relief` 归还空闲堆页、共享 `GLOBAL_PKI_VERIFIER`；客户端启动 `clash-rs` 时自动注入 `CLASH_RS_NETSTACK_TCP_BUFFER_BYTES=65536`（内核限制 `16 KiB`–`256 KiB`）与默认 `experimental.anytls-duplex-buffer-size: 65536` / `anytls-relay-buffer-size: 16384`（保留用户显式覆写），显著降低桌面端 TUN + AnyTLS 每连接内存占用。
   - **更新弹窗防溢出与独立窗口（`v2.0.5.17`）**：严格约束更新说明条目与横幅换行，避免横向超出主窗口边界，并支持点击标题栏按钮分离为可调整大小的独立系统窗口（主窗口隐藏至托盘时仍保持活跃渲染）。
   - **Clash RS 切换权限预检与 TUN 待授权提醒（`v2.0.5.18`）**：切换/安装 `clash-rs` 且开启 TUN 时主动请求内核授权，取消时安全保持原内核运行；未授权启动时仅在运行时配置中临时关闭 `tun.enable` 避免崩溃；当 macOS/Windows 配置开启 TUN 但内核待授权时，在主界面顶栏、托盘图标/提示/右键菜单与设置页明确提示「待授权 / 未启动」并提供一键授权入口。
   - **Clash RS macOS IPC 权限修复与 macOS 更新包自动打开（`v2.0.5.19`）**：对齐 `0700` Unix Socket 目录属组为当前用户 `egid` 并仅对 `setuid` 的 `clash-rs` 子进程设置 `umask(0o007)`，解决 `clash-rs` 绑定 Socket 未 `chmod` 导致非 root 界面 `EACCES` 与 10 秒超时回滚问题；补充自定义路径 DoH 兼容提醒（`v2.0.5.20` 起仅对不支持自定义路径 DoH 的旧版/官方构建触发）与超时诊断；macOS 更新包通过三方 SHA-256 与非符号链接目录边界校验后自动通过 `/usr/bin/open` 打开 `.dmg`/`.pkg` 安装包，更新弹窗就绪态可直接点击「打开安装包」。
@@ -114,10 +114,10 @@ cargo build --release -p cp-app
 
 ```powershell
 makensis /NOCD `
-  /DVERSION=2.0.5.21 `
+  /DVERSION=2.0.5.22 `
   /DARCH=x64 `
   /DDIST_DIR="C:\path\to\dist-stage" `
-  /DOUT_FILE="C:\path\to\clash-macaron-windows-2.0.5.21-x64-setup.exe" `
+  /DOUT_FILE="C:\path\to\clash-macaron-windows-2.0.5.22-x64-setup.exe" `
   rust-gui/installer/clash-party-rust.nsi
 ```
 
@@ -130,17 +130,17 @@ makensis /NOCD `
 ```json
 {
   "upstreamBase": "2.0.5",
-  "forkPatch": 21,
-  "releaseVersion": "2.0.5.21",
-  "cargoVersion": "2.0.5+21",
+  "forkPatch": 22,
+  "releaseVersion": "2.0.5.22",
+  "cargoVersion": "2.0.5+22",
   "releaseRepo": "nix18/clash-macaron",
   "lastSyncedUpstreamCommit": "dac28881"
 }
 ```
 
-- **同基线迭代**：上游版本未变时递增 `forkPatch`（如 `2.0.5.21` / `2.0.5+21`）。
+- **同基线迭代**：上游版本未变时递增 `forkPatch`（如 `2.0.5.22` / `2.0.5+22`）。
 - **上游升版**：上游升至如 `2.0.6` 时更新 `upstreamBase` 并将 `forkPatch` 重置为 `1`（`2.0.6.1` / `2.0.6+1`）。
-- **订阅 UA 兼容**：请求头保留上游三段版本前缀 `mihomo.party/v2.0.5 (clash.meta; clash-macaron/2.0.5.21)`。
+- **订阅 UA 兼容**：请求头保留上游三段版本前缀 `mihomo.party/v2.0.5 (clash.meta; clash-macaron/2.0.5.22)`。
 
 ### 同步流程 / Sync Workflow
 
@@ -164,6 +164,6 @@ makensis /NOCD `
    cargo test --manifest-path rust-gui/Cargo.toml --workspace --locked
    cargo build --manifest-path rust-gui/Cargo.toml --release --locked -p cp-app
    # 如 tag 正文包含 `### Release Notes (English)` 等 Markdown 标题，务必使用 `--cleanup=verbatim` 防止 Git 过滤 `#` 开头行
-   git tag -a --cleanup=verbatim v2.0.5.21 -F release-notes.txt
-   git push origin rust-native v2.0.5.21
+   git tag -a --cleanup=verbatim v2.0.5.22 -F release-notes.txt
+   git push origin rust-native v2.0.5.22
    ```
