@@ -2860,21 +2860,35 @@ impl SettingsViewState {
             } else {
                 36.0
             };
+            let tun_pending_auth = snap.tun_pending_auth();
+            let tun_desc = if tun_pending_auth {
+                if cfg!(target_os = "macos") {
+                    if i18n.is_zh() {
+                        "当前配置为开启，但内核尚未授权（TUN 未启动）。请点击右侧「授权内核 TUN 权限」后自动生效"
+                    } else {
+                        "Enabled in config, but pending authorization (TUN is not running). Click Authorize Core (TUN) to start"
+                    }
+                } else if i18n.is_zh() {
+                    "当前配置为开启，但缺少管理员权限（TUN 未启动）。请点击右侧「以管理员身份重启」"
+                } else {
+                    "Enabled in config, but requires administrator privileges (TUN is not running). Click Restart as Administrator to start"
+                }
+            } else if cfg!(target_os = "macos") {
+                if i18n.is_zh() {
+                    "通过虚拟网卡接管全局三层流量（首次授权内核后永久生效，无需以管理员重启界面）"
+                } else {
+                    "Capture global L3 IP traffic via virtual interface (one-time core authorization persists automatically)"
+                }
+            } else if i18n.is_zh() {
+                "通过虚拟网卡接管全局三层流量（需管理员权限）"
+            } else {
+                "Capture global L3 IP traffic via virtual network interface"
+            };
             settings_row(
                 ui,
                 "row_net_tun",
                 i18n.tr(TextKey::TunMode),
-                Some(if cfg!(target_os = "macos") {
-                    if i18n.is_zh() {
-                        "通过虚拟网卡接管全局三层流量（首次授权内核后永久生效，无需以管理员重启界面）"
-                    } else {
-                        "Capture global L3 IP traffic via virtual interface (one-time core authorization persists automatically)"
-                    }
-                } else if i18n.is_zh() {
-                    "通过虚拟网卡接管全局三层流量（需管理员权限）"
-                } else {
-                    "Capture global L3 IP traffic via virtual network interface"
-                }),
+                Some(tun_desc),
                 tun_right_w,
                 false,
                 palette,

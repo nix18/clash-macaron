@@ -131,7 +131,13 @@ pub fn format_tray_tooltip(snap: &UiSnapshot) -> String {
     } else {
         "SYS:OFF"
     };
-    let tun_flag = if snap.mihomo_config.tun.enable {
+    let tun_flag = if snap.tun_pending_auth() {
+        if i18n.is_zh() {
+            "TUN:待授权"
+        } else {
+            "TUN:AUTH"
+        }
+    } else if snap.mihomo_config.tun.enable {
         "TUN:ON"
     } else {
         "TUN:OFF"
@@ -264,6 +270,7 @@ pub struct TrayMenuData {
     pub mode: OutboundMode,
     pub sys_proxy: bool,
     pub tun: bool,
+    pub tun_pending_auth: bool,
     pub floating: bool,
     pub desktop_widget: bool,
     pub is_elevated: bool,
@@ -333,7 +340,8 @@ impl TrayMenuData {
             window_visible,
             mode,
             sys_proxy: snap.app_config.sys_proxy.enable,
-            tun: snap.mihomo_config.tun.enable,
+            tun: snap.mihomo_config.tun.enable && !snap.tun_pending_auth(),
+            tun_pending_auth: snap.tun_pending_auth(),
             floating: snap.app_config.show_floating_window,
             desktop_widget: snap.app_config.show_desktop_widget,
             is_elevated: snap.metrics.is_elevated,
@@ -535,15 +543,46 @@ pub fn build_native_menu_plan(data: &TrayMenuData) -> (Vec<MenuEntry>, Vec<TrayA
     );
     entries.push(MenuEntry::Item {
         command_id: tun_id,
-        label: if zh {
+        label: if data.tun_pending_auth {
+            if zh {
+                "TUN 虚拟网卡（未启动，待授权）"
+            } else {
+                "TUN Virtual NIC (Pending Auth)"
+            }
+        } else if zh {
             "TUN 虚拟网卡"
         } else {
             "TUN Virtual NIC"
         }
         .to_string(),
         enabled: !data.core_op_busy && tun_id.is_some(),
-        check_state: Some(data.tun),
+        check_state: Some(data.tun && !data.tun_pending_auth),
     });
+
+    if data.tun_pending_auth {
+        let auth_cmd = alloc_command_id(
+            &mut actions,
+            TrayAction::RestartAsAdmin,
+            MAX_NATIVE_MENU_COMMANDS,
+        );
+        let auth_label = if cfg!(target_os = "macos") {
+            if zh {
+                "立即授权内核启动 TUN"
+            } else {
+                "Authorize Core to Start TUN"
+            }
+        } else if zh {
+            "以管理员身份重启以启动 TUN"
+        } else {
+            "Restart as Admin to Start TUN"
+        };
+        entries.push(MenuEntry::Item {
+            command_id: auth_cmd,
+            label: auth_label.to_string(),
+            enabled: !data.core_op_busy && auth_cmd.is_some(),
+            check_state: None,
+        });
+    }
 
     // 8. Separator
     entries.push(MenuEntry::Separator);
@@ -828,8 +867,8 @@ pub fn build_native_menu_plan(data: &TrayMenuData) -> (Vec<MenuEntry>, Vec<TrayA
         check_state: None,
     });
 
-    // 17. Restart as Administrator / Authorize Core (macOS setuid) (shown only when not elevated)
-    if !data.is_elevated {
+    // 17. Restart as Administrator / Authorize Core (macOS setuid) (shown only when not elevated and not already shown right below TUN)
+    if !data.is_elevated && !data.tun_pending_auth {
         let admin_cmd = alloc_command_id(
             &mut actions,
             TrayAction::RestartAsAdmin,
@@ -967,8 +1006,15 @@ fn dispatch_tray_action(
             win_ctrl.request_repaint();
         }
         TrayAction::ToggleTun => {
-            let next = !snapshot.read().mihomo_config.tun.enable;
-            let _ = cmd_tx.send(CoreCommand::ToggleTun(next));
+            let (pending_auth, cur_tun) = {
+                let s = snapshot.read();
+                (s.tun_pending_auth(), s.mihomo_config.tun.enable)
+            };
+            if pending_auth {
+                let _ = cmd_tx.send(CoreCommand::RequestAdminRestart);
+            } else {
+                let _ = cmd_tx.send(CoreCommand::ToggleTun(!cur_tun));
+            }
             win_ctrl.request_repaint();
         }
         TrayAction::TestGroupDelay { group } => {
@@ -1204,6 +1250,7 @@ struct TraySyncKey {
     mode: OutboundMode,
     sys_proxy: bool,
     tun: bool,
+    tun_pending_auth: bool,
     floating: bool,
     desktop_widget: bool,
     is_elevated: bool,
@@ -1228,7 +1275,8 @@ impl TraySyncKey {
             window_visible,
             mode: snap.mihomo_config.mode,
             sys_proxy: snap.app_config.sys_proxy.enable,
-            tun: snap.mihomo_config.tun.enable,
+            tun: snap.mihomo_config.tun.enable && !snap.tun_pending_auth(),
+            tun_pending_auth: snap.tun_pending_auth(),
             floating: snap.app_config.show_floating_window,
             desktop_widget: snap.app_config.show_desktop_widget,
             is_elevated: snap.metrics.is_elevated,
@@ -1272,7 +1320,7 @@ impl TrayCoreState {
         let icons = PreloadedTrayIcons::load_all()?;
         let visual_state = resolve_tray_visual_state(
             initial_snap.app_config.sys_proxy.enable,
-            initial_snap.mihomo_config.tun.enable,
+            initial_snap.mihomo_config.tun.enable && !initial_snap.tun_pending_auth(),
         );
         let initial_tooltip = format_tray_tooltip(initial_snap);
         let initial_visible = !initial_snap.app_config.disable_tray;
@@ -1328,7 +1376,7 @@ impl TrayCoreState {
 
         let next_visual = resolve_tray_visual_state(
             snap.app_config.sys_proxy.enable,
-            snap.mihomo_config.tun.enable,
+            snap.mihomo_config.tun.enable && !snap.tun_pending_auth(),
         );
         if next_visual != self.last_visual_state {
             let _ = self.tray_icon.set_icon(Some(self.icons.get(next_visual)));
@@ -1365,6 +1413,7 @@ impl TrayCoreState {
             && next_key.mode == self.last_sync_key.mode
             && next_key.sys_proxy == self.last_sync_key.sys_proxy
             && next_key.tun == self.last_sync_key.tun
+            && next_key.tun_pending_auth == self.last_sync_key.tun_pending_auth
             && next_key.floating == self.last_sync_key.floating
             && next_key.desktop_widget == self.last_sync_key.desktop_widget
             && next_key.is_elevated == self.last_sync_key.is_elevated
@@ -1593,7 +1642,7 @@ mod macos_tray_runner {
 
             let next_visual = resolve_tray_visual_state(
                 snap.app_config.sys_proxy.enable,
-                snap.mihomo_config.tun.enable,
+                snap.mihomo_config.tun.enable && !snap.tun_pending_auth(),
             );
             if next_visual != self.last_visual_state {
                 unsafe {
@@ -2298,7 +2347,7 @@ mod macos_tray_runner {
             (
                 resolve_tray_visual_state(
                     initial_snap.app_config.sys_proxy.enable,
-                    initial_snap.mihomo_config.tun.enable,
+                    initial_snap.mihomo_config.tun.enable && !initial_snap.tun_pending_auth(),
                 ),
                 !initial_snap.app_config.disable_tray,
                 format_tray_tooltip(&initial_snap),
@@ -2525,7 +2574,7 @@ mod win32_tray_runner {
             let icons = PreloadedTrayIcons::load_all()?;
             let visual_state = resolve_tray_visual_state(
                 initial_snap.app_config.sys_proxy.enable,
-                initial_snap.mihomo_config.tun.enable,
+                initial_snap.mihomo_config.tun.enable && !initial_snap.tun_pending_auth(),
             );
             let initial_tooltip = format_tray_tooltip(initial_snap);
             let initial_visible = !initial_snap.app_config.disable_tray;
@@ -2570,7 +2619,7 @@ mod win32_tray_runner {
 
             let next_visual = resolve_tray_visual_state(
                 snap.app_config.sys_proxy.enable,
-                snap.mihomo_config.tun.enable,
+                snap.mihomo_config.tun.enable && !snap.tun_pending_auth(),
             );
             if next_visual != self.last_visual_state {
                 let _ = self.tray_icon.set_icon(Some(self.icons.get(next_visual)));
@@ -3768,6 +3817,108 @@ mod tests {
             .expect("decode original default tray icon");
         assert!(orig_w > 36 && orig_h > 36);
         assert_eq!(orig_rgba.len(), (orig_w * orig_h * 4) as usize);
+    }
+
+    #[test]
+    fn tun_pending_auth_surfaces_unchecked_status_and_single_authorize_item() {
+        let mut snap = UiSnapshot {
+            display_version: "2.0.5.18".to_string(),
+            ..UiSnapshot::default()
+        };
+        snap.app_config.language = AppLanguage::ZhCn;
+        snap.app_config.sys_proxy.enable = true;
+        snap.mihomo_config.tun.enable = true;
+        snap.metrics.is_elevated = false;
+        snap.metrics.attached_external = false;
+        // On macOS/Windows `tun_pending_auth()` is derived automatically from snapshot state.
+        let derived = TrayMenuData::from_snapshot(&snap, true);
+        if cfg!(any(target_os = "macos", windows)) {
+            assert!(!derived.tun);
+            assert!(derived.tun_pending_auth);
+            assert!(format_tray_tooltip(&snap).contains("TUN:待授权"));
+            let mut en_snap = snap.clone();
+            en_snap.app_config.language = AppLanguage::EnUs;
+            assert!(format_tray_tooltip(&en_snap).contains("TUN:AUTH"));
+        } else {
+            assert!(derived.tun);
+            assert!(!derived.tun_pending_auth);
+        }
+
+        // Verify EN tooltip formatting and menu structure across both languages + core_op_busy.
+        for (lang, expect_tun, expect_auth) in [
+            (
+                AppLanguage::ZhCn,
+                "TUN 虚拟网卡（未启动，待授权）",
+                if cfg!(target_os = "macos") {
+                    "立即授权内核启动 TUN"
+                } else {
+                    "以管理员身份重启以启动 TUN"
+                },
+            ),
+            (
+                AppLanguage::EnUs,
+                "TUN Virtual NIC (Pending Auth)",
+                if cfg!(target_os = "macos") {
+                    "Authorize Core to Start TUN"
+                } else {
+                    "Restart as Admin to Start TUN"
+                },
+            ),
+        ] {
+            for busy in [false, true] {
+                let data = TrayMenuData {
+                    display_version: "2.0.5.18".to_string(),
+                    lang,
+                    window_visible: true,
+                    mode: OutboundMode::Rule,
+                    sys_proxy: true,
+                    // Intentionally pass `tun: true` alongside `tun_pending_auth: true` to confirm check_state is forced false.
+                    tun: true,
+                    tun_pending_auth: true,
+                    floating: false,
+                    desktop_widget: false,
+                    is_elevated: false,
+                    core_op_busy: busy,
+                    proxy_in_tray: false,
+                    show_current_proxy_in_tray: false,
+                    proxy_group_style: TrayProxyGroupStyle::Default,
+                    current_profile: None,
+                    profiles: Vec::new(),
+                    groups: Vec::new(),
+                };
+                let (entries, actions) = build_native_menu_plan(&data);
+                let mut tun_idx = None;
+                let mut auth_indices = Vec::new();
+                for (idx, entry) in entries.iter().enumerate() {
+                    if let MenuEntry::Item {
+                        label,
+                        check_state,
+                        enabled,
+                        command_id,
+                    } = entry
+                    {
+                        if label == expect_tun {
+                            tun_idx = Some(idx);
+                            assert_eq!(check_state, &Some(false));
+                            assert_eq!(*enabled, !busy);
+                        }
+                        if let Some(id) = command_id {
+                            if actions.get((id - 1) as usize) == Some(&TrayAction::RestartAsAdmin) {
+                                assert_eq!(label, expect_auth);
+                                assert_eq!(*enabled, !busy);
+                                auth_indices.push(idx);
+                            }
+                        }
+                    }
+                }
+                let tun_pos = tun_idx.expect("pending-auth TUN entry must exist");
+                assert_eq!(
+                    auth_indices,
+                    vec![tun_pos + 1],
+                    "authorize entry must appear exactly once immediately below TUN"
+                );
+            }
+        }
     }
 
     #[test]

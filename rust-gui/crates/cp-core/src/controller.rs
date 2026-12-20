@@ -2361,6 +2361,16 @@ pub(crate) fn try_commit_route_preview_result(
     true
 }
 
+pub(crate) const fn should_suppress_clash_rs_tun_for_os(
+    is_clash_rs: bool,
+    tun_enabled: bool,
+    attached_external: bool,
+    tun_authorized: bool,
+    enforces_tun_auth: bool,
+) -> bool {
+    enforces_tun_auth && is_clash_rs && tun_enabled && !attached_external && !tun_authorized
+}
+
 pub(crate) fn parse_live_outbound_mode(remote_cfg: &serde_json::Value) -> Option<OutboundMode> {
     match remote_cfg
         .get("mode")
@@ -2494,20 +2504,24 @@ impl ControllerState {
     fn sync_active_core_path_to_snapshot(&self) {
         let active_path = crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core);
         let is_elevated = platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core);
+        let attached_external = self.process_mgr.is_attached_external();
         let clash_rs_installed = crate::manager::has_installed_clash_rs_core(&self.data_dir);
         let mut snap = self.snapshot.write();
         snap.active_core_path = active_path;
         snap.metrics.is_elevated = is_elevated;
+        snap.metrics.attached_external = attached_external;
         snap.core_update.clash_rs_installed = clash_rs_installed;
     }
 
     fn sync_configs_to_snapshot(&self) {
         self.sync_exit_cleanup_state();
+        let attached_external = self.process_mgr.is_attached_external();
         {
             let mut snap = self.snapshot.write();
             snap.app_config = self.app_cfg.clone();
+            snap.metrics.attached_external = attached_external;
             let mut view_mihomo = self.mihomo_cfg.clone();
-            if self.process_mgr.is_attached_external() {
+            if attached_external {
                 if let Some((live_mixed, live_http, live_socks)) = self.live_listener_ports {
                     view_mihomo.mixed_port = live_mixed;
                     view_mihomo.port = live_http;
@@ -2711,6 +2725,27 @@ impl ControllerState {
     }
 
     fn compile_work_config(&self) -> Result<PathBuf> {
+        let tun_authorized = platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core);
+        if should_suppress_clash_rs_tun_for_os(
+            self.app_cfg.core.is_clash_rs(),
+            self.mihomo_cfg.tun.enable,
+            self.process_mgr.is_attached_external(),
+            tun_authorized,
+            cfg!(any(target_os = "macos", windows)),
+        ) {
+            // `clash-rs` hard-exits on TUN permission denied (unlike Mihomo which stays up in
+            // proxy-only mode). Disable `tun.enable` strictly in the compiled runtime file while
+            // keeping saved `mihomo.yaml` intact so the UI/tray can surface "TUN pending auth".
+            let mut effective_mihomo = self.mihomo_cfg.clone();
+            effective_mihomo.tun.enable = false;
+            return factory::compile_runtime_config(
+                &self.data_dir,
+                &self.app_cfg,
+                &effective_mihomo,
+                &self.profile_cfg,
+                &self.override_cfg,
+            );
+        }
         factory::compile_runtime_config(
             &self.data_dir,
             &self.app_cfg,
@@ -3029,6 +3064,7 @@ impl ControllerState {
                     snap.active_core_path = active_core_path;
                     snap.metrics.ipc_endpoint = ep_name.clone();
                     snap.metrics.is_elevated = is_elevated;
+                    snap.metrics.attached_external = was_attached;
                 }
                 self.live_listener_ports = None;
                 self.live_tun_enabled = None;
@@ -3098,6 +3134,24 @@ impl ControllerState {
                     format!("Mihomo 内核已就绪 ({version})")
                 };
                 self.toast(ToastLevel::Success, mode_note);
+                if cfg!(any(target_os = "macos", windows))
+                    && self.mihomo_cfg.tun.enable
+                    && !is_elevated
+                    && !was_attached
+                {
+                    let tun_warn = if self.app_cfg.core.is_clash_rs() {
+                        if cfg!(target_os = "macos") {
+                            "Clash RS 当前尚未授权 TUN 权限，已暂以纯代理模式启动；请点击顶栏「待授权」或托盘菜单完成授权"
+                        } else {
+                            "Clash RS 当前缺少管理员权限，已暂以纯代理模式启动（TUN 未启动）；请点击顶栏「待授权」或以管理员身份重启"
+                        }
+                    } else if cfg!(target_os = "macos") {
+                        "TUN 模式配置为开启，但当前内核尚未授权（虚拟网卡未启动）；请点击顶栏「待授权」或托盘菜单「授权内核 TUN 权限」"
+                    } else {
+                        "TUN 模式配置为开启，但当前缺少管理员权限（虚拟网卡未启动）；请点击顶栏「待授权」或「以管理员身份重启」"
+                    };
+                    self.toast(ToastLevel::Warning, tun_warn);
+                }
             }
             Err(err) => {
                 self.live_listener_ports = None;
@@ -3106,6 +3160,7 @@ impl ControllerState {
                 {
                     let mut snap = self.snapshot.write();
                     snap.core_running = false;
+                    snap.metrics.attached_external = false;
                     snap.metrics.ipc_endpoint.clear();
                 }
                 self.widget_publisher.notify_immediate();
@@ -3131,8 +3186,9 @@ impl ControllerState {
     ) -> Result<bool> {
         let prev_sys_port =
             prev_sys_port_override.unwrap_or_else(|| self.active_system_proxy_port());
+        let was_attached = self.process_mgr.is_attached_external();
         let compiled_path = self.compile_work_config()?;
-        let (client, version) = abort_on_shutdown!(
+        let reload_res = abort_on_shutdown!(
             self.shutdown_req_rx,
             self.process_mgr.reload_or_restart(
                 &self.data_dir,
@@ -3141,15 +3197,53 @@ impl ControllerState {
                 &compiled_path,
                 force_process_restart,
             )
-        )?;
+        );
+        let (client, version) = match reload_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let now_attached = self.process_mgr.is_attached_external();
+                self.snapshot.write().metrics.attached_external = now_attached;
+                // If an external core disappeared during reload and we fell back to spawning an
+                // unauthorized managed `clash-rs` with `tun.enable: true`, recompile with runtime
+                // TUN suppression and retry once so proxy mode stays alive.
+                let retry_suppressed = was_attached
+                    && !now_attached
+                    && !self.is_shutdown_requested()
+                    && should_suppress_clash_rs_tun_for_os(
+                        self.app_cfg.core.is_clash_rs(),
+                        self.mihomo_cfg.tun.enable,
+                        false,
+                        platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core),
+                        cfg!(any(target_os = "macos", windows)),
+                    );
+                if !retry_suppressed {
+                    return Err(err);
+                }
+                let suppressed_path = self.compile_work_config()?;
+                abort_on_shutdown!(
+                    self.shutdown_req_rx,
+                    self.process_mgr.reload_or_restart(
+                        &self.data_dir,
+                        &self.app_cfg,
+                        &self.mihomo_cfg,
+                        &suppressed_path,
+                        true,
+                    )
+                )?
+            }
+        };
 
         let active_core_path =
             crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core);
+        let is_elevated = platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core);
+        let attached_external = self.process_mgr.is_attached_external();
         {
             let mut snap = self.snapshot.write();
             snap.core_running = true;
             snap.core_version = version;
             snap.active_core_path = active_core_path;
+            snap.metrics.is_elevated = is_elevated;
+            snap.metrics.attached_external = attached_external;
             snap.metrics.ipc_endpoint = client.endpoint().display_name();
         }
         self.live_listener_ports = None;
@@ -3989,12 +4083,9 @@ impl ControllerState {
 
                     let prev_core = self.app_cfg.core;
                     let prev_smart = self.app_cfg.enable_smart_core;
-                    let prev_is_elevated = self.snapshot.read().metrics.is_elevated;
                     #[cfg(target_os = "macos")]
                     let prev_was_setuid =
                         platform::is_macos_binary_setuid_root(&staged.target_path);
-                    #[cfg(not(target_os = "macos"))]
-                    let prev_was_setuid = false;
                     let installed_tag = staged.tag.clone();
 
                     if let Some(guard) = self.streams_guard.take() {
@@ -4027,6 +4118,47 @@ impl ControllerState {
                             return true;
                         }
                     };
+
+                    #[cfg(target_os = "macos")]
+                    let mut clash_rs_auth_note: Option<String> = None;
+                    #[cfg(target_os = "macos")]
+                    if self.mihomo_cfg.tun.enable
+                        && !self.process_mgr.is_attached_external()
+                        && !platform::is_core_tun_authorized(&self.data_dir, CoreVariant::ClashRs)
+                    {
+                        self.toast(
+                            ToastLevel::Info,
+                            "正在请求为新安装的 Clash RS 内核授予 TUN 权限...",
+                        );
+                        let dir_for_grant = self.data_dir.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            platform::grant_macos_core_privileges(
+                                &dir_for_grant,
+                                CoreVariant::ClashRs,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(_)) => {
+                                self.sync_active_core_path_to_snapshot();
+                            }
+                            Ok(Err(err)) => {
+                                clash_rs_auth_note = Some(format!(
+                                    "Clash RS 已安装，但未完成 TUN 授权（暂以纯代理模式启动，如需 TUN 请点击顶栏「待授权」）：{err:#}"
+                                ));
+                            }
+                            Err(join_err) => {
+                                clash_rs_auth_note = Some(format!(
+                                    "Clash RS 已安装，但授权任务异常（暂以纯代理模式启动）：{join_err}"
+                                ));
+                            }
+                        }
+                        if self.is_shutdown_requested() {
+                            updater::cleanup_core_binary_backup(&staged);
+                            self.snapshot.write().core_update.installing_clash_rs = false;
+                            return true;
+                        }
+                    }
 
                     self.app_cfg.core = CoreVariant::ClashRs;
                     self.app_cfg.enable_smart_core = false;
@@ -4068,6 +4200,7 @@ impl ControllerState {
                         Ok(()) => {
                             updater::cleanup_core_binary_backup(&staged);
                             self.sync_active_core_path_to_snapshot();
+                            #[cfg(target_os = "macos")]
                             let new_is_elevated = self.snapshot.read().metrics.is_elevated;
                             {
                                 let mut snap = self.snapshot.write();
@@ -4101,13 +4234,26 @@ impl ControllerState {
                                 ToastLevel::Success,
                                 format!("已安装并切换至 Clash RS {installed_tag}"),
                             );
-                            if cfg!(target_os = "macos")
-                                && (prev_was_setuid || prev_is_elevated)
-                                && !new_is_elevated
-                            {
+                            #[cfg(target_os = "macos")]
+                            if let Some(note) = clash_rs_auth_note {
+                                self.toast(ToastLevel::Warning, note);
+                            } else if prev_was_setuid && !new_is_elevated {
                                 self.toast(
                                     ToastLevel::Warning,
                                     "Clash RS 二进制已更新，如需 TUN 请重新授权内核权限",
+                                );
+                            }
+                            #[cfg(windows)]
+                            if self.mihomo_cfg.tun.enable
+                                && !self.process_mgr.is_attached_external()
+                                && !platform::is_core_tun_authorized(
+                                    &self.data_dir,
+                                    CoreVariant::ClashRs,
+                                )
+                            {
+                                self.toast(
+                                    ToastLevel::Warning,
+                                    "Clash RS 当前缺少管理员权限，已暂以纯代理模式启动（TUN 未启动）；请点击顶栏「待授权」或「以管理员身份重启」",
                                 );
                             }
                         }
@@ -5409,10 +5555,29 @@ impl ControllerState {
                 {
                     if platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core) {
                         self.sync_active_core_path_to_snapshot();
-                        self.toast(
-                            ToastLevel::Info,
-                            "Mihomo 内核已具备永久 TUN 权限，无需重复授权或管理员重启",
-                        );
+                        let need_restart_for_suppressed_tun =
+                            !self.process_mgr.is_attached_external()
+                                && self.app_cfg.core.is_clash_rs()
+                                && self.mihomo_cfg.tun.enable
+                                && self.live_tun_enabled != Some(true);
+                        if need_restart_for_suppressed_tun && !self.is_shutdown_requested() {
+                            match self.apply_compiled_config(true).await {
+                                Ok(()) => self.toast(
+                                    ToastLevel::Success,
+                                    "Mihomo/Clash RS 内核已具备永久 TUN 权限，已重启启用 TUN",
+                                ),
+                                Err(err) if !self.is_shutdown_requested() => self.toast(
+                                    ToastLevel::Warning,
+                                    format!("内核已具备权限，但重启启用 TUN 时出现提示: {err:#}"),
+                                ),
+                                Err(_) => {}
+                            }
+                        } else if !self.is_shutdown_requested() {
+                            self.toast(
+                                ToastLevel::Info,
+                                "Mihomo 内核已具备永久 TUN 权限，无需重复授权或管理员重启",
+                            );
+                        }
                         return true;
                     }
 
@@ -5430,33 +5595,42 @@ impl ControllerState {
                     match grant_res {
                         Ok(Ok(granted)) => {
                             self.sync_active_core_path_to_snapshot();
-                            if granted {
+                            let need_restart_for_suppressed_tun =
+                                !self.process_mgr.is_attached_external()
+                                    && self.app_cfg.core.is_clash_rs()
+                                    && self.mihomo_cfg.tun.enable
+                                    && self.live_tun_enabled != Some(true);
+                            if (granted || need_restart_for_suppressed_tun)
+                                && !self.is_shutdown_requested()
+                            {
                                 match self.apply_compiled_config(true).await {
                                     Ok(()) => self.toast(
                                         ToastLevel::Success,
                                         "已为 Mihomo 内核授予永久 TUN 权限，今后启动默认生效（无需以管理员重启界面）",
                                     ),
-                                    Err(err) => self.toast(
+                                    Err(err) if !self.is_shutdown_requested() => self.toast(
                                         ToastLevel::Warning,
                                         format!("内核权限已授予，但重启内核时出现提示: {err:#}"),
                                     ),
+                                    Err(_) => {}
                                 }
-                            } else {
+                            } else if !self.is_shutdown_requested() {
                                 self.toast(
                                     ToastLevel::Success,
                                     "Mihomo 内核已具备永久 TUN 权限，今后启动默认生效",
                                 );
                             }
                         }
-                        Ok(Err(err)) => {
+                        Ok(Err(err)) if !self.is_shutdown_requested() => {
                             self.toast(ToastLevel::Warning, format!("{err:#}"));
                         }
-                        Err(join_err) => {
+                        Err(join_err) if !self.is_shutdown_requested() => {
                             self.toast(
                                 ToastLevel::Error,
                                 format!("执行 macOS 内核权限授权任务异常: {join_err}"),
                             );
                         }
+                        Ok(Err(_)) | Err(_) => {}
                     }
                 }
 
@@ -5556,6 +5730,70 @@ impl ControllerState {
                     return true;
                 }
 
+                #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                let mut warned_missing_tun_auth = false;
+                #[cfg(target_os = "macos")]
+                if self.mihomo_cfg.tun.enable
+                    && !self.process_mgr.is_attached_external()
+                    && !platform::is_core_tun_authorized(&self.data_dir, variant)
+                {
+                    self.toast(
+                        ToastLevel::Info,
+                        format!(
+                            "正在请求为 {} 内核授予 TUN 权限（授权后永久默认生效）...",
+                            variant.executable_stem()
+                        ),
+                    );
+                    let dir_for_grant = self.data_dir.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        platform::grant_macos_core_privileges(&dir_for_grant, variant)
+                    })
+                    .await
+                    {
+                        Ok(Ok(_)) => {
+                            self.sync_active_core_path_to_snapshot();
+                        }
+                        Ok(Err(err)) => {
+                            if variant.is_clash_rs() {
+                                self.toast(
+                                    ToastLevel::Warning,
+                                    format!(
+                                        "已取消或未完成 Clash RS 内核授权，未切换内核：{err:#}（开启 TUN 时 Clash RS 需要内核权限，可重试授权或先关闭 TUN 模式）"
+                                    ),
+                                );
+                                return true;
+                            }
+                            warned_missing_tun_auth = true;
+                            self.toast(
+                                ToastLevel::Warning,
+                                format!(
+                                    "{} 尚未完成 TUN 授权（将以纯代理模式启动，TUN 未生效）：{err:#}",
+                                    variant.executable_stem()
+                                ),
+                            );
+                        }
+                        Err(join_err) => {
+                            if variant.is_clash_rs() {
+                                self.toast(
+                                    ToastLevel::Error,
+                                    format!(
+                                        "执行 Clash RS 内核授权任务异常，未切换内核: {join_err}"
+                                    ),
+                                );
+                                return true;
+                            }
+                            warned_missing_tun_auth = true;
+                            self.toast(
+                                ToastLevel::Error,
+                                format!("执行 macOS 内核权限授权任务异常: {join_err}"),
+                            );
+                        }
+                    }
+                    if self.is_shutdown_requested() {
+                        return true;
+                    }
+                }
+
                 let prev_core = self.app_cfg.core;
                 let prev_smart = self.app_cfg.enable_smart_core;
                 self.app_cfg.core = variant;
@@ -5579,6 +5817,25 @@ impl ControllerState {
                             ToastLevel::Success,
                             format!("已切换至 {} 内核并完成热重载", variant.executable_stem()),
                         );
+                        if !warned_missing_tun_auth
+                            && cfg!(any(target_os = "macos", windows))
+                            && self.mihomo_cfg.tun.enable
+                            && !self.process_mgr.is_attached_external()
+                            && !platform::is_core_tun_authorized(&self.data_dir, variant)
+                        {
+                            self.toast(
+                                ToastLevel::Warning,
+                                if variant.is_clash_rs() {
+                                    if cfg!(target_os = "macos") {
+                                        "当前 Clash RS 尚未授权 TUN 权限，已暂以纯代理模式启动；如需 TUN 请点击顶栏「待授权」或托盘菜单完成授权"
+                                    } else {
+                                        "当前 Clash RS 缺少管理员权限，已暂以纯代理模式启动；如需 TUN 请点击顶栏「待授权」或以管理员身份重启"
+                                    }
+                                } else {
+                                    "当前内核尚未授权 TUN 权限，虚拟网卡未启动；如需 TUN 请点击顶栏「待授权」"
+                                },
+                            );
+                        }
                     }
                     Err(err) => {
                         self.app_cfg.core = prev_core;
@@ -5613,10 +5870,19 @@ impl ControllerState {
                                 prev_core.executable_stem()
                             )
                         };
+                        let err_text = format!("{err:#}");
+                        let err_lower = err_text.to_ascii_lowercase();
+                        let perm_hint = if err_lower.contains("operation not permitted")
+                            || err_lower.contains("permission denied")
+                        {
+                            "（请先授权内核 TUN 权限，或关闭 TUN 后再切换）"
+                        } else {
+                            ""
+                        };
                         self.toast(
                             ToastLevel::Warning,
                             format!(
-                                "切换至 {} 失败，{status_note}{save_note}: {err:#}",
+                                "切换至 {} 失败，{status_note}{save_note}{perm_hint}: {err_text}",
                                 variant.executable_stem(),
                             ),
                         );
@@ -8979,6 +9245,7 @@ pub async fn start_core_runtime(
             startup_ms,
             is_portable,
             is_elevated,
+            attached_external: false,
             ipc_endpoint: String::new(),
         },
         ..UiSnapshot::default()
@@ -9562,5 +9829,43 @@ mod unit_tests {
         assert!(repaints.load(Ordering::Relaxed) >= 1);
         let _ = shutdown_tx.send(true);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn suppress_clash_rs_tun_and_pending_auth_cover_all_platforms() {
+        // macOS / Windows (`enforces_tun_auth = true`): suppress only unauthorized managed clash-rs with TUN enabled
+        assert!(should_suppress_clash_rs_tun_for_os(
+            true, true, false, false, true
+        ));
+        assert!(!should_suppress_clash_rs_tun_for_os(
+            true, true, false, true, true
+        ));
+        assert!(!should_suppress_clash_rs_tun_for_os(
+            true, true, true, false, true
+        ));
+        assert!(!should_suppress_clash_rs_tun_for_os(
+            true, false, false, false, true
+        ));
+        assert!(!should_suppress_clash_rs_tun_for_os(
+            false, true, false, false, true
+        ));
+        // Linux (`enforces_tun_auth = false` because `setcap` is not checked via euid)
+        assert!(!should_suppress_clash_rs_tun_for_os(
+            true, true, false, false, false
+        ));
+
+        let mut snap = UiSnapshot::default();
+        snap.mihomo_config.tun.enable = true;
+        snap.metrics.is_elevated = false;
+        snap.metrics.attached_external = false;
+        assert!(snap.tun_pending_auth_for_os(true));
+        assert!(!snap.tun_pending_auth_for_os(false));
+
+        snap.metrics.attached_external = true;
+        assert!(!snap.tun_pending_auth_for_os(true));
+
+        snap.metrics.attached_external = false;
+        snap.metrics.is_elevated = true;
+        assert!(!snap.tun_pending_auth_for_os(true));
     }
 }

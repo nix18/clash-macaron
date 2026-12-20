@@ -1037,8 +1037,22 @@ impl ClashPartyNativeApp {
                     .x;
                 let lang_btn_w = (22.0 + lang_txt_w).ceil().max(32.0);
 
+                let tun_pending_auth = snap.tun_pending_auth();
+                let tun_auth_pill_lbl = if i18n.is_zh() { "待授权" } else { "Auth" };
+                let tun_auth_pill_w = if tun_pending_auth {
+                    measure_compact_pill_width(ui, tun_auth_pill_lbl)
+                } else {
+                    0.0
+                };
+                let tun_auth_reserve = if tun_pending_auth {
+                    6.0 + tun_auth_pill_w
+                } else {
+                    0.0
+                };
+
                 // Exact right control cluster width (pure left_to_right, zero reverse horizontal layout):
-                // sys_label + 6 + 36(toggle) + 10 + tun_label + 6 + 36(toggle) + 10 + 1(div) + 6 + 30(theme) + 4 + lang_btn
+                // sys_label + 6 + 36(toggle) + 10 + tun_label + 6 + 36(toggle) [+ 6 + tun_auth_pill]
+                // + 10 + 1(div) + 6 + 30(theme) + 4 + lang_btn
                 // [+ frameless window controls: 8 + 1(div) + 8 + 28 + 3 + 28 + 3 + 28]
                 let win_ctrl_w = if frameless {
                     8.0 + 1.0 + 8.0 + 28.0 + 3.0 + 28.0 + 3.0 + 28.0
@@ -1052,6 +1066,7 @@ impl ClashPartyNativeApp {
                     + tun_w
                     + 6.0
                     + 36.0
+                    + tun_auth_reserve
                     + 10.0
                     + 1.0
                     + 6.0
@@ -1063,15 +1078,15 @@ impl ClashPartyNativeApp {
                 let avail_w = ui.available_width();
                 let origin = ui.cursor().min;
                 let zone_gap = 10.0;
-                let left_w = (avail_w - right_w - zone_gap).floor().max(110.0);
+                // Never clamp `left_w` above the remaining space, so `right_rect` never overflows
+                // past the window edge or clips frameless window controls at `840x560`.
+                let left_w = (avail_w - right_w - zone_gap).floor().max(0.0);
+                let eff_right_w = right_w.min(avail_w.max(0.0));
 
                 let left_rect = Rect::from_min_size(origin, vec2(left_w, CONTROL_HEIGHT));
                 let right_rect = Rect::from_min_size(
-                    pos2(
-                        (origin.x + avail_w - right_w).max(left_rect.right()),
-                        origin.y,
-                    ),
-                    vec2(right_w, CONTROL_HEIGHT),
+                    pos2((origin.x + avail_w - eff_right_w).max(origin.x), origin.y),
+                    vec2(eff_right_w, CONTROL_HEIGHT),
                 );
 
                 // Optional Lavender Macaron app update badge when a newer non-ignored release is available
@@ -1217,22 +1232,61 @@ impl ClashPartyNativeApp {
 
                 right_ui.add_space(10.0);
 
-                // TUN label + switch
+                // TUN label + switch (+ warning pill when enabled in config but awaiting authorization)
                 let core_op_busy = snap.core_update.installing_clash_rs
                     || snap.core_update.installing_tag.is_some()
                     || snap.core_update.upgrading;
-                let mut tun_on = snap.mihomo_config.tun.enable;
-                right_ui.label(RichText::new("TUN").size(FONT_CAPTION).color(if tun_on {
+                let mut tun_on = snap.mihomo_config.tun.enable && !tun_pending_auth;
+                let tun_tip = if tun_pending_auth {
+                    if i18n.is_zh() {
+                        "TUN 配置为开启，但当前内核尚未授权（虚拟网卡未启动）。点击开关或「待授权」立即授权，也可在设置中关闭。"
+                    } else {
+                        "TUN is enabled in config, but the core lacks privileges so TUN is not running. Click to authorize, or turn off in Settings."
+                    }
+                } else if i18n.is_zh() {
+                    "切换 TUN 虚拟网卡模式"
+                } else {
+                    "Toggle TUN virtual network mode"
+                };
+                let tun_lbl_col = if tun_pending_auth {
+                    palette.peach.ink
+                } else if tun_on {
                     palette.text_primary
                 } else {
                     palette.text_secondary
-                }));
+                };
+                right_ui
+                    .label(RichText::new("TUN").size(FONT_CAPTION).color(tun_lbl_col))
+                    .on_hover_text(tun_tip);
                 right_ui.add_space(6.0);
                 right_ui.add_enabled_ui(!core_op_busy, |ui| {
-                    if toggle_switch(ui, &mut tun_on, &palette).changed() {
-                        let _ = self.cmd_tx.send(CoreCommand::ToggleTun(tun_on));
+                    if toggle_switch(ui, &mut tun_on, &palette)
+                        .on_hover_text(tun_tip)
+                        .changed()
+                    {
+                        if tun_pending_auth {
+                            let _ = self.cmd_tx.send(CoreCommand::RequestAdminRestart);
+                        } else {
+                            let _ = self.cmd_tx.send(CoreCommand::ToggleTun(tun_on));
+                        }
                     }
                 });
+                if tun_pending_auth {
+                    right_ui.add_space(6.0);
+                    right_ui.add_enabled_ui(!core_op_busy, |ui| {
+                        if render_tun_pending_auth_pill(
+                            ui,
+                            tun_auth_pill_lbl,
+                            tun_auth_pill_w,
+                            &palette,
+                        )
+                        .on_hover_text(tun_tip)
+                        .clicked()
+                        {
+                            let _ = self.cmd_tx.send(CoreCommand::RequestAdminRestart);
+                        }
+                    });
+                }
 
                 right_ui.add_space(10.0);
 
@@ -3587,6 +3641,88 @@ fn render_update_available_pill(
         );
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn measure_compact_pill_width(ui: &Ui, label: &str) -> f32 {
+    let text_w = WidgetText::from(RichText::new(label).size(FONT_MICRO).strong())
+        .into_galley(
+            ui,
+            Some(TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Small,
+        )
+        .size()
+        .x
+        .ceil();
+    (text_w + 32.0).max(52.0)
+}
+
+fn render_tun_pending_auth_pill(
+    ui: &mut Ui,
+    label: &str,
+    width: f32,
+    palette: &ThemePalette,
+) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && (resp.hovered() || resp.has_focus());
+        let (fill_col, border_col, fg_col) = if enabled {
+            (
+                palette.peach.wash,
+                if hovered {
+                    palette.peach.ink
+                } else {
+                    palette.peach.border
+                },
+                palette.peach.ink,
+            )
+        } else {
+            (
+                palette.btn_disabled_bg,
+                palette.btn_disabled_border,
+                palette.btn_disabled_fg,
+            )
+        };
+        let painter = if enabled {
+            ui.painter().clone()
+        } else {
+            let mut p = ui.ctx().layer_painter(ui.layer_id());
+            p.set_clip_rect(ui.clip_rect());
+            p
+        };
+        painter.rect(
+            rect,
+            CornerRadius::same(11),
+            fill_col,
+            Stroke::new(1.0_f32, border_col),
+            StrokeKind::Inside,
+        );
+        let icon_rect = Rect::from_min_size(
+            pos2(rect.left() + 7.5, rect.center().y - 5.5),
+            vec2(11.0, 11.0),
+        );
+        paint_icon(&painter, icon_rect, VectorIcon::Shield, fg_col);
+        let text_left = icon_rect.right() + 4.0;
+        let text_max_w = (rect.right() - 7.0 - text_left).max(12.0);
+        let galley = WidgetText::from(RichText::new(label).size(FONT_MICRO).strong().color(fg_col))
+            .into_galley(
+                ui,
+                Some(TextWrapMode::Truncate),
+                text_max_w,
+                TextStyle::Small,
+            );
+        painter.galley(
+            pos2(text_left, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg_col,
+        );
+    }
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 fn render_command_palette_trigger(
@@ -6023,6 +6159,89 @@ items:
         );
         assert!(!app.has_native_detached_update_window());
         assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn top_header_fits_tun_pending_auth_pill_at_min_width() {
+        let ctx = egui::Context::default();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut snap = build_rich_test_snapshot();
+        snap.mihomo_config.tun.enable = true;
+        snap.metrics.is_elevated = false;
+        snap.metrics.attached_external = false;
+        snap.app_update.status = AppUpdateStatus::Available;
+        snap.app_update.latest_version = Some("2.0.5.99".to_string());
+
+        let ctrl = Arc::new(HeadlessWinCtrl::new(true));
+        let mut app = ClashPartyNativeApp {
+            snapshot: Arc::new(RwLock::new(snap.clone())),
+            cmd_tx,
+            data_dir: PathBuf::from("/tmp/cp-test-header-auth"),
+            current_page: NavPage::Proxies,
+            palette: ThemePalette::for_dark_flag(false),
+            applied_theme_key: None,
+            last_use_window_frame: None,
+            floating_pill_was_visible: false,
+            floating_pill_layer_sync_frames: 0,
+            fonts_purged_for_hibernation: false,
+            hibernation_purge_level: HibernationPurgeLevel::None,
+            hibernation_purge_flush_frames: 0,
+            macos_pre_hibernate_size: None,
+            macos_pending_show_after_resize: false,
+            tray_available: true,
+            hidden_to_tray: false,
+            last_wake_at: None,
+            ui_hibernating: Arc::new(AtomicBool::new(false)),
+            win_ctrl: ctrl,
+            shutdown_dispatched: false,
+            desktop_widget: DesktopWidgetState::default(),
+            command_palette: CommandPaletteState::default(),
+            proxies_view: ProxiesViewState::default(),
+            profiles_view: ProfilesViewState::default(),
+            overrides_view: OverridesViewState::default(),
+            connections_view: ConnectionsViewState::default(),
+            rules_view: RulesViewState::default(),
+            network_view: NetworkViewState::default(),
+            traffic_logs_view: TrafficLogsViewState::default(),
+            settings_view: SettingsViewState::default(),
+            dismissed_toast_ids: HashSet::new(),
+            local_toast: None,
+            update_modal_open: false,
+            update_modal_detached: false,
+            seen_update_popup_seq: 0,
+            detached_update: DetachedUpdateState::default(),
+        };
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(840.0, 560.0));
+        for lang in [AppLanguage::ZhCn, AppLanguage::EnUs] {
+            for use_frame in [false, true] {
+                for sider_w in [220.0_f32, 250.0_f32] {
+                    let mut test_snap = snap.clone();
+                    test_snap.app_config.language = lang;
+                    test_snap.app_config.use_window_frame = use_frame;
+                    test_snap.app_config.sider_width = sider_w;
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            app.render_sidebar(ctx, &test_snap, I18n::new(lang), false);
+                            let _ = app.render_top_header(ctx, &test_snap, I18n::new(lang), false);
+                        },
+                    );
+                    let max_x = out
+                        .shapes
+                        .iter()
+                        .map(|s| s.shape.visual_bounding_rect().right())
+                        .fold(0.0_f32, f32::max);
+                    assert!(
+                        max_x <= screen.right() + 1.0,
+                        "top header overflowed 840px window: max_x={max_x}, lang={lang:?}, frame={use_frame}, sider={sider_w}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

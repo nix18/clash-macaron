@@ -2734,6 +2734,9 @@ pub struct ResourceMetrics {
     pub is_portable: bool,
     /// Whether the current process has administrative / root privileges for TUN.
     pub is_elevated: bool,
+    /// Whether the UI is currently attached to an externally managed core process.
+    #[serde(default)]
+    pub attached_external: bool,
     /// Active IPC endpoint (`\\.\pipe\...`, `/tmp/...sock`, or `http://127.0.0.1:port`).
     pub ipc_endpoint: String,
 }
@@ -3007,6 +3010,22 @@ pub struct UiSnapshot {
     pub hide_window_requested: bool,
     pub open_command_palette_requested: bool,
     pub quit_requested: bool,
+}
+
+impl UiSnapshot {
+    /// Returns `true` when TUN is configured as enabled but the active managed core lacks OS
+    /// privileges to create a virtual network interface (exact check on macOS/Windows).
+    pub const fn tun_pending_auth_for_os(&self, exact_auth_platform: bool) -> bool {
+        exact_auth_platform
+            && self.mihomo_config.tun.enable
+            && !self.metrics.is_elevated
+            && !self.metrics.attached_external
+    }
+
+    /// Returns `true` when TUN is enabled in config but pending authorization (not running).
+    pub const fn tun_pending_auth(&self) -> bool {
+        self.tun_pending_auth_for_os(cfg!(any(target_os = "macos", windows)))
+    }
 }
 
 impl Default for UiSnapshot {

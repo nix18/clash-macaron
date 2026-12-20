@@ -33,7 +33,7 @@
 Clash Macaron is a Rust native desktop rewrite of [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) (default branch `rust-native`), built with `eframe` / `egui` (`glow`) and `tokio`. Dropping Electron, Chromium, and Node.js cuts startup latency and background memory usage while keeping config compatibility with the upstream client.
 
 - **Clash Party config compatibility**: Uses the standard `mihomo-party` data directory (`%APPDATA%\mihomo-party` on Windows, `~/Library/Application Support/mihomo-party` on macOS, `~/.config/mihomo-party` on Linux), preserves unknown upstream YAML fields via `#[serde(flatten)]`, and registers `clash://`, `mihomo://`, and `clash-macaron://` URI handlers.
-- **Versioning**: Uses four-part versions `UPSTREAM.N` (currently `v2.0.5.17`) to track upstream `smart_core` releases alongside independent Rust-side updates.
+- **Versioning**: Uses four-part versions `UPSTREAM.N` (currently `v2.0.5.18`) to track upstream `smart_core` releases alongside independent Rust-side updates.
 - **Android companion**: See [Clash Macaron Android](https://github.com/nix18/clash-macaron-android) for the Android client sharing the same YAML config format.
 
 <p align="center">
