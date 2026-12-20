@@ -38,7 +38,7 @@ rust-gui/
     └── cp-app/                 # [Layer 4] 程序入口、Windows PE 资源注入、CLI 参数与生命周期管理
 ```
 
-- **`cp-types`**：定义与上游 `config.yaml`、`mihomo.yaml`、`profile.yaml`、`override.yaml` 对应的无损结构体，以及四段版本类型 `FourPartVersion`（展示 `2.0.5.15`、Cargo SemVer `2.0.5+15`、Git Tag `v2.0.5.15`、订阅兼容前缀 `2.0.5`、Windows PE 64 位整数版本号）和 `UiSnapshot` / `CoreCommand`。
+- **`cp-types`**：定义与上游 `config.yaml`、`mihomo.yaml`、`profile.yaml`、`override.yaml` 对应的无损结构体，以及四段版本类型 `FourPartVersion`（展示 `2.0.5.16`、Cargo SemVer `2.0.5+16`、Git Tag `v2.0.5.16`、订阅兼容前缀 `2.0.5`、Windows PE 64 位整数版本号）和 `UiSnapshot` / `CoreCommand`。
 - **`cp-core`**：负责数据目录解析（标准目录 / `PORTABLE` 便携模式）、运行时配置编译（`check_and_compile_runtime_config`）、Mihomo Sidecar 守护管理（`mihomo` / `mihomo-alpha` / `mihomo-smart` / `mihomo-specific`）、Named Pipe / Unix Socket / HTTP IPC 与 WebSocket 流量/内存/连接/日志消费、并发流式测速、纯 Rust MaxMind MMDB/MetaDB 路由推演、内核与应用自更新，以及系统代理控制。
 - **`cp-ui`**：基于 `eframe` (`glow`) 渲染浅色/深色双主题界面，包含代理、订阅、覆写与资源、连接、规则、网络诊断、流量与日志、设置 8 个页面；Windows 使用按需创建的原生 Win32 `HMENU` 托盘菜单与进程内 `196×48` 悬浮窗。
 - **`cp-app`**：`build.rs` 读取根目录 `rust-version.json` 注入版本变量，并在 Windows 目标写入 `build/icon.ico` 及四段式 `FILEVERSION` / `PRODUCTVERSION`；`main.rs` 负责 CLI 子命令、Tokio 运行时与窗体事件循环桥接。
@@ -104,10 +104,10 @@ cargo build --release -p cp-app
 
 ```powershell
 makensis /NOCD `
-  /DVERSION=2.0.5.15 `
+  /DVERSION=2.0.5.16 `
   /DARCH=x64 `
   /DDIST_DIR="C:\path\to\dist-stage" `
-  /DOUT_FILE="C:\path\to\clash-macaron-windows-2.0.5.15-x64-setup.exe" `
+  /DOUT_FILE="C:\path\to\clash-macaron-windows-2.0.5.16-x64-setup.exe" `
   rust-gui/installer/clash-party-rust.nsi
 ```
 
@@ -120,17 +120,17 @@ makensis /NOCD `
 ```json
 {
   "upstreamBase": "2.0.5",
-  "forkPatch": 15,
-  "releaseVersion": "2.0.5.15",
-  "cargoVersion": "2.0.5+15",
+  "forkPatch": 16,
+  "releaseVersion": "2.0.5.16",
+  "cargoVersion": "2.0.5+16",
   "releaseRepo": "nix18/clash-macaron",
   "lastSyncedUpstreamCommit": "dac28881"
 }
 ```
 
-- **同基线迭代**：上游版本未变时递增 `forkPatch`（如 `2.0.5.15` / `2.0.5+15`）。
+- **同基线迭代**：上游版本未变时递增 `forkPatch`（如 `2.0.5.16` / `2.0.5+16`）。
 - **上游升版**：上游升至如 `2.0.6` 时更新 `upstreamBase` 并将 `forkPatch` 重置为 `1`（`2.0.6.1` / `2.0.6+1`）。
-- **订阅 UA 兼容**：请求头保留上游三段版本前缀 `mihomo.party/v2.0.5 (clash.meta; clash-macaron/2.0.5.15)`。
+- **订阅 UA 兼容**：请求头保留上游三段版本前缀 `mihomo.party/v2.0.5 (clash.meta; clash-macaron/2.0.5.16)`。
 
 ### 同步流程 / Sync Workflow
 
@@ -153,6 +153,6 @@ makensis /NOCD `
    pnpm run review
    cargo test --manifest-path rust-gui/Cargo.toml --workspace --locked
    cargo build --manifest-path rust-gui/Cargo.toml --release --locked -p cp-app
-   git tag -a v2.0.5.15 -m "Release Clash Macaron v2.0.5.15"
+   git tag -a v2.0.5.16 -m "Release Clash Macaron v2.0.5.16"
    git push fork rust-native --tags
    ```

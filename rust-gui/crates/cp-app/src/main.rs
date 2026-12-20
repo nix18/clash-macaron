@@ -344,7 +344,6 @@ fn init_tracing(data_dir: &Path, disable_file_log: bool) {
         .try_init();
 }
 
-#[cfg(not(target_os = "macos"))]
 fn load_fallback_embedded_icon() -> Option<(Vec<u8>, u32, u32)> {
     const EMBEDDED_ICO: &[u8] = include_bytes!("../../../assets/icons/icon.ico");
     let img = image::load_from_memory(EMBEDDED_ICO).ok()?.into_rgba8();
@@ -3452,8 +3451,8 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         }
     }
 
-    // macOS uses the `.app` bundle's `icon.icns` natively, avoiding a 1 MB RGBA icon buffer.
-    #[cfg(not(target_os = "macos"))]
+    // Must pass our app icon on macOS too: eframe 0.31 replaces `icon: None` with its built-in
+    // black-background `e` icon and calls `[NSApp setApplicationIconImage:]`, overriding `icon.icns`.
     if let Some((rgba, width, height)) =
         cp_ui::load_app_icon_rgba().or_else(load_fallback_embedded_icon)
     {
