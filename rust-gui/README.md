@@ -39,7 +39,7 @@ rust-gui/
 ```
 
 - **`cp-types`**：定义与上游 `config.yaml`、`mihomo.yaml`、`profile.yaml`、`override.yaml` 对应的无损结构体，以及四段版本类型 `FourPartVersion`（展示 `2.0.5.16`、Cargo SemVer `2.0.5+16`、Git Tag `v2.0.5.16`、订阅兼容前缀 `2.0.5`、Windows PE 64 位整数版本号）和 `UiSnapshot` / `CoreCommand`。
-- **`cp-core`**：负责数据目录解析（标准目录 / `PORTABLE` 便携模式）、运行时配置编译（`check_and_compile_runtime_config`）、Mihomo Sidecar 守护管理（`mihomo` / `mihomo-alpha` / `mihomo-smart` / `mihomo-specific`）、Named Pipe / Unix Socket / HTTP IPC 与 WebSocket 流量/内存/连接/日志消费、并发流式测速、纯 Rust MaxMind MMDB/MetaDB 路由推演、内核与应用自更新，以及系统代理控制。
+- **`cp-core`**：负责数据目录解析（标准目录 / `PORTABLE` 便携模式）、运行时配置编译（`check_and_compile_runtime_config`）、多内核 Sidecar 守护管理（`mihomo` / `clash-rs` / `mihomo-alpha` / `mihomo-smart` / `mihomo-specific`）、Named Pipe / Unix Socket / HTTP IPC 与 WebSocket 流量/内存/连接/日志消费、并发流式测速、纯 Rust MaxMind MMDB/MetaDB 路由推演、内核与应用自更新，以及系统代理控制。
 - **`cp-ui`**：基于 `eframe` (`glow`) 渲染浅色/深色双主题界面，包含代理、订阅、覆写与资源、连接、规则、网络诊断、流量与日志、设置 8 个页面；Windows 使用按需创建的原生 Win32 `HMENU` 托盘菜单与进程内 `196×48` 悬浮窗。
 - **`cp-app`**：`build.rs` 读取根目录 `rust-version.json` 注入版本变量，并在 Windows 目标写入 `build/icon.ico` 及四段式 `FILEVERSION` / `PRODUCTVERSION`；`main.rs` 负责 CLI 子命令、Tokio 运行时与窗体事件循环桥接。
 
@@ -68,6 +68,12 @@ Clash Macaron 与上游 Electron 版 Clash Party 共用 `mihomo-party` 数据目
   - **Track 1（内置桌面层小组件）**：支持 Small (`170×170`) / Medium (`364×170`) / Large (`364×364`)，macOS 下停靠于壁纸层上方、普通窗口下方，支持 Windows / Linux 复用，关闭主窗口后保持 `1 Hz` 更新。
   - **Track 2（SwiftUI `WidgetKit` + `AppIntents` 扩展）**：源码位于 [`rust-gui/macos-widget/`](./macos-widget/README.md)，通过 `widget-snapshot.json` 与静默 `clash-macaron://widget/...` 链接通信；CI 每次 macOS 发布均运行 `--typecheck-only`，配置 `APPLE_SIGNING_IDENTITY` 后自动签名嵌入 `.appex`。
 - **后台工作集裁剪（`releaseWindowOnClose`）**：主窗口隐藏至托盘后暂停重型采集，并在 `+450ms` / `+2000ms` 执行延迟工作集裁剪，托盘常驻约 `4–6 MB`。
+- **定时检查更新与更新日志弹窗（`v2.0.5.15`）**：支持启动检查与后台定时检查（默认 1 小时，可选 6 小时 / 1 天 / 1 周 / 永不），主窗口弹出 GitHub Release 更新日志（支持立即更新、跳过本周期与持久化忽略该版本），并在侧栏 Logo 右侧提供低打扰纯矢量检查更新按钮。
+- **Clash RS 第二优先可选内核与特权加固（`v2.0.5.16`）**：
+  - 仅在显式切换时按需下载至 `<data_dir>/cores/clash-rs[.exe]`（不增大安装包体积，禁止 `Mihomo` 静默回退至 `clash-rs`）。
+  - 直连 GitHub 解析最新标签（兼容正式版 `v*` 与 nightly `latest` 标签）并固定拉取 `SHA256SUMS`，内存校验通过后经 `create_new` + `O_NOFOLLOW` 写入临时文件并执行 `-v` 冒烟校验；升级/重装绕过 `POST /upgrade` 统一走校验路径并支持失败回滚。
+  - 编译期自动注入 `CLASH_RS_COMPATIBILITY_MODE=1`，移除不支持字段（`tcp-concurrent`、`find-process-mode`、`sniffer`、`dns.use-system-hosts`、`dns.direct-nameserver`），清理零值/空值顶层端口及非 `utun`（macOS）/ `auto-redirect`（Linux）TUN 参数，默认 `mmdb: country.mmdb`，强制 `mcp.enable: false`，无条件规范化 `bind-address`（去方括号、小写 `localhost`、`allow-lan: false` 时回落 `127.0.0.1`），管理模式下端口/TUN 走 `PUT /configs` 全量重载并拦截外部附着 Clash RS 覆写；对非回环 `external-controller` 缺少 `secret` 或 CORS 配置发出启动提示。
+  - UI（设置页、规则、代理、连接、命令面板、托盘、顶栏）自动置灰/隐藏不支持项，接管 DNS 时实时拦截 `quic://` 与 `system` 地址并统一 `core_op_busy` 互斥；macOS 显式传入应用图标避免 `eframe 0.31` 覆盖 Dock 图标；特权操作限定应用受控目录（排除 `cwd` 祖先目录与 `PATH`），macOS `setuid` 授权通过清环境 `/usr/bin/perl`（`O_NOFOLLOW | O_NONBLOCK`、`st_nlink == 1`、流式 SHA-256、`fchown`/`fchmod`），Linux `setcap` 与 Windows 防火墙拒绝符号链接并校验受控目录边界及绝对路径。
 
 ---
 
@@ -153,6 +159,7 @@ makensis /NOCD `
    pnpm run review
    cargo test --manifest-path rust-gui/Cargo.toml --workspace --locked
    cargo build --manifest-path rust-gui/Cargo.toml --release --locked -p cp-app
-   git tag -a v2.0.5.16 -m "Release Clash Macaron v2.0.5.16"
-   git push fork rust-native --tags
+   # 如 tag 正文包含 `### Release Notes (English)` 等 Markdown 标题，务必使用 `--cleanup=verbatim` 防止 Git 过滤 `#` 开头行
+   git tag -a --cleanup=verbatim v2.0.5.16 -F release-notes.txt
+   git push origin rust-native v2.0.5.16
    ```

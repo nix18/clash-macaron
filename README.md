@@ -1,7 +1,7 @@
 <div align="center">
   <img height="76" src="./images/clash-macaron-icon.png" alt="Clash Macaron">
   <h1>Clash Macaron</h1>
-  <p>基于 <a href="https://github.com/mihomo-party-org/clash-party">clash-party</a> 的纯 Rust 原生 <a href="https://github.com/MetaCubeX/mihomo">Mihomo</a> / Smart Core 桌面客户端</p>
+  <p>基于 <a href="https://github.com/mihomo-party-org/clash-party">clash-party</a> 的纯 Rust 原生 <a href="https://github.com/MetaCubeX/mihomo">Mihomo</a> / <a href="https://github.com/oxi-proxy/clash-rs">Clash RS</a> / Smart Core 桌面客户端</p>
   <p>
     <strong>简体中文</strong> ·
     <a href="./README_EN.md">English</a> ·
@@ -82,12 +82,12 @@ Clash Macaron 是 [mihomo-party-org/clash-party](https://github.com/mihomo-party
 - **策略组、当前节点定位与流式测速**：代理页默认仅展开首个策略组，各策略组标题栏提供「定位当前节点」按钮以展开并滚动至当前选中节点；组内测速与网站连通测试采用并发流式回传，完成一个即更新一个。
 - **5 阶实时路由拓扑**：展示 `策略组 → 代理节点 → 命中规则 → 来源客户端 → 端口` 的连接流向，支持链路高亮、平移缩放与按层折叠。
 - **路由推演与 DNS 查询**：内置规则匹配引擎，支持 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD`、`DOMAIN-REGEX`、`IP-CIDR`、`GeoIP`（MaxMind MMDB / MetaDB）、`RuleSet` 及 `AND`/`OR`/`NOT` 逻辑规则。
-- **多内核与覆写**：支持 Mihomo Stable / Alpha / Smart（LightGBM）切换、远程/本地订阅、YAML 覆写编辑器、单订阅规则增删与 GeoData 更新。
+- **多内核与覆写**：支持 Mihomo Stable / Clash RS（第二优先可选实验性内核）/ Alpha / Smart（LightGBM）切换、远程/本地订阅、YAML 覆写编辑器、单订阅规则增删与 GeoData 更新。启用 Clash RS 后按需下载至应用目录并自动适配兼容模式，同时自动置灰或隐藏不支持的选项。
 
 ### 更新、托盘与内存占用
 
-- **内核版本管理**：支持检查 Stable / Alpha / Smart 更新、在线升级当前内核，或拉取 `MetaCubeX/mihomo` 历史版本进行 `-v` 校验后原子切换（失败自动回滚）。
-- **应用自更新**：从 `nix18/clash-macaron` 拉取 `latest-rust.yml`，支持本地代理与镜像回退，执行本地哈希、清单与 `.sha256` 三方校验；Windows 安装版支持 NSIS 静默升级重启。
+- **内核版本管理**：支持检查 Stable / Clash RS / Alpha / Smart 更新、Mihomo 在线升级，或拉取 `MetaCubeX/mihomo` 历史版本进行 `-v` 校验后原子切换；Clash RS 通过直连 GitHub 校验 `SHA256SUMS`（兼容正式版与 `latest` 预发布版标签）安装/更新，所有内核切换与更新失败均自动回滚。
+- **应用自更新**：从 `nix18/clash-macaron` 拉取 `latest-rust.yml`，支持启动检查与定时检查（默认每小时一次，可切换 6 小时 / 每天 / 每周 / 永不检查）、侧栏 Logo 旁纯矢量检查更新按钮与主界面更新日志弹窗（立即更新 / 跳过 / 忽略该版本）；下载支持本地代理与镜像回退，执行本地哈希、清单与 `.sha256` 三方校验，Windows 安装版支持 NSIS 静默升级重启。
 - **托盘与后台休眠**：Windows 使用按需创建/销毁的原生 Win32 `HMENU` 托盘菜单；macOS 提供适配深浅菜单栏的 `iconTemplate.png` 并支持点击 Dock 图标唤醒主窗口；支持跨平台开机自启（Windows 任务计划程序 / 注册表、macOS `LaunchAgents`、Linux XDG `autostart`）。关闭主窗口至托盘后暂停重型采集并裁剪工作集，后台驻留内存约 `4–6 MB`。
 
 ## 下载
@@ -119,5 +119,5 @@ cargo build --release --locked -p cp-app
 ## 致谢与协议
 
 - 上游项目：[mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party)
-- 代理内核：[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)
+- 代理内核：[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)、[oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs)（可选）
 - 许可协议：[GPL-3.0-only](./LICENSE)
