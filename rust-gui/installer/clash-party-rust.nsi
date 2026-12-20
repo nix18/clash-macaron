@@ -136,6 +136,8 @@ FunctionEnd
   Pop $0
   nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "mihomo.exe"`
   Pop $0
+  nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "clash-rs.exe"`
+  Pop $0
   nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "mihomo-alpha.exe"`
   Pop $0
   nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "mihomo-smart.exe"`
@@ -166,6 +168,7 @@ Section "Clash Macaron Core & Native GUI" SecMain
   CreateDirectory "$INSTDIR\resources\sidecar"
   SetOutPath "$INSTDIR\resources\sidecar"
   File "${DIST_DIR}\resources\sidecar\mihomo.exe"
+  File "${DIST_DIR}\resources\sidecar\clash-rs.exe"
   File "${DIST_DIR}\resources\sidecar\mihomo-smart.exe"
   File "${DIST_DIR}\resources\sidecar\mihomo-alpha.exe"
 

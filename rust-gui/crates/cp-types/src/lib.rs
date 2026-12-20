@@ -804,6 +804,13 @@ pub trait WindowController: Send + Sync {
     /// Tracks whether the secondary desktop-widget viewport is currently registered on the UI
     /// thread so Windows hidden-root wake checks stay lock-free without cross-thread Win32 queries.
     fn set_desktop_widget_open(&self, _open: bool) {}
+    /// Tracks whether the detached update window deferred viewport is open so hiding the main
+    /// window keeps fonts/resources ready and routes updater repaints directly to it.
+    fn set_update_window_open(&self, _open: bool) {}
+    /// On Windows, posts hidden-root `WM_PAINT` settle pulses when a detached deferred viewport
+    /// closes while the main window is hidden (`SW_HIDE`) or minimized (`IsIconic`) so `eframe`
+    /// drains `ROOT.outstanding`, destroys the child viewport, and returns to `ControlFlow::Wait`.
+    fn flush_hidden_root_after_secondary_close(&self) {}
     /// Schedules post-hibernation font/texture flush pulses (for hidden Windows root windows)
     /// and delayed OS working-set trims when entering deep hibernation (e.g. after closing the
     /// last secondary desktop widget while the main window is already hidden in the system tray).

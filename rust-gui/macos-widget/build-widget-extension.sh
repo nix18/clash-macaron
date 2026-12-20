@@ -230,7 +230,7 @@ cp "${SCRIPT_DIR}/ClashMacaronApp.entitlements" "${APP_ENT}"
 
 # Sign nested Mach-O binaries bottom-up with Hardened Runtime + secure timestamp
 echo "Signing nested sidecars, WidgetKit extension, and host app with '${SIGNING_IDENTITY}'..."
-for core_bin in mihomo mihomo-smart mihomo-alpha; do
+for core_bin in mihomo clash-rs mihomo-smart mihomo-alpha; do
   sidecar_path="${APP_DIR}/Contents/Resources/sidecar/${core_bin}"
   if [[ -f "${sidecar_path}" ]]; then
     codesign --force --options runtime --timestamp \

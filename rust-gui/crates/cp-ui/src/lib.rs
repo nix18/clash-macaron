@@ -16,7 +16,7 @@ pub mod tray;
 pub mod views;
 pub mod win32_desktop_widget;
 
-pub use app::ClashPartyNativeApp;
+pub use app::{update_window_viewport_id, ClashPartyNativeApp};
 pub use tray::load_app_icon_rgba;
 
 #[cfg(test)]

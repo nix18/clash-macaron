@@ -104,7 +104,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Fetch Mihomo/Alpha/Smart sidecars & Geo resources (${{ matrix.arch }})
+      - name: Fetch Mihomo/Clash RS/Alpha/Smart sidecars & Geo resources (${{ matrix.arch }})
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/prepare-rust-sidecar.mjs --platform win32 --arch ${{ matrix.arch }}
@@ -162,6 +162,7 @@ jobs:
           $requiredStageFiles = @(
             'clash-macaron.exe',
             'resources\sidecar\mihomo.exe',
+            'resources\sidecar\clash-rs.exe',
             'resources\sidecar\mihomo-smart.exe',
             'resources\sidecar\mihomo-alpha.exe',
             'resources\files\country.mmdb',
@@ -324,7 +325,7 @@ jobs:
             fi
             find resources -maxdepth 1 -type f -exec cp {} "${APP_DIR}/Contents/Resources/" \;
 
-            for core_bin in mihomo mihomo-smart mihomo-alpha; do
+            for core_bin in mihomo clash-rs mihomo-smart mihomo-alpha; do
               if [ ! -s "resources/sidecar/${core_bin}" ]; then
                 echo "Missing or empty required macOS sidecar: resources/sidecar/${core_bin}" >&2
                 exit 1
@@ -407,7 +408,7 @@ jobs:
                 --app-group "${APPLE_APP_GROUP:-group.org.nix18.clash-macaron}"
             else
               # Sign nested Mach-O binaries bottom-up with ad-hoc signature so macOS Gatekeeper/AMFI accepts bundle structure
-              for core_bin in mihomo mihomo-smart mihomo-alpha; do
+              for core_bin in mihomo clash-rs mihomo-smart mihomo-alpha; do
                 codesign --force --sign - "${APP_DIR}/Contents/Resources/sidecar/${core_bin}"
               done
               codesign --force --sign - "${APP_DIR}/Contents/MacOS/clash-macaron"
@@ -528,7 +529,7 @@ jobs:
             libarchive-tools \
             zstd
 
-      - name: Fetch Mihomo/Alpha/Smart sidecars & Geo resources (linux-${{ matrix.arch }})
+      - name: Fetch Mihomo/Clash RS/Alpha/Smart sidecars & Geo resources (linux-${{ matrix.arch }})
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/prepare-rust-sidecar.mjs --platform linux --arch ${{ matrix.arch }}
@@ -567,7 +568,7 @@ jobs:
           fi
           find resources -maxdepth 1 -type f -exec cp {} "${APP_PAYLOAD}/resources/" \;
 
-          for core_bin in mihomo mihomo-smart mihomo-alpha; do
+          for core_bin in mihomo clash-rs mihomo-smart mihomo-alpha; do
             if [ ! -s "resources/sidecar/${core_bin}" ]; then
               echo "Missing or empty required Linux sidecar binary: resources/sidecar/${core_bin}" >&2
               exit 1

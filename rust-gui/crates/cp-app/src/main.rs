@@ -2083,6 +2083,7 @@ struct NativeWindowWaker {
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     tray_sync_pending: AtomicBool,
     last_widget_visible: AtomicBool,
+    update_window_open: AtomicBool,
     widget_ui_scale_bits: AtomicU32,
     rt_handle: Option<tokio::runtime::Handle>,
     snapshot: cp_ui::tray::SharedUiSnapshot,
@@ -2109,6 +2110,7 @@ impl NativeWindowWaker {
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             tray_sync_pending: AtomicBool::new(false),
             last_widget_visible: AtomicBool::new(false),
+            update_window_open: AtomicBool::new(false),
             widget_ui_scale_bits: AtomicU32::new(1.0_f32.to_bits()),
             rt_handle,
             snapshot,
@@ -2380,10 +2382,13 @@ impl WindowController for NativeWindowWaker {
             w.open_command_palette_requested = false;
             w.hide_window_requested = true;
             let show_widget = w.app_config.show_desktop_widget;
+            let update_win_open = self.update_window_open.load(Ordering::Acquire);
             // On Windows and macOS, both Floating Capsule and Desktop Widget run as pure-native
-            // OS windows decoupled from egui/OpenGL, so hiding main always hibernates.
-            let hibernate = cfg!(any(windows, target_os = "macos"))
-                || (!show_widget && !w.app_config.show_floating_window);
+            // OS windows decoupled from egui/OpenGL, so hiding main always hibernates unless the
+            // detached update window deferred viewport is currently open.
+            let hibernate = !update_win_open
+                && (cfg!(any(windows, target_os = "macos"))
+                    || (!show_widget && !w.app_config.show_floating_window));
             self.last_widget_visible
                 .store(show_widget, Ordering::Release);
             self.ui_hibernating.store(hibernate, Ordering::Release);
@@ -2552,6 +2557,9 @@ impl WindowController for NativeWindowWaker {
                 if !cfg!(any(windows, target_os = "macos")) && (show_desktop_widget || edge_changed)
                 {
                     ctx.request_repaint_of(cp_ui::desktop_widget::desktop_widget_viewport_id());
+                }
+                if self.update_window_open.load(Ordering::Acquire) {
+                    ctx.request_repaint_of(cp_ui::update_window_viewport_id());
                 }
                 // On Windows, NEVER call `ctx.request_repaint()` for a suppressed (`SW_HIDE` or
                 // `IsIconic`) root HWND because `eframe` enters `ControlFlow::Poll` when Win32
@@ -2818,6 +2826,42 @@ impl WindowController for NativeWindowWaker {
     }
 
     fn set_desktop_widget_open(&self, _open: bool) {}
+
+    fn set_update_window_open(&self, open: bool) {
+        self.update_window_open.store(open, Ordering::Release);
+    }
+
+    fn flush_hidden_root_after_secondary_close(&self) {
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 && (self.main_window_hidden.load(Ordering::Acquire) || is_hwnd_iconic(raw))
+            {
+                post_hidden_root_paint(raw);
+                let hwnd_ref = Arc::clone(&self.hwnd_raw);
+                let hidden_ref = Arc::clone(&self.main_window_hidden);
+                let rt = self
+                    .rt_handle
+                    .clone()
+                    .or_else(|| tokio::runtime::Handle::try_current().ok());
+                if let Some(handle) = rt {
+                    handle.spawn(async move {
+                        for delay_ms in [60_u64, 220_u64] {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            let cur = hwnd_ref.load(Ordering::Acquire);
+                            if cur != 0
+                                && (hidden_ref.load(Ordering::Acquire) || is_hwnd_iconic(cur))
+                            {
+                                post_hidden_root_paint(cur);
+                            } else {
+                                return;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
 
     fn schedule_hibernation_trim(&self, release_window_on_close: bool) {
         let trim_gen = self.trim_generation.fetch_add(1, Ordering::AcqRel) + 1;

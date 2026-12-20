@@ -7,7 +7,15 @@ import {
   GEO_RESOURCES,
   buildCoreSpec,
   buildRequestHeaders,
-  validateVersionToken
+  fetchWithRetry,
+  parseSha256SumsForAsset,
+  readCachedBinarySafe,
+  readManifest,
+  shouldResetManifestForTarget,
+  validateClashRsTag,
+  validateClashRsVersionToken,
+  validateVersionToken,
+  writeExclusiveAtomic
 } from './prepare-rust-sidecar.mjs'
 import {
   WORKSPACE_CRATE_NAMES,
@@ -667,6 +675,123 @@ describe('prepare-rust-sidecar.mjs specs, token validation, and GitHub auth head
     expect(linuxAlpha.downloadURL).toBe(
       'https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/mihomo-linux-amd64-compatible-alpha-59a3e21.gz'
     )
+
+    const macClashRs = buildCoreSpec('clash-rs', 'darwin', 'arm64', 'v0.13.0', 'v0.13.0')
+    expect(macClashRs.isRawBinary).toBe(true)
+    expect(macClashRs.targetFile).toBe('clash-rs')
+    expect(macClashRs.downloadURL).toBe(
+      'https://github.com/oxi-proxy/clash-rs/releases/download/v0.13.0/clash-rs-aarch64-apple-darwin'
+    )
+    expect(macClashRs.sha256SumsURL).toBe(
+      'https://github.com/oxi-proxy/clash-rs/releases/download/v0.13.0/SHA256SUMS'
+    )
+
+    const winNightly = buildCoreSpec('clash-rs', 'win32', 'x64', '0.13.0-alpha+sha.07f2781')
+    expect(winNightly.targetFile).toBe('clash-rs.exe')
+    expect(winNightly.releaseTag).toBe('latest')
+    expect(winNightly.downloadURL).toBe(
+      'https://github.com/oxi-proxy/clash-rs/releases/download/latest/clash-rs-x86_64-pc-windows-msvc.exe'
+    )
+
+    const winLatest = buildCoreSpec('clash-rs', 'win32', 'x64', 'latest')
+    expect(winLatest.releaseTag).toBe('latest')
+    expect(winLatest.downloadURL).toBe(
+      'https://github.com/oxi-proxy/clash-rs/releases/download/latest/clash-rs-x86_64-pc-windows-msvc.exe'
+    )
+
+    const taggedPlus = buildCoreSpec('clash-rs', 'linux', 'x64', 'v0.13.0+build.1', 'v0.13.0+build.1')
+    expect(taggedPlus.downloadURL).toBe(
+      'https://github.com/oxi-proxy/clash-rs/releases/download/v0.13.0%2Bbuild.1/clash-rs-x86_64-unknown-linux-gnu'
+    )
+
+    for (const [p, a, bin, asset] of [
+      ['win32', 'x64', 'clash-rs.exe', 'clash-rs-x86_64-pc-windows-msvc.exe'],
+      ['win32', 'ia32', 'clash-rs.exe', 'clash-rs-i686-pc-windows-msvc.exe'],
+      ['win32', 'arm64', 'clash-rs.exe', 'clash-rs-aarch64-pc-windows-msvc.exe'],
+      ['darwin', 'x64', 'clash-rs', 'clash-rs-x86_64-apple-darwin'],
+      ['darwin', 'arm64', 'clash-rs', 'clash-rs-aarch64-apple-darwin'],
+      ['linux', 'x64', 'clash-rs', 'clash-rs-x86_64-unknown-linux-gnu'],
+      ['linux', 'arm64', 'clash-rs', 'clash-rs-aarch64-unknown-linux-gnu']
+    ]) {
+      const spec = buildCoreSpec('clash-rs', p, a, 'v0.13.0', 'v0.13.0')
+      expect(spec.targetFile).toBe(bin)
+      expect(spec.isRawBinary).toBe(true)
+      expect(spec.downloadURL).toBe(
+        `https://github.com/oxi-proxy/clash-rs/releases/download/v0.13.0/${asset}`
+      )
+      expect(spec.sha256SumsURL).toBe(
+        'https://github.com/oxi-proxy/clash-rs/releases/download/v0.13.0/SHA256SUMS'
+      )
+    }
+  })
+
+  it('validates clash-rs tags, +sha versions, and SHA256SUMS strictly', () => {
+    expect(validateClashRsVersionToken('0.13.0-alpha+sha.07f2781')).toBe('0.13.0-alpha+sha.07f2781')
+    expect(() => validateClashRsVersionToken('')).toThrow(/Invalid remote clash-rs version/)
+    expect(() => validateClashRsVersionToken('.')).toThrow(/Invalid remote clash-rs version/)
+    expect(() => validateClashRsVersionToken('-bad')).toThrow(/Invalid remote clash-rs version/)
+    expect(() => validateClashRsVersionToken('../evil')).toThrow(/Invalid remote clash-rs version/)
+    expect(validateClashRsTag('latest')).toBe('latest')
+    expect(validateClashRsTag('v0.13.0')).toBe('v0.13.0')
+    expect(validateClashRsTag('V0.13.0')).toBe('V0.13.0')
+    expect(() => validateClashRsTag('main')).toThrow(/Invalid clash-rs release tag/)
+    expect(() => validateClashRsTag('v')).toThrow(/Invalid clash-rs release tag/)
+    expect(() => validateClashRsTag('v.')).toThrow(/Invalid clash-rs release tag/)
+    expect(() => validateClashRsTag('v-1')).toThrow(/Invalid clash-rs release tag/)
+    expect(() => validateClashRsTag('v1..2')).toThrow(/Invalid clash-rs release tag/)
+
+    const hash = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+    const other = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210'
+    const sums = `${hash.toUpperCase()} *./clash-rs-aarch64-apple-darwin\r\n${hash} ./*clash-rs-x86_64-unknown-linux-gnu\r\n${hash} ./clash-rs-i686-pc-windows-msvc.exe\r\n${hash} ./clash-rs-i686-pc-windows-msvc.exe\r\n${hash} clash-rs-bad\r\n${other} clash-rs-bad\r\n`
+    expect(parseSha256SumsForAsset(sums, 'clash-rs-aarch64-apple-darwin')).toBe(hash)
+    expect(parseSha256SumsForAsset(sums, 'clash-rs-x86_64-unknown-linux-gnu')).toBe(hash)
+    expect(parseSha256SumsForAsset(sums, 'clash-rs-i686-pc-windows-msvc.exe')).toBe(hash)
+    expect(() => parseSha256SumsForAsset(sums, '')).toThrow(/non-empty/)
+    expect(() => parseSha256SumsForAsset(sums, 'clash-rs-bad')).toThrow(/Conflicting duplicate/)
+    expect(() => parseSha256SumsForAsset('not-a-hash clash-rs-aarch64-apple-darwin', 'clash-rs-aarch64-apple-darwin')).toThrow(/Invalid SHA-256/)
+    expect(() => parseSha256SumsForAsset(`${hash.slice(0, 63)} clash-rs-aarch64-apple-darwin`, 'clash-rs-aarch64-apple-darwin')).toThrow(/Invalid SHA-256/)
+    expect(() => parseSha256SumsForAsset(`${hash} ././clash-rs-aarch64-apple-darwin`, 'clash-rs-aarch64-apple-darwin')).toThrow(/not found/)
+    expect(() => parseSha256SumsForAsset(`${hash} **clash-rs-aarch64-apple-darwin`, 'clash-rs-aarch64-apple-darwin')).toThrow(/not found/)
+    expect(() => parseSha256SumsForAsset(`${hash} clash-rs-aarch64-apple-darwin extra`, 'clash-rs-aarch64-apple-darwin')).toThrow(/not found/)
+  })
+
+  it('guards manifest normalization, cross-target resets, safe cache reads, atomic writes, and HTTPS redirects', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-sidecar-test-'))
+    try {
+      const mPath = path.join(tmp, '.sidecar-manifest.json')
+      fs.writeFileSync(mPath, 'null')
+      expect(readManifest(mPath)).toEqual({ platform: '', arch: '', cores: {} })
+      fs.writeFileSync(mPath, '[]')
+      expect(readManifest(mPath)).toEqual({ platform: '', arch: '', cores: {} })
+      fs.writeFileSync(mPath, JSON.stringify({ arch: 'x64', cores: { 'clash-rs': 'v0.13.0' } }))
+      expect(shouldResetManifestForTarget(readManifest(mPath), 'darwin', 'arm64')).toBe(true)
+      expect(shouldResetManifestForTarget({ platform: '', arch: '', cores: {} }, 'darwin', 'arm64')).toBe(false)
+
+      const binPath = path.join(tmp, 'clash-rs')
+      const payload = Buffer.alloc(120 * 1024, 0x41)
+      writeExclusiveAtomic(binPath, payload, true, 'darwin')
+      expect(readCachedBinarySafe(binPath)?.length).toBe(payload.length)
+      if (process.platform !== 'win32') {
+        expect(fs.statSync(binPath).mode & 0o111).not.toBe(0)
+        const symPath = path.join(tmp, 'clash-rs-link')
+        fs.symlinkSync(binPath, symPath)
+        expect(readCachedBinarySafe(symPath)).toBeNull()
+      }
+      expect(readCachedBinarySafe(binPath, { minBytes: 10, maxBytes: 1024 })).toBeNull()
+
+      const origFetch = globalThis.fetch
+      globalThis.fetch = async () =>
+        new Response(null, { status: 302, headers: { location: 'http://evil.example/bin' } })
+      try {
+        await expect(
+          fetchWithRetry('https://github.com/oxi-proxy/clash-rs/releases/latest', { retries: 3 })
+        ).rejects.toThrow(/non-HTTPS redirect/)
+      } finally {
+        globalThis.fetch = origFetch
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
   })
 
   it('validates version.txt strictly against /^v?[0-9A-Za-z._-]+$/', () => {
@@ -697,6 +822,27 @@ describe('prepare-rust-sidecar.mjs specs, token validation, and GitHub auth head
         'https://objects.githubusercontent.com/github-production-release-asset',
         envWithToken
       )
+    ).toEqual({
+      'User-Agent': 'clash-party-rust-builder'
+    })
+    expect(
+      buildRequestHeaders('http://github.com/MetaCubeX/mihomo/releases/latest', envWithToken)
+    ).toEqual({
+      'User-Agent': 'clash-party-rust-builder'
+    })
+    expect(
+      buildRequestHeaders('https://github.com:443/MetaCubeX/mihomo/releases/latest', envWithToken)
+    ).toEqual({
+      'User-Agent': 'clash-party-rust-builder',
+      Authorization: 'Bearer ghs_test_secret_token'
+    })
+    expect(
+      buildRequestHeaders('https://github.com:8443/MetaCubeX/mihomo/releases/latest', envWithToken)
+    ).toEqual({
+      'User-Agent': 'clash-party-rust-builder'
+    })
+    expect(
+      buildRequestHeaders('https://user:pass@github.com/MetaCubeX/mihomo/releases/latest', envWithToken)
     ).toEqual({
       'User-Agent': 'clash-party-rust-builder'
     })

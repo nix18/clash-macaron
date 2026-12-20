@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -59,6 +60,29 @@ const MIHOMO_SMART_MAP = {
   'linux-arm64': 'mihomo-linux-arm64'
 }
 
+const CLASH_RS_LATEST_API_URL =
+  'https://api.github.com/repos/oxi-proxy/clash-rs/releases/latest'
+const CLASH_RS_VERSION_URL =
+  'https://github.com/oxi-proxy/clash-rs/releases/latest/download/version.txt'
+const CLASH_RS_URL_PREFIX = 'https://github.com/oxi-proxy/clash-rs/releases/download'
+const CLASH_RS_VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z._+-]*$/
+const CLASH_RS_TAG_BODY_RE = /^[0-9A-Za-z][0-9A-Za-z._+-]*$/
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/
+const MAX_CACHED_BINARY_BYTES = 512 * 1024 * 1024
+const MAX_TEXT_RESPONSE_BYTES = 16 * 1024 * 1024
+const MAX_FETCH_REDIRECTS = 5
+const MIN_RAW_BINARY_BYTES = 100 * 1024
+
+const CLASH_RS_MAP = {
+  'win32-x64': 'clash-rs-x86_64-pc-windows-msvc.exe',
+  'win32-ia32': 'clash-rs-i686-pc-windows-msvc.exe',
+  'win32-arm64': 'clash-rs-aarch64-pc-windows-msvc.exe',
+  'darwin-x64': 'clash-rs-x86_64-apple-darwin',
+  'darwin-arm64': 'clash-rs-aarch64-apple-darwin',
+  'linux-x64': 'clash-rs-x86_64-unknown-linux-gnu',
+  'linux-arm64': 'clash-rs-aarch64-unknown-linux-gnu'
+}
+
 export const GEO_RESOURCES = [
   {
     file: 'country.mmdb',
@@ -97,6 +121,72 @@ export function validateVersionToken(rawVersion, label = 'version.txt') {
   return trimmed
 }
 
+export function validateClashRsVersionToken(rawVersion, label = 'clash-rs version.txt') {
+  const trimmed = typeof rawVersion === 'string' ? rawVersion.trim() : ''
+  if (!trimmed || trimmed.length > 96 || !CLASH_RS_VERSION_RE.test(trimmed) || trimmed.includes('..')) {
+    throw new Error(
+      `Invalid remote clash-rs version token from ${label}: ${JSON.stringify(String(rawVersion).slice(0, 120))}`
+    )
+  }
+  return trimmed
+}
+
+export function validateClashRsTag(rawTag) {
+  const trimmed = typeof rawTag === 'string' ? rawTag.trim() : ''
+  const isLatest = trimmed === 'latest'
+  const isVersionTag =
+    (trimmed.startsWith('v') || trimmed.startsWith('V')) &&
+    trimmed.length >= 2 &&
+    CLASH_RS_TAG_BODY_RE.test(trimmed.slice(1))
+  if ((!isLatest && !isVersionTag) || trimmed.length > 96 || trimmed.includes('..')) {
+    throw new Error(
+      `Invalid clash-rs release tag: ${JSON.stringify(String(rawTag).slice(0, 120))}`
+    )
+  }
+  return trimmed
+}
+
+export function parseSha256SumsForAsset(sumsText, assetName) {
+  if (typeof sumsText !== 'string') {
+    throw new Error('SHA256SUMS content must be a string')
+  }
+  const target = typeof assetName === 'string' ? assetName.trim() : ''
+  if (!target) {
+    throw new Error('Asset name must be non-empty when parsing SHA256SUMS')
+  }
+  let found = null
+  for (const line of sumsText.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const parts = trimmed.split(/\s+/)
+    if (parts.length !== 2) continue
+    const [digest, rawName] = parts
+    let cleanName = rawName
+    if (cleanName.startsWith('*./')) cleanName = cleanName.slice(3)
+    else if (cleanName.startsWith('./*')) cleanName = cleanName.slice(3)
+    else if (cleanName.startsWith('./')) cleanName = cleanName.slice(2)
+    else if (cleanName.startsWith('*')) cleanName = cleanName.slice(1)
+    if (cleanName === target) {
+      const lower = digest.toLowerCase()
+      if (!SHA256_HEX_RE.test(lower)) {
+        throw new Error(`Invalid SHA-256 digest for "${target}" in SHA256SUMS`)
+      }
+      if (found && found !== lower) {
+        throw new Error(`Conflicting duplicate SHA-256 digests for "${target}" in SHA256SUMS`)
+      }
+      found = lower
+    }
+  }
+  if (!found) {
+    throw new Error(`SHA-256 digest for "${target}" not found in SHA256SUMS`)
+  }
+  return found
+}
+
+function sha256Hex(buffer) {
+  return crypto.createHash('sha256').update(buffer).digest('hex')
+}
+
 export function buildRequestHeaders(url, env = process.env) {
   const headers = {
     'User-Agent': 'clash-party-rust-builder'
@@ -104,8 +194,14 @@ export function buildRequestHeaders(url, env = process.env) {
   const token = typeof env?.GITHUB_TOKEN === 'string' ? env.GITHUB_TOKEN.trim() : ''
   if (token) {
     try {
-      const { hostname } = new URL(url)
-      if (GITHUB_AUTH_HOSTS.has(hostname)) {
+      const { protocol, hostname, port, username, password } = new URL(url)
+      if (
+        protocol === 'https:' &&
+        (port === '' || port === '443') &&
+        !username &&
+        !password &&
+        GITHUB_AUTH_HOSTS.has(hostname)
+      ) {
         headers.Authorization = `Bearer ${token}`
       }
     } catch {
@@ -193,7 +289,12 @@ export function parsePrepareArgs(argv) {
   }
 
   const targetKey = `${options.platform}-${options.arch}`
-  if (!MIHOMO_MAP[targetKey] || !MIHOMO_ALPHA_MAP[targetKey] || !MIHOMO_SMART_MAP[targetKey]) {
+  if (
+    !MIHOMO_MAP[targetKey] ||
+    !CLASH_RS_MAP[targetKey] ||
+    !MIHOMO_ALPHA_MAP[targetKey] ||
+    !MIHOMO_SMART_MAP[targetKey]
+  ) {
     throw new Error(`Unsupported platform-arch combination: "${targetKey}"`)
   }
 
@@ -207,29 +308,101 @@ export function parsePrepareArgs(argv) {
   return options
 }
 
-async function fetchWithRetry(url, { retries = 3, timeoutMs = 90_000, responseType = 'buffer' }) {
+async function readResponseWithCap(response, maxBytes) {
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const ab = await response.arrayBuffer()
+    if (ab.byteLength > maxBytes) {
+      throw new Error(`Response exceeded max allowed size (${ab.byteLength} > ${maxBytes} bytes)`)
+    }
+    return Buffer.from(ab)
+  }
+  const reader = response.body.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      const chunk = Buffer.from(value)
+      total += chunk.length
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new Error(`Response exceeded max allowed size (> ${maxBytes} bytes)`)
+      }
+      chunks.push(chunk)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks, total)
+}
+
+export async function fetchWithRetry(
+  url,
+  { retries = 3, timeoutMs = 90_000, responseType = 'buffer', maxBytes } = {}
+) {
+  const cap =
+    typeof maxBytes === 'number' && maxBytes > 0
+      ? maxBytes
+      : responseType === 'text'
+        ? MAX_TEXT_RESPONSE_BYTES
+        : MAX_CACHED_BINARY_BYTES
   let lastError = null
 
   for (let attempt = 1; attempt <= retries; attempt += 1) {
     try {
-      const response = await fetch(url, {
-        method: 'GET',
-        redirect: 'follow',
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: buildRequestHeaders(url)
-      })
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status} ${response.statusText} for "${url}"`)
+      let currentUrl = url
+      let response = null
+      for (let hop = 0; hop <= MAX_FETCH_REDIRECTS; hop += 1) {
+        const parsed = new URL(currentUrl)
+        if (parsed.protocol !== 'https:') {
+          const policyErr = new Error(`Refusing non-HTTPS URL "${currentUrl}"`)
+          policyErr.noRetry = true
+          throw policyErr
+        }
+        response = await fetch(currentUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: buildRequestHeaders(currentUrl)
+        })
+        if (
+          response.status >= 300 &&
+          response.status < 400 &&
+          response.headers.get('location')
+        ) {
+          await response.body?.cancel?.().catch(() => {})
+          if (hop === MAX_FETCH_REDIRECTS) {
+            const tooManyErr = new Error(`Too many redirects for "${url}"`)
+            tooManyErr.noRetry = true
+            throw tooManyErr
+          }
+          const nextUrl = new URL(response.headers.get('location'), currentUrl)
+          if (nextUrl.protocol !== 'https:') {
+            const policyErr = new Error(`Refusing non-HTTPS redirect target "${nextUrl.toString()}"`)
+            policyErr.noRetry = true
+            throw policyErr
+          }
+          currentUrl = nextUrl.toString()
+          continue
+        }
+        break
       }
 
+      if (!response || !response.ok) {
+        throw new Error(
+          `HTTP ${response ? `${response.status} ${response.statusText}` : 'no response'} for "${url}"`
+        )
+      }
+      const buf = await readResponseWithCap(response, cap)
       if (responseType === 'text') {
-        return (await response.text()).trim()
+        return buf.toString('utf-8').trim()
       }
-
-      const arrayBuffer = await response.arrayBuffer()
-      return Buffer.from(arrayBuffer)
+      return buf
     } catch (error) {
+      if (error && error.noRetry) {
+        throw error
+      }
       lastError = error
       const msg = error instanceof Error ? error.message : String(error)
       console.warn(`[prepare-rust-sidecar] Attempt ${attempt}/${retries} failed for ${url}: ${msg}`)
@@ -333,9 +506,20 @@ async function extractGunzipFile(gzPath, outputPath) {
   }
 }
 
-function readManifest(manifestPath) {
+export function readManifest(manifestPath) {
   try {
-    return JSON.parse(fs.readFileSync(manifestPath, 'utf-8'))
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { platform: '', arch: '', cores: {} }
+    }
+    return {
+      platform: typeof parsed.platform === 'string' ? parsed.platform : '',
+      arch: typeof parsed.arch === 'string' ? parsed.arch : '',
+      cores:
+        parsed.cores && typeof parsed.cores === 'object' && !Array.isArray(parsed.cores)
+          ? parsed.cores
+          : {}
+    }
   } catch {
     return { platform: '', arch: '', cores: {} }
   }
@@ -346,11 +530,40 @@ function writeManifest(manifestPath, manifest) {
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf-8')
 }
 
-export function buildCoreSpec(kind, targetPlatform, targetArch, version) {
-  const safeVersion = validateVersionToken(version, `${kind} version.txt`)
+export function buildCoreSpec(kind, targetPlatform, targetArch, version, releaseTag) {
   const key = `${targetPlatform}-${targetArch}`
   const isWin = targetPlatform === 'win32'
   const ext = isWin ? 'zip' : 'gz'
+
+  if (kind === 'clash-rs') {
+    const safeVersion = validateClashRsVersionToken(version, 'clash-rs version.txt')
+    const rawTag =
+      releaseTag ||
+      (safeVersion === 'latest' || safeVersion.includes('+')
+        ? 'latest'
+        : safeVersion.startsWith('v') || safeVersion.startsWith('V')
+          ? safeVersion
+          : `v${safeVersion}`)
+    const safeTag = validateClashRsTag(rawTag)
+    const assetName = CLASH_RS_MAP[key]
+    if (!assetName) {
+      throw new Error(`Unsupported clash-rs target: "${key}"`)
+    }
+    const encodedTag = encodeURIComponent(safeTag)
+    return {
+      name: 'clash-rs',
+      version: safeVersion,
+      releaseTag: safeTag,
+      isRawBinary: true,
+      targetFile: `clash-rs${isWin ? '.exe' : ''}`,
+      expectedEntry: assetName,
+      archiveName: assetName,
+      downloadURL: `${CLASH_RS_URL_PREFIX}/${encodedTag}/${assetName}`,
+      sha256SumsURL: `${CLASH_RS_URL_PREFIX}/${encodedTag}/SHA256SUMS`
+    }
+  }
+
+  const safeVersion = validateVersionToken(version, `${kind} version.txt`)
 
   if (kind === 'mihomo') {
     const assetBase = MIHOMO_MAP[key]
@@ -394,14 +607,155 @@ export function buildCoreSpec(kind, targetPlatform, targetArch, version) {
   throw new Error(`Unknown sidecar core kind: "${String(kind)}"`)
 }
 
+export function readCachedBinarySafe(
+  filePath,
+  { minBytes = MIN_RAW_BINARY_BYTES, maxBytes = MAX_CACHED_BINARY_BYTES } = {}
+) {
+  let fd = -1
+  try {
+    const lst = fs.lstatSync(filePath)
+    if (!lst.isFile() || lst.isSymbolicLink() || lst.size < minBytes || lst.size > maxBytes) {
+      return null
+    }
+    const readFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)
+    fd = fs.openSync(filePath, readFlags)
+    const fst = fs.fstatSync(fd)
+    if (
+      !fst.isFile() ||
+      fst.dev !== lst.dev ||
+      fst.ino !== lst.ino ||
+      fst.size < minBytes ||
+      fst.size > maxBytes
+    ) {
+      return null
+    }
+    const chunks = []
+    let total = 0
+    const buf = Buffer.allocUnsafe(64 * 1024)
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null)
+      if (n === 0) break
+      total += n
+      if (total > maxBytes) {
+        return null
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)))
+    }
+    if (total < minBytes) {
+      return null
+    }
+    return Buffer.concat(chunks, total)
+  } catch {
+    return null
+  } finally {
+    if (fd >= 0) {
+      fs.closeSync(fd)
+    }
+  }
+}
+
+export function writeExclusiveAtomic(destPath, bytes, makeExec, targetPlatform = process.platform) {
+  const parentDir = path.dirname(destPath)
+  fs.mkdirSync(parentDir, { recursive: true })
+  const nonce = crypto.randomBytes(8).toString('hex')
+  const partPath = `${destPath}.part-${process.pid}-${nonce}`
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW || 0)
+  let created = false
+  let hasBackup = false
+  const candidateBackup = `${destPath}.bak-${process.pid}-${nonce}`
+  try {
+    const fd = fs.openSync(partPath, flags, makeExec ? 0o755 : 0o644)
+    created = true
+    try {
+      fs.writeFileSync(fd, bytes)
+      if (makeExec && targetPlatform !== 'win32' && typeof fs.fchmodSync === 'function') {
+        fs.fchmodSync(fd, 0o755)
+      }
+      if (typeof fs.fsyncSync === 'function') {
+        fs.fsyncSync(fd)
+      }
+    } finally {
+      fs.closeSync(fd)
+    }
+    if (process.platform === 'win32') {
+      let destExists = false
+      try {
+        fs.lstatSync(destPath)
+        destExists = true
+      } catch {
+        destExists = false
+      }
+      if (destExists) {
+        fs.renameSync(destPath, candidateBackup)
+        hasBackup = true
+      }
+    }
+    try {
+      fs.renameSync(partPath, destPath)
+      created = false
+    } catch (installErr) {
+      if (hasBackup) {
+        try {
+          fs.renameSync(candidateBackup, destPath)
+          hasBackup = false
+        } catch {
+          // Keep `candidateBackup` untouched so caller does not lose the prior binary.
+        }
+      }
+      throw installErr
+    }
+  } finally {
+    if (created) {
+      fs.rmSync(partPath, { force: true })
+    }
+  }
+  if (hasBackup) {
+    try {
+      fs.rmSync(candidateBackup, { force: true })
+    } catch {
+      // Best-effort cleanup; new verified binary is already installed at `destPath`.
+    }
+  }
+}
+
+export function shouldResetManifestForTarget(prevManifest, targetPlatform, targetArch) {
+  const cores =
+    prevManifest && prevManifest.cores && typeof prevManifest.cores === 'object'
+      ? prevManifest.cores
+      : {}
+  const hasPrevMetadata = Boolean(
+    prevManifest?.platform || prevManifest?.arch || Object.keys(cores).length > 0
+  )
+  return (
+    hasPrevMetadata &&
+    (prevManifest.platform !== targetPlatform || prevManifest.arch !== targetArch)
+  )
+}
+
+function ensureSafeCacheDir(cacheDir) {
+  fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+  const st = fs.lstatSync(cacheDir)
+  if (!st.isDirectory() || st.isSymbolicLink()) {
+    throw new Error(`Refusing unsafe cache directory (symlink or non-directory): ${cacheDir}`)
+  }
+  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+    throw new Error(`Refusing cache directory owned by another user: ${cacheDir}`)
+  }
+}
+
 async function prepareSingleCore(spec, options, sidecarDir, manifest) {
   const targetPath = path.join(sidecarDir, spec.targetFile)
   const isSameTarget =
     manifest.platform === options.platform &&
     manifest.arch === options.arch &&
-    manifest.cores?.[spec.name] === spec.version
+    manifest.cores?.[spec.name] === (spec.isRawBinary ? spec.releaseTag : spec.version) &&
+    (!spec.isRawBinary || spec.releaseTag !== 'latest')
 
-  if (!options.force && isSameTarget && isUsableCachedFile(targetPath, 100 * 1024)) {
+  if (!options.force && isSameTarget && isUsableCachedFile(targetPath, MIN_RAW_BINARY_BYTES)) {
     logInfo(`[CACHE HIT] ${spec.targetFile} (${spec.version})`)
     return
   }
@@ -413,6 +767,58 @@ async function prepareSingleCore(spec, options, sidecarDir, manifest) {
     spec.name,
     spec.archiveName
   )
+
+  if (spec.isRawBinary) {
+    if (!spec.sha256SumsURL) {
+      throw new Error(`Missing sha256SumsURL for raw binary sidecar "${spec.name}"`)
+    }
+    const sumsText = await fetchWithRetry(spec.sha256SumsURL, {
+      retries: options.retries,
+      timeoutMs: options.timeoutMs,
+      responseType: 'text'
+    })
+    const expectedSha = parseSha256SumsForAsset(sumsText, spec.archiveName)
+
+    ensureSafeCacheDir(options.cacheDir)
+    let data = null
+    if (!options.force) {
+      const cached = readCachedBinarySafe(archiveCachePath)
+      if (cached) {
+        if (sha256Hex(cached) === expectedSha) {
+          logInfo(`Reusing cached verified binary ${spec.archiveName}`)
+          data = cached
+        } else {
+          logInfo(`Cached ${spec.archiveName} failed SHA-256 check; re-downloading`)
+        }
+      }
+    }
+
+    if (!data) {
+      logInfo(`Downloading ${spec.name} (${spec.version}) from ${spec.downloadURL}`)
+      data = await fetchWithRetry(spec.downloadURL, {
+        retries: options.retries,
+        timeoutMs: options.timeoutMs,
+        responseType: 'buffer',
+        maxBytes: MAX_CACHED_BINARY_BYTES
+      })
+      if (data.length < MIN_RAW_BINARY_BYTES) {
+        throw new Error(
+          `Downloaded ${spec.archiveName} is unexpectedly small (${data.length} bytes)`
+        )
+      }
+      const actualSha = sha256Hex(data)
+      if (actualSha !== expectedSha) {
+        throw new Error(
+          `SHA-256 mismatch for ${spec.archiveName}: expected ${expectedSha}, got ${actualSha}`
+        )
+      }
+      writeExclusiveAtomic(archiveCachePath, data, false, options.platform)
+    }
+
+    writeExclusiveAtomic(targetPath, data, true, options.platform)
+    logInfo(`Prepared verified sidecar -> ${targetPath}`)
+    return
+  }
 
   if (options.force || !isUsableCachedFile(archiveCachePath, 100 * 1024)) {
     logInfo(`Downloading ${spec.name} (${spec.version}) from ${spec.downloadURL}`)
@@ -482,15 +888,19 @@ export async function prepareRustSidecar(rawOptions = {}) {
   const manifestPath = path.join(sidecarDir, '.sidecar-manifest.json')
   const prevManifest = readManifest(manifestPath)
 
+  const targetChanged = shouldResetManifestForTarget(
+    prevManifest,
+    options.platform,
+    options.arch
+  )
   // If switching target platform/arch into the same sidecarDir, clear stale opposite-OS binaries
-  if (
-    prevManifest.platform &&
-    (prevManifest.platform !== options.platform || prevManifest.arch !== options.arch) &&
-    fs.existsSync(sidecarDir)
-  ) {
+  // and remove the old manifest immediately so partial failures never leave poisoned cache metadata.
+  if (targetChanged && fs.existsSync(sidecarDir)) {
     for (const staleName of [
       'mihomo',
       'mihomo.exe',
+      'clash-rs',
+      'clash-rs.exe',
       'mihomo-alpha',
       'mihomo-alpha.exe',
       'mihomo-smart',
@@ -498,6 +908,7 @@ export async function prepareRustSidecar(rawOptions = {}) {
     ]) {
       fs.rmSync(path.join(sidecarDir, staleName), { force: true })
     }
+    fs.rmSync(manifestPath, { force: true })
   }
 
   logInfo(
@@ -507,7 +918,7 @@ export async function prepareRustSidecar(rawOptions = {}) {
   const nextManifest = {
     platform: options.platform,
     arch: options.arch,
-    cores: { ...(prevManifest.cores || {}) }
+    cores: targetChanged ? {} : { ...(prevManifest.cores || {}) }
   }
 
   const releaseVersion = validateVersionToken(
@@ -523,6 +934,41 @@ export async function prepareRustSidecar(rawOptions = {}) {
   nextManifest.cores.mihomo = releaseVersion
 
   if (!options.minimal) {
+    let clashRsTag = null
+    try {
+      const releaseJson = JSON.parse(
+        await fetchWithRetry(CLASH_RS_LATEST_API_URL, {
+          retries: options.retries,
+          timeoutMs: options.timeoutMs,
+          responseType: 'text'
+        })
+      )
+      clashRsTag = validateClashRsTag(releaseJson?.tag_name)
+    } catch (err) {
+      logInfo(
+        `Falling back to clash-rs version.txt (${err instanceof Error ? err.message : String(err)})`
+      )
+    }
+    const clashRsVersion = clashRsTag
+      ? validateClashRsVersionToken(clashRsTag, 'clash-rs releases/latest')
+      : validateClashRsVersionToken(
+          await fetchWithRetry(CLASH_RS_VERSION_URL, {
+            retries: options.retries,
+            timeoutMs: options.timeoutMs,
+            responseType: 'text'
+          }),
+          'clash-rs version.txt'
+        )
+    const clashRsSpec = buildCoreSpec(
+      'clash-rs',
+      options.platform,
+      options.arch,
+      clashRsVersion,
+      clashRsTag || undefined
+    )
+    await prepareSingleCore(clashRsSpec, options, sidecarDir, prevManifest)
+    nextManifest.cores['clash-rs'] = clashRsSpec.releaseTag
+
     const alphaVersion = validateVersionToken(
       await fetchWithRetry(MIHOMO_ALPHA_VERSION_URL, {
         retries: options.retries,

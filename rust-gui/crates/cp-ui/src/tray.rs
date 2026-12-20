@@ -1368,6 +1368,7 @@ impl TrayCoreState {
             && next_key.floating == self.last_sync_key.floating
             && next_key.desktop_widget == self.last_sync_key.desktop_widget
             && next_key.is_elevated == self.last_sync_key.is_elevated
+            && next_key.core_op_busy == self.last_sync_key.core_op_busy
             && next_key.proxy_in_tray == self.last_sync_key.proxy_in_tray
             && next_key.show_current_proxy_in_tray == self.last_sync_key.show_current_proxy_in_tray
             && next_key.proxy_group_style == self.last_sync_key.proxy_group_style
