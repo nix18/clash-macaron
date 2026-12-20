@@ -344,6 +344,7 @@ fn init_tracing(data_dir: &Path, disable_file_log: bool) {
         .try_init();
 }
 
+#[cfg(not(target_os = "macos"))]
 fn load_fallback_embedded_icon() -> Option<(Vec<u8>, u32, u32)> {
     const EMBEDDED_ICO: &[u8] = include_bytes!("../../../assets/icons/icon.ico");
     let img = image::load_from_memory(EMBEDDED_ICO).ok()?.into_rgba8();
@@ -2080,7 +2081,7 @@ struct NativeWindowWaker {
     cached_system_theme: AtomicU8,
     #[cfg(target_os = "macos")]
     macos_hibernated_shrunk: AtomicBool,
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     tray_sync_pending: AtomicBool,
     last_widget_visible: AtomicBool,
     widget_ui_scale_bits: AtomicU32,
@@ -2106,7 +2107,7 @@ impl NativeWindowWaker {
             cached_system_theme: AtomicU8::new(0),
             #[cfg(target_os = "macos")]
             macos_hibernated_shrunk: AtomicBool::new(false),
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             tray_sync_pending: AtomicBool::new(false),
             last_widget_visible: AtomicBool::new(false),
             widget_ui_scale_bits: AtomicU32::new(1.0_f32.to_bits()),
@@ -2119,7 +2120,7 @@ impl NativeWindowWaker {
         self.main_window_hidden.load(Ordering::Acquire)
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     fn clear_tray_sync_pending(&self) {
         self.tray_sync_pending.store(false, Ordering::Release);
     }
@@ -2142,7 +2143,7 @@ impl NativeWindowWaker {
 
     fn set_egui_ctx(&self, ctx: egui::Context) {
         self.cache_system_theme(ctx.system_theme());
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         self.tray_sync_pending.store(false, Ordering::Release);
         #[cfg(target_os = "macos")]
         macos_native::set_edit_egui_ctx(ctx.clone());
@@ -2297,7 +2298,7 @@ impl WindowController for NativeWindowWaker {
         self.trim_generation.fetch_add(1, Ordering::AcqRel);
         self.visible_flag.store(true, Ordering::Release);
         self.main_window_hidden.store(false, Ordering::Release);
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         self.tray_sync_pending.store(false, Ordering::Release);
         self.last_show_ms.store(now_unix_ms(), Ordering::Release);
         {
@@ -2380,9 +2381,10 @@ impl WindowController for NativeWindowWaker {
             w.open_command_palette_requested = false;
             w.hide_window_requested = true;
             let show_widget = w.app_config.show_desktop_widget;
-            // On Windows, both Floating Capsule and Desktop Widget run as pure-native Win32
-            // layered windows decoupled from egui/OpenGL, so hiding main always hibernates.
-            let hibernate = cfg!(windows) || (!show_widget && !w.app_config.show_floating_window);
+            // On Windows and macOS, both Floating Capsule and Desktop Widget run as pure-native
+            // OS windows decoupled from egui/OpenGL, so hiding main always hibernates.
+            let hibernate = cfg!(any(windows, target_os = "macos"))
+                || (!show_widget && !w.app_config.show_floating_window);
             self.last_widget_visible
                 .store(show_widget, Ordering::Release);
             self.ui_hibernating.store(hibernate, Ordering::Release);
@@ -2481,10 +2483,10 @@ impl WindowController for NativeWindowWaker {
                 s.show_window_requested || s.open_command_palette_requested || s.quit_requested;
             let show_desktop_widget = s.app_config.show_desktop_widget;
             let show_floating_window = s.app_config.show_floating_window;
-            let needs_secondary_viewport =
-                !cfg!(windows) && (show_desktop_widget || show_floating_window);
+            let needs_secondary_viewport = !cfg!(any(windows, target_os = "macos"))
+                && (show_desktop_widget || show_floating_window);
 
-            let widget_vis_changed = !cfg!(windows)
+            let widget_vis_changed = !cfg!(any(windows, target_os = "macos"))
                 && self.last_widget_visible.load(Ordering::Acquire) != show_desktop_widget;
             if should_force_wake || widget_vis_changed {
                 self.ui_hibernating.store(false, Ordering::Release);
@@ -2493,10 +2495,10 @@ impl WindowController for NativeWindowWaker {
                 self.ui_hibernating.store(false, Ordering::Release);
             }
 
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             let tray_sync_wake = self.ui_hibernating.load(Ordering::Acquire)
                 && !self.tray_sync_pending.swap(true, Ordering::AcqRel);
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             let tray_sync_wake = false;
 
             if should_force_wake
@@ -2508,7 +2510,8 @@ impl WindowController for NativeWindowWaker {
                 let prev_vis = self
                     .last_widget_visible
                     .swap(show_desktop_widget, Ordering::AcqRel);
-                let edge_changed = !cfg!(windows) && prev_vis != show_desktop_widget;
+                let edge_changed =
+                    !cfg!(any(windows, target_os = "macos")) && prev_vis != show_desktop_widget;
                 Some((
                     should_force_wake,
                     show_desktop_widget,
@@ -2547,7 +2550,8 @@ impl WindowController for NativeWindowWaker {
 
         if let Ok(guard) = self.egui_ctx.lock() {
             if let Some(ctx) = guard.as_ref() {
-                if !cfg!(windows) && (show_desktop_widget || edge_changed) {
+                if !cfg!(any(windows, target_os = "macos")) && (show_desktop_widget || edge_changed)
+                {
                     ctx.request_repaint_of(cp_ui::desktop_widget::desktop_widget_viewport_id());
                 }
                 // On Windows, NEVER call `ctx.request_repaint()` for a suppressed (`SW_HIDE` or
@@ -2563,7 +2567,7 @@ impl WindowController for NativeWindowWaker {
                         || edge_changed
                         || tray_sync_wake
                         || !root_suppressed
-                        || (!cfg!(windows) && show_floating_window))
+                        || (!cfg!(any(windows, target_os = "macos")) && show_floating_window))
                 {
                     ctx.request_repaint();
                 }
@@ -2810,6 +2814,7 @@ impl WindowController for NativeWindowWaker {
     }
 
     fn trim_memory(&self) {
+        cp_core::geoip::clear_caches();
         cp_core::trim_current_process_working_set();
     }
 
@@ -2832,9 +2837,9 @@ impl WindowController for NativeWindowWaker {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 type ShellTraySlot = Arc<Mutex<Option<cp_ui::tray::SystemTrayController>>>;
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 type ShellTraySlot = Option<cp_ui::tray::SystemTrayController>;
 
 /// Lightweight root `eframe::App` shell bridging `ClashPartyNativeApp`, `SystemTrayController`,
@@ -2893,11 +2898,11 @@ impl ClashPartyAppShell {
     }
 
     fn drop_tray(&mut self) {
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Ok(mut guard) = self.tray.lock() {
             *guard = None;
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             self.tray = None;
         }
@@ -2915,6 +2920,8 @@ impl ClashPartyAppShell {
         // Hide floating capsule, desktop widget, and remove OS tray icon promptly
         self.floating_capsule.sync(false, true);
         self.desktop_widget.sync(false, true);
+        self.floating_capsule.shutdown();
+        self.desktop_widget.shutdown();
         self.drop_tray();
 
         if let Err(err) = cp_core::save_window_state(&self.data_dir, &self.last_window_state) {
@@ -2987,7 +2994,7 @@ impl eframe::App for ClashPartyAppShell {
             self.capture_viewport_geometry(ctx);
         }
 
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         self.win_waker.clear_tray_sync_pending();
 
         let (
@@ -2999,17 +3006,17 @@ impl eframe::App for ClashPartyAppShell {
             release_on_close,
         ) = {
             let snap = self.core.snapshot.read();
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             if let Ok(mut guard) = self.tray.lock() {
                 if let Some(tray) = guard.as_mut() {
-                    if is_hibernating {
+                    if is_hibernating && !cfg!(target_os = "macos") {
                         tray.notify_background_sync();
                     } else {
                         tray.sync_from_snapshot(&snap);
                     }
                 }
             }
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             if let Some(tray) = self.tray.as_mut() {
                 tray.sync_from_snapshot(&snap);
             }
@@ -3214,7 +3221,8 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         )
     };
     let initial_hibernating = !initial_visible
-        && (cfg!(windows) || (!app_cfg.show_desktop_widget && !app_cfg.show_floating_window));
+        && (cfg!(any(windows, target_os = "macos"))
+            || (!app_cfg.show_desktop_widget && !app_cfg.show_floating_window));
     ui_hibernating.store(initial_hibernating, Ordering::Release);
 
     let win_waker = Arc::new(NativeWindowWaker::new(
@@ -3238,18 +3246,18 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         Arc::clone(&win_ctrl_dyn),
     );
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let shared_tray_slot: ShellTraySlot = Arc::new(Mutex::new(None));
 
-    // Unified background state synchronizer: drives floating capsule, Windows native desktop
-    // widget, dedicated tray threads, and main window wakeup/close even while hibernated.
+    // Unified background state synchronizer: drives floating capsule, native desktop
+    // widget, tray updates, and main window wakeup/close even while hibernated.
     let background_sync: Arc<dyn Fn() + Send + Sync> = {
         let snap_ref = Arc::clone(&core.snapshot);
         let waker_ref = Arc::clone(&win_waker);
         let hibernating_ref = Arc::clone(&ui_hibernating);
         let capsule_ref = floating_capsule.clone();
         let widget_ref = desktop_widget.clone();
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let tray_slot_ref = Arc::clone(&shared_tray_slot);
 
         Arc::new(move || {
@@ -3272,7 +3280,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
             let mut wid = widget_ref.clone();
             wid.sync(show_desktop_widget, is_dark);
 
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             if let Ok(guard) = tray_slot_ref.lock() {
                 if let Some(tray) = guard.as_ref() {
                     tray.notify_background_sync();
@@ -3283,11 +3291,11 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 waker_ref.request_close();
             } else if show_req || palette_req {
                 waker_ref.show_and_focus();
-            } else if !cfg!(windows) && show_desktop_widget {
+            } else if !cfg!(any(windows, target_os = "macos")) && show_desktop_widget {
                 hibernating_ref.store(false, Ordering::Release);
                 waker_ref.request_repaint();
             } else if !hibernating_ref.load(Ordering::Acquire)
-                || !cfg!(any(windows, target_os = "linux"))
+                || !cfg!(any(windows, target_os = "linux", target_os = "macos"))
             {
                 waker_ref.request_repaint();
             }
@@ -3386,7 +3394,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                         if show_req
                             || palette_req
                             || quit_req
-                            || (!cfg!(windows) && show_desktop_widget)
+                            || (!cfg!(any(windows, target_os = "macos")) && show_desktop_widget)
                             || state_changed
                         {
                             bg_watchdog();
@@ -3421,10 +3429,9 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        // Keep `transparent(true)` so glutin sets `kCGLCPSurfaceOpacity = 0` on the shared
-        // OpenGL context (eliminating dark corners on floating pill & desktop widget viewports),
-        // while keeping `decorations(true)` so macOS renders native outer rounded corners.
-        viewport = viewport.with_transparent(true).with_decorations(true);
+        // Floating pill and desktop widget now run as native AppKit transparent NSPanels,
+        // so the opaque main window no longer needs a transparent OpenGL surface config.
+        viewport = viewport.with_decorations(true);
         if !app_cfg.use_window_frame {
             // Omit `with_titlebar_shown(false)` so winit constructs `Titled | FullSizeContentView`
             // directly without a startup `Borderless -> Titled` styleMask flip.
@@ -3445,6 +3452,8 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         }
     }
 
+    // macOS uses the `.app` bundle's `icon.icns` natively, avoiding a 1 MB RGBA icon buffer.
+    #[cfg(not(target_os = "macos"))]
     if let Some((rgba, width, height)) =
         cp_ui::load_app_icon_rgba().or_else(load_fallback_embedded_icon)
     {
@@ -3468,7 +3477,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
     let hibernating_for_creator = Arc::clone(&ui_hibernating);
     let mut capsule_for_creator = floating_capsule;
     let mut widget_for_creator = desktop_widget;
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let tray_slot_for_creator = Arc::clone(&shared_tray_slot);
 
     #[cfg(target_os = "macos")]
@@ -3544,14 +3553,14 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
             capsule_for_creator.sync(init_floating, init_dark);
             widget_for_creator.sync(init_desktop_widget, init_dark);
 
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             let shell_tray = {
                 if let Ok(mut guard) = tray_slot_for_creator.lock() {
                     *guard = tray_opt;
                 }
                 tray_slot_for_creator
             };
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             let shell_tray = tray_opt;
 
             let inner = cp_ui::ClashPartyNativeApp::new(
@@ -3572,11 +3581,12 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
             };
             if initial_hide_guard_frames > 0 {
                 hibernating_for_creator.store(
-                    cfg!(windows) || (!init_desktop_widget && !init_floating),
+                    cfg!(any(windows, target_os = "macos"))
+                        || (!init_desktop_widget && !init_floating),
                     Ordering::Release,
                 );
                 win_ctrl_for_creator.hide_to_tray(init_release_on_close);
-                if !cfg!(windows) && init_desktop_widget {
+                if !cfg!(any(windows, target_os = "macos")) && init_desktop_widget {
                     win_ctrl_for_creator.request_repaint();
                 }
             }
@@ -3927,14 +3937,17 @@ mod tests {
     fn main_window_hidden_tracks_silent_start_independently_of_floating_pill() {
         let snap = cp_ui::tray::SharedUiSnapshot::default();
         snap.write().app_config.show_floating_window = true;
-        let hib = Arc::new(AtomicBool::new(cfg!(windows)));
+        let hib = Arc::new(AtomicBool::new(cfg!(any(windows, target_os = "macos"))));
         let waker = NativeWindowWaker::new(false, Arc::clone(&hib), Arc::clone(&snap), None);
 
         assert!(waker.is_main_window_hidden());
 
         waker.hide_to_tray(false);
         assert!(waker.is_main_window_hidden());
-        assert_eq!(hib.load(Ordering::Acquire), cfg!(windows));
+        assert_eq!(
+            hib.load(Ordering::Acquire),
+            cfg!(any(windows, target_os = "macos"))
+        );
 
         waker.show_and_focus();
         assert!(!waker.is_main_window_hidden());
@@ -4194,18 +4207,18 @@ mod tests {
 
         waker.hide_to_tray(false);
         assert!(waker.is_main_window_hidden());
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
             assert!(
                 hib.load(Ordering::Acquire),
-                "Windows native Win32 desktop widget must allow immediate ui_hibernating == true"
+                "native OS desktop widget on Windows/macOS must allow immediate ui_hibernating == true"
             );
-            // Steady-state repaint while hibernated on Windows stays hibernated
+            // Steady-state repaint while hibernated stays hibernated
             waker.request_repaint();
             assert!(hib.load(Ordering::Acquire));
         } else {
             assert!(
                 !hib.load(Ordering::Acquire),
-                "non-Windows egui desktop widget must keep ui_hibernating == false"
+                "Linux egui desktop widget must keep ui_hibernating == false"
             );
             hib.store(true, Ordering::Release);
             waker.request_repaint();
@@ -4239,7 +4252,10 @@ mod tests {
         waker.hide_to_tray(true);
         let gen_with_widget = waker.trim_generation.load(Ordering::Acquire);
         assert!(waker.is_main_window_hidden());
-        assert_eq!(hib.load(Ordering::Acquire), cfg!(windows));
+        assert_eq!(
+            hib.load(Ordering::Acquire),
+            cfg!(any(windows, target_os = "macos"))
+        );
         assert!(should_execute_delayed_trim(
             &waker.trim_generation,
             &waker.main_window_hidden,

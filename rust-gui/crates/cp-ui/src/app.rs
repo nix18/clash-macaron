@@ -41,7 +41,7 @@ const fn has_active_secondary_viewport(
     show_desktop_widget: bool,
     show_floating_window: bool,
 ) -> bool {
-    !cfg!(windows) && (show_desktop_widget || show_floating_window)
+    !cfg!(any(windows, target_os = "macos")) && (show_desktop_widget || show_floating_window)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +105,6 @@ impl ClashPartyNativeApp {
         ui_hibernating: Arc<AtomicBool>,
         win_ctrl: Arc<dyn WindowController>,
     ) -> Self {
-        install_system_fonts(&cc.egui_ctx);
         cc.egui_ctx
             .options_mut(|opts| opts.reduce_texture_memory = true);
 
@@ -118,11 +117,21 @@ impl ClashPartyNativeApp {
             )
         };
         let is_dark = resolve_is_dark(initial_theme_mode, cc.egui_ctx.system_theme());
+        #[cfg(target_os = "macos")]
+        if let Some(sys_theme) = cc.egui_ctx.system_theme() {
+            crate::macos_objc::seed_macos_system_dark(matches!(sys_theme, egui::Theme::Dark));
+        }
         let palette = apply_theme(&cc.egui_ctx, initial_theme_mode);
 
         let effective_hidden = initial_hidden && tray_available;
         let initial_hibernating = effective_hidden
             && !has_active_secondary_viewport(initial_show_desktop_widget, initial_show_floating);
+        let initial_release_on_close = snapshot.read().app_config.release_window_on_close;
+        let skip_initial_fonts =
+            cfg!(any(windows, target_os = "macos")) && effective_hidden && initial_release_on_close;
+        if !skip_initial_fonts {
+            install_system_fonts(&cc.egui_ctx);
+        }
         ui_hibernating.store(initial_hibernating, Ordering::Release);
 
         Self {
@@ -135,7 +144,7 @@ impl ClashPartyNativeApp {
             last_use_window_frame: None,
             floating_pill_was_visible: false,
             floating_pill_layer_sync_frames: 0,
-            fonts_purged_for_hibernation: false,
+            fonts_purged_for_hibernation: skip_initial_fonts,
             hibernation_purge_level: HibernationPurgeLevel::None,
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
@@ -162,7 +171,12 @@ impl ClashPartyNativeApp {
     }
 
     fn sync_theme_if_needed(&mut self, ctx: &egui::Context, mode: ThemeMode) {
-        let is_dark = resolve_is_dark(mode, ctx.system_theme());
+        let sys_theme = ctx.system_theme();
+        #[cfg(target_os = "macos")]
+        if let Some(sys) = sys_theme {
+            crate::macos_objc::seed_macos_system_dark(matches!(sys, egui::Theme::Dark));
+        }
+        let is_dark = resolve_is_dark(mode, sys_theme);
         let key = (mode, is_dark);
         if self.applied_theme_key != Some(key) {
             self.palette = apply_theme(ctx, mode);
@@ -186,7 +200,7 @@ impl ClashPartyNativeApp {
     }
 
     fn sync_floating_pill_native_layer(&mut self, ctx: &egui::Context, visible: bool) {
-        if cfg!(windows) || !visible {
+        if cfg!(any(windows, target_os = "macos")) || !visible {
             self.floating_pill_was_visible = false;
             self.floating_pill_layer_sync_frames = 0;
             return;
@@ -265,6 +279,26 @@ impl ClashPartyNativeApp {
         ctx.memory_mut(|mem| {
             let _ = std::mem::take(&mut mem.caches);
         });
+        self.proxies_view.clear_caches();
+        self.connections_view.clear_caches();
+        self.network_view.clear_caches();
+        self.profiles_view.clear_caches();
+        self.overrides_view.clear_caches();
+        if let Some(mut snap_w) = self.snapshot.try_write() {
+            if !snap_w.editing_profile_yaml.is_empty()
+                && self.profiles_view.editor_profile_id.is_none()
+            {
+                snap_w.editing_profile_yaml = Arc::new(String::new());
+            }
+            if !snap_w.editing_override_yaml.is_empty()
+                && self.overrides_view.editor_override_id.is_none()
+            {
+                snap_w.editing_override_yaml = Arc::new(String::new());
+            }
+            if !snap_w.runtime_config_yaml.is_empty() && !self.profiles_view.runtime_preview_open {
+                snap_w.runtime_config_yaml = Arc::new(String::new());
+            }
+        }
 
         if release_window_on_close {
             if !self.fonts_purged_for_hibernation {
@@ -341,7 +375,7 @@ impl ClashPartyNativeApp {
             }
             // Desktop widget runs as an independent `ViewportClass::Deferred` viewport with its
             // own 1s timer; only non-Windows immediate floating pill requires periodic root ticks.
-            if !cfg!(windows) && snap.app_config.show_floating_window {
+            if !cfg!(any(windows, target_os = "macos")) && snap.app_config.show_floating_window {
                 ctx.request_repaint_after(Duration::from_millis(1000));
             }
         } else {
@@ -412,8 +446,7 @@ impl ClashPartyNativeApp {
         self.hibernation_purge_flush_frames = 0;
 
         #[cfg(target_os = "macos")]
-        let deferred_show = if let Some(saved_size) = self.macos_pre_hibernate_size.take() {
-            self.win_ctrl.set_hibernated_shrink(false);
+        let deferred_show = if let Some(saved_size) = self.macos_pre_hibernate_size {
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(840.0, 560.0)));
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(saved_size));
             self.macos_pending_show_after_resize = true;
@@ -1519,14 +1552,35 @@ impl eframe::App for ClashPartyNativeApp {
         let mut woke_this_frame = show_window_req || open_palette_req;
 
         if self.macos_pending_show_after_resize && !self.hidden_to_tray && !quit_req {
-            self.macos_pending_show_after_resize = false;
-            self.win_ctrl.set_hibernated_shrink(false);
-            self.win_ctrl.show_and_focus();
-            self.snapshot.write().show_window_requested = false;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-            woke_this_frame = true;
+            if hide_window_req && self.tray_available && !disable_tray {
+                self.macos_pending_show_after_resize = false;
+                woke_this_frame = false;
+            } else {
+                // Skip full UI layout until AppKit expands `inner_rect` past the 64x64 shrink
+                // (bounded by 250 ms so a window that refuses to resize can never stay hidden).
+                let cur_size = ctx.input(|i| {
+                    i.viewport()
+                        .inner_rect
+                        .map(|r| r.size())
+                        .unwrap_or_else(|| i.screen_rect().size())
+                });
+                let timed_out = self
+                    .last_wake_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+                if !timed_out && (cur_size.x < 320.0 || cur_size.y < 240.0) {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                    return;
+                }
+                self.macos_pending_show_after_resize = false;
+                self.macos_pre_hibernate_size = None;
+                self.win_ctrl.set_hibernated_shrink(false);
+                self.win_ctrl.show_and_focus();
+                self.snapshot.write().show_window_requested = false;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                woke_this_frame = true;
+            }
         }
 
         if woke_this_frame && (show_window_req || open_palette_req) {
@@ -3004,13 +3058,17 @@ items:
         }
         assert_eq!(app.last_use_window_frame, Some(true));
 
-        // 1b. Floating pill native layer sync fires 6 frames on non-Windows when toggled on, then rests
+        // 1b. Floating pill native layer sync fires 6 frames only on Linux egui fallback
         for _ in 0..8 {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 app.sync_floating_pill_native_layer(ctx, true);
             });
         }
-        let expected_after_open = if cfg!(windows) { 0 } else { 6 };
+        let expected_after_open = if cfg!(any(windows, target_os = "macos")) {
+            0
+        } else {
+            6
+        };
         assert_eq!(
             ctrl_concrete
                 .floating_pill_sync_count
@@ -3123,13 +3181,16 @@ items:
         assert!(app.is_minimized_for_hibernation(true));
         assert!(!app.is_minimized_for_hibernation(false));
 
-        // Close-to-tray keeps `ui_hibernating == false` on non-Windows when floating pill is enabled
+        // Close-to-tray hibernates immediately on Windows/macOS (native pill); stays awake on Linux
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             let mut snap = app.snapshot.read().clone();
             app.handle_close_action(ctx, &mut snap, false);
         });
         assert!(app.hidden_to_tray);
-        assert_eq!(ui_hibernating.load(Ordering::Acquire), cfg!(windows));
+        assert_eq!(
+            ui_hibernating.load(Ordering::Acquire),
+            cfg!(any(windows, target_os = "macos"))
+        );
     }
 
     #[test]
@@ -3503,23 +3564,23 @@ items:
         };
 
         // Closing main window to tray while desktop widget is enabled:
-        // - Windows uses a pure-native Win32 layered DesktopWidgetController (zero OpenGL/egui),
+        // - Windows/macOS use pure-native OS DesktopWidgetController (zero OpenGL/egui),
         //   so closing main window enters FullHibernation immediately (`ui_hibernating == true`).
-        // - macOS/Linux host Desktop Widget as an egui secondary viewport (`ui_hibernating == false`).
+        // - Linux hosts Desktop Widget as an egui secondary viewport (`ui_hibernating == false`).
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             let mut snap = app.snapshot.read().clone();
             app.handle_close_action(ctx, &mut snap, false);
         });
         assert!(app.hidden_to_tray);
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
             assert!(
                 ui_hibernating.load(Ordering::Acquire),
-                "Windows native Win32 desktop widget must allow immediate ui_hibernating == true"
+                "native OS desktop widget on Windows/macOS must allow immediate ui_hibernating == true"
             );
         } else {
             assert!(
                 !ui_hibernating.load(Ordering::Acquire),
-                "non-Windows egui desktop widget must keep ui_hibernating == false"
+                "Linux egui desktop widget must keep ui_hibernating == false"
             );
         }
 
@@ -3541,7 +3602,11 @@ items:
         });
         assert!(woke, "OpenMainWindow widget action must wake main window");
         assert!(!app.hidden_to_tray);
-        assert!(ctrl_concrete.is_visible());
+        if cfg!(target_os = "macos") && app.macos_pending_show_after_resize {
+            assert!(!ctrl_concrete.is_visible());
+        } else {
+            assert!(ctrl_concrete.is_visible());
+        }
         assert_eq!(
             snapshot.read().app_config.desktop_widget_size,
             cp_types::DesktopWidgetSize::Large
@@ -3655,7 +3720,11 @@ items:
         assert!(!app.hidden_to_tray);
         assert!(!app.fonts_purged_for_hibernation);
         assert_eq!(app.hibernation_purge_level, HibernationPurgeLevel::None);
-        assert!(!ctrl_concrete.hibernated_shrink.load(Ordering::Acquire));
+        if cfg!(target_os = "macos") && app.macos_pending_show_after_resize {
+            assert!(ctrl_concrete.hibernated_shrink.load(Ordering::Acquire));
+        } else {
+            assert!(!ctrl_concrete.hibernated_shrink.load(Ordering::Acquire));
+        }
     }
 
     #[test]
@@ -3722,14 +3791,14 @@ items:
             ctrl_concrete.last_trim.load(Ordering::Acquire),
             "hide_to_tray must receive release_window_on_close=true to schedule delayed trims"
         );
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
             assert_eq!(
                 app.hibernation_purge_level,
                 HibernationPurgeLevel::FullHibernation
             );
             assert!(
                 app.fonts_purged_for_hibernation,
-                "Windows must purge CJK font atlas immediately even while native Win32 widget is open"
+                "Windows/macOS must purge CJK font atlas immediately even while native widget is open"
             );
             assert_eq!(app.hibernation_purge_flush_frames, 2);
             assert!(ui_hibernating.load(Ordering::Acquire));

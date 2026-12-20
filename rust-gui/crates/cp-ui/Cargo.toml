@@ -12,7 +12,6 @@ eframe.workspace = true
 egui.workspace = true
 egui_extras.workspace = true
 image.workspace = true
-muda.workspace = true
 parking_lot.workspace = true
 raw-window-handle.workspace = true
 rfd.workspace = true
@@ -21,6 +20,9 @@ serde_json.workspace = true
 serde_yaml_ng.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+muda.workspace = true
 tray-icon.workspace = true
 
 [target.'cfg(windows)'.dependencies]

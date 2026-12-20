@@ -5,17 +5,16 @@ use cp_types::{
     format_speed, AppConfig, AppLanguage, CoreCommand, OpenDirTarget, OutboundMode, ShellEnvKind,
     UiSnapshot, WindowController,
 };
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use parking_lot::RwLock;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 #[cfg(not(target_os = "macos"))]
-use tray_icon::MouseButtonState;
-use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// Type alias for shared UI snapshot handle (`Arc<parking_lot::RwLock<UiSnapshot>>`).
 pub type SharedUiSnapshot = Arc<RwLock<UiSnapshot>>;
@@ -117,12 +116,10 @@ pub(crate) fn decode_tray_state_rgba_with_template(
     Some((rgba.into_raw(), rw, rh))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn load_tray_icon(state: TrayVisualState) -> anyhow::Result<Icon> {
-    let target_px = cfg!(target_os = "macos").then_some(36);
-
-    let (rgba, w, h) =
-        decode_tray_state_rgba_with_template(state, target_px, cfg!(target_os = "macos"))
-            .with_context(|| format!("failed to decode embedded tray PNG for {state:?}"))?;
+    let (rgba, w, h) = decode_tray_state_rgba_with_template(state, None, false)
+        .with_context(|| format!("failed to decode embedded tray PNG for {state:?}"))?;
     Icon::from_rgba(rgba, w, h).with_context(|| format!("invalid RGBA buffer for {state:?}"))
 }
 
@@ -151,9 +148,16 @@ pub fn format_tray_tooltip(snap: &UiSnapshot) -> String {
 }
 
 fn escape_mnemonic(raw: &str) -> String {
-    if raw.contains('&') {
-        raw.replace('&', "&&")
-    } else {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        if raw.contains('&') {
+            raw.replace('&', "&&")
+        } else {
+            raw.to_string()
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
         raw.to_string()
     }
 }
@@ -273,35 +277,44 @@ pub struct TrayMenuData {
 
 impl TrayMenuData {
     pub fn from_snapshot(snap: &UiSnapshot, window_visible: bool) -> Self {
+        Self::from_snapshot_with_groups(snap, window_visible, true)
+    }
+
+    pub fn from_snapshot_with_groups(
+        snap: &UiSnapshot,
+        window_visible: bool,
+        include_groups: bool,
+    ) -> Self {
         let mode = snap.mihomo_config.mode;
         let hide_unavail = snap.app_config.hide_unavailable_proxies;
-        let groups = if snap.app_config.proxy_in_tray && mode != OutboundMode::Direct {
-            snap.groups
-                .iter()
-                .filter(|g| is_group_visible_for_mode(g, mode))
-                .map(|g| {
-                    let nodes = g
-                        .all
-                        .iter()
-                        .filter(|n| !hide_unavail || n.alive || n.name == g.now)
-                        .map(|n| TrayNodeData {
-                            name: n.name.clone(),
-                            alive: n.alive,
-                            delay_ms: n.delay_ms,
-                        })
-                        .collect();
-                    TrayGroupData {
-                        name: g.name.clone(),
-                        group_type: g.group_type.clone(),
-                        now: g.now.clone(),
-                        testing: g.testing,
-                        nodes,
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let groups =
+            if include_groups && snap.app_config.proxy_in_tray && mode != OutboundMode::Direct {
+                snap.groups
+                    .iter()
+                    .filter(|g| is_group_visible_for_mode(g, mode))
+                    .map(|g| {
+                        let nodes = g
+                            .all
+                            .iter()
+                            .filter(|n| !hide_unavail || n.alive || n.name == g.now)
+                            .map(|n| TrayNodeData {
+                                name: n.name.clone(),
+                                alive: n.alive,
+                                delay_ms: n.delay_ms,
+                            })
+                            .collect();
+                        TrayGroupData {
+                            name: g.name.clone(),
+                            group_type: g.group_type.clone(),
+                            now: g.now.clone(),
+                            testing: g.testing,
+                            nodes,
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
         let profiles = snap
             .profiles
@@ -342,17 +355,21 @@ fn alloc_command_id(actions: &mut Vec<TrayAction>, action: TrayAction, cap: usiz
     u16::try_from(actions.len()).ok()
 }
 
-fn format_group_title(group: &TrayGroupData, show_current: bool) -> String {
-    let now_trimmed = group.now.trim();
+fn format_group_title_parts(name: &str, now: &str, show_current: bool) -> String {
+    let now_trimmed = now.trim();
     if show_current && !now_trimmed.is_empty() {
         format!(
             "{}  [{}]",
-            escape_mnemonic(&group.name),
+            escape_mnemonic(name),
             escape_mnemonic(now_trimmed)
         )
     } else {
-        escape_mnemonic(&group.name)
+        escape_mnemonic(name)
     }
+}
+
+fn format_group_title(group: &TrayGroupData, show_current: bool) -> String {
+    format_group_title_parts(&group.name, &group.now, show_current)
 }
 
 fn format_node_label(node: &TrayNodeData, zh: bool) -> String {
@@ -858,6 +875,7 @@ pub fn build_native_menu_plan(data: &TrayMenuData) -> (Vec<MenuEntry>, Vec<TrayA
     (entries, actions)
 }
 
+#[cfg(not(target_os = "macos"))]
 struct PreloadedTrayIcons {
     default_icon: Icon,
     blue_icon: Icon,
@@ -865,6 +883,7 @@ struct PreloadedTrayIcons {
     red_icon: Icon,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl PreloadedTrayIcons {
     fn load_all() -> anyhow::Result<Self> {
         Ok(Self {
@@ -1006,6 +1025,7 @@ fn dispatch_tray_action(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrayIconEventOutcome {
     Ignored,
@@ -1014,6 +1034,7 @@ enum TrayIconEventOutcome {
     OpenContextMenu,
 }
 
+#[cfg(not(target_os = "macos"))]
 fn process_tray_icon_event(
     event: &TrayIconEvent,
     expected_tray_id: &tray_icon::TrayIconId,
@@ -1075,13 +1096,13 @@ fn process_tray_icon_event(
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 enum MudaContainer<'a> {
     Root(&'a Menu),
     Sub(&'a Submenu),
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl MudaContainer<'_> {
     fn append(&self, item: &dyn muda::IsMenuItem) -> muda::Result<()> {
         match self {
@@ -1091,7 +1112,7 @@ impl MudaContainer<'_> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn append_muda_entries(
     container: MudaContainer<'_>,
     entries: &[MenuEntry],
@@ -1142,7 +1163,7 @@ fn append_muda_entries(
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn build_dynamic_tray_menu(
     data: &TrayMenuData,
 ) -> anyhow::Result<(Menu, HashMap<MenuId, TrayAction>)> {
@@ -1153,7 +1174,68 @@ fn build_dynamic_tray_menu(
     Ok((menu, id_map))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
+fn compute_profiles_hash(snap: &UiSnapshot) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    snap.profiles.items.len().hash(&mut hasher);
+    for p in &snap.profiles.items {
+        p.id.hash(&mut hasher);
+        p.name.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TraySyncKey {
+    display_version: String,
+    groups_structure_epoch: u64,
+    delay_update_seq: u64,
+    any_group_testing: bool,
+    profiles_hash: u64,
+    current_profile: Option<String>,
+    lang: AppLanguage,
+    window_visible: bool,
+    mode: OutboundMode,
+    sys_proxy: bool,
+    tun: bool,
+    floating: bool,
+    desktop_widget: bool,
+    is_elevated: bool,
+    proxy_in_tray: bool,
+    show_current_proxy_in_tray: bool,
+    proxy_group_style: TrayProxyGroupStyle,
+    hide_unavailable: bool,
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+impl TraySyncKey {
+    fn from_snapshot(snap: &UiSnapshot, window_visible: bool) -> Self {
+        Self {
+            display_version: snap.display_version.clone(),
+            groups_structure_epoch: snap.groups_structure_epoch,
+            delay_update_seq: snap.delay_update_seq,
+            any_group_testing: snap.groups.iter().any(|g| g.testing),
+            profiles_hash: compute_profiles_hash(snap),
+            current_profile: snap.profiles.current.clone(),
+            lang: snap.app_config.language,
+            window_visible,
+            mode: snap.mihomo_config.mode,
+            sys_proxy: snap.app_config.sys_proxy.enable,
+            tun: snap.mihomo_config.tun.enable,
+            floating: snap.app_config.show_floating_window,
+            desktop_widget: snap.app_config.show_desktop_widget,
+            is_elevated: snap.metrics.is_elevated,
+            proxy_in_tray: snap.app_config.proxy_in_tray,
+            show_current_proxy_in_tray: snap.app_config.show_current_proxy_in_tray,
+            proxy_group_style: TrayProxyGroupStyle::parse(&snap.app_config.tray_proxy_group_style),
+            hide_unavailable: snap.app_config.hide_unavailable_proxies,
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 struct TrayCoreState {
     tray_icon: TrayIcon,
     icons: PreloadedTrayIcons,
@@ -1163,11 +1245,15 @@ struct TrayCoreState {
     menu_dirty: Arc<AtomicBool>,
     last_visual_state: TrayVisualState,
     last_visible: bool,
+    // Retain the previous `Arc` so `Arc::make_mut` always allocates a distinct instance on mutation
+    // and prevents allocator address reuse (ABA) when comparing groups.
+    last_groups: Arc<Vec<cp_types::ProxyGroupView>>,
+    last_sync_key: TraySyncKey,
     last_menu_data: TrayMenuData,
     last_tooltip: String,
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl TrayCoreState {
     fn new(
         initial_snap: &UiSnapshot,
@@ -1184,25 +1270,17 @@ impl TrayCoreState {
         let initial_visible = !initial_snap.app_config.disable_tray;
         let win_visible = win_ctrl.is_visible();
 
+        let initial_sync_key = TraySyncKey::from_snapshot(initial_snap, win_visible);
         let initial_data = TrayMenuData::from_snapshot(initial_snap, win_visible);
         let (menu, initial_actions) = build_dynamic_tray_menu(&initial_data)
             .context("failed to assemble dynamic system tray menu")?;
         *actions.write() = initial_actions;
 
-        let builder = TrayIconBuilder::new()
+        let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
             .with_tooltip(&initial_tooltip)
-            .with_icon(icons.get(visual_state));
-
-        #[cfg(target_os = "macos")]
-        let builder = builder
-            .with_menu_on_left_click(true)
-            .with_icon_as_template(visual_state == TrayVisualState::IdleDefault);
-
-        #[cfg(not(target_os = "macos"))]
-        let builder = builder.with_menu_on_left_click(false);
-
-        let tray_icon = builder
+            .with_icon(icons.get(visual_state))
+            .with_menu_on_left_click(false)
             .build()
             .context("failed to create native OS tray icon")?;
 
@@ -1221,6 +1299,8 @@ impl TrayCoreState {
                 menu_dirty,
                 last_visual_state: visual_state,
                 last_visible: initial_visible,
+                last_groups: Arc::clone(&initial_snap.groups),
+                last_sync_key: initial_sync_key,
                 last_menu_data: initial_data,
                 last_tooltip: initial_tooltip,
             },
@@ -1243,26 +1323,66 @@ impl TrayCoreState {
             snap.mihomo_config.tun.enable,
         );
         if next_visual != self.last_visual_state {
-            #[cfg(target_os = "macos")]
-            let _ = self.tray_icon.set_icon_with_as_template(
-                Some(self.icons.get(next_visual)),
-                next_visual == TrayVisualState::IdleDefault,
-            );
-            #[cfg(not(target_os = "macos"))]
             let _ = self.tray_icon.set_icon(Some(self.icons.get(next_visual)));
             self.last_visual_state = next_visual;
         }
 
         let dirty = self.menu_dirty.swap(false, Ordering::AcqRel);
         let win_visible = self.win_ctrl.is_visible();
-        let next_data = TrayMenuData::from_snapshot(snap, win_visible);
+        let next_key = TraySyncKey::from_snapshot(snap, win_visible);
+        let groups_changed = !Arc::ptr_eq(&self.last_groups, &snap.groups);
+        let group_meta_unchanged = !groups_changed
+            || (self.last_groups.len() == snap.groups.len()
+                && self
+                    .last_groups
+                    .iter()
+                    .zip(snap.groups.iter())
+                    .all(|(a, b)| {
+                        a.name == b.name
+                            && a.group_type == b.group_type
+                            && a.now == b.now
+                            && a.testing == b.testing
+                    }));
+        let delay_only_while_testing = !dirty
+            && next_key.any_group_testing
+            && group_meta_unchanged
+            && next_key.delay_update_seq != self.last_sync_key.delay_update_seq
+            && next_key.display_version == self.last_sync_key.display_version
+            && next_key.groups_structure_epoch == self.last_sync_key.groups_structure_epoch
+            && next_key.any_group_testing == self.last_sync_key.any_group_testing
+            && next_key.profiles_hash == self.last_sync_key.profiles_hash
+            && next_key.current_profile == self.last_sync_key.current_profile
+            && next_key.lang == self.last_sync_key.lang
+            && next_key.window_visible == self.last_sync_key.window_visible
+            && next_key.mode == self.last_sync_key.mode
+            && next_key.sys_proxy == self.last_sync_key.sys_proxy
+            && next_key.tun == self.last_sync_key.tun
+            && next_key.floating == self.last_sync_key.floating
+            && next_key.desktop_widget == self.last_sync_key.desktop_widget
+            && next_key.is_elevated == self.last_sync_key.is_elevated
+            && next_key.proxy_in_tray == self.last_sync_key.proxy_in_tray
+            && next_key.show_current_proxy_in_tray == self.last_sync_key.show_current_proxy_in_tray
+            && next_key.proxy_group_style == self.last_sync_key.proxy_group_style
+            && next_key.hide_unavailable == self.last_sync_key.hide_unavailable;
 
-        if dirty || next_data != self.last_menu_data {
-            if let Ok((new_menu, new_actions)) = build_dynamic_tray_menu(&next_data) {
-                *self.actions.write() = new_actions;
-                self.tray_icon.set_menu(Some(Box::new(new_menu.clone())));
-                self._menu = new_menu;
-                self.last_menu_data = next_data;
+        if dirty
+            || (!delay_only_while_testing && (groups_changed || next_key != self.last_sync_key))
+        {
+            let next_data = TrayMenuData::from_snapshot(snap, win_visible);
+            let mut synced_ok = true;
+            if dirty || next_data != self.last_menu_data {
+                if let Ok((new_menu, new_actions)) = build_dynamic_tray_menu(&next_data) {
+                    *self.actions.write() = new_actions;
+                    self.tray_icon.set_menu(Some(Box::new(new_menu.clone())));
+                    self._menu = new_menu;
+                    self.last_menu_data = next_data;
+                } else {
+                    synced_ok = false;
+                }
+            }
+            if synced_ok {
+                self.last_groups = Arc::clone(&snap.groups);
+                self.last_sync_key = next_key;
             }
         }
 
@@ -1274,7 +1394,15 @@ impl TrayCoreState {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
+fn action_mutates_menu(action: &TrayAction) -> bool {
+    !matches!(
+        action,
+        TrayAction::OpenDir(_) | TrayAction::CopyProxyEnv(_) | TrayAction::OpenCommandPalette
+    )
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn process_menu_action_id(
     id: &MenuId,
     actions: &RwLock<HashMap<MenuId, TrayAction>>,
@@ -1285,7 +1413,9 @@ fn process_menu_action_id(
 ) -> bool {
     let matched = actions.read().get(id).cloned();
     if let Some(action) = matched {
-        menu_dirty.store(true, Ordering::Release);
+        if action_mutates_menu(&action) {
+            menu_dirty.store(true, Ordering::Release);
+        }
         dispatch_tray_action(action, snapshot, cmd_tx, win_ctrl);
         true
     } else {
@@ -1319,10 +1449,10 @@ fn drain_queued_tray_events(
     handled
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 type TraySyncWake = Arc<dyn Fn() + Send + Sync>;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn spawn_menu_event_listener(
     actions: Arc<RwLock<HashMap<MenuId, TrayAction>>>,
     snapshot: Arc<RwLock<UiSnapshot>>,
@@ -1356,7 +1486,7 @@ fn spawn_menu_event_listener(
         });
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn spawn_tray_click_listener(
     expected_tray_id: tray_icon::TrayIconId,
     snapshot: Arc<RwLock<UiSnapshot>>,
@@ -1383,6 +1513,967 @@ fn spawn_tray_click_listener(
                 }
             }
         });
+}
+
+#[cfg(target_os = "macos")]
+mod macos_tray_runner {
+    use super::*;
+    use crate::macos_objc::{
+        autorelease_obj, class_addMethod, class_addProtocol, cls, dispatch_main_async,
+        is_main_thread, ns_string, objc_allocateClassPair, objc_getProtocol, objc_lookUpClass,
+        objc_msgSend, objc_registerClassPair, release_obj, retain_obj, rgba_to_ns_image,
+        run_on_main_thread, sel, AutoreleasePool, MsgSend0, MsgSend0Isize, MsgSend0Void,
+        MsgSend1Bool, MsgSend1F64RetPtr, MsgSend1Isize, MsgSend1Ptr, MsgSend1PtrRetPtr, OBJC_NO,
+        OBJC_YES,
+    };
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::ffi::{c_char, c_void, CStr};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::ptr;
+
+    static MACOS_TRAY_SYNC_QUEUED: AtomicBool = AtomicBool::new(false);
+
+    struct MacosTrayState {
+        status_item: *mut c_void,
+        root_menu: *mut c_void,
+        root_delegate: *mut c_void,
+        group_delegate: *mut c_void,
+        action_target: *mut c_void,
+        images: [*mut c_void; 4],
+        snapshot: Arc<RwLock<UiSnapshot>>,
+        cmd_tx: UnboundedSender<CoreCommand>,
+        win_ctrl: Arc<dyn WindowController>,
+        last_visual_state: TrayVisualState,
+        last_visible: bool,
+        last_tooltip: String,
+        actions: Vec<TrayAction>,
+        menu_open: bool,
+        menu_gen: u64,
+        submenu_gen: u64,
+        submenu_states: HashMap<usize, (u64, bool)>,
+    }
+
+    impl MacosTrayState {
+        fn visual_index(state: TrayVisualState) -> usize {
+            match state {
+                TrayVisualState::IdleDefault => 0,
+                TrayVisualState::SysProxyBlue => 1,
+                TrayVisualState::TunGreen => 2,
+                TrayVisualState::DualTurboRed => 3,
+            }
+        }
+
+        fn apply_snapshot_visuals(&mut self, snap: &UiSnapshot) {
+            let _pool = AutoreleasePool::new();
+            let visible = !snap.app_config.disable_tray;
+            if visible != self.last_visible {
+                unsafe {
+                    let set_bool: MsgSend1Bool = std::mem::transmute(objc_msgSend as *const ());
+                    set_bool(
+                        self.status_item,
+                        sel(c"setVisible:"),
+                        if visible { OBJC_YES } else { OBJC_NO },
+                    );
+                }
+                self.last_visible = visible;
+            }
+            if !visible {
+                return;
+            }
+
+            let next_visual = resolve_tray_visual_state(
+                snap.app_config.sys_proxy.enable,
+                snap.mihomo_config.tun.enable,
+            );
+            if next_visual != self.last_visual_state {
+                unsafe {
+                    let msg0: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+                    let set_ptr: MsgSend1Ptr = std::mem::transmute(objc_msgSend as *const ());
+                    let btn = msg0(self.status_item, sel(c"button"));
+                    if !btn.is_null() {
+                        set_ptr(
+                            btn,
+                            sel(c"setImage:"),
+                            self.images[Self::visual_index(next_visual)],
+                        );
+                    }
+                }
+                self.last_visual_state = next_visual;
+            }
+
+            let tooltip = format_tray_tooltip(snap);
+            if tooltip != self.last_tooltip {
+                unsafe {
+                    let msg0: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+                    let set_ptr: MsgSend1Ptr = std::mem::transmute(objc_msgSend as *const ());
+                    let btn = msg0(self.status_item, sel(c"button"));
+                    if !btn.is_null() {
+                        set_ptr(btn, sel(c"setToolTip:"), ns_string(&tooltip));
+                    }
+                }
+                self.last_tooltip = tooltip;
+            }
+        }
+
+        fn push_action(&mut self, action: TrayAction) -> isize {
+            self.actions.push(action);
+            self.actions.len() as isize
+        }
+
+        unsafe fn make_item(
+            &mut self,
+            label: &str,
+            enabled: bool,
+            checked: Option<bool>,
+            action: Option<TrayAction>,
+        ) -> *mut c_void {
+            let item_cls = cls(c"NSMenuItem");
+            let alloc: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+            type InitItemFn = unsafe extern "C" fn(
+                *mut c_void,
+                *const c_void,
+                *mut c_void,
+                *const c_void,
+                *mut c_void,
+            ) -> *mut c_void;
+            let init_item: InitItemFn = std::mem::transmute(objc_msgSend as *const ());
+            let set_bool: MsgSend1Bool = std::mem::transmute(objc_msgSend as *const ());
+            let set_isize: MsgSend1Isize = std::mem::transmute(objc_msgSend as *const ());
+            let set_ptr: MsgSend1Ptr = std::mem::transmute(objc_msgSend as *const ());
+
+            let fire_sel = sel(c"fireMenuAction:");
+            let item = init_item(
+                alloc(item_cls, sel(c"alloc")),
+                sel(c"initWithTitle:action:keyEquivalent:"),
+                ns_string(label),
+                if enabled && action.is_some() {
+                    fire_sel
+                } else {
+                    ptr::null()
+                },
+                ns_string(""),
+            );
+            if item.is_null() {
+                return ptr::null_mut();
+            }
+            set_bool(
+                item,
+                sel(c"setEnabled:"),
+                if enabled { OBJC_YES } else { OBJC_NO },
+            );
+            if let Some(state) = checked {
+                set_isize(item, sel(c"setState:"), if state { 1 } else { 0 });
+            }
+            if let Some(act) = action {
+                let tag = self.push_action(act);
+                set_ptr(item, sel(c"setTarget:"), self.action_target);
+                set_isize(item, sel(c"setTag:"), tag);
+            }
+            autorelease_obj(item)
+        }
+
+        unsafe fn make_separator() -> *mut c_void {
+            let msg0: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+            msg0(cls(c"NSMenuItem"), sel(c"separatorItem"))
+        }
+
+        unsafe fn safe_add_item(menu: *mut c_void, item: *mut c_void) {
+            if menu.is_null() || item.is_null() {
+                return;
+            }
+            let add_item: MsgSend1Ptr = std::mem::transmute(objc_msgSend as *const ());
+            add_item(menu, sel(c"addItem:"), item);
+        }
+
+        unsafe fn append_plan_entries(
+            &mut self,
+            menu: *mut c_void,
+            entries: &[MenuEntry],
+            plan_actions: &[TrayAction],
+        ) {
+            let set_ptr: MsgSend1Ptr = std::mem::transmute(objc_msgSend as *const ());
+            let set_bool: MsgSend1Bool = std::mem::transmute(objc_msgSend as *const ());
+            let alloc: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+            let init_menu: MsgSend1PtrRetPtr = std::mem::transmute(objc_msgSend as *const ());
+
+            for entry in entries {
+                match entry {
+                    MenuEntry::Separator => {
+                        Self::safe_add_item(menu, Self::make_separator());
+                    }
+                    MenuEntry::Item {
+                        command_id,
+                        label,
+                        enabled,
+                        check_state,
+                    } => {
+                        let act = command_id.and_then(|id| {
+                            plan_actions.get((id as usize).saturating_sub(1)).cloned()
+                        });
+                        let item = self.make_item(label, *enabled, *check_state, act);
+                        Self::safe_add_item(menu, item);
+                    }
+                    MenuEntry::Submenu {
+                        label,
+                        enabled,
+                        children,
+                    } => {
+                        let sub_menu = init_menu(
+                            alloc(cls(c"NSMenu"), sel(c"alloc")),
+                            sel(c"initWithTitle:"),
+                            ns_string(label),
+                        );
+                        if sub_menu.is_null() {
+                            continue;
+                        }
+                        set_bool(sub_menu, sel(c"setAutoenablesItems:"), OBJC_NO);
+                        self.append_plan_entries(sub_menu, children, plan_actions);
+                        let item = self.make_item(label, *enabled, None, None);
+                        if !item.is_null() {
+                            set_ptr(item, sel(c"setSubmenu:"), sub_menu);
+                            Self::safe_add_item(menu, item);
+                        }
+                        release_obj(sub_menu);
+                    }
+                }
+            }
+        }
+
+        unsafe fn make_lazy_group_submenu_item(
+            &mut self,
+            label: &str,
+            group_name: &str,
+        ) -> *mut c_void {
+            let alloc: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+            let init_menu: MsgSend1PtrRetPtr = std::mem::transmute(objc_msgSend as *const ());
+            let set_bool: MsgSend1Bool = std::mem::transmute(objc_msgSend as *const ());
+            let set_ptr: MsgSend1Ptr = std::mem::transmute(objc_msgSend as *const ());
+
+            let sub_menu = init_menu(
+                alloc(cls(c"NSMenu"), sel(c"alloc")),
+                sel(c"initWithTitle:"),
+                ns_string(label),
+            );
+            if sub_menu.is_null() {
+                return ptr::null_mut();
+            }
+            set_bool(sub_menu, sel(c"setAutoenablesItems:"), OBJC_NO);
+            set_ptr(sub_menu, sel(c"setDelegate:"), self.group_delegate);
+            // Store group name on the menu itself so reordering while hovered never selects a wrong index.
+            set_ptr(sub_menu, sel(c"setTitle:"), ns_string(group_name));
+
+            let item = self.make_item(label, true, None, None);
+            if !item.is_null() {
+                set_ptr(item, sel(c"setSubmenu:"), sub_menu);
+            }
+            release_obj(sub_menu);
+            item
+        }
+
+        unsafe fn populate_root_menu(&mut self, menu: *mut c_void) {
+            if menu.is_null() {
+                return;
+            }
+            let _pool = AutoreleasePool::new();
+            let msg0_void: MsgSend0Void = std::mem::transmute(objc_msgSend as *const ());
+            let set_ptr: MsgSend1Ptr = std::mem::transmute(objc_msgSend as *const ());
+            let set_bool: MsgSend1Bool = std::mem::transmute(objc_msgSend as *const ());
+            let alloc: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+            let init_menu: MsgSend1PtrRetPtr = std::mem::transmute(objc_msgSend as *const ());
+
+            self.menu_gen = self.menu_gen.wrapping_add(1);
+            self.menu_open = true;
+            self.submenu_states.clear();
+            self.actions.clear();
+            msg0_void(menu, sel(c"removeAllItems"));
+
+            let win_visible = self.win_ctrl.is_visible();
+            let (style, zh, show_current, skeleton_data, visible_group_headers, flat_data) = {
+                let snap = self.snapshot.read();
+                let style = TrayProxyGroupStyle::parse(&snap.app_config.tray_proxy_group_style);
+                if style == TrayProxyGroupStyle::Flat {
+                    (
+                        style,
+                        false,
+                        false,
+                        None,
+                        Vec::new(),
+                        Some(TrayMenuData::from_snapshot(&snap, win_visible)),
+                    )
+                } else {
+                    let mode = snap.mihomo_config.mode;
+                    let zh = I18n::new(snap.app_config.language).is_zh();
+                    let show_current = snap.app_config.show_current_proxy_in_tray;
+                    let mut skel =
+                        TrayMenuData::from_snapshot_with_groups(&snap, win_visible, false);
+                    skel.proxy_in_tray = false;
+                    let headers: Vec<(String, String)> =
+                        if snap.app_config.proxy_in_tray && mode != OutboundMode::Direct {
+                            snap.groups
+                                .iter()
+                                .filter(|g| is_group_visible_for_mode(g, mode))
+                                .map(|g| {
+                                    (
+                                        format_group_title_parts(&g.name, &g.now, show_current),
+                                        g.name.clone(),
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                    (style, zh, show_current, Some(skel), headers, None)
+                }
+            };
+            let _ = show_current;
+
+            if style == TrayProxyGroupStyle::Flat {
+                if let Some(data) = flat_data {
+                    let (entries, plan_actions) = build_native_menu_plan(&data);
+                    self.append_plan_entries(menu, &entries, &plan_actions);
+                }
+                return;
+            }
+
+            // Build root skeleton with zero proxy node items; group submenus populate lazily on open.
+            let Some(skeleton_data) = skeleton_data else {
+                return;
+            };
+            let (entries, plan_actions) = build_native_menu_plan(&skeleton_data);
+            let profiles_title = if zh { "订阅配置" } else { "Profiles" };
+
+            let mut groups_inserted = false;
+            for entry in &entries {
+                if !groups_inserted
+                    && !visible_group_headers.is_empty()
+                    && matches!(entry, MenuEntry::Submenu { label, .. } if label == profiles_title)
+                {
+                    groups_inserted = true;
+                    if style == TrayProxyGroupStyle::Submenu {
+                        let wrapper_label = if zh { "代理分组" } else { "Proxy Groups" };
+                        let wrapper_menu = init_menu(
+                            alloc(cls(c"NSMenu"), sel(c"alloc")),
+                            sel(c"initWithTitle:"),
+                            ns_string(wrapper_label),
+                        );
+                        if !wrapper_menu.is_null() {
+                            set_bool(wrapper_menu, sel(c"setAutoenablesItems:"), OBJC_NO);
+                            for (title, name) in &visible_group_headers {
+                                let sub_item = self.make_lazy_group_submenu_item(title, name);
+                                Self::safe_add_item(wrapper_menu, sub_item);
+                            }
+                            let wrapper_item = self.make_item(wrapper_label, true, None, None);
+                            if !wrapper_item.is_null() {
+                                set_ptr(wrapper_item, sel(c"setSubmenu:"), wrapper_menu);
+                                Self::safe_add_item(menu, wrapper_item);
+                            }
+                            release_obj(wrapper_menu);
+                        }
+                    } else {
+                        for (title, name) in &visible_group_headers {
+                            let sub_item = self.make_lazy_group_submenu_item(title, name);
+                            Self::safe_add_item(menu, sub_item);
+                        }
+                    }
+                    Self::safe_add_item(menu, Self::make_separator());
+                }
+
+                self.append_plan_entries(menu, std::slice::from_ref(entry), &plan_actions);
+            }
+        }
+
+        unsafe fn populate_group_submenu(&mut self, submenu: *mut c_void) {
+            if submenu.is_null() {
+                return;
+            }
+            let _pool = AutoreleasePool::new();
+            let msg0_void: MsgSend0Void = std::mem::transmute(objc_msgSend as *const ());
+            let msg0: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+            type MsgSend0CStr = unsafe extern "C" fn(*mut c_void, *const c_void) -> *const c_char;
+            let as_cstr: MsgSend0CStr = std::mem::transmute(objc_msgSend as *const ());
+
+            self.submenu_gen = self.submenu_gen.wrapping_add(1);
+            self.submenu_states
+                .insert(submenu as usize, (self.submenu_gen, true));
+
+            msg0_void(submenu, sel(c"removeAllItems"));
+
+            let title_ns = msg0(submenu, sel(c"title"));
+            if title_ns.is_null() {
+                return;
+            }
+            let cstr = as_cstr(title_ns, sel(c"UTF8String"));
+            if cstr.is_null() {
+                return;
+            }
+            let group_name = CStr::from_ptr(cstr).to_string_lossy().into_owned();
+
+            let (zh, group_opt) = {
+                let snap = self.snapshot.read();
+                let zh = I18n::new(snap.app_config.language).is_zh();
+                let hide_unavail = snap.app_config.hide_unavailable_proxies;
+                let g = snap
+                    .groups
+                    .iter()
+                    .find(|g| g.name == group_name)
+                    .map(|g| TrayGroupData {
+                        name: g.name.clone(),
+                        group_type: g.group_type.clone(),
+                        now: g.now.clone(),
+                        testing: g.testing,
+                        nodes: g
+                            .all
+                            .iter()
+                            .filter(|n| !hide_unavail || n.alive || n.name == g.now)
+                            .map(|n| TrayNodeData {
+                                name: n.name.clone(),
+                                alive: n.alive,
+                                delay_ms: n.delay_ms,
+                            })
+                            .collect(),
+                    });
+                (zh, g)
+            };
+
+            let Some(group) = group_opt else {
+                let empty_lbl = if zh {
+                    "分组已更新"
+                } else {
+                    "Group Updated"
+                };
+                let item = self.make_item(empty_lbl, false, None, None);
+                Self::safe_add_item(submenu, item);
+                return;
+            };
+
+            let bench_label = if group.testing {
+                if zh {
+                    "测速中..."
+                } else {
+                    "Testing..."
+                }
+            } else if zh {
+                "延迟测试"
+            } else {
+                "Latency Test"
+            };
+            let bench_action = (!group.testing).then(|| TrayAction::TestGroupDelay {
+                group: group.name.clone(),
+            });
+            let bench_item = self.make_item(bench_label, !group.testing, None, bench_action);
+            Self::safe_add_item(submenu, bench_item);
+            Self::safe_add_item(submenu, Self::make_separator());
+
+            let selectable = is_manual_selectable_group(&group.group_type);
+            for node in &group.nodes {
+                let is_now = node.name == group.now;
+                let act = selectable.then(|| TrayAction::SelectProxy {
+                    group: group.name.clone(),
+                    proxy: node.name.clone(),
+                });
+                let label = format_node_label(node, zh);
+                let item = self.make_item(&label, selectable, Some(is_now), act);
+                Self::safe_add_item(submenu, item);
+            }
+        }
+    }
+
+    impl Drop for MacosTrayState {
+        fn drop(&mut self) {
+            let _pool = AutoreleasePool::new();
+            unsafe {
+                let msg0: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+                let msg0_void: MsgSend0Void = std::mem::transmute(objc_msgSend as *const ());
+                let set_ptr: MsgSend1Ptr = std::mem::transmute(objc_msgSend as *const ());
+
+                if !self.root_menu.is_null() {
+                    set_ptr(self.root_menu, sel(c"setDelegate:"), ptr::null_mut());
+                    msg0_void(self.root_menu, sel(c"removeAllItems"));
+                }
+                self.submenu_states.clear();
+                if !self.status_item.is_null() {
+                    set_ptr(self.status_item, sel(c"setMenu:"), ptr::null_mut());
+                    let bar = msg0(cls(c"NSStatusBar"), sel(c"systemStatusBar"));
+                    if !bar.is_null() {
+                        set_ptr(bar, sel(c"removeStatusItem:"), self.status_item);
+                    }
+                    release_obj(self.status_item);
+                }
+                release_obj(self.root_menu);
+                release_obj(self.root_delegate);
+                release_obj(self.group_delegate);
+                release_obj(self.action_target);
+                for img in &mut self.images {
+                    release_obj(*img);
+                    *img = ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static ACTIVE_MACOS_TRAY: RefCell<Option<MacosTrayState>> = const { RefCell::new(None) };
+    }
+
+    extern "C" fn root_menu_needs_update(
+        _self: *mut c_void,
+        _cmd: *const c_void,
+        menu: *mut c_void,
+    ) {
+        if menu.is_null() {
+            return;
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            ACTIVE_MACOS_TRAY.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        if std::ptr::eq(state.root_menu, menu) {
+                            unsafe { state.populate_root_menu(menu) };
+                        }
+                    }
+                }
+            });
+        }));
+    }
+
+    extern "C" fn root_menu_did_close(_self: *mut c_void, _cmd: *const c_void, menu: *mut c_void) {
+        if menu.is_null() {
+            return;
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let menu_addr = menu as usize;
+            let close_gen = ACTIVE_MACOS_TRAY.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        if state.root_menu as usize == menu_addr {
+                            state.menu_open = false;
+                            return Some(state.menu_gen);
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(expected_gen) = close_gen {
+                // Defer clearing `actions` and items to the next main-loop turn so AppKit always
+                // finishes dispatching `fireMenuAction:` for the clicked item before cleanup runs.
+                dispatch_main_async(move || {
+                    ACTIVE_MACOS_TRAY.with(|slot| {
+                        if let Ok(mut guard) = slot.try_borrow_mut() {
+                            if let Some(state) = guard.as_mut() {
+                                if !state.menu_open
+                                    && state.menu_gen == expected_gen
+                                    && state.root_menu as usize == menu_addr
+                                {
+                                    unsafe {
+                                        let msg0_void: MsgSend0Void =
+                                            std::mem::transmute(objc_msgSend as *const ());
+                                        msg0_void(state.root_menu, sel(c"removeAllItems"));
+                                    }
+                                    state.submenu_states.clear();
+                                    state.actions.clear();
+                                    state.actions.shrink_to_fit();
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+        }));
+    }
+
+    extern "C" fn group_menu_needs_update(
+        _self: *mut c_void,
+        _cmd: *const c_void,
+        submenu: *mut c_void,
+    ) {
+        if submenu.is_null() {
+            return;
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            ACTIVE_MACOS_TRAY.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        unsafe { state.populate_group_submenu(submenu) };
+                    }
+                }
+            });
+        }));
+    }
+
+    extern "C" fn group_menu_did_close(
+        _self: *mut c_void,
+        _cmd: *const c_void,
+        submenu: *mut c_void,
+    ) {
+        if submenu.is_null() {
+            return;
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let sub_addr = submenu as usize;
+            let close_token = ACTIVE_MACOS_TRAY.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        let root_gen = state.menu_gen;
+                        if let Some(entry) = state.submenu_states.get_mut(&sub_addr) {
+                            entry.1 = false;
+                            return Some((root_gen, entry.0));
+                        }
+                    }
+                }
+                None
+            });
+            let Some((root_gen, expected_sub_gen)) = close_token else {
+                return;
+            };
+            unsafe {
+                retain_obj(submenu);
+            }
+            struct ReleaseOnDrop(*mut c_void);
+            impl Drop for ReleaseOnDrop {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe { release_obj(self.0) };
+                    }
+                }
+            }
+            dispatch_main_async(move || {
+                let _pool = AutoreleasePool::new();
+                let ptr = sub_addr as *mut c_void;
+                let _guard = ReleaseOnDrop(ptr);
+                let should_clear = ACTIVE_MACOS_TRAY.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(state) = guard.as_mut() {
+                            if state.menu_open
+                                && state.menu_gen == root_gen
+                                && state.submenu_states.get(&sub_addr)
+                                    == Some(&(expected_sub_gen, false))
+                            {
+                                state.submenu_states.remove(&sub_addr);
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+                if should_clear {
+                    unsafe {
+                        let msg0_void: MsgSend0Void =
+                            std::mem::transmute(objc_msgSend as *const ());
+                        msg0_void(ptr, sel(c"removeAllItems"));
+                    }
+                }
+            });
+        }));
+    }
+
+    extern "C" fn fire_menu_action(_self: *mut c_void, _cmd: *const c_void, sender: *mut c_void) {
+        if sender.is_null() {
+            return;
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let tag: isize = unsafe {
+                let f: MsgSend0Isize = std::mem::transmute(objc_msgSend as *const ());
+                f(sender, sel(c"tag"))
+            };
+            if tag <= 0 {
+                return;
+            }
+            let payload = ACTIVE_MACOS_TRAY.with(|slot| {
+                let guard = slot.try_borrow().ok()?;
+                let state = guard.as_ref()?;
+                let action = state.actions.get((tag as usize) - 1)?.clone();
+                Some((
+                    action,
+                    Arc::clone(&state.snapshot),
+                    state.cmd_tx.clone(),
+                    Arc::clone(&state.win_ctrl),
+                ))
+            });
+            if let Some((action, snap, cmd_tx, win_ctrl)) = payload {
+                dispatch_tray_action(action, &snap, &cmd_tx, &win_ctrl);
+                sync_active_from_snapshot();
+            }
+        }));
+    }
+
+    unsafe fn ensure_delegate_class(
+        name: &CStr,
+        needs_update: extern "C" fn(*mut c_void, *const c_void, *mut c_void),
+        did_close: extern "C" fn(*mut c_void, *const c_void, *mut c_void),
+    ) -> *mut c_void {
+        let existing = objc_lookUpClass(name.as_ptr());
+        if !existing.is_null() {
+            return existing;
+        }
+        let new_cls = objc_allocateClassPair(cls(c"NSObject"), name.as_ptr(), 0);
+        if new_cls.is_null() {
+            return cls(c"NSObject");
+        }
+        let proto = objc_getProtocol(c"NSMenuDelegate".as_ptr());
+        if !proto.is_null() {
+            class_addProtocol(new_cls, proto);
+        }
+        class_addMethod(
+            new_cls,
+            sel(c"menuNeedsUpdate:"),
+            needs_update as *const () as *mut c_void,
+            c"v@:@".as_ptr(),
+        );
+        class_addMethod(
+            new_cls,
+            sel(c"menuDidClose:"),
+            did_close as *const () as *mut c_void,
+            c"v@:@".as_ptr(),
+        );
+        objc_registerClassPair(new_cls);
+        new_cls
+    }
+
+    unsafe fn ensure_action_target_class() -> *mut c_void {
+        const NAME: &CStr = c"CPMacaronTrayActionTarget";
+        let existing = objc_lookUpClass(NAME.as_ptr());
+        if !existing.is_null() {
+            return existing;
+        }
+        let new_cls = objc_allocateClassPair(cls(c"NSObject"), NAME.as_ptr(), 0);
+        if new_cls.is_null() {
+            return cls(c"NSObject");
+        }
+        class_addMethod(
+            new_cls,
+            sel(c"fireMenuAction:"),
+            fire_menu_action as *const () as *mut c_void,
+            c"v@:@".as_ptr(),
+        );
+        objc_registerClassPair(new_cls);
+        new_cls
+    }
+
+    fn load_ns_images() -> anyhow::Result<[*mut c_void; 4]> {
+        let states = [
+            (TrayVisualState::IdleDefault, true),
+            (TrayVisualState::SysProxyBlue, false),
+            (TrayVisualState::TunGreen, false),
+            (TrayVisualState::DualTurboRed, false),
+        ];
+        let mut out = [ptr::null_mut(); 4];
+        for (idx, (state, is_template)) in states.into_iter().enumerate() {
+            let (rgba, w, h) = decode_tray_state_rgba_with_template(state, Some(36), true)
+                .with_context(|| format!("failed to decode embedded tray PNG for {state:?}"))?;
+            let img = unsafe {
+                let raw = rgba_to_ns_image(&rgba, w, h, 18.0, 18.0, is_template);
+                retain_obj(raw)
+            };
+            if img.is_null() {
+                for prev in &mut out[..idx] {
+                    unsafe { release_obj(*prev) };
+                    *prev = ptr::null_mut();
+                }
+                anyhow::bail!("failed to build NSImage for tray state {state:?}");
+            }
+            out[idx] = img;
+        }
+        Ok(out)
+    }
+
+    pub(super) fn install(
+        snapshot: Arc<RwLock<UiSnapshot>>,
+        cmd_tx: UnboundedSender<CoreCommand>,
+        win_ctrl: Arc<dyn WindowController>,
+    ) -> anyhow::Result<()> {
+        let _pool = AutoreleasePool::new();
+        let images = load_ns_images()?;
+        let (initial_visual, initial_visible, initial_tooltip) = {
+            let initial_snap = snapshot.read();
+            (
+                resolve_tray_visual_state(
+                    initial_snap.app_config.sys_proxy.enable,
+                    initial_snap.mihomo_config.tun.enable,
+                ),
+                !initial_snap.app_config.disable_tray,
+                format_tray_tooltip(&initial_snap),
+            )
+        };
+
+        unsafe {
+            let msg0: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+            let alloc: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+            let init_obj: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+            let init_menu: MsgSend1PtrRetPtr = std::mem::transmute(objc_msgSend as *const ());
+            let set_ptr: MsgSend1Ptr = std::mem::transmute(objc_msgSend as *const ());
+            let set_bool: MsgSend1Bool = std::mem::transmute(objc_msgSend as *const ());
+            let status_item_fn: MsgSend1F64RetPtr = std::mem::transmute(objc_msgSend as *const ());
+
+            let bar = msg0(cls(c"NSStatusBar"), sel(c"systemStatusBar"));
+            let status_item = retain_obj(status_item_fn(
+                bar,
+                sel(c"statusItemWithLength:"),
+                -1.0, // NSVariableStatusItemLength
+            ));
+            if status_item.is_null() {
+                for img in images {
+                    release_obj(img);
+                }
+                anyhow::bail!("NSStatusBar statusItemWithLength returned nil");
+            }
+
+            let root_del_cls = ensure_delegate_class(
+                c"CPMacaronTrayRootDelegate",
+                root_menu_needs_update,
+                root_menu_did_close,
+            );
+            let group_del_cls = ensure_delegate_class(
+                c"CPMacaronTrayGroupDelegate",
+                group_menu_needs_update,
+                group_menu_did_close,
+            );
+            let target_cls = ensure_action_target_class();
+
+            let root_delegate = init_obj(alloc(root_del_cls, sel(c"alloc")), sel(c"init"));
+            let group_delegate = init_obj(alloc(group_del_cls, sel(c"alloc")), sel(c"init"));
+            let action_target = init_obj(alloc(target_cls, sel(c"alloc")), sel(c"init"));
+            if root_delegate.is_null() || group_delegate.is_null() || action_target.is_null() {
+                release_obj(root_delegate);
+                release_obj(group_delegate);
+                release_obj(action_target);
+                let bar = msg0(cls(c"NSStatusBar"), sel(c"systemStatusBar"));
+                if !bar.is_null() {
+                    set_ptr(bar, sel(c"removeStatusItem:"), status_item);
+                }
+                release_obj(status_item);
+                for img in images {
+                    release_obj(img);
+                }
+                anyhow::bail!("failed to initialize macOS tray delegate or action target");
+            }
+
+            let root_menu = init_menu(
+                alloc(cls(c"NSMenu"), sel(c"alloc")),
+                sel(c"initWithTitle:"),
+                ns_string("Clash Macaron"),
+            );
+            if root_menu.is_null() {
+                release_obj(root_delegate);
+                release_obj(group_delegate);
+                release_obj(action_target);
+                let bar = msg0(cls(c"NSStatusBar"), sel(c"systemStatusBar"));
+                if !bar.is_null() {
+                    set_ptr(bar, sel(c"removeStatusItem:"), status_item);
+                }
+                release_obj(status_item);
+                for img in images {
+                    release_obj(img);
+                }
+                anyhow::bail!("NSMenu initWithTitle returned nil");
+            }
+            set_bool(root_menu, sel(c"setAutoenablesItems:"), OBJC_NO);
+            set_ptr(root_menu, sel(c"setDelegate:"), root_delegate);
+
+            let btn = msg0(status_item, sel(c"button"));
+            if !btn.is_null() {
+                set_ptr(
+                    btn,
+                    sel(c"setImage:"),
+                    images[MacosTrayState::visual_index(initial_visual)],
+                );
+                set_ptr(btn, sel(c"setToolTip:"), ns_string(&initial_tooltip));
+            }
+            set_ptr(status_item, sel(c"setMenu:"), root_menu);
+            if !initial_visible {
+                set_bool(status_item, sel(c"setVisible:"), OBJC_NO);
+            }
+
+            let state = MacosTrayState {
+                status_item,
+                root_menu,
+                root_delegate,
+                group_delegate,
+                action_target,
+                images,
+                snapshot,
+                cmd_tx,
+                win_ctrl,
+                last_visual_state: initial_visual,
+                last_visible: initial_visible,
+                last_tooltip: initial_tooltip,
+                actions: Vec::new(),
+                menu_open: false,
+                menu_gen: 0,
+                submenu_gen: 0,
+                submenu_states: HashMap::new(),
+            };
+
+            ACTIVE_MACOS_TRAY.with(|slot| {
+                *slot.borrow_mut() = Some(state);
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_snapshot(snap: &UiSnapshot) {
+        if !is_main_thread() {
+            sync_active_from_snapshot();
+            return;
+        }
+        ACTIVE_MACOS_TRAY.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(state) = guard.as_mut() {
+                    state.apply_snapshot_visuals(snap);
+                }
+            }
+        });
+    }
+
+    pub(super) fn sync_active_from_snapshot() {
+        if MACOS_TRAY_SYNC_QUEUED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        run_on_main_thread(|| {
+            MACOS_TRAY_SYNC_QUEUED.store(false, Ordering::SeqCst);
+            let busy = ACTIVE_MACOS_TRAY.with(|slot| {
+                let Ok(mut guard) = slot.try_borrow_mut() else {
+                    return true;
+                };
+                if let Some(state) = guard.as_mut() {
+                    let snap_arc = Arc::clone(&state.snapshot);
+                    let snap = snap_arc.read();
+                    state.apply_snapshot_visuals(&snap);
+                }
+                false
+            });
+            if busy && !MACOS_TRAY_SYNC_QUEUED.swap(true, Ordering::SeqCst) {
+                dispatch_main_async(|| {
+                    MACOS_TRAY_SYNC_QUEUED.store(false, Ordering::SeqCst);
+                    ACTIVE_MACOS_TRAY.with(|slot| {
+                        if let Ok(mut guard) = slot.try_borrow_mut() {
+                            if let Some(state) = guard.as_mut() {
+                                let snap_arc = Arc::clone(&state.snapshot);
+                                let snap = snap_arc.read();
+                                state.apply_snapshot_visuals(&snap);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    pub(super) fn teardown() {
+        run_on_main_thread(|| {
+            let took =
+                ACTIVE_MACOS_TRAY.with(|slot| slot.try_borrow_mut().ok().map(|mut g| g.take()));
+            if took.is_none() {
+                dispatch_main_async(|| {
+                    ACTIVE_MACOS_TRAY.with(|slot| {
+                        if let Ok(mut guard) = slot.try_borrow_mut() {
+                            let _ = guard.take();
+                        }
+                    });
+                });
+            }
+        });
+    }
 }
 
 #[cfg(windows)]
@@ -1981,7 +3072,12 @@ pub struct SystemTrayController {
     join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub struct SystemTrayController {
+    alive: Arc<AtomicBool>,
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub struct SystemTrayController {
     core: TrayCoreState,
     alive: Arc<AtomicBool>,
@@ -1990,6 +3086,10 @@ pub struct SystemTrayController {
 impl Drop for SystemTrayController {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+        #[cfg(target_os = "macos")]
+        {
+            macos_tray_runner::teardown();
+        }
         #[cfg(windows)]
         {
             win32_tray_runner::post_bridge_message(
@@ -2058,7 +3158,14 @@ pub fn init_system_tray(
         })
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let alive = Arc::new(AtomicBool::new(true));
+        macos_tray_runner::install(snapshot, cmd_tx, win_ctrl)?;
+        Ok(SystemTrayController { alive })
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let actions = Arc::new(RwLock::new(HashMap::new()));
         let menu_dirty = Arc::new(AtomicBool::new(false));
@@ -2126,16 +3233,26 @@ impl SystemTrayController {
             }
         }
 
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            macos_tray_runner::sync_snapshot(snap);
+        }
+
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             self.core.sync(snap);
         }
     }
 
-    /// Lightweight wake hook for background telemetry notifications on Windows and Linux (reads latest
-    /// `UiSnapshot` directly on the dedicated tray thread without cloning on the caller thread).
-    #[cfg(any(windows, target_os = "linux"))]
+    /// Lightweight wake hook for background telemetry notifications on Windows, Linux, and macOS
+    /// (updates icon/tooltip directly without cloning snapshots on the caller thread).
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub fn notify_background_sync(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            macos_tray_runner::sync_active_from_snapshot();
+        }
+
         #[cfg(windows)]
         if !self.sync_queued.swap(true, Ordering::AcqRel) {
             win32_tray_runner::post_bridge_message(

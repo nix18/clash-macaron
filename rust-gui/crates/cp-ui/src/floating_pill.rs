@@ -1,6 +1,6 @@
 use crate::i18n::I18n;
 use crate::theme::ThemePalette;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use cp_types::AppLanguage;
 use cp_types::{AppConfig, CoreCommand, OutboundMode, ThemeMode, UiSnapshot, WindowController};
 use egui::Context;
@@ -10,15 +10,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use cp_types::{format_speed, FLOATING_PILL_WINDOW_TITLE};
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Frame, Id, Order, Pos2, Rect, Sense, Shape,
     Stroke, StrokeKind, Ui, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId,
     WindowLevel,
 };
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use std::time::Duration;
 
 pub const PILL_WIDTH: f32 = 196.0;
@@ -36,7 +36,7 @@ const SPEED_ARROW_X: f32 = 49.5;
 const SPEED_UP_Y: f32 = 16.0;
 const SPEED_DOWN_Y: f32 = 32.0;
 const SPEED_TEXT_LEFT: f32 = 54.5;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const SPEED_TEXT_RIGHT: f32 = 119.0;
 
 const BADGE_LEFT: f32 = 121.0;
@@ -51,7 +51,7 @@ const MODE_DOT_RADIUS: f32 = 2.6;
 const MODE_DOT_X_ZH: f32 = 141.5;
 const MODE_DOT_X_EN: f32 = 138.0;
 const MODE_TEXT_GAP: f32 = 6.0;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const MODE_TEXT_RIGHT: f32 = 185.0;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -376,7 +376,7 @@ pub fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
 /// On Windows, returns `FloatingPillAction::default()` immediately because [`FloatingCapsuleController`]
 /// renders a standalone `< 200 KB` Win32 layered topmost transparent window completely decoupled
 /// from main window visibility.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn show_floating_pill(
     _ctx: &Context,
     _snap: &UiSnapshot,
@@ -387,19 +387,19 @@ pub fn show_floating_pill(
     FloatingPillAction::default()
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 #[derive(Debug, Clone, Copy)]
 struct EguiPillSpinState {
     angle_rad: f32,
     last_time: f64,
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn rgb_color32(rgb: (u8, u8, u8), alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(rgb.0, rgb.1, rgb.2, alpha)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn rotate_local_pt(center: Pos2, lx: f32, ly: f32, cos_a: f32, sin_a: f32) -> Pos2 {
     pos2(
         center.x + lx * cos_a - ly * sin_a,
@@ -407,7 +407,7 @@ fn rotate_local_pt(center: Pos2, lx: f32, ly: f32, cos_a: f32, sin_a: f32) -> Po
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn show_floating_pill(
     ctx: &Context,
     snap: &UiSnapshot,
@@ -420,9 +420,14 @@ pub fn show_floating_pill(
     }
 
     let vp_id = ViewportId::from_hash_of("clash_party_floating_pill");
-    let builder = ViewportBuilder::default()
+    let init_flag_id = Id::new("cp_macaron_pill_pos_initialized");
+    let first_open = ctx.data_mut(|d| {
+        let seen = d.get_temp::<bool>(init_flag_id).unwrap_or(false);
+        d.insert_temp(init_flag_id, true);
+        !seen
+    });
+    let mut builder = ViewportBuilder::default()
         .with_title(FLOATING_PILL_WINDOW_TITLE)
-        .with_position([1200.0, 72.0])
         .with_inner_size([PILL_WIDTH, PILL_HEIGHT])
         .with_min_inner_size([PILL_WIDTH, PILL_HEIGHT])
         .with_max_inner_size([PILL_WIDTH, PILL_HEIGHT])
@@ -431,6 +436,9 @@ pub fn show_floating_pill(
         .with_resizable(false)
         .with_taskbar(false)
         .with_window_level(WindowLevel::AlwaysOnTop);
+    if first_open {
+        builder = builder.with_position([1200.0, 72.0]);
+    }
 
     let mut action = FloatingPillAction::default();
 
@@ -478,7 +486,7 @@ pub fn show_floating_pill(
     action
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn render_pill_contents(
     ui: &mut Ui,
     snap: &UiSnapshot,
@@ -2798,17 +2806,1301 @@ mod win32_capsule {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos_capsule {
+    use super::*;
+    use crate::macos_objc::{
+        appkit_to_top_left_y, autorelease_obj, class_addMethod, cls, create_overlay_panel,
+        dispatch_main_async, init_view_layer, msg_send_rect0, ns_string, objc_allocateClassPair,
+        objc_lookUpClass, objc_msgSend, objc_registerClassPair, panel_backing_scale,
+        primary_screen_bounds_and_scale, release_obj, resolve_macos_system_dark, retain_obj,
+        run_on_main_thread, sel, set_view_layer_cg_image, top_left_to_appkit_y, AutoreleasePool,
+        CGWindowLevelForKey, CgCanvas, MsgSend0, MsgSend0Isize, MsgSend0Point, MsgSend0Void,
+        MsgSend1Bool, MsgSend1Isize, MsgSend1Point, MsgSend1Ptr, MsgSend1PtrRetPtr,
+        MsgSend1RectRetPtr, MsgSend2PointPtrRetPoint, MsgSend5Timer, NSPoint, NSRect, ObjcBool,
+        TextAlign, K_CG_FLOATING_WINDOW_LEVEL_KEY, OBJC_NO, OBJC_YES,
+    };
+    use cp_types::{format_speed, FloatingWindowSavedState};
+    use std::cell::RefCell;
+    use std::ffi::{c_void, CStr};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::path::Path;
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    static CAPSULE_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct CapsuleFrameState {
+        core_running: bool,
+        sys_proxy: bool,
+        tun: bool,
+        mode: OutboundMode,
+        language: AppLanguage,
+        up_bps: u64,
+        down_bps: u64,
+        spin_enabled: bool,
+        disable_animations: bool,
+    }
+
+    impl CapsuleFrameState {
+        fn from_snapshot(snap: &UiSnapshot) -> Self {
+            Self {
+                core_running: snap.core_running,
+                sys_proxy: snap.app_config.sys_proxy.enable,
+                tun: snap.mihomo_config.tun.enable,
+                mode: snap.mihomo_config.mode,
+                language: snap.app_config.language,
+                up_bps: snap.traffic_current.up,
+                down_bps: snap.traffic_current.down,
+                spin_enabled: snap.app_config.spin_floating_icon,
+                disable_animations: snap.app_config.disable_animations,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct MacosCapsuleRenderKey {
+        is_dark: bool,
+        scale_x100: u16,
+        core_running: bool,
+        sys_proxy: bool,
+        tun: bool,
+        mode: OutboundMode,
+        language: AppLanguage,
+        up_bps: u64,
+        down_bps: u64,
+        angle_step: u16,
+    }
+
+    impl MacosCapsuleRenderKey {
+        fn from_frame(
+            frame: CapsuleFrameState,
+            is_dark: bool,
+            scale_x100: u16,
+            angle_rad: f32,
+        ) -> Self {
+            let norm = angle_rad.rem_euclid(TAU) / TAU;
+            let angle_step = ((norm * 720.0).round() as u16) % 720;
+            Self {
+                is_dark,
+                scale_x100,
+                core_running: frame.core_running,
+                sys_proxy: frame.sys_proxy,
+                tun: frame.tun,
+                mode: frame.mode,
+                language: frame.language,
+                up_bps: frame.up_bps,
+                down_bps: frame.down_bps,
+                angle_step,
+            }
+        }
+    }
+
+    const ANIM_INTERVAL_SECS: f64 = 0.066;
+
+    const MENU_CMD_SHOW_MAIN: isize = 101;
+    const MENU_CMD_MODE_RULE: isize = 102;
+    const MENU_CMD_MODE_GLOBAL: isize = 103;
+    const MENU_CMD_MODE_DIRECT: isize = 104;
+    const MENU_CMD_SYS_PROXY: isize = 105;
+    const MENU_CMD_TUN_MODE: isize = 106;
+    const MENU_CMD_HIDE_PILL: isize = 107;
+
+    fn load_saved_capsule_state(data_dir: &Path) -> FloatingWindowSavedState {
+        let json_path = data_dir.join("floating-window-state.json");
+        if let Some(state) = std::fs::read_to_string(&json_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<FloatingWindowSavedState>(&raw).ok())
+        {
+            return state;
+        }
+        let yaml_path = data_dir.join("floating-window.yaml");
+        std::fs::read_to_string(&yaml_path)
+            .ok()
+            .and_then(|raw| serde_yaml_ng::from_str::<FloatingWindowSavedState>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_capsule_position(data_dir: &Path, prev: &mut FloatingWindowSavedState, x: i32, y: i32) {
+        prev.x = Some(x);
+        prev.y = Some(y);
+        prev.width = PILL_WIDTH.round() as u32;
+        prev.height = PILL_HEIGHT.round() as u32;
+        let path = data_dir.join("floating-window-state.json");
+        if let Ok(bytes) = serde_json::to_vec_pretty(prev) {
+            let tmp = data_dir.join(format!(
+                ".floating-window-state.json.tmp.{}",
+                std::process::id()
+            ));
+            if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::write(&path, &bytes);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    fn render_capsule_canvas(
+        canvas_slot: &mut Option<CgCanvas>,
+        frame: CapsuleFrameState,
+        is_dark: bool,
+        angle_rad: f32,
+        scale: f64,
+    ) -> Option<crate::macos_objc::CgImageOwned> {
+        let c = CgCanvas::begin_frame(canvas_slot, PILL_WIDTH, PILL_HEIGHT, scale)?;
+        let colors = MacaronPillColors::for_dark(is_dark);
+        let is_zh = frame.language == AppLanguage::ZhCn;
+        let badge = resolve_pill_status_badge(
+            frame.core_running,
+            frame.sys_proxy,
+            frame.tun,
+            frame.mode,
+            is_zh,
+            &colors,
+        );
+
+        let r = PILL_HEIGHT * 0.5;
+        c.fill_rounded_rect(
+            0.75,
+            0.75,
+            PILL_WIDTH - 1.5,
+            PILL_HEIGHT - 1.5,
+            r - 0.75,
+            colors.card_bg,
+            colors.card_alpha,
+        );
+        c.stroke_rounded_rect(
+            0.75,
+            0.75,
+            PILL_WIDTH - 1.5,
+            PILL_HEIGHT - 1.5,
+            r - 0.75,
+            1.35,
+            colors.border,
+            255,
+        );
+
+        // Zone 1: Mascot medallion + orbital ring + rotating Style A cat
+        c.fill_circle(
+            MEDALLION_CX,
+            MEDALLION_CY,
+            MEDALLION_RADIUS,
+            colors.medallion_bg,
+            255,
+        );
+
+        let n_dashes = 14usize;
+        let sector = TAU / (n_dashes as f32);
+        let dash_span = sector * 0.54;
+        for idx in 0..n_dashes {
+            let a0 = angle_rad + (idx as f32) * sector;
+            let a1 = a0 + dash_span;
+            let am = (a0 + a1) * 0.5;
+            let pts = [
+                (
+                    MEDALLION_CX + MEDALLION_RING_RADIUS * a0.cos(),
+                    MEDALLION_CY + MEDALLION_RING_RADIUS * a0.sin(),
+                ),
+                (
+                    MEDALLION_CX + MEDALLION_RING_RADIUS * am.cos(),
+                    MEDALLION_CY + MEDALLION_RING_RADIUS * am.sin(),
+                ),
+                (
+                    MEDALLION_CX + MEDALLION_RING_RADIUS * a1.cos(),
+                    MEDALLION_CY + MEDALLION_RING_RADIUS * a1.sin(),
+                ),
+            ];
+            c.stroke_polyline(&pts, 1.25, colors.orbital_ring, 235);
+        }
+
+        let cos_a = angle_rad.cos();
+        let sin_a = angle_rad.sin();
+        let rot = |lx: f32, ly: f32| -> (f32, f32) {
+            (
+                MEDALLION_CX + lx * cos_a - ly * sin_a,
+                MEDALLION_CY + lx * sin_a + ly * cos_a,
+            )
+        };
+
+        c.fill_polygon(
+            &[rot(-6.2, -0.5), rot(-5.8, -6.6), rot(-1.0, -3.3)],
+            colors.cat_fill,
+            255,
+        );
+        c.fill_polygon(
+            &[rot(6.2, -0.5), rot(5.8, -6.6), rot(1.0, -3.3)],
+            colors.cat_fill,
+            255,
+        );
+        c.fill_polygon(
+            &[rot(-5.0, -1.5), rot(-4.8, -5.1), rot(-2.2, -3.2)],
+            colors.cat_ear_inner,
+            255,
+        );
+        c.fill_polygon(
+            &[rot(5.0, -1.5), rot(4.8, -5.1), rot(2.2, -3.2)],
+            colors.cat_ear_inner,
+            255,
+        );
+
+        let mut bot = [(0.0_f32, 0.0_f32); 16];
+        for (i, pt) in bot.iter_mut().enumerate() {
+            let th = (i as f32) * TAU / 16.0;
+            *pt = rot(6.1 * th.cos(), 4.0 + 3.0 * th.sin());
+        }
+        c.fill_polygon(&bot, colors.cat_bottom_mint, 255);
+        c.fill_polygon(
+            &[rot(-6.2, 1.2), rot(6.2, 1.2), rot(6.2, 3.6), rot(-6.2, 3.6)],
+            colors.cat_cream,
+            255,
+        );
+        let mut top = [(0.0_f32, 0.0_f32); 18];
+        for (i, pt) in top.iter_mut().enumerate() {
+            let th = (i as f32) * TAU / 18.0;
+            *pt = rot(6.6 * th.cos(), -0.6 + 3.8 * th.sin());
+        }
+        c.fill_polygon(&top, colors.cat_fill, 255);
+
+        let el = rot(-2.5, -0.5);
+        let er = rot(2.5, -0.5);
+        c.fill_circle(el.0, el.1, 1.05, colors.cat_eye, 255);
+        c.fill_circle(er.0, er.1, 1.05, colors.cat_eye, 255);
+        c.fill_polygon(
+            &[rot(1.2, -0.4), rot(-2.0, 2.7), rot(0.4, 2.7)],
+            colors.cat_bolt,
+            255,
+        );
+        c.fill_polygon(
+            &[rot(2.0, 2.2), rot(-0.4, 2.2), rot(-1.2, 5.6)],
+            colors.cat_bolt,
+            255,
+        );
+
+        // Zone 2: Dual speeds with crisp vector triangles
+        c.fill_polygon(
+            &[
+                (SPEED_ARROW_X, SPEED_UP_Y - 3.0),
+                (SPEED_ARROW_X - 2.6, SPEED_UP_Y + 2.0),
+                (SPEED_ARROW_X + 2.6, SPEED_UP_Y + 2.0),
+            ],
+            colors.up_sky,
+            255,
+        );
+        c.fill_polygon(
+            &[
+                (SPEED_ARROW_X, SPEED_DOWN_Y + 3.0),
+                (SPEED_ARROW_X - 2.6, SPEED_DOWN_Y - 2.0),
+                (SPEED_ARROW_X + 2.6, SPEED_DOWN_Y - 2.0),
+            ],
+            colors.down_mint,
+            255,
+        );
+
+        let up_text = format_speed(frame.up_bps);
+        let down_text = format_speed(frame.down_bps);
+        let speed_w = SPEED_TEXT_RIGHT - SPEED_TEXT_LEFT;
+        c.draw_text(
+            &up_text,
+            SPEED_TEXT_LEFT,
+            SPEED_UP_Y,
+            speed_w,
+            10.5,
+            false,
+            true,
+            TextAlign::Left,
+            colors.up_sky,
+            255,
+        );
+        c.draw_text(
+            &down_text,
+            SPEED_TEXT_LEFT,
+            SPEED_DOWN_Y,
+            speed_w,
+            10.5,
+            false,
+            true,
+            TextAlign::Left,
+            colors.down_mint,
+            255,
+        );
+
+        // Zone 3: Status badge + outbound mode indicator
+        let bw = BADGE_RIGHT - BADGE_LEFT;
+        let bh = BADGE_BOTTOM - BADGE_TOP;
+        c.fill_rounded_rect(
+            BADGE_LEFT,
+            BADGE_TOP,
+            bw,
+            bh,
+            BADGE_RADIUS,
+            badge.badge_fill,
+            255,
+        );
+        c.stroke_rounded_rect(
+            BADGE_LEFT + 0.5,
+            BADGE_TOP + 0.5,
+            bw - 1.0,
+            bh - 1.0,
+            BADGE_RADIUS - 0.5,
+            BADGE_BORDER_W,
+            badge.badge_border,
+            255,
+        );
+        c.draw_text(
+            badge.status_text,
+            BADGE_LEFT + 2.0,
+            (BADGE_TOP + BADGE_BOTTOM) * 0.5,
+            bw - 4.0,
+            9.5,
+            true,
+            false,
+            TextAlign::Center,
+            badge.badge_ink,
+            255,
+        );
+
+        let dot_x = if is_zh { MODE_DOT_X_ZH } else { MODE_DOT_X_EN };
+        c.fill_circle(dot_x, MODE_ROW_Y, MODE_DOT_RADIUS, badge.mode_dot, 255);
+        let mode_x = dot_x + MODE_TEXT_GAP;
+        c.draw_text(
+            badge.mode_text,
+            mode_x,
+            MODE_ROW_Y,
+            (MODE_TEXT_RIGHT - mode_x).max(20.0),
+            9.5,
+            false,
+            false,
+            TextAlign::Left,
+            badge.mode_ink,
+            255,
+        );
+
+        c.finish_cg_image()
+    }
+
+    struct MacosCapsuleState {
+        panel: *mut c_void,
+        view: *mut c_void,
+        timer: *mut c_void,
+        timer_target: *mut c_void,
+        menu_target: *mut c_void,
+        canvas: Option<CgCanvas>,
+        snapshot: Arc<RwLock<UiSnapshot>>,
+        cmd_tx: UnboundedSender<CoreCommand>,
+        data_dir: PathBuf,
+        win_ctrl: Arc<dyn WindowController>,
+        saved_state: FloatingWindowSavedState,
+        visible: bool,
+        is_dark: bool,
+        angle_rad: f32,
+        last_anim_at: Instant,
+        last_key: Option<MacosCapsuleRenderKey>,
+        drag_start_mouse: Option<NSPoint>,
+        drag_start_origin: NSPoint,
+        drag_moved: bool,
+    }
+
+    impl MacosCapsuleState {
+        unsafe fn ensure_panel(&mut self) {
+            if !self.panel.is_null() {
+                return;
+            }
+            let (screen_w, screen_h, _) = primary_screen_bounds_and_scale();
+            let top_x = self
+                .saved_state
+                .x
+                .map(f64::from)
+                .filter(|x| (-4_000.0..=16_000.0).contains(x))
+                .unwrap_or((screen_w - f64::from(PILL_WIDTH) - 36.0).max(24.0));
+            let top_y = self
+                .saved_state
+                .y
+                .map(f64::from)
+                .filter(|y| (-4_000.0..=8_000.0).contains(y))
+                .unwrap_or(64.0);
+            let appkit_y = top_left_to_appkit_y(top_y, f64::from(PILL_HEIGHT), screen_h);
+
+            let level = CGWindowLevelForKey(K_CG_FLOATING_WINDOW_LEVEL_KEY) as isize;
+            let rect = NSRect::new(
+                top_x,
+                appkit_y,
+                f64::from(PILL_WIDTH),
+                f64::from(PILL_HEIGHT),
+            );
+            let panel = create_overlay_panel(rect, level);
+            if panel.is_null() {
+                return;
+            }
+
+            let view_cls = ensure_capsule_view_class();
+            let alloc: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+            let init_frame: MsgSend1RectRetPtr = std::mem::transmute(objc_msgSend as *const ());
+            let set_ptr: MsgSend1Ptr = std::mem::transmute(objc_msgSend as *const ());
+
+            let view = init_frame(
+                alloc(view_cls, sel(c"alloc")),
+                sel(c"initWithFrame:"),
+                NSRect::new(0.0, 0.0, f64::from(PILL_WIDTH), f64::from(PILL_HEIGHT)),
+            );
+            if view.is_null() {
+                release_obj(panel);
+                return;
+            }
+            init_view_layer(view);
+            set_ptr(panel, sel(c"setContentView:"), view);
+            self.panel = panel;
+            self.view = view;
+        }
+
+        unsafe fn stop_timer(&mut self) {
+            if !self.timer.is_null() {
+                let msg0_void: MsgSend0Void = std::mem::transmute(objc_msgSend as *const ());
+                msg0_void(self.timer, sel(c"invalidate"));
+                release_obj(self.timer);
+                self.timer = ptr::null_mut();
+            }
+        }
+
+        unsafe fn sync_timer(&mut self, omega: f32) {
+            if self.visible && omega > 0.0 {
+                if self.timer.is_null() && !self.timer_target.is_null() {
+                    self.last_anim_at = Instant::now();
+                    let sched: MsgSend5Timer = std::mem::transmute(objc_msgSend as *const ());
+                    let t = sched(
+                        cls(c"NSTimer"),
+                        sel(c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"),
+                        ANIM_INTERVAL_SECS,
+                        self.timer_target,
+                        sel(c"tickSpin:"),
+                        ptr::null_mut(),
+                        OBJC_YES,
+                    );
+                    if !t.is_null() {
+                        self.timer = retain_obj(t);
+                    }
+                }
+            } else {
+                self.stop_timer();
+            }
+        }
+
+        unsafe fn redraw_if_dirty(&mut self, prefetched: Option<CapsuleFrameState>) {
+            if !self.visible || self.panel.is_null() || self.view.is_null() {
+                return;
+            }
+            let _pool = AutoreleasePool::new();
+            let frame = prefetched.unwrap_or_else(|| {
+                let snap = self.snapshot.read();
+                CapsuleFrameState::from_snapshot(&snap)
+            });
+            let omega = compute_mascot_angular_velocity(
+                frame.up_bps,
+                frame.down_bps,
+                frame.spin_enabled,
+                frame.disable_animations,
+            );
+            let scale = panel_backing_scale(self.panel);
+            let scale_x100 = (scale * 100.0).round() as u16;
+            let next_key =
+                MacosCapsuleRenderKey::from_frame(frame, self.is_dark, scale_x100, self.angle_rad);
+            if self.last_key != Some(next_key) {
+                if let Some(img) = render_capsule_canvas(
+                    &mut self.canvas,
+                    frame,
+                    self.is_dark,
+                    self.angle_rad,
+                    scale,
+                ) {
+                    set_view_layer_cg_image(self.view, img.0, scale);
+                    self.last_key = Some(next_key);
+                }
+            }
+            self.sync_timer(omega);
+        }
+
+        unsafe fn apply_sync(&mut self, visible: bool, is_dark: Option<bool>) {
+            let _pool = AutoreleasePool::new();
+            let dark_changed = if let Some(d) = is_dark {
+                let changed = self.is_dark != d;
+                self.is_dark = d;
+                changed
+            } else {
+                false
+            };
+            if visible {
+                self.ensure_panel();
+                let was_visible = self.visible;
+                self.visible = true;
+                if !was_visible || dark_changed {
+                    self.last_key = None;
+                }
+                self.redraw_if_dirty(None);
+                if !was_visible && !self.panel.is_null() {
+                    let order_front: MsgSend0Void = std::mem::transmute(objc_msgSend as *const ());
+                    order_front(self.panel, sel(c"orderFrontRegardless"));
+                }
+            } else {
+                self.visible = false;
+                self.drag_start_mouse = None;
+                self.drag_moved = false;
+                self.stop_timer();
+                if !self.view.is_null() {
+                    set_view_layer_cg_image(self.view, ptr::null_mut(), 1.0);
+                }
+                self.canvas = None;
+                if !self.panel.is_null() {
+                    let set_ptr: MsgSend1Ptr = std::mem::transmute(objc_msgSend as *const ());
+                    set_ptr(self.panel, sel(c"orderOut:"), ptr::null_mut());
+                }
+                self.last_key = None;
+            }
+        }
+    }
+
+    impl Drop for MacosCapsuleState {
+        fn drop(&mut self) {
+            let _pool = AutoreleasePool::new();
+            unsafe {
+                self.stop_timer();
+                if !self.panel.is_null() {
+                    let msg0_void: MsgSend0Void = std::mem::transmute(objc_msgSend as *const ());
+                    msg0_void(self.panel, sel(c"close"));
+                    release_obj(self.panel);
+                    self.panel = ptr::null_mut();
+                }
+                release_obj(self.view);
+                release_obj(self.timer_target);
+                release_obj(self.menu_target);
+            }
+        }
+    }
+
+    thread_local! {
+        static ACTIVE_MACOS_CAPSULE: RefCell<Option<MacosCapsuleState>> = const { RefCell::new(None) };
+    }
+
+    extern "C" fn on_spin_tick(_self: *mut c_void, _cmd: *const c_void, _timer: *mut c_void) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            ACTIVE_MACOS_CAPSULE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        if !state.visible {
+                            unsafe { state.stop_timer() };
+                            return;
+                        }
+                        let now = Instant::now();
+                        let dt = now
+                            .saturating_duration_since(state.last_anim_at)
+                            .as_secs_f32()
+                            .clamp(0.0, 0.25);
+                        state.last_anim_at = now;
+                        let frame = {
+                            let s = state.snapshot.read();
+                            CapsuleFrameState::from_snapshot(&s)
+                        };
+                        let omega = compute_mascot_angular_velocity(
+                            frame.up_bps,
+                            frame.down_bps,
+                            frame.spin_enabled,
+                            frame.disable_animations,
+                        );
+                        if omega > 0.0 {
+                            state.angle_rad = (state.angle_rad + omega * dt).rem_euclid(TAU);
+                        }
+                        unsafe { state.redraw_if_dirty(Some(frame)) };
+                    }
+                }
+            });
+        }));
+    }
+
+    extern "C" fn on_mouse_down(_self: *mut c_void, _cmd: *const c_void, _event: *mut c_void) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            ACTIVE_MACOS_CAPSULE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        if !state.panel.is_null() {
+                            unsafe {
+                                let msg0_pt: MsgSend0Point =
+                                    std::mem::transmute(objc_msgSend as *const ());
+                                let mouse = msg0_pt(cls(c"NSEvent"), sel(c"mouseLocation"));
+                                let frame = msg_send_rect0(state.panel, sel(c"frame"));
+                                state.drag_start_mouse = Some(mouse);
+                                state.drag_start_origin = frame.origin;
+                                state.drag_moved = false;
+                            }
+                        }
+                    }
+                }
+            });
+        }));
+    }
+
+    extern "C" fn on_mouse_dragged(_self: *mut c_void, _cmd: *const c_void, _event: *mut c_void) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            ACTIVE_MACOS_CAPSULE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        if let (false, Some(start_mouse)) =
+                            (state.panel.is_null(), state.drag_start_mouse)
+                        {
+                            unsafe {
+                                let msg0_pt: MsgSend0Point =
+                                    std::mem::transmute(objc_msgSend as *const ());
+                                let cur = msg0_pt(cls(c"NSEvent"), sel(c"mouseLocation"));
+                                let dx = cur.x - start_mouse.x;
+                                let dy = cur.y - start_mouse.y;
+                                if dx.hypot(dy) >= 3.0 {
+                                    state.drag_moved = true;
+                                }
+                                if state.drag_moved {
+                                    let set_origin: MsgSend1Point =
+                                        std::mem::transmute(objc_msgSend as *const ());
+                                    set_origin(
+                                        state.panel,
+                                        sel(c"setFrameOrigin:"),
+                                        NSPoint {
+                                            x: state.drag_start_origin.x + dx,
+                                            y: state.drag_start_origin.y + dy,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }));
+    }
+
+    extern "C" fn on_mouse_up(view: *mut c_void, _cmd: *const c_void, event: *mut c_void) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let click_action = ACTIVE_MACOS_CAPSULE.with(|slot| {
+                let mut guard = slot.try_borrow_mut().ok()?;
+                let state = guard.as_mut()?;
+                let was_drag = state.drag_moved;
+                state.drag_start_mouse = None;
+                state.drag_moved = false;
+
+                if state.panel.is_null() {
+                    return None;
+                }
+                if was_drag {
+                    unsafe {
+                        let frame = msg_send_rect0(state.panel, sel(c"frame"));
+                        let (_, screen_h, _) = primary_screen_bounds_and_scale();
+                        let top_x = frame.origin.x.round() as i32;
+                        let top_y =
+                            appkit_to_top_left_y(frame.origin.y, frame.size.height, screen_h)
+                                .round() as i32;
+                        if (-4_000..=16_000).contains(&top_x) && (-4_000..=8_000).contains(&top_y) {
+                            save_capsule_position(
+                                &state.data_dir,
+                                &mut state.saved_state,
+                                top_x,
+                                top_y,
+                            );
+                        }
+                    }
+                    return None;
+                }
+
+                if view.is_null() || event.is_null() {
+                    return None;
+                }
+                let (lx, ly) = unsafe {
+                    let loc_fn: MsgSend0Point = std::mem::transmute(objc_msgSend as *const ());
+                    let conv_fn: MsgSend2PointPtrRetPoint =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    let win_pt = loc_fn(event, sel(c"locationInWindow"));
+                    let view_pt = conv_fn(
+                        view,
+                        sel(c"convertPoint:fromView:"),
+                        win_pt,
+                        ptr::null_mut(),
+                    );
+                    // Convert default AppKit bottom-left NSView coords to top-left pill coords.
+                    (view_pt.x as f32, PILL_HEIGHT - (view_pt.y as f32))
+                };
+
+                if (0.0..=MEDALLION_CLICK_ZONE_W).contains(&lx) {
+                    Some((
+                        0u8,
+                        Arc::clone(&state.snapshot),
+                        state.cmd_tx.clone(),
+                        Arc::clone(&state.win_ctrl),
+                    ))
+                } else if (BADGE_LEFT..=BADGE_RIGHT).contains(&lx)
+                    && (BADGE_TOP..=BADGE_BOTTOM).contains(&ly)
+                {
+                    Some((
+                        1u8,
+                        Arc::clone(&state.snapshot),
+                        state.cmd_tx.clone(),
+                        Arc::clone(&state.win_ctrl),
+                    ))
+                } else {
+                    None
+                }
+            });
+
+            if let Some((kind, snap, cmd_tx, win_ctrl)) = click_action {
+                if kind == 0 {
+                    let release_on_close = snap.read().app_config.release_window_on_close;
+                    let was_visible = win_ctrl.is_visible();
+                    win_ctrl.toggle_visibility(release_on_close);
+                    if !was_visible {
+                        let _ = cmd_tx.send(CoreCommand::RefreshAll);
+                    }
+                } else {
+                    if !snap.read().core_running {
+                        return;
+                    }
+                    let _ = cmd_tx.send(CoreCommand::ExecuteWidgetAction(
+                        cp_types::WidgetAction::TogglePrimaryProxy,
+                    ));
+                }
+            }
+        }));
+    }
+
+    extern "C" fn on_right_mouse_down(view: *mut c_void, _cmd: *const c_void, event: *mut c_void) {
+        if view.is_null() || event.is_null() {
+            return;
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _pool = AutoreleasePool::new();
+            // Copy state and retain `menu_target` + `view`, then DROP the RefCell borrow BEFORE
+            // running modal `popUpContextMenu:withEvent:forView:` so hide/sync/teardown cannot
+            // fail with BorrowMutError or dangle `view`.
+            let menu_ctx = ACTIVE_MACOS_CAPSULE.with(|slot| {
+                let guard = slot.try_borrow().ok()?;
+                let state = guard.as_ref()?;
+                if state.menu_target.is_null() {
+                    return None;
+                }
+                let win_visible = state.win_ctrl.is_visible();
+                let (zh, mode, sys_proxy, tun) = {
+                    let s = state.snapshot.read();
+                    (
+                        s.app_config.language == AppLanguage::ZhCn,
+                        s.mihomo_config.mode,
+                        s.app_config.sys_proxy.enable,
+                        s.mihomo_config.tun.enable,
+                    )
+                };
+                let (target, retained_view) =
+                    unsafe { (retain_obj(state.menu_target), retain_obj(view)) };
+                Some((win_visible, zh, mode, sys_proxy, tun, target, retained_view))
+            });
+            let Some((win_visible, zh, mode, sys_proxy, tun, menu_target, retained_view)) =
+                menu_ctx
+            else {
+                return;
+            };
+            unsafe {
+                let alloc: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+                let init_menu: MsgSend1PtrRetPtr = std::mem::transmute(objc_msgSend as *const ());
+                let set_bool: MsgSend1Bool = std::mem::transmute(objc_msgSend as *const ());
+                let set_isize: MsgSend1Isize = std::mem::transmute(objc_msgSend as *const ());
+                let set_ptr: MsgSend1Ptr = std::mem::transmute(objc_msgSend as *const ());
+                let msg0: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+                type InitItemFn = unsafe extern "C" fn(
+                    *mut c_void,
+                    *const c_void,
+                    *mut c_void,
+                    *const c_void,
+                    *mut c_void,
+                ) -> *mut c_void;
+                let init_item: InitItemFn = std::mem::transmute(objc_msgSend as *const ());
+                type PopMenuFn = unsafe extern "C" fn(
+                    *mut c_void,
+                    *const c_void,
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                );
+                let pop_menu: PopMenuFn = std::mem::transmute(objc_msgSend as *const ());
+
+                let menu = init_menu(
+                    alloc(cls(c"NSMenu"), sel(c"alloc")),
+                    sel(c"initWithTitle:"),
+                    ns_string(""),
+                );
+                if menu.is_null() {
+                    release_obj(menu_target);
+                    release_obj(retained_view);
+                    return;
+                }
+                set_bool(menu, sel(c"setAutoenablesItems:"), OBJC_NO);
+
+                let add = |title: &str, tag: isize, checked: Option<bool>| {
+                    let item = init_item(
+                        alloc(cls(c"NSMenuItem"), sel(c"alloc")),
+                        sel(c"initWithTitle:action:keyEquivalent:"),
+                        ns_string(title),
+                        sel(c"firePillMenuAction:"),
+                        ns_string(""),
+                    );
+                    if item.is_null() {
+                        return;
+                    }
+                    set_ptr(item, sel(c"setTarget:"), menu_target);
+                    set_isize(item, sel(c"setTag:"), tag);
+                    if let Some(c) = checked {
+                        set_isize(item, sel(c"setState:"), if c { 1 } else { 0 });
+                    }
+                    set_ptr(menu, sel(c"addItem:"), autorelease_obj(item));
+                };
+                let sep = || {
+                    let s = msg0(cls(c"NSMenuItem"), sel(c"separatorItem"));
+                    if !s.is_null() {
+                        set_ptr(menu, sel(c"addItem:"), s);
+                    }
+                };
+
+                add(
+                    if win_visible {
+                        if zh {
+                            "隐藏主窗口"
+                        } else {
+                            "Hide Main Window"
+                        }
+                    } else if zh {
+                        "显示主窗口"
+                    } else {
+                        "Show Main Window"
+                    },
+                    MENU_CMD_SHOW_MAIN,
+                    None,
+                );
+                sep();
+                add(
+                    if zh { "规则模式" } else { "Rule Mode" },
+                    MENU_CMD_MODE_RULE,
+                    Some(mode == OutboundMode::Rule),
+                );
+                add(
+                    if zh { "全局模式" } else { "Global Mode" },
+                    MENU_CMD_MODE_GLOBAL,
+                    Some(mode == OutboundMode::Global),
+                );
+                add(
+                    if zh { "直连模式" } else { "Direct Mode" },
+                    MENU_CMD_MODE_DIRECT,
+                    Some(mode == OutboundMode::Direct),
+                );
+                sep();
+                add(
+                    if zh { "系统代理" } else { "System Proxy" },
+                    MENU_CMD_SYS_PROXY,
+                    Some(sys_proxy),
+                );
+                add(
+                    if zh {
+                        "TUN 虚拟网卡"
+                    } else {
+                        "TUN Virtual NIC"
+                    },
+                    MENU_CMD_TUN_MODE,
+                    Some(tun),
+                );
+                sep();
+                add(
+                    if zh {
+                        "隐藏悬浮窗"
+                    } else {
+                        "Hide Floating Window"
+                    },
+                    MENU_CMD_HIDE_PILL,
+                    None,
+                );
+
+                pop_menu(
+                    cls(c"NSMenu"),
+                    sel(c"popUpContextMenu:withEvent:forView:"),
+                    menu,
+                    event,
+                    retained_view,
+                );
+                release_obj(menu);
+                release_obj(menu_target);
+                release_obj(retained_view);
+            }
+        }));
+    }
+
+    extern "C" fn on_pill_menu_action(
+        _self: *mut c_void,
+        _cmd: *const c_void,
+        sender: *mut c_void,
+    ) {
+        if sender.is_null() {
+            return;
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let tag: isize = unsafe {
+                let f: MsgSend0Isize = std::mem::transmute(objc_msgSend as *const ());
+                f(sender, sel(c"tag"))
+            };
+            let ctx = ACTIVE_MACOS_CAPSULE.with(|slot| {
+                let guard = slot.try_borrow().ok()?;
+                let state = guard.as_ref()?;
+                Some((
+                    Arc::clone(&state.snapshot),
+                    state.cmd_tx.clone(),
+                    Arc::clone(&state.win_ctrl),
+                ))
+            });
+            let Some((snap, cmd_tx, win_ctrl)) = ctx else {
+                return;
+            };
+            match tag {
+                MENU_CMD_SHOW_MAIN => {
+                    let release_on_close = snap.read().app_config.release_window_on_close;
+                    let was_visible = win_ctrl.is_visible();
+                    win_ctrl.toggle_visibility(release_on_close);
+                    if !was_visible {
+                        let _ = cmd_tx.send(CoreCommand::RefreshAll);
+                    }
+                }
+                MENU_CMD_MODE_RULE => {
+                    let _ = cmd_tx.send(CoreCommand::SetOutboundMode(OutboundMode::Rule));
+                }
+                MENU_CMD_MODE_GLOBAL => {
+                    let _ = cmd_tx.send(CoreCommand::SetOutboundMode(OutboundMode::Global));
+                }
+                MENU_CMD_MODE_DIRECT => {
+                    let _ = cmd_tx.send(CoreCommand::SetOutboundMode(OutboundMode::Direct));
+                }
+                MENU_CMD_SYS_PROXY => {
+                    let next = !snap.read().app_config.sys_proxy.enable;
+                    let _ = cmd_tx.send(CoreCommand::ToggleSystemProxy(next));
+                }
+                MENU_CMD_TUN_MODE => {
+                    let next = !snap.read().mihomo_config.tun.enable;
+                    let _ = cmd_tx.send(CoreCommand::ToggleTun(next));
+                }
+                MENU_CMD_HIDE_PILL => {
+                    let cfg = {
+                        let mut w = snap.write();
+                        w.app_config.show_floating_window = false;
+                        w.app_config.clone()
+                    };
+                    let _ = cmd_tx.send(build_update_prefs_cmd(&cfg));
+                    notify_floating_visibility_changed(false, cfg.app_theme);
+                }
+                _ => {}
+            }
+        }));
+    }
+
+    extern "C" fn accepts_first_mouse(
+        _self: *mut c_void,
+        _cmd: *const c_void,
+        _event: *mut c_void,
+    ) -> ObjcBool {
+        OBJC_YES
+    }
+
+    unsafe fn ensure_capsule_view_class() -> *mut c_void {
+        const NAME: &CStr = c"CPMacaronFloatingPillView";
+        let existing = objc_lookUpClass(NAME.as_ptr());
+        if !existing.is_null() {
+            return existing;
+        }
+        let new_cls = objc_allocateClassPair(cls(c"NSView"), NAME.as_ptr(), 0);
+        if new_cls.is_null() {
+            return cls(c"NSView");
+        }
+        #[cfg(target_arch = "aarch64")]
+        const ACCEPT_TYPES: &CStr = c"B@:@";
+        #[cfg(not(target_arch = "aarch64"))]
+        const ACCEPT_TYPES: &CStr = c"c@:@";
+
+        class_addMethod(
+            new_cls,
+            sel(c"acceptsFirstMouse:"),
+            accepts_first_mouse as *const () as *mut c_void,
+            ACCEPT_TYPES.as_ptr(),
+        );
+        class_addMethod(
+            new_cls,
+            sel(c"mouseDown:"),
+            on_mouse_down as *const () as *mut c_void,
+            c"v@:@".as_ptr(),
+        );
+        class_addMethod(
+            new_cls,
+            sel(c"mouseDragged:"),
+            on_mouse_dragged as *const () as *mut c_void,
+            c"v@:@".as_ptr(),
+        );
+        class_addMethod(
+            new_cls,
+            sel(c"mouseUp:"),
+            on_mouse_up as *const () as *mut c_void,
+            c"v@:@".as_ptr(),
+        );
+        class_addMethod(
+            new_cls,
+            sel(c"rightMouseDown:"),
+            on_right_mouse_down as *const () as *mut c_void,
+            c"v@:@".as_ptr(),
+        );
+        objc_registerClassPair(new_cls);
+        new_cls
+    }
+
+    unsafe fn ensure_target_class(
+        name: &CStr,
+        selector: &CStr,
+        imp: extern "C" fn(*mut c_void, *const c_void, *mut c_void),
+    ) -> *mut c_void {
+        let existing = objc_lookUpClass(name.as_ptr());
+        if !existing.is_null() {
+            return existing;
+        }
+        let new_cls = objc_allocateClassPair(cls(c"NSObject"), name.as_ptr(), 0);
+        if new_cls.is_null() {
+            return cls(c"NSObject");
+        }
+        class_addMethod(
+            new_cls,
+            sel(selector),
+            imp as *const () as *mut c_void,
+            c"v@:@".as_ptr(),
+        );
+        objc_registerClassPair(new_cls);
+        new_cls
+    }
+
+    fn resolve_dark(mode: ThemeMode) -> bool {
+        match mode {
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+            ThemeMode::System => resolve_macos_system_dark(),
+        }
+    }
+
+    struct BridgeSyncState {
+        last_visible: bool,
+        sync_queued: bool,
+        pending: Option<(bool, bool)>,
+    }
+
+    pub(super) struct MacosCapsuleBridge {
+        snapshot: Arc<RwLock<UiSnapshot>>,
+        cmd_tx: UnboundedSender<CoreCommand>,
+        data_dir: PathBuf,
+        win_ctrl: Arc<dyn WindowController>,
+        sync_state: Arc<parking_lot::Mutex<BridgeSyncState>>,
+    }
+
+    impl MacosCapsuleBridge {
+        pub(super) fn new(
+            snapshot: Arc<RwLock<UiSnapshot>>,
+            cmd_tx: UnboundedSender<CoreCommand>,
+            data_dir: PathBuf,
+            win_ctrl: Arc<dyn WindowController>,
+        ) -> Self {
+            CAPSULE_SHUTTING_DOWN.store(false, Ordering::Release);
+            Self {
+                snapshot,
+                cmd_tx,
+                data_dir,
+                win_ctrl,
+                sync_state: Arc::new(parking_lot::Mutex::new(BridgeSyncState {
+                    last_visible: false,
+                    sync_queued: false,
+                    pending: None,
+                })),
+            }
+        }
+
+        pub(super) fn resolve_dark_for_mode(&self, mode: ThemeMode) -> bool {
+            resolve_dark(mode)
+        }
+
+        pub(super) fn sync(&mut self, visible: bool, is_dark: bool) {
+            if CAPSULE_SHUTTING_DOWN.load(Ordering::Acquire) {
+                return;
+            }
+            {
+                let mut st = self.sync_state.lock();
+                if !visible && !st.last_visible && !st.sync_queued {
+                    return;
+                }
+                st.last_visible = visible;
+                st.pending = Some((visible, is_dark));
+                if st.sync_queued {
+                    return;
+                }
+                st.sync_queued = true;
+            }
+            let snap_ref = Arc::clone(&self.snapshot);
+            let cmd_tx = self.cmd_tx.clone();
+            let data_dir = self.data_dir.clone();
+            let win_ctrl = Arc::clone(&self.win_ctrl);
+            let sync_state = Arc::clone(&self.sync_state);
+            Self::dispatch_drain(snap_ref, cmd_tx, data_dir, win_ctrl, sync_state, false);
+        }
+
+        fn dispatch_drain(
+            snap_ref: Arc<RwLock<UiSnapshot>>,
+            cmd_tx: UnboundedSender<CoreCommand>,
+            data_dir: PathBuf,
+            win_ctrl: Arc<dyn WindowController>,
+            sync_state: Arc<parking_lot::Mutex<BridgeSyncState>>,
+            always_async: bool,
+        ) {
+            let task = move || {
+                if CAPSULE_SHUTTING_DOWN.load(Ordering::Acquire) {
+                    let mut st = sync_state.lock();
+                    st.pending = None;
+                    st.sync_queued = false;
+                    return;
+                }
+                let next = {
+                    let mut st = sync_state.lock();
+                    let next = st.pending.take();
+                    st.sync_queued = false;
+                    next
+                };
+                let Some((vis, dark)) = next else {
+                    return;
+                };
+                let (effective_vis, effective_dark) = {
+                    let s = snap_ref.read();
+                    (
+                        vis && s.app_config.show_floating_window,
+                        resolve_dark(s.app_config.app_theme),
+                    )
+                };
+                if vis && !effective_vis {
+                    let mut st = sync_state.lock();
+                    if st.pending.is_none() {
+                        st.last_visible = false;
+                    }
+                }
+                let busy = ACTIVE_MACOS_CAPSULE.with(|slot| {
+                    let Ok(mut guard) = slot.try_borrow_mut() else {
+                        return true;
+                    };
+                    if CAPSULE_SHUTTING_DOWN.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    if guard.is_none() {
+                        if !effective_vis {
+                            return false;
+                        }
+                        let (timer_target, menu_target) = unsafe {
+                            let alloc: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+                            let init: MsgSend0 = std::mem::transmute(objc_msgSend as *const ());
+                            let t_cls = ensure_target_class(
+                                c"CPMacaronPillTimerTarget",
+                                c"tickSpin:",
+                                on_spin_tick,
+                            );
+                            let m_cls = ensure_target_class(
+                                c"CPMacaronPillMenuTarget",
+                                c"firePillMenuAction:",
+                                on_pill_menu_action,
+                            );
+                            (
+                                init(alloc(t_cls, sel(c"alloc")), sel(c"init")),
+                                init(alloc(m_cls, sel(c"alloc")), sel(c"init")),
+                            )
+                        };
+                        let saved_state = load_saved_capsule_state(&data_dir);
+                        *guard = Some(MacosCapsuleState {
+                            panel: ptr::null_mut(),
+                            view: ptr::null_mut(),
+                            timer: ptr::null_mut(),
+                            timer_target,
+                            menu_target,
+                            canvas: None,
+                            snapshot: Arc::clone(&snap_ref),
+                            cmd_tx: cmd_tx.clone(),
+                            data_dir: data_dir.clone(),
+                            win_ctrl: Arc::clone(&win_ctrl),
+                            saved_state,
+                            visible: false,
+                            is_dark: effective_dark,
+                            angle_rad: 0.0,
+                            last_anim_at: Instant::now(),
+                            last_key: None,
+                            drag_start_mouse: None,
+                            drag_start_origin: NSPoint::default(),
+                            drag_moved: false,
+                        });
+                    }
+                    if let Some(state) = guard.as_mut() {
+                        unsafe { state.apply_sync(effective_vis, Some(effective_dark)) };
+                    }
+                    false
+                });
+                if busy && !CAPSULE_SHUTTING_DOWN.load(Ordering::Acquire) {
+                    let retry = {
+                        let mut st = sync_state.lock();
+                        if st.pending.is_none() {
+                            st.pending = Some((vis, dark));
+                        }
+                        if st.sync_queued {
+                            false
+                        } else {
+                            st.sync_queued = true;
+                            true
+                        }
+                    };
+                    if retry {
+                        Self::dispatch_drain(
+                            snap_ref, cmd_tx, data_dir, win_ctrl, sync_state, true,
+                        );
+                    }
+                }
+            };
+            if always_async {
+                dispatch_main_async(task);
+            } else {
+                run_on_main_thread(task);
+            }
+        }
+    }
+
+    pub(super) fn teardown() {
+        CAPSULE_SHUTTING_DOWN.store(true, Ordering::Release);
+        run_on_main_thread(|| {
+            let took =
+                ACTIVE_MACOS_CAPSULE.with(|slot| slot.try_borrow_mut().ok().map(|mut g| g.take()));
+            if took.is_none() {
+                dispatch_main_async(|| {
+                    ACTIVE_MACOS_CAPSULE.with(|slot| {
+                        if let Ok(mut guard) = slot.try_borrow_mut() {
+                            let _ = guard.take();
+                        }
+                    });
+                });
+            }
+        });
+    }
+}
+
 #[cfg(windows)]
 type CapsuleBridgeWeak = std::sync::Weak<parking_lot::Mutex<win32_capsule::Win32CapsuleBridge>>;
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+type CapsuleBridgeWeak = std::sync::Weak<parking_lot::Mutex<macos_capsule::MacosCapsuleBridge>>;
+
+#[cfg(any(windows, target_os = "macos"))]
 static ACTIVE_CAPSULE_BRIDGE: std::sync::OnceLock<parking_lot::Mutex<Option<CapsuleBridgeWeak>>> =
     std::sync::OnceLock::new();
 
 /// Immediately notifies the active standalone floating capsule when visibility is toggled
 /// from the system tray so the capsule appears or hides with zero latency even while hibernated.
 pub(crate) fn notify_floating_visibility_changed(visible: bool, theme_mode: ThemeMode) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         if let Some(slot) = ACTIVE_CAPSULE_BRIDGE.get() {
             let weak = slot.lock().clone();
@@ -2819,18 +4111,20 @@ pub(crate) fn notify_floating_visibility_changed(visible: bool, theme_mode: Them
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (visible, theme_mode);
     }
 }
 
-/// Standalone OS floating traffic capsule controller (`< 200 KB` pure Win32 layered topmost DIB
-/// window on Windows; zero-overhead no-op delegating to multi-viewport `show_floating_pill` on Unix).
+/// Standalone OS floating traffic capsule controller (pure Win32 layered DIB window on Windows;
+/// pure AppKit transparent NSPanel on macOS; multi-viewport `show_floating_pill` on Linux).
 #[derive(Clone)]
 pub struct FloatingCapsuleController {
     #[cfg(windows)]
     inner: Arc<parking_lot::Mutex<win32_capsule::Win32CapsuleBridge>>,
+    #[cfg(target_os = "macos")]
+    inner: Arc<parking_lot::Mutex<macos_capsule::MacosCapsuleBridge>>,
 }
 
 impl FloatingCapsuleController {
@@ -2849,7 +4143,16 @@ impl FloatingCapsuleController {
             *slot.lock() = Some(Arc::downgrade(&inner));
             Self { inner }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            let inner = Arc::new(parking_lot::Mutex::new(
+                macos_capsule::MacosCapsuleBridge::new(snapshot, cmd_tx, data_dir, win_ctrl),
+            ));
+            let slot = ACTIVE_CAPSULE_BRIDGE.get_or_init(|| parking_lot::Mutex::new(None));
+            *slot.lock() = Some(Arc::downgrade(&inner));
+            Self { inner }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (snapshot, cmd_tx, data_dir, win_ctrl);
             Self {}
@@ -2857,14 +4160,19 @@ impl FloatingCapsuleController {
     }
 
     pub fn sync(&mut self, visible: bool, is_dark: bool) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             self.inner.lock().sync(visible, is_dark);
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (visible, is_dark);
         }
+    }
+
+    pub fn shutdown(&mut self) {
+        #[cfg(target_os = "macos")]
+        macos_capsule::teardown();
     }
 }
 

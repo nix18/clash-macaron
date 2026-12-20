@@ -44,6 +44,29 @@ pub enum ProxySortOrder {
     ByName,
 }
 
+fn delay_pair_key(group: &str, node: &str) -> u128 {
+    // Two independent FNV-1a 64-bit hashes with domain separation avoid retaining 10k+ String keys.
+    let mut h1 = 0xCBF2_9CE4_8422_2325_u64;
+    let mut h2 = 0x8422_2325_CBF2_9CE4_u64;
+    for b in group.as_bytes() {
+        h1 ^= u64::from(*b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01B3);
+        h2 ^= u64::from(*b);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h1 ^= 0xFF;
+    h1 = h1.wrapping_mul(0x0000_0100_0000_01B3);
+    h2 ^= 0x00;
+    h2 = h2.wrapping_mul(0x0000_0100_0000_01B3);
+    for b in node.as_bytes() {
+        h1 ^= u64::from(*b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01B3);
+        h2 ^= u64::from(*b);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    (u128::from(h1) << 64) | u128::from(h2)
+}
+
 #[derive(Debug, Default)]
 pub struct ProxiesViewState {
     pub search_query: String,
@@ -57,13 +80,21 @@ pub struct ProxiesViewState {
     pub last_outbound_mode: Option<OutboundMode>,
     delay_tracking_initialized: bool,
     last_delay_seq: u64,
-    last_seen_delays: HashMap<(String, String), Option<u32>>,
-    highlight_until: HashMap<(String, String), f64>,
+    last_seen_delays: HashMap<u128, Option<u32>>,
+    highlight_until: HashMap<u128, f64>,
     pending_locate: Option<PendingLocate>,
     locate_highlight: Option<(String, String, f64)>,
 }
 
 impl ProxiesViewState {
+    pub fn clear_caches(&mut self) {
+        self.last_seen_delays.clear();
+        self.last_seen_delays.shrink_to_fit();
+        self.highlight_until.clear();
+        self.highlight_until.shrink_to_fit();
+        self.delay_tracking_initialized = false;
+        self.locate_highlight = None;
+    }
     fn reconcile_group_collapse(&mut self, visible_group_names: &[String], snap: &UiSnapshot) {
         if !visible_group_names.is_empty()
             && (!self.collapse_initialized
@@ -77,7 +108,9 @@ impl ProxiesViewState {
             self.last_outbound_mode = Some(snap.mihomo_config.mode);
             self.pending_locate = None;
             self.locate_highlight = None;
-            self.seed_delay_baseline(snap);
+            if !snap.app_config.disable_animations {
+                self.seed_delay_baseline(snap);
+            }
         }
     }
 
@@ -99,7 +132,7 @@ impl ProxiesViewState {
         for g in snap.groups.iter() {
             for n in &g.all {
                 self.last_seen_delays
-                    .insert((g.name.clone(), n.name.clone()), n.delay_ms);
+                    .insert(delay_pair_key(&g.name, &n.name), n.delay_ms);
             }
         }
         self.last_delay_seq = snap.delay_update_seq;
@@ -110,10 +143,14 @@ impl ProxiesViewState {
         if snap.app_config.disable_animations {
             if !self.highlight_until.is_empty() {
                 self.highlight_until.clear();
+                self.highlight_until.shrink_to_fit();
             }
-            if !self.delay_tracking_initialized || snap.delay_update_seq != self.last_delay_seq {
-                self.seed_delay_baseline(snap);
+            if !self.last_seen_delays.is_empty() {
+                self.last_seen_delays.clear();
+                self.last_seen_delays.shrink_to_fit();
             }
+            self.last_delay_seq = snap.delay_update_seq;
+            self.delay_tracking_initialized = false;
             return;
         }
 
@@ -126,8 +163,8 @@ impl ProxiesViewState {
             self.last_delay_seq = snap.delay_update_seq;
             for g in snap.groups.iter() {
                 for n in &g.all {
-                    let key = (g.name.clone(), n.name.clone());
-                    let changed = match self.last_seen_delays.entry(key.clone()) {
+                    let key = delay_pair_key(&g.name, &n.name);
+                    let changed = match self.last_seen_delays.entry(key) {
                         std::collections::hash_map::Entry::Occupied(mut entry) => {
                             if *entry.get() != n.delay_ms {
                                 entry.insert(n.delay_ms);
@@ -916,7 +953,7 @@ impl ProxiesViewState {
                         let highlight_t = if self.highlight_until.is_empty() {
                             0.0_f32
                         } else {
-                            let key = (group.name.clone(), node.name.clone());
+                            let key = delay_pair_key(&group.name, &node.name);
                             match self.highlight_until.get(&key) {
                                 Some(&end) if end > now => {
                                     *any_active_highlight = true;
@@ -1639,7 +1676,7 @@ mod tests {
         // Newly changed delay triggers bounded 280ms arrival highlight.
         assert!(state
             .highlight_until
-            .contains_key(&("Proxy-First".to_string(), "Proxy-First-NodeA".to_string())));
+            .contains_key(&delay_pair_key("Proxy-First", "Proxy-First-NodeA")));
 
         // Once 0.30s elapses, expired highlights are pruned back to empty (0 Hz idle).
         let _ = render_once(&mut state, &snap, 2.30);
@@ -2171,5 +2208,30 @@ mod tests {
             before_down + 1,
             "clicking Locate on a collapsed group must flip its chevron to ChevronDown on the exact same frame"
         );
+    }
+
+    #[test]
+    fn delay_pair_key_separates_boundaries_and_clear_caches_releases_capacity() {
+        assert_ne!(delay_pair_key("ab", "c"), delay_pair_key("a", "bc"));
+        assert_ne!(delay_pair_key("", "x"), delay_pair_key("x", ""));
+        assert_eq!(
+            delay_pair_key("Group-A", "Node-1"),
+            delay_pair_key("Group-A", "Node-1")
+        );
+
+        let mut state = ProxiesViewState::default();
+        for i in 0..512 {
+            let key = delay_pair_key("G", &format!("N-{i}"));
+            state.last_seen_delays.insert(key, Some(i));
+            state.highlight_until.insert(key, 10.0);
+        }
+        assert!(state.last_seen_delays.capacity() > 0);
+        assert!(state.highlight_until.capacity() > 0);
+        state.clear_caches();
+        assert_eq!(state.last_seen_delays.len(), 0);
+        assert_eq!(state.last_seen_delays.capacity(), 0);
+        assert_eq!(state.highlight_until.len(), 0);
+        assert_eq!(state.highlight_until.capacity(), 0);
+        assert!(!state.delay_tracking_initialized);
     }
 }

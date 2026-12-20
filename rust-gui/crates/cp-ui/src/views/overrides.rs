@@ -36,6 +36,13 @@ pub struct OverridesViewState {
 }
 
 impl OverridesViewState {
+    pub fn clear_caches(&mut self) {
+        if self.editor_override_id.is_none() {
+            self.editor_yaml_draft.clear();
+            self.editor_yaml_draft.shrink_to_fit();
+        }
+    }
+
     pub fn show(
         &mut self,
         ctx: &Context,
@@ -471,6 +478,7 @@ impl OverridesViewState {
                     self.editor_override_name = item.name.clone();
                     self.editor_override_ext = item.ext.clone();
                     self.editor_yaml_draft.clear();
+                    self.editor_yaml_draft.shrink_to_fit();
                     self.last_synced_revision = None;
                     self.pending_save_base_rev = None;
                     let _ = cmd_tx.send(CoreCommand::LoadOverrideContent {

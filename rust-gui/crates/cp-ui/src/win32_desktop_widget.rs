@@ -19,27 +19,29 @@ use crate::desktop_widget::{
     cycle_outbound_mode, is_proxy_protected, mode_triad, resolve_small_status_badge,
     CARD_CORNER_RADIUS, SINGLE_NODE_TEST_TIMEOUT,
 };
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use crate::desktop_widget::{
     format_delay_label, resolve_active_node_summary, resolve_primary_group,
     select_all_visible_nodes, ActiveNodeSummary, TRAFFIC_CHART_SLOTS,
 };
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use crate::i18n::{I18n, TextKey};
 #[cfg(windows)]
 use crate::theme::ThemePalette;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use crate::views::is_manual_selectable_group;
 #[cfg(windows)]
 use cp_types::format_speed;
 #[cfg(any(windows, test))]
-use cp_types::{AppLanguage, DesktopWidgetSize, OutboundMode, TrafficSample};
+use cp_types::TrafficSample;
+#[cfg(any(windows, target_os = "macos", test))]
+use cp_types::{AppLanguage, DesktopWidgetSize, OutboundMode};
 
 // ============================================================================
 // Pure Cross-Platform Geometry, Hit-Testing, Scroll & Render-Key Logic
 // ============================================================================
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct FRect {
     pub x0: f32,
@@ -48,7 +50,7 @@ pub(crate) struct FRect {
     pub y1: f32,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl FRect {
     #[inline]
     pub const fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
@@ -110,7 +112,7 @@ impl FRect {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HitAction {
     TogglePrimaryProxy,
@@ -127,7 +129,7 @@ pub(crate) enum HitAction {
     OpenMainWindow,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, Clone)]
 pub(crate) struct HitRegion {
     pub rect: FRect,
@@ -135,7 +137,7 @@ pub(crate) struct HitRegion {
     pub action: HitAction,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl HitRegion {
     fn rect(rect: FRect, action: HitAction) -> Self {
         Self {
@@ -162,14 +164,14 @@ impl HitRegion {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const LARGE_NODE_ROW_H: f32 = 26.0;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const LARGE_NODE_ROW_GAP: f32 = 3.0;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const LARGE_NODE_ROW_PITCH: f32 = LARGE_NODE_ROW_H + LARGE_NODE_ROW_GAP;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn large_node_list_frect(card: FRect) -> FRect {
     let inner = card.shrink(14.0, 12.0);
     let upper_bottom = inner.y0 + 144.0;
@@ -181,7 +183,7 @@ pub(crate) fn large_node_list_frect(card: FRect) -> FRect {
     FRect::new(inner.x0, list_top, inner.x1, div2_y - 6.0)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn compute_max_scroll(row_count: usize, viewport_h: f32) -> f32 {
     if row_count == 0 {
         return 0.0;
@@ -191,13 +193,13 @@ pub(crate) fn compute_max_scroll(row_count: usize, viewport_h: f32) -> f32 {
     (total_h - viewport_h).max(0.0)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn hit_test_regions(regions: &[HitRegion], lx: f32, ly: f32) -> Option<usize> {
     regions.iter().rposition(|r| r.hit_test(lx, ly))
 }
 
-#[cfg(any(windows, test))]
-fn estimate_text_width(text: &str, font_px: f32, mono: bool) -> f32 {
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn estimate_text_width(text: &str, font_px: f32, mono: bool) -> f32 {
     let mut w = 0.0_f32;
     for ch in text.chars() {
         if ch.is_ascii() {
@@ -209,18 +211,21 @@ fn estimate_text_width(text: &str, font_px: f32, mono: bool) -> f32 {
     w
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, Clone)]
 pub(crate) struct ComputedWidgetHits {
     pub regions: Vec<HitRegion>,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub node_list_rect: Option<FRect>,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub clamped_scroll: f32,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub max_scroll: f32,
 }
 
 /// Computes the exact interactive hit regions (in logical coordinates) for the given widget state.
 /// Shared by both mouse hit-testing and rendering so visual coordinates and click boxes never drift.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn compute_widget_hit_regions(
     snap: &UiSnapshot,
     i18n: I18n,
@@ -352,7 +357,7 @@ pub(crate) fn compute_widget_hit_regions(
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn push_dual_console_hits(
     regions: &mut Vec<HitRegion>,
     area: FRect,
@@ -446,7 +451,7 @@ fn push_dual_console_hits(
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn compute_traffic_history_hash(snap: &UiSnapshot) -> u64 {
     let mut hash = 0xCBF2_9CE4_8422_2325_u64;
     let take = snap.traffic_history.len().min(TRAFFIC_CHART_SLOTS);
@@ -462,7 +467,7 @@ pub(crate) fn compute_traffic_history_hash(snap: &UiSnapshot) -> u64 {
     hash
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn format_exit_ip_label(snap: &UiSnapshot) -> Option<String> {
     snap.network_probe.ip_info.as_ref().and_then(|info| {
         let ip = info.ip.trim();
@@ -483,7 +488,7 @@ pub(crate) fn format_exit_ip_label(snap: &UiSnapshot) -> Option<String> {
     })
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn compute_primary_group_visual_hash(
     snap: &UiSnapshot,
     testing_single_node: Option<&str>,
@@ -528,7 +533,7 @@ pub(crate) fn compute_primary_group_visual_hash(
 }
 
 /// Compact render-deduplication key so idle frames cost 0% CPU and 0 GDI/DWM updates.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WidgetRenderKey {
     is_dark: bool,
@@ -553,7 +558,7 @@ pub(crate) struct WidgetRenderKey {
     hover_idx: Option<usize>,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl WidgetRenderKey {
     pub(crate) fn from_state(
         snap: &UiSnapshot,
@@ -4676,14 +4681,18 @@ mod win32_widget {
 #[cfg(windows)]
 type WidgetBridgeWeak = std::sync::Weak<parking_lot::Mutex<win32_widget::Win32WidgetBridge>>;
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+type WidgetBridgeWeak =
+    std::sync::Weak<parking_lot::Mutex<crate::macos_desktop_widget::MacosWidgetBridge>>;
+
+#[cfg(any(windows, target_os = "macos"))]
 static ACTIVE_WIDGET_BRIDGE: std::sync::OnceLock<parking_lot::Mutex<Option<WidgetBridgeWeak>>> =
     std::sync::OnceLock::new();
 
-/// Immediately notifies the active standalone Win32 Desktop Widget when visibility is toggled
+/// Immediately notifies the active standalone Desktop Widget when visibility is toggled
 /// from the system tray so the widget appears or hides with zero latency even while hibernated.
 pub fn notify_desktop_widget_visibility_changed(visible: bool, theme_mode: ThemeMode) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         if let Some(slot) = ACTIVE_WIDGET_BRIDGE.get() {
             let weak = slot.lock().clone();
@@ -4694,18 +4703,20 @@ pub fn notify_desktop_widget_visibility_changed(visible: bool, theme_mode: Theme
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (visible, theme_mode);
     }
 }
 
 /// Standalone OS Desktop Widget controller (pure-native Win32 layered DIB window on Windows;
-/// zero-overhead no-op delegating to deferred multi-viewport `show_desktop_widget` on Unix).
+/// pure-native AppKit transparent NSPanel on macOS; deferred multi-viewport on Linux).
 #[derive(Clone)]
 pub struct DesktopWidgetController {
     #[cfg(windows)]
     inner: Arc<parking_lot::Mutex<win32_widget::Win32WidgetBridge>>,
+    #[cfg(target_os = "macos")]
+    inner: Arc<parking_lot::Mutex<crate::macos_desktop_widget::MacosWidgetBridge>>,
 }
 
 impl DesktopWidgetController {
@@ -4724,7 +4735,18 @@ impl DesktopWidgetController {
             *slot.lock() = Some(Arc::downgrade(&inner));
             Self { inner }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            let inner = Arc::new(parking_lot::Mutex::new(
+                crate::macos_desktop_widget::MacosWidgetBridge::new(
+                    snapshot, cmd_tx, data_dir, win_ctrl,
+                ),
+            ));
+            let slot = ACTIVE_WIDGET_BRIDGE.get_or_init(|| parking_lot::Mutex::new(None));
+            *slot.lock() = Some(Arc::downgrade(&inner));
+            Self { inner }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (snapshot, cmd_tx, data_dir, win_ctrl);
             Self {}
@@ -4732,14 +4754,19 @@ impl DesktopWidgetController {
     }
 
     pub fn sync(&mut self, visible: bool, is_dark: bool) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             self.inner.lock().sync(visible, is_dark);
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (visible, is_dark);
         }
+    }
+
+    pub fn shutdown(&mut self) {
+        #[cfg(target_os = "macos")]
+        crate::macos_desktop_widget::teardown();
     }
 }
 

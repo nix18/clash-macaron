@@ -6,6 +6,10 @@ pub mod fuzzy;
 pub mod i18n;
 pub mod icons;
 pub mod macaron_art;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_desktop_widget;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_objc;
 pub mod primitives;
 pub mod theme;
 pub mod tray;

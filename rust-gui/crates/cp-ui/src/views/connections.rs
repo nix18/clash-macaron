@@ -62,6 +62,16 @@ pub struct ConnectionsViewState {
 }
 
 impl ConnectionsViewState {
+    pub fn clear_caches(&mut self) {
+        if !self.paused {
+            self.frozen_active.clear();
+            self.frozen_active.shrink_to_fit();
+            self.frozen_closed.clear();
+            self.frozen_closed.shrink_to_fit();
+        }
+        self.detail_modal_conn = None;
+    }
+
     pub fn show(
         &mut self,
         ctx: &Context,

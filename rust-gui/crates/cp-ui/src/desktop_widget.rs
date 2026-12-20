@@ -1,18 +1,22 @@
 use crate::i18n::{I18n, TextKey};
 use crate::icons::{paint_icon, VectorIcon};
 use crate::macaron_art::paint_mascot_badge;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use crate::theme::resolve_is_dark;
 use crate::theme::{tint_fill, MacaronTriad, ThemePalette, FONT_BODY, FONT_CAPTION, FONT_MICRO};
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use crate::views::prefs_command_from_config;
 use crate::views::{is_group_visible_for_mode, is_manual_selectable_group};
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use cp_types::DESKTOP_WIDGET_WINDOW_TITLE;
 use cp_types::{
     format_speed, CoreCommand, DesktopWidgetSavedState, DesktopWidgetSize, OutboundMode,
     ProxyGroupView, ProxyNodeView, TrafficSample, UiSnapshot, WidgetAction, WindowController,
 };
+#[cfg(any(not(any(windows, target_os = "macos")), test))]
+use egui::Frame;
+#[cfg(any(not(any(windows, target_os = "macos")), test))]
+use egui::WindowLevel;
 use egui::{
     epaint::{Mesh, Vertex, WHITE_UV},
     pos2,
@@ -22,15 +26,13 @@ use egui::{
     Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder,
     ViewportCommand, ViewportId, WidgetText,
 };
-#[cfg(any(not(windows), test))]
-use egui::{Frame, WindowLevel};
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use egui::{Order, ViewportBuilder, ViewportClass};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashSet;
 use std::f32::consts::{PI, TAU};
 use std::path::Path;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,7 +44,7 @@ pub use crate::win32_desktop_widget::{
 
 const DESKTOP_WIDGET_VIEWPORT_KEY: &str = "clash_macaron_desktop_widget";
 const WIDGET_STATE_FILE_NAME: &str = "desktop-widget.yaml";
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 const POSITION_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 pub(crate) const SINGLE_NODE_TEST_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_DELAY_CHAIN_HOPS: usize = 8;
@@ -63,7 +65,7 @@ pub enum DesktopWidgetUiAction {
 /// Thread-safe runtime state shared between root `ClashPartyNativeApp` and the independent
 /// `ViewportClass::Deferred` desktop-widget callback so widget scrolling, hovering, and dragging
 /// never force root main-window repaints or double-VSync stalls.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 #[derive(Default)]
 struct DesktopWidgetRuntime {
     pending_actions: Vec<DesktopWidgetUiAction>,
@@ -81,7 +83,7 @@ struct DesktopWidgetRuntime {
     testing_single_node: Option<(String, u64, Instant)>,
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 impl DesktopWidgetRuntime {
     fn observe_position(&mut self, data_dir: &Path, x: i32, y: i32, now: Instant) -> bool {
         if !is_valid_saved_position(x, y) {
@@ -146,7 +148,7 @@ impl DesktopWidgetRuntime {
 }
 
 /// Persistent lifecycle and viewport sync state owned by `ClashPartyNativeApp`.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub struct DesktopWidgetState {
     initialized_from_disk: bool,
     initial_pos: Option<Pos2>,
@@ -199,7 +201,7 @@ impl DesktopWidgetState {
         }
     }
 
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     fn ensure_loaded_from_disk(&mut self, data_dir: &Path) {
         if self.initialized_from_disk {
             return;
@@ -260,7 +262,7 @@ pub fn desktop_widget_viewport_id() -> ViewportId {
     ViewportId::from_hash_of(DESKTOP_WIDGET_VIEWPORT_KEY)
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(any(windows, target_os = "macos")), test))]
 fn resolve_window_level(pin_to_desktop: bool) -> WindowLevel {
     if pin_to_desktop {
         // On macOS, native `sync_desktop_widget_layer(true)` pins the NSWindow to desktop level,
@@ -277,7 +279,7 @@ fn resolve_window_level(pin_to_desktop: bool) -> WindowLevel {
 }
 
 /// Executes desktop-widget actions directly inside the standalone `Deferred` viewport.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 #[allow(clippy::too_many_arguments)]
 fn execute_deferred_widget_actions(
     vp_ctx: &Context,
@@ -377,7 +379,7 @@ fn execute_deferred_widget_actions(
 /// On Windows, the Desktop Widget runs as a dedicated zero-OpenGL native Win32 layered window
 /// (`DesktopWidgetController`) so the main window enters full ~6-10 MB hibernation even while
 /// the widget stays open, making this `egui` viewport hook a clean no-op.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 pub fn show_desktop_widget(
     _ctx: &Context,
@@ -395,8 +397,8 @@ pub fn show_desktop_widget(
 }
 
 /// Manages and renders the standalone Clash Macaron Desktop Widget secondary deferred viewport
-/// on macOS and Linux (with zero per-second `UiSnapshot` cloning).
-#[cfg(not(windows))]
+/// on Linux (with zero per-second `UiSnapshot` cloning).
+#[cfg(not(any(windows, target_os = "macos")))]
 #[allow(clippy::too_many_arguments)]
 pub fn show_desktop_widget(
     ctx: &Context,

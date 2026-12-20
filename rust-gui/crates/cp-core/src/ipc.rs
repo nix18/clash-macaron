@@ -283,16 +283,18 @@ where
 #[derive(Debug, Clone)]
 pub struct MihomoClient {
     endpoint: IpcEndpoint,
-    http_client: reqwest::Client,
+    http_client: Option<reqwest::Client>,
 }
 
 impl MihomoClient {
     pub fn new(endpoint: IpcEndpoint) -> Self {
-        let http_client = reqwest::Client::builder()
-            .no_proxy()
-            .pool_idle_timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http_client = matches!(endpoint, IpcEndpoint::Http { .. }).then(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .pool_idle_timeout(Duration::from_secs(15))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        });
         Self {
             endpoint,
             http_client,
@@ -339,7 +341,19 @@ impl MihomoClient {
 
                 IpcEndpoint::Http { base_url, secret } => {
                     let url = format!("{}{}", base_url.trim_end_matches('/'), path_and_query);
-                    let mut req = self.http_client.request(method.clone(), &url);
+                    let fallback_client;
+                    let client = match self.http_client.as_ref() {
+                        Some(c) => c,
+                        None => {
+                            fallback_client = reqwest::Client::builder()
+                                .no_proxy()
+                                .pool_idle_timeout(Duration::from_secs(15))
+                                .build()
+                                .unwrap_or_else(|_| reqwest::Client::new());
+                            &fallback_client
+                        }
+                    };
+                    let mut req = client.request(method.clone(), &url);
                     if let Some(sec) = secret.as_deref().filter(|s| !s.is_empty()) {
                         req = req.bearer_auth(sec);
                     }
@@ -1309,7 +1323,9 @@ pub struct ConnectionTracker {
 impl ConnectionTracker {
     pub fn reset(&mut self) {
         self.prev_totals.clear();
+        self.prev_totals.shrink_to_fit();
         self.prev_items.clear();
+        self.prev_items.shrink_to_fit();
     }
 
     /// Reconciles an incoming `ConnectionSnapshot` against the previous frame:
@@ -1327,10 +1343,8 @@ impl ConnectionTracker {
             .collect();
 
         let mut next_totals = HashMap::with_capacity(incoming.connections.len());
-        let mut active_ids = HashSet::with_capacity(incoming.connections.len());
 
         for conn in &mut incoming.connections {
-            active_ids.insert(conn.id.clone());
             if let Some(&(prev_up, prev_down, prev_at)) = self.prev_totals.get(&conn.id) {
                 let dt = now.saturating_duration_since(prev_at).as_secs_f64();
                 if dt >= 0.05 {
@@ -1355,7 +1369,7 @@ impl ConnectionTracker {
 
         let mut newly_closed = Vec::new();
         for mut old_conn in self.prev_items.drain(..) {
-            if !active_ids.contains(&old_conn.id) {
+            if !next_totals.contains_key(&old_conn.id) {
                 old_conn.upload_speed = 0;
                 old_conn.download_speed = 0;
                 newly_closed.push(old_conn);

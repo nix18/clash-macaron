@@ -56,10 +56,101 @@ enum MmdbValue {
     Other,
 }
 
+#[derive(Clone)]
+enum MmdbBacking {
+    Heap(Vec<u8>),
+    #[cfg(unix)]
+    Mmap(Arc<MmdbMmap>),
+}
+
+impl std::fmt::Debug for MmdbBacking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MmdbBacking")
+            .field("len", &self.as_slice().len())
+            .finish()
+    }
+}
+
+impl MmdbBacking {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Heap(v) => v.as_slice(),
+            #[cfg(unix)]
+            Self::Mmap(m) => m.as_slice(),
+        }
+    }
+}
+
+impl std::ops::Deref for MmdbBacking {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+#[cfg(unix)]
+struct MmdbMmap {
+    ptr: *mut std::ffi::c_void,
+    len: usize,
+}
+
+#[cfg(unix)]
+// SAFETY: Read-only `MAP_PRIVATE` mapping is immutable for the lifetime of `MmdbMmap`.
+unsafe impl Send for MmdbMmap {}
+#[cfg(unix)]
+unsafe impl Sync for MmdbMmap {}
+
+#[cfg(unix)]
+impl MmdbMmap {
+    /// Maps an opened MMDB file read-only (`MAP_PRIVATE`) using `file.metadata()` on the same
+    /// descriptor to avoid open/stat TOCTOU. Callers must rely on atomic temp+rename updates
+    /// so external processes never truncate an inode in place.
+    fn from_file(path: &Path) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        let file = fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MMDB_BYTES {
+            return None;
+        }
+        let len = usize::try_from(meta.len()).ok()?;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        Some(Self { ptr, len })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: Valid non-null read-only mapping of `self.len` bytes until `Drop`.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MmdbMmap {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+}
+
 /// Panic-free, pure-Rust MaxMind DB (`.mmdb`) and MetaCubeX (`geoip.metadb`) reader.
 #[derive(Debug, Clone)]
 pub struct MmdbReader {
-    data: Vec<u8>,
+    data: MmdbBacking,
     node_count: u32,
     record_size: u16,
     ip_version: u16,
@@ -73,6 +164,10 @@ pub struct MmdbReader {
 impl MmdbReader {
     /// Parses an MMDB binary buffer into a validated reader.
     pub fn from_bytes(data: Vec<u8>) -> Option<Self> {
+        Self::from_backing(MmdbBacking::Heap(data))
+    }
+
+    fn from_backing(data: MmdbBacking) -> Option<Self> {
         if (data.len() as u64) > MAX_MMDB_BYTES {
             return None;
         }
@@ -157,8 +252,13 @@ impl MmdbReader {
         Some(reader)
     }
 
-    /// Reads and parses an MMDB file from disk (capped at [`MAX_MMDB_BYTES`]).
+    /// Reads and parses an MMDB file from disk (capped at [`MAX_MMDB_BYTES`]), using read-only
+    /// `mmap` on Unix to avoid copying large databases onto the private heap.
     pub fn from_file(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        if let Some(mmap) = MmdbMmap::from_file(path) {
+            return Self::from_backing(MmdbBacking::Mmap(Arc::new(mmap)));
+        }
         let meta = fs::metadata(path).ok()?;
         if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MMDB_BYTES {
             return None;
@@ -700,28 +800,33 @@ struct RuleProviderConfigMeta {
     behavior: Option<String>,
 }
 
-type WorkConfigProvidersEntry = (FileCacheKey, HashMap<String, RuleProviderConfigMeta>);
+type WorkConfigProvidersEntry = (FileCacheKey, Arc<HashMap<String, RuleProviderConfigMeta>>);
 static WORK_CONFIG_PROVIDERS_CACHE: OnceLock<Mutex<Option<WorkConfigProvidersEntry>>> =
     OnceLock::new();
 
-fn load_work_config_rule_providers(data_dir: &Path) -> HashMap<String, RuleProviderConfigMeta> {
+fn load_work_config_rule_providers(
+    data_dir: &Path,
+) -> Arc<HashMap<String, RuleProviderConfigMeta>> {
     let config_path = crate::dirs::work_config_path(data_dir);
     let Some(key) = file_cache_key(&config_path) else {
-        return HashMap::new();
+        return Arc::new(HashMap::new());
     };
     let cache = WORK_CONFIG_PROVIDERS_CACHE.get_or_init(|| Mutex::new(None));
     {
         let guard = cache.lock();
         if let Some((cached_key, map)) = guard.as_ref() {
             if cached_key == &key {
-                return map.clone();
+                return Arc::clone(map);
             }
         }
     }
 
-    let parsed = parse_rule_providers_section_from_yaml(&config_path, data_dir);
+    let parsed = Arc::new(parse_rule_providers_section_from_yaml(
+        &config_path,
+        data_dir,
+    ));
     let mut guard = cache.lock();
-    *guard = Some((key, parsed.clone()));
+    *guard = Some((key, Arc::clone(&parsed)));
     parsed
 }
 
@@ -1116,6 +1221,18 @@ struct RuleProviderCacheKey {
 
 type RuleProviderCacheEntries = Vec<(RuleProviderCacheKey, Arc<ParsedRuleProvider>)>;
 static RULE_PROVIDER_CACHE: OnceLock<Mutex<RuleProviderCacheEntries>> = OnceLock::new();
+
+/// Releases cached parsed rule providers and work-config provider metadata (e.g., on hibernation).
+pub fn clear_caches() {
+    if let Some(cache) = RULE_PROVIDER_CACHE.get() {
+        let mut guard = cache.lock();
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+    if let Some(cache) = WORK_CONFIG_PROVIDERS_CACHE.get() {
+        *cache.lock() = None;
+    }
+}
 
 pub(crate) fn load_cached_rule_provider(
     data_dir: &Path,

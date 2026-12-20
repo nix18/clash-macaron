@@ -228,6 +228,19 @@ pub struct NetworkViewState {
     ip_err_tracker: InlineNoticeTracker,
 }
 
+impl NetworkViewState {
+    pub fn clear_caches(&mut self) {
+        self.cached_topo_roots.clear();
+        self.cached_topo_roots.shrink_to_fit();
+        self.cached_topo_stats = TopologySummaryStats::default();
+        self.cached_topo_fingerprint = 0;
+        if !self.topology_paused {
+            self.frozen_topology_conns.clear();
+            self.frozen_topology_conns.shrink_to_fit();
+        }
+    }
+}
+
 impl Default for NetworkViewState {
     fn default() -> Self {
         Self {
