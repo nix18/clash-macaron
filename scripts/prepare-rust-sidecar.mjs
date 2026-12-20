@@ -60,11 +60,8 @@ const MIHOMO_SMART_MAP = {
   'linux-arm64': 'mihomo-linux-arm64'
 }
 
-const CLASH_RS_LATEST_API_URL =
-  'https://api.github.com/repos/oxi-proxy/clash-rs/releases/latest'
-const CLASH_RS_VERSION_URL =
-  'https://github.com/oxi-proxy/clash-rs/releases/latest/download/version.txt'
-const CLASH_RS_URL_PREFIX = 'https://github.com/oxi-proxy/clash-rs/releases/download'
+export const DEFAULT_CLASH_RS_REPO = 'nix18/clash-rs'
+const ALLOWED_CLASH_RS_REPOS = new Set(['nix18/clash-rs', 'oxi-proxy/clash-rs'])
 const CLASH_RS_VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z._+-]*$/
 const CLASH_RS_TAG_BODY_RE = /^[0-9A-Za-z][0-9A-Za-z._+-]*$/
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
@@ -72,6 +69,29 @@ const MAX_CACHED_BINARY_BYTES = 512 * 1024 * 1024
 const MAX_TEXT_RESPONSE_BYTES = 16 * 1024 * 1024
 const MAX_FETCH_REDIRECTS = 5
 const MIN_RAW_BINARY_BYTES = 100 * 1024
+
+export function validateClashRsRepo(rawRepo) {
+  const trimmed =
+    typeof rawRepo === 'string' && rawRepo.trim().length > 0
+      ? rawRepo.trim()
+      : DEFAULT_CLASH_RS_REPO
+  if (!ALLOWED_CLASH_RS_REPOS.has(trimmed)) {
+    throw new Error(
+      `Unsupported --clash-rs-repo "${String(rawRepo)}" (expected nix18/clash-rs | oxi-proxy/clash-rs)`
+    )
+  }
+  return trimmed
+}
+
+function clashRsRepoUrls(repo) {
+  const safeRepo = validateClashRsRepo(repo)
+  return {
+    repo: safeRepo,
+    latestApiUrl: `https://api.github.com/repos/${safeRepo}/releases/latest`,
+    versionUrl: `https://github.com/${safeRepo}/releases/latest/download/version.txt`,
+    downloadBaseUrl: `https://github.com/${safeRepo}/releases/download`
+  }
+}
 
 const CLASH_RS_MAP = {
   'win32-x64': 'clash-rs-x86_64-pc-windows-msvc.exe',
@@ -234,6 +254,7 @@ export function parsePrepareArgs(argv) {
     force: false,
     retries: 3,
     timeoutMs: 90_000,
+    clashRsRepo: process.env.CLASH_RS_REPO || DEFAULT_CLASH_RS_REPO,
     outDir: path.join(DEFAULT_ROOT_DIR, 'resources'),
     cacheDir: path.join(os.tmpdir(), 'clash-party-rust-sidecar-cache')
   }
@@ -274,6 +295,11 @@ export function parsePrepareArgs(argv) {
       i += 1
     } else if (arg.startsWith('--timeout-ms=')) {
       options.timeoutMs = Number.parseInt(arg.slice('--timeout-ms='.length), 10)
+    } else if (arg === '--clash-rs-repo') {
+      options.clashRsRepo = argv[i + 1] || ''
+      i += 1
+    } else if (arg.startsWith('--clash-rs-repo=')) {
+      options.clashRsRepo = arg.slice('--clash-rs-repo='.length)
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`)
     }
@@ -304,6 +330,7 @@ export function parsePrepareArgs(argv) {
   if (!Number.isInteger(options.timeoutMs) || options.timeoutMs < 1000) {
     throw new Error(`Invalid --timeout-ms value: ${String(options.timeoutMs)}`)
   }
+  options.clashRsRepo = validateClashRsRepo(options.clashRsRepo)
 
   return options
 }
@@ -526,16 +553,36 @@ export function readManifest(manifestPath) {
 }
 
 function writeManifest(manifestPath, manifest) {
-  fs.mkdirSync(path.dirname(manifestPath), { recursive: true })
-  fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf-8')
+  const dir = path.dirname(manifestPath)
+  fs.mkdirSync(dir, { recursive: true })
+  const nonce = crypto.randomBytes(8).toString('hex')
+  const tmpPath = path.join(dir, `.sidecar-manifest.${process.pid}.${nonce}.tmp`)
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(manifest, null, 2)}\n`, {
+      encoding: 'utf-8',
+      flag: 'wx'
+    })
+    fs.renameSync(tmpPath, manifestPath)
+  } catch (err) {
+    fs.rmSync(tmpPath, { force: true })
+    throw err
+  }
 }
 
-export function buildCoreSpec(kind, targetPlatform, targetArch, version, releaseTag) {
+export function buildCoreSpec(
+  kind,
+  targetPlatform,
+  targetArch,
+  version,
+  releaseTag,
+  clashRsRepo = DEFAULT_CLASH_RS_REPO
+) {
   const key = `${targetPlatform}-${targetArch}`
   const isWin = targetPlatform === 'win32'
   const ext = isWin ? 'zip' : 'gz'
 
   if (kind === 'clash-rs') {
+    const { repo, downloadBaseUrl } = clashRsRepoUrls(clashRsRepo)
     const safeVersion = validateClashRsVersionToken(version, 'clash-rs version.txt')
     const rawTag =
       releaseTag ||
@@ -552,14 +599,15 @@ export function buildCoreSpec(kind, targetPlatform, targetArch, version, release
     const encodedTag = encodeURIComponent(safeTag)
     return {
       name: 'clash-rs',
+      repo,
       version: safeVersion,
       releaseTag: safeTag,
       isRawBinary: true,
       targetFile: `clash-rs${isWin ? '.exe' : ''}`,
       expectedEntry: assetName,
       archiveName: assetName,
-      downloadURL: `${CLASH_RS_URL_PREFIX}/${encodedTag}/${assetName}`,
-      sha256SumsURL: `${CLASH_RS_URL_PREFIX}/${encodedTag}/SHA256SUMS`
+      downloadURL: `${downloadBaseUrl}/${encodedTag}/${assetName}`,
+      sha256SumsURL: `${downloadBaseUrl}/${encodedTag}/SHA256SUMS`
     }
   }
 
@@ -749,10 +797,13 @@ function ensureSafeCacheDir(cacheDir) {
 
 async function prepareSingleCore(spec, options, sidecarDir, manifest) {
   const targetPath = path.join(sidecarDir, spec.targetFile)
+  const manifestVersionKey = spec.isRawBinary
+    ? `${spec.repo || DEFAULT_CLASH_RS_REPO}@${spec.releaseTag}`
+    : spec.version
   const isSameTarget =
     manifest.platform === options.platform &&
     manifest.arch === options.arch &&
-    manifest.cores?.[spec.name] === (spec.isRawBinary ? spec.releaseTag : spec.version) &&
+    manifest.cores?.[spec.name] === manifestVersionKey &&
     (!spec.isRawBinary || spec.releaseTag !== 'latest')
 
   if (!options.force && isSameTarget && isUsableCachedFile(targetPath, MIN_RAW_BINARY_BYTES)) {
@@ -932,12 +983,14 @@ export async function prepareRustSidecar(rawOptions = {}) {
   const mihomoSpec = buildCoreSpec('mihomo', options.platform, options.arch, releaseVersion)
   await prepareSingleCore(mihomoSpec, options, sidecarDir, prevManifest)
   nextManifest.cores.mihomo = releaseVersion
+  writeManifest(manifestPath, nextManifest)
 
   if (!options.minimal) {
+    const clashRsUrls = clashRsRepoUrls(options.clashRsRepo)
     let clashRsTag = null
     try {
       const releaseJson = JSON.parse(
-        await fetchWithRetry(CLASH_RS_LATEST_API_URL, {
+        await fetchWithRetry(clashRsUrls.latestApiUrl, {
           retries: options.retries,
           timeoutMs: options.timeoutMs,
           responseType: 'text'
@@ -946,28 +999,30 @@ export async function prepareRustSidecar(rawOptions = {}) {
       clashRsTag = validateClashRsTag(releaseJson?.tag_name)
     } catch (err) {
       logInfo(
-        `Falling back to clash-rs version.txt (${err instanceof Error ? err.message : String(err)})`
+        `Falling back to ${clashRsUrls.repo} version.txt (${err instanceof Error ? err.message : String(err)})`
       )
     }
     const clashRsVersion = clashRsTag
-      ? validateClashRsVersionToken(clashRsTag, 'clash-rs releases/latest')
+      ? validateClashRsVersionToken(clashRsTag, `${clashRsUrls.repo} releases/latest`)
       : validateClashRsVersionToken(
-          await fetchWithRetry(CLASH_RS_VERSION_URL, {
+          await fetchWithRetry(clashRsUrls.versionUrl, {
             retries: options.retries,
             timeoutMs: options.timeoutMs,
             responseType: 'text'
           }),
-          'clash-rs version.txt'
+          `${clashRsUrls.repo} version.txt`
         )
     const clashRsSpec = buildCoreSpec(
       'clash-rs',
       options.platform,
       options.arch,
       clashRsVersion,
-      clashRsTag || undefined
+      clashRsTag || undefined,
+      clashRsUrls.repo
     )
     await prepareSingleCore(clashRsSpec, options, sidecarDir, prevManifest)
-    nextManifest.cores['clash-rs'] = clashRsSpec.releaseTag
+    nextManifest.cores['clash-rs'] = `${clashRsSpec.repo}@${clashRsSpec.releaseTag}`
+    writeManifest(manifestPath, nextManifest)
 
     const alphaVersion = validateVersionToken(
       await fetchWithRetry(MIHOMO_ALPHA_VERSION_URL, {
@@ -980,6 +1035,7 @@ export async function prepareRustSidecar(rawOptions = {}) {
     const alphaSpec = buildCoreSpec('mihomo-alpha', options.platform, options.arch, alphaVersion)
     await prepareSingleCore(alphaSpec, options, sidecarDir, prevManifest)
     nextManifest.cores['mihomo-alpha'] = alphaVersion
+    writeManifest(manifestPath, nextManifest)
 
     const smartVersion = validateVersionToken(
       await fetchWithRetry(MIHOMO_SMART_VERSION_URL, {
@@ -992,9 +1048,8 @@ export async function prepareRustSidecar(rawOptions = {}) {
     const smartSpec = buildCoreSpec('mihomo-smart', options.platform, options.arch, smartVersion)
     await prepareSingleCore(smartSpec, options, sidecarDir, prevManifest)
     nextManifest.cores['mihomo-smart'] = smartVersion
+    writeManifest(manifestPath, nextManifest)
   }
-
-  writeManifest(manifestPath, nextManifest)
 
   const selectedGeoResources = options.minimal
     ? GEO_RESOURCES.filter((item) => item.minimal)

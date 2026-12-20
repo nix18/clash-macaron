@@ -1,6 +1,6 @@
 use crate::dirs;
 use anyhow::{Context, Result};
-use cp_types::FourPartVersion;
+use cp_types::{ClashRsRepoSource, FourPartVersion};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,12 +23,28 @@ const MIHOMO_ALPHA_VERSION_URL: &str =
     "https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/version.txt";
 const MIHOMO_SMART_VERSION_URL: &str =
     "https://github.com/vernesong/mihomo/releases/download/Prerelease-Alpha/version.txt";
-const CLASH_RS_LATEST_API_URL: &str =
-    "https://api.github.com/repos/oxi-proxy/clash-rs/releases/latest";
-const CLASH_RS_VERSION_URL: &str =
-    "https://github.com/oxi-proxy/clash-rs/releases/latest/download/version.txt";
-const CLASH_RS_DOWNLOAD_BASE_URL: &str = "https://github.com/oxi-proxy/clash-rs/releases/download";
 const MIHOMO_TAGS_API_URL: &str = "https://api.github.com/repos/MetaCubeX/mihomo/tags?per_page=100";
+
+pub fn clash_rs_latest_api_url(source: ClashRsRepoSource) -> String {
+    format!(
+        "https://api.github.com/repos/{}/releases/latest",
+        source.repo_slug()
+    )
+}
+
+pub fn clash_rs_version_url(source: ClashRsRepoSource) -> String {
+    format!(
+        "https://github.com/{}/releases/latest/download/version.txt",
+        source.repo_slug()
+    )
+}
+
+pub fn clash_rs_download_base_url(source: ClashRsRepoSource) -> String {
+    format!(
+        "https://github.com/{}/releases/download",
+        source.repo_slug()
+    )
+}
 const TAGS_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_CORE_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_EXTRACTED_CORE_BYTES: u64 = 160 * 1024 * 1024;
@@ -502,6 +518,10 @@ fn sanitize_clash_rs_version_token(raw: &str) -> Result<String> {
     }
     let first_line = trimmed.lines().next().unwrap_or("").trim();
     if first_line.is_empty()
+        || !first_line
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
         || first_line.contains("..")
         || !first_line
             .chars()
@@ -512,12 +532,15 @@ fn sanitize_clash_rs_version_token(raw: &str) -> Result<String> {
     Ok(first_line.to_string())
 }
 
-/// Validates an `oxi-proxy/clash-rs` release tag (`latest` or `v*`/`V*`, allowing `+` for nightly builds).
+/// Validates a Clash RS release tag (`latest` or `v*`/`V*`, allowing `+` for nightly builds).
 pub fn validate_clash_rs_tag(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     let is_latest = trimmed == "latest";
-    let is_version_tag =
-        (trimmed.starts_with('v') || trimmed.starts_with('V')) && trimmed.len() >= 2;
+    let is_version_tag = (trimmed.starts_with('v') || trimmed.starts_with('V'))
+        && trimmed
+            .as_bytes()
+            .get(1)
+            .is_some_and(u8::is_ascii_alphanumeric);
     if (!is_latest && !is_version_tag)
         || trimmed.len() > 96
         || trimmed.contains("..")
@@ -530,13 +553,21 @@ pub fn validate_clash_rs_tag(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-async fn resolve_clash_rs_latest_tag(net: &UpdaterNetworkConfig) -> Result<String> {
+fn encode_clash_rs_tag_path_segment(tag: &str) -> String {
+    tag.replace('+', "%2B")
+}
+
+async fn resolve_clash_rs_latest_tag(
+    net: &UpdaterNetworkConfig,
+    source: ClashRsRepoSource,
+) -> Result<String> {
     #[derive(serde::Deserialize)]
     struct LatestRelease {
         tag_name: String,
     }
+    let latest_api_url = clash_rs_latest_api_url(source);
     if let Ok(json_text) = fetch_text_with_fallback(
-        CLASH_RS_LATEST_API_URL,
+        &latest_api_url,
         net,
         false,
         Some("application/vnd.github+json"),
@@ -553,17 +584,12 @@ async fn resolve_clash_rs_latest_tag(net: &UpdaterNetworkConfig) -> Result<Strin
 
     // Fallback when GitHub API is unreachable or rate-limited: fetch `version.txt` directly.
     // Nightly/alpha builds include `+sha.*` and publish under tag `latest`.
-    let raw_ver = fetch_text_with_fallback(
-        CLASH_RS_VERSION_URL,
-        net,
-        false,
-        None,
-        Duration::from_secs(15),
-    )
-    .await
-    .context("直连 GitHub 拉取 oxi-proxy/clash-rs 最新版本信息失败")?;
+    let version_url = clash_rs_version_url(source);
+    let raw_ver = fetch_text_with_fallback(&version_url, net, false, None, Duration::from_secs(15))
+        .await
+        .with_context(|| format!("直连 GitHub 拉取 {} 最新版本信息失败", source.repo_slug()))?;
     let clean_ver = sanitize_clash_rs_version_token(&raw_ver)?;
-    let tag = if clean_ver.contains('+') {
+    let tag = if clean_ver == "latest" || clean_ver.contains('+') {
         "latest".to_string()
     } else if clean_ver.starts_with('v') || clean_ver.starts_with('V') {
         clean_ver
@@ -573,8 +599,22 @@ async fn resolve_clash_rs_latest_tag(net: &UpdaterNetworkConfig) -> Result<Strin
     validate_clash_rs_tag(&tag)
 }
 
+/// Fetches the latest version token for the selected Clash RS release source.
+pub async fn fetch_latest_clash_rs_version(
+    net: &UpdaterNetworkConfig,
+    source: ClashRsRepoSource,
+) -> Result<String> {
+    let url = clash_rs_version_url(source);
+    let raw = fetch_text_with_fallback(&url, net, true, None, Duration::from_secs(15)).await?;
+    sanitize_clash_rs_version_token(&raw)
+}
+
 /// Fetches latest upstream version strings for Mihomo Stable, Clash RS, Alpha, and Smart cores concurrently.
-pub async fn check_latest_core_versions(net: &UpdaterNetworkConfig) -> LatestCoreVersions {
+pub async fn check_latest_core_versions(
+    net: &UpdaterNetworkConfig,
+    clash_rs_source: ClashRsRepoSource,
+) -> LatestCoreVersions {
+    let clash_rs_ver_url = clash_rs_version_url(clash_rs_source);
     let (stable_res, clash_rs_res, alpha_res, smart_res) = tokio::join!(
         fetch_text_with_fallback(
             MIHOMO_STABLE_VERSION_URL,
@@ -583,13 +623,7 @@ pub async fn check_latest_core_versions(net: &UpdaterNetworkConfig) -> LatestCor
             None,
             Duration::from_secs(15)
         ),
-        fetch_text_with_fallback(
-            CLASH_RS_VERSION_URL,
-            net,
-            true,
-            None,
-            Duration::from_secs(15)
-        ),
+        fetch_text_with_fallback(&clash_rs_ver_url, net, true, None, Duration::from_secs(15)),
         fetch_text_with_fallback(
             MIHOMO_ALPHA_VERSION_URL,
             net,
@@ -680,26 +714,34 @@ pub fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Result<S
     found.with_context(|| format!("未在 SHA256SUMS 中找到 {target} 的校验摘要"))
 }
 
-/// Downloads the latest `oxi-proxy/clash-rs` binary, verifies its SHA-256 in memory against
-/// `SHA256SUMS` pinned to `{safe_tag}` fetched directly from GitHub (no third-party mirror trust
-/// for checksum metadata), writes to a unique non-symlink temp file, sets `0o755` on Unix,
-/// and smoke-tests `-v`.
+/// Downloads the latest Clash RS binary from `source` (`nix18/clash-rs` or `oxi-proxy/clash-rs`),
+/// verifies its SHA-256 in memory against `SHA256SUMS` pinned to `{safe_tag}` fetched directly from
+/// GitHub (no third-party mirror trust for checksum metadata), writes to a unique non-symlink temp
+/// file, sets `0o755` on Unix, and smoke-tests `-v`.
 pub async fn stage_clash_rs_core(
     data_dir: &Path,
     net: &UpdaterNetworkConfig,
+    source: ClashRsRepoSource,
 ) -> Result<StagedSpecificCore> {
     let asset_name = clash_rs_release_asset_name(std::env::consts::OS, std::env::consts::ARCH)?;
     // Resolve the authoritative release tag directly from GitHub (local proxy allowed, third-party
     // mirrors skipped) and pin SHA256SUMS + binary download to that exact tag so `latest` nightly
     // releases and version tags cannot skew across releases.
-    let safe_tag = resolve_clash_rs_latest_tag(net).await?;
-    let pinned_sums_url = format!("{CLASH_RS_DOWNLOAD_BASE_URL}/{safe_tag}/SHA256SUMS");
+    let safe_tag = resolve_clash_rs_latest_tag(net, source).await?;
+    let encoded_tag = encode_clash_rs_tag_path_segment(&safe_tag);
+    let download_base = clash_rs_download_base_url(source);
+    let pinned_sums_url = format!("{download_base}/{encoded_tag}/SHA256SUMS");
     let sums_text =
         fetch_text_with_fallback(&pinned_sums_url, net, false, None, Duration::from_secs(15))
             .await
-            .context("直连 GitHub 拉取固定版本 SHA256SUMS 失败")?;
+            .with_context(|| {
+                format!(
+                    "直连 GitHub 拉取 {} 固定版本 SHA256SUMS 失败",
+                    source.repo_slug()
+                )
+            })?;
     let expected_sha256 = parse_sha256sums_for_asset(&sums_text, asset_name)?;
-    let download_url = format!("{CLASH_RS_DOWNLOAD_BASE_URL}/{safe_tag}/{asset_name}");
+    let download_url = format!("{download_base}/{encoded_tag}/{asset_name}");
 
     let bin_bytes =
         download_bytes_with_fallback(&download_url, net, Duration::from_secs(180)).await?;
@@ -2291,16 +2333,56 @@ files:
         )
         .is_err());
 
-        // Nightly `+sha.*` version tokens and `latest` / `v*` / `V*` release tags
+        // Nightly `+sha.*` and 4-part fork version tokens + `latest` / `v*` / `V*` release tags
         assert_eq!(
             sanitize_clash_rs_version_token("0.13.0-alpha+sha.07f2781\n").unwrap(),
             "0.13.0-alpha+sha.07f2781"
         );
+        assert_eq!(
+            sanitize_clash_rs_version_token("0.13.0.1\n").unwrap(),
+            "0.13.0.1"
+        );
         assert_eq!(validate_clash_rs_tag("latest").unwrap(), "latest");
         assert_eq!(validate_clash_rs_tag("v0.13.0").unwrap(), "v0.13.0");
+        assert_eq!(validate_clash_rs_tag("v0.13.0.1").unwrap(), "v0.13.0.1");
         assert_eq!(validate_clash_rs_tag("V0.13.0").unwrap(), "V0.13.0");
+        assert!(sanitize_clash_rs_version_token(".").is_err());
+        assert!(sanitize_clash_rs_version_token("-bad").is_err());
+        assert!(validate_clash_rs_tag("v.").is_err());
+        assert!(validate_clash_rs_tag("v-1").is_err());
+        assert!(validate_clash_rs_tag("v+1").is_err());
         assert!(validate_clash_rs_tag("v1..2").is_err());
         assert!(validate_clash_rs_tag("main").is_err());
+        assert_eq!(
+            encode_clash_rs_tag_path_segment("v0.13.0+build.1"),
+            "v0.13.0%2Bbuild.1"
+        );
+
+        // Repo source URL helpers (default fork vs official upstream)
+        assert_eq!(
+            clash_rs_latest_api_url(ClashRsRepoSource::Fork),
+            "https://api.github.com/repos/nix18/clash-rs/releases/latest"
+        );
+        assert_eq!(
+            clash_rs_version_url(ClashRsRepoSource::Fork),
+            "https://github.com/nix18/clash-rs/releases/latest/download/version.txt"
+        );
+        assert_eq!(
+            clash_rs_download_base_url(ClashRsRepoSource::Fork),
+            "https://github.com/nix18/clash-rs/releases/download"
+        );
+        assert_eq!(
+            clash_rs_latest_api_url(ClashRsRepoSource::Official),
+            "https://api.github.com/repos/oxi-proxy/clash-rs/releases/latest"
+        );
+        assert_eq!(
+            clash_rs_version_url(ClashRsRepoSource::Official),
+            "https://github.com/oxi-proxy/clash-rs/releases/latest/download/version.txt"
+        );
+        assert_eq!(
+            clash_rs_download_base_url(ClashRsRepoSource::Official),
+            "https://github.com/oxi-proxy/clash-rs/releases/download"
+        );
     }
 
     #[test]

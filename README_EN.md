@@ -1,7 +1,7 @@
 <div align="center">
   <img height="76" src="./images/clash-macaron-icon.png" alt="Clash Macaron">
   <h1>Clash Macaron</h1>
-  <p>A pure Rust native desktop client for <a href="https://github.com/MetaCubeX/mihomo">Mihomo</a>, <a href="https://github.com/oxi-proxy/clash-rs">Clash RS</a>, and Smart Core, rebuilt from <a href="https://github.com/mihomo-party-org/clash-party">clash-party</a></p>
+  <p>A pure Rust native desktop client for <a href="https://github.com/MetaCubeX/mihomo">Mihomo</a>, <a href="https://github.com/nix18/clash-rs">Clash RS</a>, and Smart Core, rebuilt from <a href="https://github.com/mihomo-party-org/clash-party">clash-party</a></p>
   <p>
     <a href="./README.md">简体中文</a> ·
     <strong>English</strong> ·
@@ -33,7 +33,7 @@
 Clash Macaron is a Rust native desktop rewrite of [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) (default branch `rust-native`), built with `eframe` / `egui` (`glow`) and `tokio`. Dropping Electron, Chromium, and Node.js cuts startup latency and background memory usage while keeping config compatibility with the upstream client.
 
 - **Clash Party config compatibility**: Uses the standard `mihomo-party` data directory (`%APPDATA%\mihomo-party` on Windows, `~/Library/Application Support/mihomo-party` on macOS, `~/.config/mihomo-party` on Linux), preserves unknown upstream YAML fields via `#[serde(flatten)]`, and registers `clash://`, `mihomo://`, and `clash-macaron://` URI handlers.
-- **Versioning**: Uses four-part versions `UPSTREAM.N` (currently `v2.0.5.18`) to track upstream `smart_core` releases alongside independent Rust-side updates.
+- **Versioning**: Uses four-part versions `UPSTREAM.N` (e.g. `v2.0.5.20`) to track upstream `smart_core` releases alongside independent Rust-side updates.
 - **Android companion**: See [Clash Macaron Android](https://github.com/nix18/clash-macaron-android) for the Android client sharing the same YAML config format.
 
 <p align="center">
@@ -81,11 +81,11 @@ Available since `v2.0.5.7` in `Small (170×170)`, `Medium (364×170)`, and `Larg
 - **Collapsed Groups, Node Locate & Streaming Latency Tests**: Opens with only the first visible group expanded, with a per-group "Locate Current Node" header button that expands and scrolls to the selected node; group delay tests and site connectivity probes stream results as each node completes.
 - **5-Tier Live Routing Topology**: Visualizes `Group → Proxy → Rule → Client → Port` chains with hover lineage highlighting, pan/zoom, and tier collapse controls.
 - **Route Match Preview & DNS Lookup**: Evaluates `Domain`, `DomainSuffix`, `DomainKeyword`, `DomainWildcard`, `DomainRegex`, `IPCIDR`, `GeoIP` (MaxMind MMDB & MetaDB), `RuleSet`, and `AND`/`OR`/`NOT` rules with deduplicated DNS records.
-- **Core Variants & Overrides**: Supports Mihomo Stable / Clash RS (2nd-priority optional experimental core) / Alpha / Smart (LightGBM), remote/local profiles, YAML overrides, per-profile custom rules, and GeoData updates. Release packages bundle the latest Clash RS binary for instant switching, with automatic compatibility adaptations and disabled/hidden unsupported options while active.
+- **Core Variants & Overrides**: Supports Mihomo Stable / Clash RS / Alpha / Smart (LightGBM), remote/local profiles, YAML overrides, per-profile custom rules, and GeoData updates. Release packages bundle Clash RS from [nix18/clash-rs](https://github.com/nix18/clash-rs) by default (with custom DoH path and zero-port fixes), and let you switch back to official [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs) releases anytime in Settings.
 
 ### Updaters, System Tray & Memory Usage
 
-- **Core Kernel Manager**: Checks Stable / Clash RS / Alpha / Smart updates, runs online `/upgrade` for Mihomo, or fetches historical `MetaCubeX/mihomo` tags with `-v` smoke verification. Clash RS updates/reinstalls via direct-from-GitHub `SHA256SUMS` verification (supporting both versioned releases and nightly `latest` tags), with automatic rollback on failure.
+- **Core Kernel Manager**: Checks Stable / Clash RS / Alpha / Smart updates, runs online `/upgrade` for Mihomo, or fetches historical `MetaCubeX/mihomo` tags with `-v` smoke verification. Clash RS supports switching between the default `nix18/clash-rs` fork (with custom DoH path and zero-port patches) and official `oxi-proxy/clash-rs` releases, verifying `SHA256SUMS` directly from GitHub with automatic rollback on failure.
 - **App Self-Updater**: Checks `latest-rust.yml` from `nix18/clash-macaron` on startup and on a configurable schedule (hourly by default, or every 6h / daily / weekly / never), with a subtle sidebar update button beside the logo and a release notes dialog (strictly wrapped to window bounds with pop-out independent window support, offering **Update Now** / **Skip** / **Ignore Version**). Supports proxy/mirror fallback and triple hash verification (local digest, manifest, and `.sha256`); Windows installer builds support silent NSIS upgrade and relaunch.
 - **Native Tray & Idle Trimming**: Windows builds create and destroy native Win32 `HMENU` popup menus on demand; macOS ships a Retina `iconTemplate.png` and hooks Dock reopen (`applicationShouldHandleReopen:hasVisibleWindows:`); includes Launch at Login (Windows Task Scheduler / Registry, macOS `LaunchAgents`, Linux XDG `autostart`). Closing the main window pauses heavy polling and trims the working set to ~`4–6 MB` idle.
 
@@ -118,5 +118,5 @@ See [rust-gui/README.md](./rust-gui/README.md) for crate layout, CLI options, an
 ## Credits & License
 
 - Upstream project: [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party)
-- Proxy cores: [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo), [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs) (optional)
+- Proxy cores: [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo), [nix18/clash-rs](https://github.com/nix18/clash-rs) (forked from [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs))
 - License: [GPL-3.0-only](./LICENSE)

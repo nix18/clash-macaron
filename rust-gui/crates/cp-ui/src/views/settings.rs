@@ -14,10 +14,10 @@ use crate::theme::{
 use crate::views::{measure_macaron_pill_width, toggle_switch};
 use cp_types::{
     format_bytes, format_nameserver_policy_text, normalize_route_exclude_cidr,
-    parse_nameserver_policy_text, AppLanguage, AppUpdateStatus, CoreCommand, CoreVariant,
-    DesktopWidgetSize, FindProcessMode, MihomoDnsConfig, MihomoSnifferConfig, OpenDirTarget,
-    SmartCoreStrategy, SysProxyConfig, ThemeMode, TunConfig, UiSnapshot, UpdateCheckInterval,
-    DEFAULT_PAC_SCRIPT, DEFAULT_PRIVATE_ROUTE_EXCLUDES,
+    parse_nameserver_policy_text, AppLanguage, AppUpdateStatus, ClashRsRepoSource, CoreCommand,
+    CoreVariant, DesktopWidgetSize, FindProcessMode, MihomoDnsConfig, MihomoSnifferConfig,
+    OpenDirTarget, SmartCoreStrategy, SysProxyConfig, ThemeMode, TunConfig, UiSnapshot,
+    UpdateCheckInterval, DEFAULT_PAC_SCRIPT, DEFAULT_PRIVATE_ROUTE_EXCLUDES,
 };
 use egui::{
     pos2, vec2, Align, ComboBox, CornerRadius, DragValue, Frame, Layout, Margin, RichText,
@@ -1479,18 +1479,15 @@ impl SettingsViewState {
                         let installing = snap.core_update.installing_clash_rs;
                         let active_is_clash_rs = snap.app_config.core == CoreVariant::ClashRs;
                         let remote_opt = snap.core_update.latest_clash_rs.as_deref();
+                        let source = snap.app_config.clash_rs_source;
 
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
                             ui.label(
-                                RichText::new(if i18n.is_zh() {
-                                    "Clash RS 内核（第二优先可选 · 实验性）"
-                                } else {
-                                    "Clash RS Core (2nd Priority · Experimental)"
-                                })
-                                .size(FONT_BODY)
-                                .strong()
-                                .color(palette.text_primary),
+                                RichText::new("Clash RS")
+                                    .size(FONT_BODY)
+                                    .strong()
+                                    .color(palette.text_primary),
                             );
                             if installed {
                                 macaron_pill_badge(
@@ -1539,25 +1536,39 @@ impl SettingsViewState {
                                     && !local_norm.is_empty()
                                     && local_norm != "unknown"
                                 {
-                                    macaron_pill_badge(
-                                        ui,
-                                        &format!(
-                                            "{} {remote}",
+                                    let is_newer = compare_core_version_tuple(local_ver, remote)
+                                        == Some(std::cmp::Ordering::Less);
+                                    let (prefix, badge_color) = if is_newer {
+                                        (
                                             if i18n.is_zh() {
                                                 "可升级至"
                                             } else {
                                                 "Upgrade to"
-                                            }
-                                        ),
-                                        palette.peach,
+                                            },
+                                            palette.peach,
+                                        )
+                                    } else {
+                                        (
+                                            if i18n.is_zh() {
+                                                "可切换至"
+                                            } else {
+                                                "Switch to"
+                                            },
+                                            palette.sky,
+                                        )
+                                    };
+                                    macaron_pill_badge(
+                                        ui,
+                                        &format!("{prefix} {remote}"),
+                                        badge_color,
                                     );
                                 } else if remote_is_latest_tag {
                                     macaron_pill_badge(
                                         ui,
                                         if i18n.is_zh() {
-                                            "最新发行版 (latest)"
+                                            "最新预览版 (latest)"
                                         } else {
-                                            "Latest release (nightly)"
+                                            "Nightly (latest)"
                                         },
                                         palette.sky,
                                     );
@@ -1574,11 +1585,55 @@ impl SettingsViewState {
                             }
                         });
 
+                        let source_opts = if i18n.is_zh() {
+                            [
+                                (ClashRsRepoSource::Fork, "Fork (nix18)"),
+                                (ClashRsRepoSource::Official, "官方 (oxi-proxy)"),
+                            ]
+                        } else {
+                            [
+                                (ClashRsRepoSource::Fork, "Fork (nix18)"),
+                                (ClashRsRepoSource::Official, "Official (oxi-proxy)"),
+                            ]
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                            ui.label(
+                                RichText::new(if i18n.is_zh() {
+                                    "发布源"
+                                } else {
+                                    "Source"
+                                })
+                                .size(FONT_CAPTION)
+                                .color(palette.text_secondary),
+                            );
+                            ui.add_enabled_ui(!core_op_busy, |ui| {
+                                if let Some(next_source) =
+                                    segmented_control(ui, source, &source_opts, palette)
+                                {
+                                    if next_source != source {
+                                        self.core_notice_tracker.reset();
+                                        let _ = cmd_tx
+                                            .send(CoreCommand::SetClashRsSource(next_source));
+                                    }
+                                }
+                            });
+                        });
+
                         ui.label(
-                            RichText::new(if i18n.is_zh() {
-                                "来源: oxi-proxy/clash-rs Releases（SHA-256 校验，自动注入兼容模式与 mcp.enable=false）。启用后将自动置灰或隐藏 Clash RS 不支持的选项（进程识别、域名嗅探、TUN 协议栈、动态禁用规则、Smart 参数与取消固定节点）。"
-                            } else {
-                                "Source: oxi-proxy/clash-rs Releases (SHA-256 verified, auto compatibility mode & mcp.enable=false). Unsupported controls (process lookup, sniffer, TUN stack picker, rule toggle, Smart settings, unfix node) are disabled or hidden while active."
+                            RichText::new(match (source, i18n.is_zh()) {
+                                (ClashRsRepoSource::Fork, true) => {
+                                    "默认使用 nix18/clash-rs 构建，支持自定义路径 DoH 与零端口兼容，可随时切回官方源。"
+                                }
+                                (ClashRsRepoSource::Fork, false) => {
+                                    "Uses nix18/clash-rs builds with custom DoH paths and zero-port fixes. Switch back to official anytime."
+                                }
+                                (ClashRsRepoSource::Official, true) => {
+                                    "使用 oxi-proxy/clash-rs 官方构建；需要自定义路径 DoH 等补丁时可切回 Fork 源。"
+                                }
+                                (ClashRsRepoSource::Official, false) => {
+                                    "Uses official oxi-proxy/clash-rs builds. Switch to Fork for custom DoH path patches."
+                                }
                             })
                             .size(FONT_CAPTION)
                             .color(palette.text_secondary),
@@ -1586,20 +1641,20 @@ impl SettingsViewState {
 
                         let install_lbl = if installing {
                             if i18n.is_zh() {
-                                "下载校验中..."
+                                "下载中..."
                             } else {
                                 "Downloading..."
                             }
                         } else if installed {
                             if i18n.is_zh() {
-                                "更新 / 重装 Clash RS"
+                                "更新内核"
                             } else {
-                                "Update / Reinstall Clash RS"
+                                "Update Core"
                             }
                         } else if i18n.is_zh() {
-                            "下载并安装 Clash RS"
+                            "下载内核"
                         } else {
-                            "Download & Install Clash RS"
+                            "Download Core"
                         };
                         let check_lbl = if snap.core_update.checking {
                             if i18n.is_zh() {
@@ -1608,9 +1663,9 @@ impl SettingsViewState {
                                 "Checking..."
                             }
                         } else if i18n.is_zh() {
-                            "检查内核版本"
+                            "检查版本"
                         } else {
-                            "Check Versions"
+                            "Check Updates"
                         };
 
                         ui.horizontal_wrapped(|ui| {
@@ -3024,9 +3079,9 @@ impl SettingsViewState {
                 },
                 Some(if !supports_proc {
                     if i18n.is_zh() {
-                        "当前 Clash RS 内核不支持 find-process-mode（已置灰）"
+                        "当前内核不支持"
                     } else {
-                        "Unavailable under Clash RS (find-process-mode is unsupported)"
+                        "Not supported by Clash RS"
                     }
                 } else if i18n.is_zh() {
                     "匹配本地连接发起进程与路径 (find-process-mode)"
@@ -3365,9 +3420,9 @@ impl SettingsViewState {
                 },
                 Some(if !supports_tun_stack {
                     if i18n.is_zh() {
-                        "Clash RS 统一使用内置 smoltcp 协议栈，此选项已置灰"
+                        "Clash RS 固定使用 smoltcp"
                     } else {
-                        "Clash RS always uses its built-in smoltcp stack"
+                        "Clash RS uses smoltcp"
                     }
                 } else if i18n.is_zh() {
                     "推荐使用 mixed（TCP system + UDP gvisor）兼顾吞吐与兼容性"
@@ -3426,9 +3481,9 @@ impl SettingsViewState {
                 },
                 if snap.app_config.core.is_clash_rs() && !cfg!(windows) {
                     Some(if i18n.is_zh() {
-                        "Clash RS 中该选项仅在 Windows 生效"
+                        "仅 Windows 生效"
                     } else {
-                        "Effective on Windows only under Clash RS"
+                        "Windows only"
                     })
                 } else {
                     None
@@ -3727,9 +3782,9 @@ impl SettingsViewState {
                 },
                 if is_clash_rs {
                     Some(if i18n.is_zh() {
-                        "Clash RS 不支持 redir-host（按 normal 模式运行）；保存值保留用于切回 Mihomo"
+                        "Clash RS 固定使用 normal 模式"
                     } else {
-                        "Clash RS ignores redir-host (runs in normal mode); saved value is preserved for Mihomo"
+                        "Clash RS uses normal mode"
                     })
                 } else {
                     None
@@ -3797,9 +3852,9 @@ impl SettingsViewState {
                 },
                 Some(if is_clash_rs {
                     if i18n.is_zh() {
-                        "用于解析加密 DNS 服务器域名的纯 IP 地址（不支持 quic://）"
+                        "解析加密 DNS 域名用的纯 IP（不支持 quic://）"
                     } else {
-                        "Plain-IP resolvers used to bootstrap DoH / DoT (quic:// unsupported)"
+                        "Plain-IP bootstrap resolvers (no quic://)"
                     }
                 } else if i18n.is_zh() {
                     "用于解析加密 DNS 服务器域名的纯 IP 地址"
@@ -3852,9 +3907,9 @@ impl SettingsViewState {
                 },
                 Some(if is_clash_rs {
                     if i18n.is_zh() {
-                        "逗号或换行分隔，支持 UDP / TCP / DoT / DoH（不支持 quic:// DoQ）"
+                        "逗号或换行分隔，支持 UDP / TCP / DoT / DoH（不支持 quic://）"
                     } else {
-                        "Comma or newline separated (UDP / TCP / DoT / DoH; quic:// DoQ unsupported)"
+                        "Comma or newline separated (UDP / TCP / DoT / DoH; no quic://)"
                     }
                 } else if i18n.is_zh() {
                     "逗号或换行分隔，支持 UDP / TCP / DoT / DoH / DoQ"
@@ -4078,9 +4133,9 @@ impl SettingsViewState {
                 },
                 Some(if !supports_sniffer {
                     if i18n.is_zh() {
-                        "当前 Clash RS 内核不支持域名嗅探 (sniffer)，已置灰"
+                        "当前内核不支持"
                     } else {
-                        "Unavailable under Clash RS (domain sniffer is unsupported)"
+                        "Not supported by Clash RS"
                     }
                 } else if i18n.is_zh() {
                     "从 TLS SNI 与 HTTP Host 提取目标域名"
@@ -4106,9 +4161,9 @@ impl SettingsViewState {
                     "Sniff Pure-IP Connections"
                 },
                 (!supports_sniffer).then_some(if i18n.is_zh() {
-                    "Clash RS 不支持（已置灰）"
+                    "当前内核不支持"
                 } else {
-                    "Unavailable under Clash RS"
+                    "Not supported by Clash RS"
                 }),
                 36.0,
                 false,
@@ -4129,9 +4184,9 @@ impl SettingsViewState {
                     "Override Connection Destination"
                 },
                 (!supports_sniffer).then_some(if i18n.is_zh() {
-                    "Clash RS 不支持（已置灰）"
+                    "当前内核不支持"
                 } else {
-                    "Unavailable under Clash RS"
+                    "Not supported by Clash RS"
                 }),
                 36.0,
                 true,
@@ -4300,6 +4355,37 @@ fn core_versions_match(active: &str, remote: &str) -> bool {
     let a = normalize_core_version(active);
     let r = normalize_core_version(remote);
     !a.is_empty() && a == r
+}
+
+fn parse_core_version_tuple(raw: &str) -> Option<(u32, u32, u32, u32, bool)> {
+    let norm = normalize_core_version(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    let before_build = norm.split(['+', ' ']).next().unwrap_or("").trim();
+    let is_prerelease = before_build.contains('-');
+    let numeric = before_build.split('-').next().unwrap_or("").trim();
+    let mut parts = numeric.split('.').map(|p| p.parse::<u32>().ok());
+    let (Some(Some(major)), Some(Some(minor)), Some(Some(patch))) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let rev = match parts.next() {
+        Some(Some(r)) => r,
+        Some(None) => return None,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, rev, !is_prerelease))
+}
+
+fn compare_core_version_tuple(active: &str, remote: &str) -> Option<std::cmp::Ordering> {
+    let a = parse_core_version_tuple(active)?;
+    let r = parse_core_version_tuple(remote)?;
+    Some(a.cmp(&r))
 }
 
 fn resolved_core_dir_display(snap: &UiSnapshot) -> String {
@@ -5398,7 +5484,7 @@ mod tests {
     }
 
     #[test]
-    fn clash_rs_mode_shows_experimental_panel_and_disables_unsupported_controls() {
+    fn clash_rs_panel_source_switcher_and_disabled_controls() {
         let ctx = egui::Context::default();
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut snap = UiSnapshot {
@@ -5439,24 +5525,69 @@ mod tests {
 
         let out2 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
         let texts2 = collect_rendered_texts(&out2);
-        assert!(texts2.iter().any(|t| t.contains("第二优先可选")));
-        assert!(texts2.iter().any(|t| t == "下载并安装 Clash RS"));
+        assert!(texts2.iter().any(|t| t == "Fork (nix18)"));
+        assert!(texts2.iter().any(|t| t == "官方 (oxi-proxy)"));
+        assert!(texts2.iter().any(|t| t == "下载内核"));
+        assert!(!texts2.iter().any(|t| t.contains("第二优先可选")));
 
-        // When Clash RS is active, unsupported options display explicit disabled subtitles & Smart stays hidden
+        // Click "官方 (oxi-proxy)" -> dispatches SetClashRsSource(Official)
+        let official_rect =
+            find_text_rect(&out2, "官方 (oxi-proxy)").expect("official source segment must render");
+        let official_pos = official_rect.center();
+        for pressed in [true, false] {
+            let _ = run_settings_frame(
+                &ctx,
+                &mut view,
+                &snap,
+                &snap_lock,
+                &cmd_tx,
+                vec![
+                    egui::Event::PointerMoved(official_pos),
+                    egui::Event::PointerButton {
+                        pos: official_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(CoreCommand::SetClashRsSource(ClashRsRepoSource::Official))
+        ));
+
+        // When Clash RS is active, unsupported options display concise disabled subtitles & Smart stays hidden
         snap.app_config.core = CoreVariant::ClashRs;
-        snap.core_version = "clash-rs 0.13.0".to_string();
+        snap.core_version = "clash-rs 0.13.0.1".to_string();
         snap.core_update.clash_rs_installed = true;
-        snap.core_update.latest_clash_rs = Some("v0.13.0".to_string());
+        snap.core_update.latest_clash_rs = Some("v0.13.0.1".to_string());
         view.selected_core_panel = None;
 
         let out3 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
         let texts3 = collect_rendered_texts(&out3);
         assert!(texts3.iter().any(|t| t == "已是最新"));
-        assert!(texts3
-            .iter()
-            .any(|t| t.contains("find-process-mode（已置灰）")));
-        assert!(texts3.iter().any(|t| t.contains("smoltcp 协议栈")));
-        assert!(texts3.iter().any(|t| t.contains("不支持域名嗅探")));
+        assert!(texts3.iter().any(|t| t == "当前内核不支持"));
+        assert!(texts3.iter().any(|t| t == "Clash RS 固定使用 smoltcp"));
+        assert!(texts3.iter().any(|t| t == "Clash RS 固定使用 normal 模式"));
+        assert!(!texts3.iter().any(|t| t.contains("已置灰")));
         assert!(!texts3.iter().any(|t| t == "Smart 智能选路参数"));
+
+        // Running Fork 0.13.0.1 while viewing Official 0.13.0 must say "可切换至", not "可升级至"
+        snap.app_config.clash_rs_source = ClashRsRepoSource::Official;
+        snap.core_version = "clash-rs 0.13.0.1".to_string();
+        snap.core_update.latest_clash_rs = Some("0.13.0".to_string());
+        let out4 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts4 = collect_rendered_texts(&out4);
+        assert!(texts4.iter().any(|t| t == "可切换至 0.13.0"));
+        assert!(!texts4.iter().any(|t| t == "可升级至 0.13.0"));
+
+        // Running Official 0.13.0 while viewing Fork 0.13.0.1 must say "可升级至 0.13.0.1"
+        snap.app_config.clash_rs_source = ClashRsRepoSource::Fork;
+        snap.core_version = "clash-rs 0.13.0".to_string();
+        snap.core_update.latest_clash_rs = Some("0.13.0.1".to_string());
+        let out5 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts5 = collect_rendered_texts(&out5);
+        assert!(texts5.iter().any(|t| t == "可升级至 0.13.0.1"));
     }
 }

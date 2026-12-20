@@ -13,12 +13,12 @@ use crate::updater;
 use crate::widget_bridge;
 use anyhow::{Context, Result};
 use cp_types::{
-    AppConfig, AppLanguage, AppUpdateStatus, ControledMihomoConfig, CoreCommand, CoreVariant,
-    IpGeoInfo, IpProviderKind, LogEntry, LogLevel, MihomoDnsAnswer, NetworkLatencyTarget,
-    OpenDirTarget, OutboundMode, OverrideConfig, OverrideItem, ProfileConfig, ProfileCustomRules,
-    ProxyGroupView, ResourceMetrics, RoutePreviewOutcome, RoutePreviewQuery, RuleExtraInfo,
-    RuleItem, SysProxyConfig, ToastLevel, ToastMessage, UiSnapshot, UpdateCheckInterval,
-    WidgetAction,
+    AppConfig, AppLanguage, AppUpdateStatus, ClashRsRepoSource, ControledMihomoConfig, CoreCommand,
+    CoreVariant, IpGeoInfo, IpProviderKind, LogEntry, LogLevel, MihomoDnsAnswer,
+    NetworkLatencyTarget, OpenDirTarget, OutboundMode, OverrideConfig, OverrideItem, ProfileConfig,
+    ProfileCustomRules, ProxyGroupView, ResourceMetrics, RoutePreviewOutcome, RoutePreviewQuery,
+    RuleExtraInfo, RuleItem, SysProxyConfig, ToastLevel, ToastMessage, UiSnapshot,
+    UpdateCheckInterval, WidgetAction,
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -352,6 +352,8 @@ enum InternalEvent {
         result: Result<updater::StagedSpecificCore>,
     },
     ClashRsCoreStaged {
+        source: ClashRsRepoSource,
+        source_gen: u64,
         result: Result<updater::StagedSpecificCore>,
     },
     AppUpdateChecked {
@@ -2111,6 +2113,7 @@ pub(crate) struct ControllerState {
     live_listener_ports: Option<(u16, u16, u16)>,
     live_tun_enabled: Option<bool>,
     clash_rs_tun_suppressed: bool,
+    clash_rs_source_gen: Arc<AtomicU64>,
     live_outbound_mode: Option<OutboundMode>,
     profile_cfg: ProfileConfig,
     override_cfg: OverrideConfig,
@@ -3370,21 +3373,23 @@ impl ControllerState {
             return;
         };
         self.warn_clash_rs_non_loopback_controller_in_root(&root);
-        if has_clash_rs_custom_doh_path_in_root(&root) {
+        let running_ver = self.snapshot.read().core_version.clone();
+        if has_clash_rs_custom_doh_path_in_root(&root)
+            && !clash_rs_supports_custom_doh_path(&running_ver)
+        {
             let is_en = self.app_cfg.language == AppLanguage::EnUs;
-            let msg = match (is_en, self.app_cfg.control_dns) {
-                (true, true) => {
-                    "Current DNS config uses a custom-path or query DoH URL (Clash RS only supports standard /dns-query). Replace it with standard DoH/UDP in DNS settings if resolution times out."
+            let ver_display = running_ver.trim();
+            let has_ver = !ver_display.is_empty() && !ver_display.eq_ignore_ascii_case("unknown");
+            let msg = if is_en {
+                if !has_ver {
+                    "This Clash RS build only supports standard /dns-query DoH paths. Switch to Fork (nix18) and update the core, or use standard DoH/UDP if DNS times out.".to_string()
+                } else {
+                    format!("This Clash RS build ({ver_display}) only supports standard /dns-query DoH paths. Switch to Fork (nix18) and update the core, or use standard DoH/UDP if DNS times out.")
                 }
-                (true, false) => {
-                    "Active profile DNS uses a custom-path or query DoH URL (Clash RS only supports standard /dns-query). Enable \"Override Profile DNS\" in Settings and use standard DoH/UDP if resolution times out."
-                }
-                (false, true) => {
-                    "当前 DNS 配置包含自定义路径或带查询参数的 DoH（Clash RS 仅支持标准 /dns-query 路径），若节点解析超时请在 DNS 设置中改用标准 DoH/UDP"
-                }
-                (false, false) => {
-                    "当前订阅 DNS 包含自定义路径或带查询参数的 DoH（Clash RS 仅支持标准 /dns-query 路径），若节点解析超时请在设置中开启「接管 DNS 配置」并改用标准 DoH/UDP"
-                }
+            } else if !has_ver {
+                "当前 Clash RS 版本仅支持标准 /dns-query 路径，若解析超时请切换至 Fork (nix18) 源并更新内核，或在 DNS 设置中改用标准 DoH/UDP".to_string()
+            } else {
+                format!("当前 Clash RS（{ver_display}）仅支持标准 /dns-query 路径，若解析超时请切换至 Fork (nix18) 源并更新内核，或在 DNS 设置中改用标准 DoH/UDP")
             };
             self.toast(ToastLevel::Warning, msg);
         }
@@ -4183,7 +4188,11 @@ impl ControllerState {
                 }
             },
 
-            InternalEvent::ClashRsCoreStaged { result } => match result {
+            InternalEvent::ClashRsCoreStaged {
+                source,
+                source_gen,
+                result,
+            } => match result {
                 Ok(staged) => {
                     if self.is_shutdown_requested() {
                         let _ = std::fs::remove_file(&staged.tmp_path);
@@ -4331,33 +4340,53 @@ impl ControllerState {
                                 let mut snap = self.snapshot.write();
                                 snap.core_update.installing_clash_rs = false;
                                 snap.core_update.clash_rs_installed = true;
-                                if installed_tag == "latest" {
-                                    let smoke_ver = staged
-                                        .smoke_version
-                                        .trim()
-                                        .strip_prefix("clash-rs ")
-                                        .or_else(|| {
-                                            staged.smoke_version.trim().strip_prefix("clash-rs")
-                                        })
-                                        .map(|s| s.trim().trim_start_matches('-').trim())
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_string);
-                                    if let Some(ver) = smoke_ver {
-                                        snap.core_update.latest_clash_rs = Some(ver);
+                                if snap.app_config.clash_rs_source == source
+                                    && self.clash_rs_source_gen.load(Ordering::Acquire)
+                                        == source_gen
+                                {
+                                    if installed_tag == "latest" {
+                                        let smoke_ver = staged
+                                            .smoke_version
+                                            .trim()
+                                            .strip_prefix("clash-rs ")
+                                            .or_else(|| {
+                                                staged.smoke_version.trim().strip_prefix("clash-rs")
+                                            })
+                                            .map(|s| s.trim().trim_start_matches('-').trim())
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string);
+                                        if let Some(ver) = smoke_ver {
+                                            snap.core_update.latest_clash_rs = Some(ver);
+                                        }
+                                    } else {
+                                        snap.core_update.latest_clash_rs =
+                                            Some(installed_tag.clone());
                                     }
-                                } else {
-                                    snap.core_update.latest_clash_rs = Some(installed_tag.clone());
                                 }
                                 snap.core_update.last_error = None;
-                                snap.core_update.status_message = Some(format!(
-                                    "已安装并切换至 Clash RS {installed_tag}（兼容模式已自动启用）"
-                                ));
+                                let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                                snap.core_update.status_message = Some(if is_en {
+                                    format!(
+                                        "Installed & switched to Clash RS {installed_tag} ({})",
+                                        source.repo_slug()
+                                    )
+                                } else {
+                                    format!(
+                                        "已安装并切换至 Clash RS {installed_tag} ({})",
+                                        source.repo_slug()
+                                    )
+                                });
                             }
                             (self.repaint_notify)();
                             self.warn_clash_rs_runtime_compat();
+                            let is_en = self.app_cfg.language == AppLanguage::EnUs;
                             self.toast(
                                 ToastLevel::Success,
-                                format!("已安装并切换至 Clash RS {installed_tag}"),
+                                if is_en {
+                                    format!("Installed & switched to Clash RS {installed_tag}")
+                                } else {
+                                    format!("已安装并切换至 Clash RS {installed_tag}")
+                                },
                             );
                             #[cfg(target_os = "macos")]
                             if let Some(note) = clash_rs_auth_note {
@@ -5554,9 +5583,14 @@ impl ControllerState {
 
             CoreCommand::UnfixProxy { group } => {
                 if !self.app_cfg.core.supports_unfix_proxy() {
+                    let is_en = self.app_cfg.language == AppLanguage::EnUs;
                     self.toast(
                         ToastLevel::Warning,
-                        "Clash RS 内核暂不支持取消固定节点 (DELETE /proxies)",
+                        if is_en {
+                            "Clash RS does not support unpinning nodes"
+                        } else {
+                            "当前内核不支持取消固定节点"
+                        },
                     );
                     return true;
                 }
@@ -6214,10 +6248,13 @@ impl ControllerState {
                 (self.repaint_notify)();
 
                 let net = self.updater_network_config();
+                let clash_rs_source = self.app_cfg.clash_rs_source;
+                let source_gen = self.clash_rs_source_gen.load(Ordering::Acquire);
+                let source_gen_ref = Arc::clone(&self.clash_rs_source_gen);
                 let snap_clone = Arc::clone(&self.snapshot);
                 let notify_clone = Arc::clone(&self.repaint_notify);
                 tokio::spawn(async move {
-                    let latest = updater::check_latest_core_versions(&net).await;
+                    let latest = updater::check_latest_core_versions(&net, clash_rs_source).await;
                     let any_ok = latest.stable.is_some()
                         || latest.clash_rs.is_some()
                         || latest.alpha.is_some()
@@ -6233,7 +6270,9 @@ impl ControllerState {
                         if latest.stable.is_some() {
                             snap.core_update.latest_stable = latest.stable.clone();
                         }
-                        if latest.clash_rs.is_some() {
+                        let same_source_gen = snap.app_config.clash_rs_source == clash_rs_source
+                            && source_gen_ref.load(Ordering::Acquire) == source_gen;
+                        if latest.clash_rs.is_some() && same_source_gen {
                             snap.core_update.latest_clash_rs = latest.clash_rs.clone();
                         }
                         if latest.alpha.is_some() {
@@ -6244,14 +6283,16 @@ impl ControllerState {
                         }
                         if any_ok {
                             snap.core_update.last_error = None;
-                            snap.core_update.status_message = Some(format!(
-                                "Stable: {} / Clash RS: {} / Alpha: {} / Smart: {}",
-                                snap.core_update.latest_stable.as_deref().unwrap_or("-"),
-                                snap.core_update.latest_clash_rs.as_deref().unwrap_or("-"),
-                                snap.core_update.latest_alpha.as_deref().unwrap_or("-"),
-                                snap.core_update.latest_smart.as_deref().unwrap_or("-"),
-                            ));
-                        } else {
+                            if same_source_gen {
+                                snap.core_update.status_message = Some(format!(
+                                    "Stable: {} / Clash RS: {} / Alpha: {} / Smart: {}",
+                                    snap.core_update.latest_stable.as_deref().unwrap_or("-"),
+                                    snap.core_update.latest_clash_rs.as_deref().unwrap_or("-"),
+                                    snap.core_update.latest_alpha.as_deref().unwrap_or("-"),
+                                    snap.core_update.latest_smart.as_deref().unwrap_or("-"),
+                                ));
+                            }
+                        } else if same_source_gen {
                             snap.core_update.last_error = err_summary.clone();
                             snap.core_update.status_message = None;
                         }
@@ -6280,9 +6321,14 @@ impl ControllerState {
 
             CoreCommand::UpgradeActiveCore => {
                 if self.app_cfg.core.is_clash_rs() {
+                    let is_en = self.app_cfg.language == AppLanguage::EnUs;
                     self.toast(
                         ToastLevel::Info,
-                        "Clash RS 请使用「更新 / 重装 Clash RS」按钮进行 SHA-256 校验更新",
+                        if is_en {
+                            "Use \"Update Core\" in Settings to update Clash RS"
+                        } else {
+                            "请在设置中使用 Clash RS 的「更新内核」按钮更新"
+                        },
                     );
                     return true;
                 }
@@ -6937,6 +6983,71 @@ impl ControllerState {
                 });
             }
 
+            CoreCommand::SetClashRsSource(source) => {
+                {
+                    let snap = self.snapshot.read();
+                    if snap.core_update.installing_clash_rs
+                        || snap.core_update.installing_tag.is_some()
+                        || snap.core_update.upgrading
+                    {
+                        return true;
+                    }
+                }
+                if self.app_cfg.clash_rs_source == source {
+                    return true;
+                }
+                let prev_source = self.app_cfg.clash_rs_source;
+                self.app_cfg.clash_rs_source = source;
+                if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
+                    self.app_cfg.clash_rs_source = prev_source;
+                    let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                    self.toast(
+                        ToastLevel::Error,
+                        if is_en {
+                            format!("Failed to save Clash RS source: {err:#}")
+                        } else {
+                            format!("保存 Clash RS 发布源失败: {err:#}")
+                        },
+                    );
+                    return true;
+                }
+                let next_gen = self.clash_rs_source_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                {
+                    let mut snap = self.snapshot.write();
+                    snap.app_config.clash_rs_source = source;
+                    snap.core_update.latest_clash_rs = None;
+                    snap.core_update.last_error = None;
+                    snap.core_update.status_message = None;
+                }
+                (self.repaint_notify)();
+                let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                let repo = source.repo_slug();
+                self.toast(
+                    ToastLevel::Info,
+                    if is_en {
+                        format!("Clash RS source set to {repo}")
+                    } else {
+                        format!("Clash RS 发布源已切换为 {repo}")
+                    },
+                );
+                let net = self.updater_network_config();
+                let source_gen_ref = Arc::clone(&self.clash_rs_source_gen);
+                let snap_clone = Arc::clone(&self.snapshot);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+                tokio::spawn(async move {
+                    if let Ok(ver) = updater::fetch_latest_clash_rs_version(&net, source).await {
+                        let mut snap = snap_clone.write();
+                        if snap.app_config.clash_rs_source == source
+                            && source_gen_ref.load(Ordering::Acquire) == next_gen
+                        {
+                            snap.core_update.latest_clash_rs = Some(ver);
+                        }
+                        drop(snap);
+                        (notify_clone)();
+                    }
+                });
+            }
+
             CoreCommand::InstallClashRsCore => {
                 if self.process_mgr.is_attached_external() {
                     self.toast(
@@ -6945,6 +7056,8 @@ impl ControllerState {
                     );
                     return true;
                 }
+                let source = self.app_cfg.clash_rs_source;
+                let source_gen = self.clash_rs_source_gen.load(Ordering::Acquire);
                 {
                     let mut snap = self.snapshot.write();
                     if snap.core_update.installing_clash_rs
@@ -6955,8 +7068,15 @@ impl ControllerState {
                     }
                     snap.core_update.installing_clash_rs = true;
                     snap.core_update.last_error = None;
-                    snap.core_update.status_message =
-                        Some("正在从 oxi-proxy/clash-rs 下载并校验 Clash RS 内核...".to_string());
+                    let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                    snap.core_update.status_message = Some(if is_en {
+                        format!(
+                            "Downloading & verifying Clash RS from {}...",
+                            source.repo_slug()
+                        )
+                    } else {
+                        format!("正在从 {} 下载并校验 Clash RS...", source.repo_slug())
+                    });
                 }
                 (self.repaint_notify)();
                 let data_dir = self.data_dir.clone();
@@ -6964,12 +7084,18 @@ impl ControllerState {
                 let tx = self.internal_tx.clone();
                 let tx_err = tx.clone();
                 let handle = tokio::spawn(async move {
-                    let result = updater::stage_clash_rs_core(&data_dir, &net).await;
-                    let _ = tx.send(InternalEvent::ClashRsCoreStaged { result });
+                    let result = updater::stage_clash_rs_core(&data_dir, &net, source).await;
+                    let _ = tx.send(InternalEvent::ClashRsCoreStaged {
+                        source,
+                        source_gen,
+                        result,
+                    });
                 });
                 tokio::spawn(async move {
                     if let Err(join_err) = handle.await {
                         let _ = tx_err.send(InternalEvent::ClashRsCoreStaged {
+                            source,
+                            source_gen,
                             result: Err(anyhow::anyhow!("下载任务异常退出: {join_err}")),
                         });
                     }
@@ -7768,7 +7894,15 @@ impl ControllerState {
 
             CoreCommand::SetRuleDisabled { index, disabled } => {
                 if !self.app_cfg.core.supports_rule_disable() {
-                    self.toast(ToastLevel::Warning, "Clash RS 内核暂不支持动态禁用单条规则");
+                    let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                    self.toast(
+                        ToastLevel::Warning,
+                        if is_en {
+                            "Clash RS does not support disabling individual rules"
+                        } else {
+                            "当前内核不支持单独禁用规则"
+                        },
+                    );
                     return true;
                 }
                 let Some(client) = self.process_mgr.client().cloned() else {
@@ -7826,9 +7960,14 @@ impl ControllerState {
 
             CoreCommand::SetFindProcessMode(mode) => {
                 if !self.app_cfg.core.supports_find_process_mode() {
+                    let is_en = self.app_cfg.language == AppLanguage::EnUs;
                     self.toast(
                         ToastLevel::Warning,
-                        "Clash RS 内核不支持 find-process-mode 进程匹配",
+                        if is_en {
+                            "Clash RS does not support process lookup"
+                        } else {
+                            "当前内核不支持进程识别"
+                        },
                     );
                     return true;
                 }
@@ -9922,6 +10061,7 @@ pub async fn start_core_runtime(
             live_listener_ports: None,
             live_tun_enabled: None,
             clash_rs_tun_suppressed: false,
+            clash_rs_source_gen: Arc::new(AtomicU64::new(0)),
             live_outbound_mode: None,
             profile_cfg,
             override_cfg,
@@ -10057,6 +10197,42 @@ async fn run_single_proxy_delay_test(
             );
         }
     }
+}
+
+/// Returns `true` when the running Clash RS version supports custom DoH URL paths/queries
+/// (either a non-prerelease `nix18/clash-rs` 4-part fork build `>= 0.13.0.1` or an upstream
+/// release `>= 0.13.1`).
+pub fn clash_rs_supports_custom_doh_path(version: &str) -> bool {
+    let lower = version.trim().to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix("clash-rs ")
+        .or_else(|| lower.strip_prefix("clash-rs-"))
+        .or_else(|| lower.strip_prefix("clash-rs/"))
+        .or_else(|| lower.strip_prefix("clash-rs"))
+        .map(str::trim)
+        .unwrap_or(lower.as_str());
+    let stripped = stripped.strip_prefix('v').unwrap_or(stripped);
+    let before_build = stripped.split(['+', ' ']).next().unwrap_or("").trim();
+    let is_prerelease = before_build.contains('-');
+    let core = before_build.split('-').next().unwrap_or("").trim();
+    let mut parts = core.split('.').map(|p| p.parse::<u32>().ok());
+    let (Some(Some(major)), Some(Some(minor)), Some(Some(patch))) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let rev = match parts.next() {
+        Some(Some(r)) => r,
+        Some(None) => return false,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let is_fork_patched = rev >= 1 && (major, minor, patch) >= (0, 13, 0) && !is_prerelease;
+    let is_upstream_patched = (major, minor, patch) > (0, 13, 1)
+        || ((major, minor, patch) == (0, 13, 1) && !is_prerelease);
+    is_fork_patched || is_upstream_patched
 }
 
 #[cfg(test)]
@@ -10425,5 +10601,29 @@ mod unit_tests {
         snap.metrics.attached_external = false;
         snap.metrics.is_elevated = true;
         assert!(!snap.tun_pending_auth_for_os(true));
+    }
+
+    #[test]
+    fn clash_rs_custom_doh_path_version_gating() {
+        assert!(clash_rs_supports_custom_doh_path("clash-rs 0.13.0.1"));
+        assert!(clash_rs_supports_custom_doh_path("clash-rs-0.13.0.1"));
+        assert!(clash_rs_supports_custom_doh_path("0.13.0.2"));
+        assert!(clash_rs_supports_custom_doh_path("v0.13.0.1"));
+        assert!(clash_rs_supports_custom_doh_path("clash-rs 0.13.1"));
+        assert!(clash_rs_supports_custom_doh_path("1.0.0"));
+        assert!(!clash_rs_supports_custom_doh_path("clash-rs 0.13.0"));
+        assert!(!clash_rs_supports_custom_doh_path(
+            "0.13.0-alpha+sha.07f2781"
+        ));
+        assert!(!clash_rs_supports_custom_doh_path(
+            "0.13.1-alpha+sha.abcdef0"
+        ));
+        assert!(!clash_rs_supports_custom_doh_path(
+            "0.13.0.1-alpha+sha.abcdef0"
+        ));
+        assert!(!clash_rs_supports_custom_doh_path("0.13.0.0"));
+        assert!(!clash_rs_supports_custom_doh_path("0.12.2"));
+        assert!(!clash_rs_supports_custom_doh_path(""));
+        assert!(!clash_rs_supports_custom_doh_path("unknown"));
     }
 }

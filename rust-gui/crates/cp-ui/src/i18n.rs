@@ -749,8 +749,8 @@ impl I18n {
         match (self.lang, variant) {
             (AppLanguage::ZhCn, CoreVariant::Mihomo) => "Mihomo 稳定版",
             (AppLanguage::EnUs, CoreVariant::Mihomo) => "Mihomo Stable",
-            (AppLanguage::ZhCn, CoreVariant::ClashRs) => "Clash RS (实验性)",
-            (AppLanguage::EnUs, CoreVariant::ClashRs) => "Clash RS (Experimental)",
+            (AppLanguage::ZhCn, CoreVariant::ClashRs) => "Clash RS",
+            (AppLanguage::EnUs, CoreVariant::ClashRs) => "Clash RS",
             (AppLanguage::ZhCn, CoreVariant::MihomoAlpha) => "Mihomo Alpha",
             (AppLanguage::EnUs, CoreVariant::MihomoAlpha) => "Mihomo Alpha",
             (AppLanguage::ZhCn, CoreVariant::MihomoSmart) => "Mihomo Smart",

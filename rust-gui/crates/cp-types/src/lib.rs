@@ -406,6 +406,51 @@ impl<'de> Deserialize<'de> for CoreVariant {
     }
 }
 
+/// Release repository source for Clash RS core downloads and version checks.
+/// Defaults to the `nix18/clash-rs` fork (with custom DoH path and zero-port fixes);
+/// users can switch back to official `oxi-proxy/clash-rs` releases anytime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClashRsRepoSource {
+    #[default]
+    Fork,
+    Official,
+}
+
+impl ClashRsRepoSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fork => "fork",
+            Self::Official => "official",
+        }
+    }
+
+    pub const fn repo_slug(self) -> &'static str {
+        match self {
+            Self::Fork => "nix18/clash-rs",
+            Self::Official => "oxi-proxy/clash-rs",
+        }
+    }
+}
+
+impl Serialize for ClashRsRepoSource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ClashRsRepoSource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let opt = Option::<serde_yaml_ng::Value>::deserialize(deserializer)?;
+        let Some(serde_yaml_ng::Value::String(raw)) = opt else {
+            return Ok(Self::default());
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "official" | "oxi-proxy/clash-rs" | "upstream" => Ok(Self::Official),
+            _ => Ok(Self::Fork),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeMode {
     #[default]
@@ -1169,6 +1214,8 @@ impl DesktopWidgetSize {
 pub struct AppConfig {
     #[serde(default)]
     pub core: CoreVariant,
+    #[serde(default)]
+    pub clash_rs_source: ClashRsRepoSource,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub enable_smart_core: bool,
     #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
@@ -1502,6 +1549,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             core: CoreVariant::Mihomo,
+            clash_rs_source: ClashRsRepoSource::Fork,
             enable_smart_core: false,
             enable_smart_override: true,
             smart_core_use_light_gbm: true,
@@ -2788,6 +2836,7 @@ pub enum CoreCommand {
     InstallSpecificCore {
         tag: String,
     },
+    SetClashRsSource(ClashRsRepoSource),
     InstallClashRsCore,
     CheckAppUpdate {
         manual: bool,

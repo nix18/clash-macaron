@@ -234,9 +234,9 @@ impl RulesViewState {
                                     });
                                 } else if !supports_rule_disable {
                                     resp.on_disabled_hover_text(if i18n.is_zh() {
-                                        "Clash RS 内核暂不支持动态禁用单条规则"
+                                        "当前内核不支持单独禁用规则"
                                     } else {
-                                        "Clash RS does not support disabling individual rules at runtime"
+                                        "Not supported by Clash RS"
                                     });
                                 }
                             });

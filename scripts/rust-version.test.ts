@@ -676,32 +676,52 @@ describe('prepare-rust-sidecar.mjs specs, token validation, and GitHub auth head
       'https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/mihomo-linux-amd64-compatible-alpha-59a3e21.gz'
     )
 
-    const macClashRs = buildCoreSpec('clash-rs', 'darwin', 'arm64', 'v0.13.0', 'v0.13.0')
+    const macClashRs = buildCoreSpec('clash-rs', 'darwin', 'arm64', 'v0.13.0.1', 'v0.13.0.1')
     expect(macClashRs.isRawBinary).toBe(true)
+    expect(macClashRs.repo).toBe('nix18/clash-rs')
     expect(macClashRs.targetFile).toBe('clash-rs')
     expect(macClashRs.downloadURL).toBe(
-      'https://github.com/oxi-proxy/clash-rs/releases/download/v0.13.0/clash-rs-aarch64-apple-darwin'
+      'https://github.com/nix18/clash-rs/releases/download/v0.13.0.1/clash-rs-aarch64-apple-darwin'
     )
     expect(macClashRs.sha256SumsURL).toBe(
+      'https://github.com/nix18/clash-rs/releases/download/v0.13.0.1/SHA256SUMS'
+    )
+
+    const officialClashRs = buildCoreSpec(
+      'clash-rs',
+      'darwin',
+      'arm64',
+      'v0.13.0',
+      'v0.13.0',
+      'oxi-proxy/clash-rs'
+    )
+    expect(officialClashRs.repo).toBe('oxi-proxy/clash-rs')
+    expect(officialClashRs.downloadURL).toBe(
+      'https://github.com/oxi-proxy/clash-rs/releases/download/v0.13.0/clash-rs-aarch64-apple-darwin'
+    )
+    expect(officialClashRs.sha256SumsURL).toBe(
       'https://github.com/oxi-proxy/clash-rs/releases/download/v0.13.0/SHA256SUMS'
     )
+    expect(() =>
+      buildCoreSpec('clash-rs', 'darwin', 'arm64', 'v0.13.0', 'v0.13.0', 'evil/clash-rs')
+    ).toThrow(/Unsupported --clash-rs-repo/)
 
     const winNightly = buildCoreSpec('clash-rs', 'win32', 'x64', '0.13.0-alpha+sha.07f2781')
     expect(winNightly.targetFile).toBe('clash-rs.exe')
     expect(winNightly.releaseTag).toBe('latest')
     expect(winNightly.downloadURL).toBe(
-      'https://github.com/oxi-proxy/clash-rs/releases/download/latest/clash-rs-x86_64-pc-windows-msvc.exe'
+      'https://github.com/nix18/clash-rs/releases/download/latest/clash-rs-x86_64-pc-windows-msvc.exe'
     )
 
     const winLatest = buildCoreSpec('clash-rs', 'win32', 'x64', 'latest')
     expect(winLatest.releaseTag).toBe('latest')
     expect(winLatest.downloadURL).toBe(
-      'https://github.com/oxi-proxy/clash-rs/releases/download/latest/clash-rs-x86_64-pc-windows-msvc.exe'
+      'https://github.com/nix18/clash-rs/releases/download/latest/clash-rs-x86_64-pc-windows-msvc.exe'
     )
 
     const taggedPlus = buildCoreSpec('clash-rs', 'linux', 'x64', 'v0.13.0+build.1', 'v0.13.0+build.1')
     expect(taggedPlus.downloadURL).toBe(
-      'https://github.com/oxi-proxy/clash-rs/releases/download/v0.13.0%2Bbuild.1/clash-rs-x86_64-unknown-linux-gnu'
+      'https://github.com/nix18/clash-rs/releases/download/v0.13.0%2Bbuild.1/clash-rs-x86_64-unknown-linux-gnu'
     )
 
     for (const [p, a, bin, asset] of [
@@ -713,14 +733,14 @@ describe('prepare-rust-sidecar.mjs specs, token validation, and GitHub auth head
       ['linux', 'x64', 'clash-rs', 'clash-rs-x86_64-unknown-linux-gnu'],
       ['linux', 'arm64', 'clash-rs', 'clash-rs-aarch64-unknown-linux-gnu']
     ]) {
-      const spec = buildCoreSpec('clash-rs', p, a, 'v0.13.0', 'v0.13.0')
+      const spec = buildCoreSpec('clash-rs', p, a, 'v0.13.0.1', 'v0.13.0.1')
       expect(spec.targetFile).toBe(bin)
       expect(spec.isRawBinary).toBe(true)
       expect(spec.downloadURL).toBe(
-        `https://github.com/oxi-proxy/clash-rs/releases/download/v0.13.0/${asset}`
+        `https://github.com/nix18/clash-rs/releases/download/v0.13.0.1/${asset}`
       )
       expect(spec.sha256SumsURL).toBe(
-        'https://github.com/oxi-proxy/clash-rs/releases/download/v0.13.0/SHA256SUMS'
+        'https://github.com/nix18/clash-rs/releases/download/v0.13.0.1/SHA256SUMS'
       )
     }
   })
@@ -733,6 +753,7 @@ describe('prepare-rust-sidecar.mjs specs, token validation, and GitHub auth head
     expect(() => validateClashRsVersionToken('../evil')).toThrow(/Invalid remote clash-rs version/)
     expect(validateClashRsTag('latest')).toBe('latest')
     expect(validateClashRsTag('v0.13.0')).toBe('v0.13.0')
+    expect(validateClashRsTag('v0.13.0.1')).toBe('v0.13.0.1')
     expect(validateClashRsTag('V0.13.0')).toBe('V0.13.0')
     expect(() => validateClashRsTag('main')).toThrow(/Invalid clash-rs release tag/)
     expect(() => validateClashRsTag('v')).toThrow(/Invalid clash-rs release tag/)
