@@ -1639,6 +1639,9 @@ impl ClashPartyNativeApp {
         if actions.open_release_page {
             let _ = self.cmd_tx.send(CoreCommand::OpenReleasePage);
         }
+        if actions.open_installer {
+            let _ = self.cmd_tx.send(CoreCommand::OpenDownloadedInstaller);
+        }
         if actions.start_download {
             let _ = self.cmd_tx.send(CoreCommand::DownloadAndInstallAppUpdate);
             ctx.request_repaint();
@@ -2514,6 +2517,7 @@ struct UpdateDialogActions {
     ignore_version: bool,
     start_download: bool,
     open_release_page: bool,
+    open_installer: bool,
     open_settings: bool,
     retry_check: bool,
     toggle_detached: bool,
@@ -2525,6 +2529,7 @@ impl UpdateDialogActions {
         self.ignore_version |= other.ignore_version;
         self.start_download |= other.start_download;
         self.open_release_page |= other.open_release_page;
+        self.open_installer |= other.open_installer;
         self.open_settings |= other.open_settings;
         self.retry_check |= other.retry_check;
         self.toggle_detached |= other.toggle_detached;
@@ -2665,6 +2670,9 @@ fn render_detached_update_viewport_frame(
 
     if actions.open_release_page {
         let _ = cmd_tx.send(CoreCommand::OpenReleasePage);
+    }
+    if actions.open_installer {
+        let _ = cmd_tx.send(CoreCommand::OpenDownloadedInstaller);
     }
     if actions.start_download {
         let _ = cmd_tx.send(CoreCommand::DownloadAndInstallAppUpdate);
@@ -2870,6 +2878,7 @@ fn render_update_dialog_body(
     let mut ignore_version = false;
     let mut start_download = false;
     let mut open_release_page = false;
+    let mut open_installer = false;
     let mut open_settings = false;
     let mut retry_check = false;
     let mut toggle_detached = false;
@@ -2919,7 +2928,13 @@ fn render_update_dialog_body(
         }
     };
 
+    let ready_has_err = upd.status == AppUpdateStatus::ReadyManual
+        && upd
+            .last_error
+            .as_deref()
+            .is_some_and(|e| !e.trim().is_empty());
     let badge_icon = match upd.status {
+        AppUpdateStatus::ReadyManual if ready_has_err => VectorIcon::AlertTriangle,
         AppUpdateStatus::ReadyManual => VectorIcon::CheckCircle,
         AppUpdateStatus::Error => VectorIcon::AlertTriangle,
         AppUpdateStatus::Downloading | AppUpdateStatus::Verifying | AppUpdateStatus::Installing => {
@@ -2928,6 +2943,7 @@ fn render_update_dialog_body(
         _ => VectorIcon::Sparkle,
     };
     let badge_triad = match upd.status {
+        AppUpdateStatus::ReadyManual if ready_has_err => palette.peach,
         AppUpdateStatus::ReadyManual => palette.mint,
         AppUpdateStatus::Error => palette.sakura,
         AppUpdateStatus::Downloading | AppUpdateStatus::Verifying | AppUpdateStatus::Installing => {
@@ -3139,27 +3155,70 @@ fn render_update_dialog_body(
                 });
         }
         AppUpdateStatus::ReadyManual => {
+            let has_err = upd
+                .last_error
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty());
+            let banner_triad = if has_err { palette.peach } else { palette.mint };
+            let fallback_msg = if upd.downloaded_path.is_some() {
+                if is_zh {
+                    "安装包已下载并校验完成，点击下方「打开安装包」完成升级。"
+                } else {
+                    "Installer verified. Click \"Open Installer\" below to upgrade."
+                }
+            } else if is_zh {
+                "安装包已下载并校验完成，请前往设置打开安装。"
+            } else {
+                "Installer verified. Open Settings to install."
+            };
             Frame::new()
-                .fill(palette.mint.wash)
-                .stroke(Stroke::new(1.0_f32, palette.mint.border))
+                .fill(banner_triad.wash)
+                .stroke(Stroke::new(1.0_f32, banner_triad.border))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     let bw = (dialog_w - 26.0).max(80.0);
                     ui.set_width(bw);
                     ui.set_max_width(bw);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(upd.status_message.as_deref().unwrap_or(if is_zh {
-                                "安装包已下载并校验完成，请前往设置打开安装。"
-                            } else {
-                                "Installer verified. Open Settings to install."
-                            }))
-                            .size(FONT_CAPTION)
-                            .color(palette.mint.ink),
-                        )
-                        .wrap(),
-                    );
+                    ScrollArea::vertical()
+                        .id_salt(if detached {
+                            "cp_update_detached_ready_banner_scroll"
+                        } else {
+                            "cp_update_modal_ready_banner_scroll"
+                        })
+                        .max_width(bw)
+                        .max_height(78.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let inner_bw = (bw - 8.0).max(72.0);
+                            ui.set_max_width(inner_bw);
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        upd.status_message
+                                            .as_deref()
+                                            .filter(|m| !m.trim().is_empty())
+                                            .unwrap_or(fallback_msg),
+                                    )
+                                    .size(FONT_CAPTION)
+                                    .color(banner_triad.ink),
+                                )
+                                .wrap(),
+                            );
+                            if let Some(err_detail) =
+                                upd.last_error.as_deref().filter(|e| !e.trim().is_empty())
+                            {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(err_detail)
+                                            .size(FONT_MICRO)
+                                            .color(palette.sakura.ink),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
                 });
         }
         AppUpdateStatus::Error => {
@@ -3206,10 +3265,21 @@ fn render_update_dialog_body(
         "Run in Background"
     };
     let close_lbl = if is_zh { "关闭" } else { "Close" };
+    let open_inst_lbl = if is_zh {
+        "打开安装包"
+    } else {
+        "Open Installer"
+    };
     let set_lbl = if is_zh {
         "前往设置"
     } else {
         "Open Settings"
+    };
+    let has_downloaded_installer = upd.downloaded_path.is_some();
+    let ready_primary_lbl = if has_downloaded_installer {
+        open_inst_lbl
+    } else {
+        set_lbl
     };
     let retry_lbl = if is_zh { "重试" } else { "Retry" };
 
@@ -3228,7 +3298,7 @@ fn render_update_dialog_body(
             measure_link_btn_w(ui, page_lbl),
             measure_plain_btn_w(ui, close_lbl, false)
                 + 8.0
-                + measure_plain_btn_w(ui, set_lbl, true)
+                + measure_plain_btn_w(ui, ready_primary_lbl, true)
                 + 4.0,
         ),
         AppUpdateStatus::Error => (
@@ -3243,9 +3313,9 @@ fn render_update_dialog_body(
     let (_, _, total_footer_h, _) =
         compute_update_footer_layout(Pos2::ZERO, footer_w, left_needed, right_needed);
     let reserved_below = 26.0 + ui.spacing().item_spacing.y + total_footer_h + 4.0;
-    let avail_for_notes = (ui.available_height() - reserved_below).max(72.0);
+    let avail_for_notes = (ui.available_height() - reserved_below).max(40.0);
     let max_notes_h = match max_notes_cap {
-        Some(cap) => avail_for_notes.min(cap).max(72.0),
+        Some(cap) => avail_for_notes.min(cap).max(40.0),
         None => avail_for_notes,
     };
 
@@ -3392,16 +3462,30 @@ fn render_update_dialog_body(
                 open_release_page = true;
             }
             let close_w = measure_plain_btn_w(&right_ui, close_lbl, false);
-            let set_w = measure_plain_btn_w(&right_ui, set_lbl, true);
-            let pad = (right_ui.available_width() - close_w - 8.0 - set_w).max(0.0);
+            let primary_w = measure_plain_btn_w(&right_ui, ready_primary_lbl, true);
+            let pad = (right_ui.available_width() - close_w - 8.0 - primary_w).max(0.0);
             right_ui.add_space(pad);
             if icon_secondary_button(&mut right_ui, None, close_lbl, palette).clicked() {
                 close_skip = true;
             }
-            if icon_primary_button(&mut right_ui, Some(VectorIcon::Sliders), set_lbl, palette)
-                .clicked()
+            let primary_icon = if has_downloaded_installer {
+                VectorIcon::ExternalLink
+            } else {
+                VectorIcon::Sliders
+            };
+            if icon_primary_button(
+                &mut right_ui,
+                Some(primary_icon),
+                ready_primary_lbl,
+                palette,
+            )
+            .clicked()
             {
-                open_settings = true;
+                if has_downloaded_installer {
+                    open_installer = true;
+                } else {
+                    open_settings = true;
+                }
             }
         }
         AppUpdateStatus::Error => {
@@ -3448,6 +3532,7 @@ fn render_update_dialog_body(
         ignore_version,
         start_download,
         open_release_page,
+        open_installer,
         open_settings,
         retry_check,
         toggle_detached,
@@ -5917,21 +6002,47 @@ items:
         );
         let _ = long_out;
 
-        // Multi-line Error / Downloading banners at 440x440 and 540x560 and narrow 260..520px must stay within bounds
-        for (lang, status) in [
-            (AppLanguage::ZhCn, AppUpdateStatus::Available),
-            (AppLanguage::EnUs, AppUpdateStatus::Available),
-            (AppLanguage::EnUs, AppUpdateStatus::Downloading),
-            (AppLanguage::ZhCn, AppUpdateStatus::ReadyManual),
-            (AppLanguage::EnUs, AppUpdateStatus::Error),
+        // Multi-line Error / Downloading / ReadyManual (with & without downloaded_path / last_error)
+        // banners across narrow 260..520px must stay within BOTH height and width bounds
+        for (lang, status, with_dl_path, with_err) in [
+            (AppLanguage::ZhCn, AppUpdateStatus::Available, false, false),
+            (AppLanguage::EnUs, AppUpdateStatus::Available, false, false),
+            (
+                AppLanguage::EnUs,
+                AppUpdateStatus::Downloading,
+                false,
+                false,
+            ),
+            (AppLanguage::ZhCn, AppUpdateStatus::Installing, true, false),
+            (AppLanguage::EnUs, AppUpdateStatus::Installing, true, false),
+            (AppLanguage::ZhCn, AppUpdateStatus::ReadyManual, true, false),
+            (AppLanguage::EnUs, AppUpdateStatus::ReadyManual, true, true),
+            (
+                AppLanguage::ZhCn,
+                AppUpdateStatus::ReadyManual,
+                false,
+                false,
+            ),
+            (
+                AppLanguage::EnUs,
+                AppUpdateStatus::ReadyManual,
+                false,
+                false,
+            ),
+            (AppLanguage::EnUs, AppUpdateStatus::Error, false, true),
         ] {
             let mut st_snap = long_snap.clone();
             st_snap.app_update.status = status;
             st_snap.app_update.downloaded_bytes = 32 * 1024 * 1024;
+            st_snap.app_update.downloaded_path = with_dl_path
+                .then(|| std::path::PathBuf::from("/tmp/clash-macaron-macos-arm64.dmg"));
             st_snap.app_update.status_message = Some("Downloading package from mirror fallback with long diagnostic status line to force wrapping.".to_string());
-            st_snap.app_update.last_error = Some("Failed to verify installer signature after retrying mirror fallback endpoints multiple times due to transient TLS interruption.".to_string());
+            st_snap.app_update.last_error = with_err.then(|| {
+                "Failed to verify or auto-open installer after retrying mirror fallback endpoints due to transient interruption.".to_string()
+            });
             for width in [260.0_f32, 324.0, 404.0, 520.0] {
                 let mut used_h = 0.0_f32;
+                let mut used_w = 0.0_f32;
                 let _ = ctx.run(
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(
@@ -5956,12 +6067,17 @@ items:
                                     true,
                                 );
                                 used_h = ui.min_rect().height();
+                                used_w = ui.min_rect().width();
                             });
                     },
                 );
                 assert!(
                     used_h <= 440.0 - 36.0 + 4.0,
-                    "dialog body overflowed 440px height ({used_h}) for {lang:?}/{status:?} width={width}"
+                    "dialog body overflowed 440px height ({used_h}) for {lang:?}/{status:?} dl={with_dl_path} err={with_err} width={width}"
+                );
+                assert!(
+                    used_w <= width + 1.5,
+                    "dialog body overflowed width ({used_w} > {width}) for {lang:?}/{status:?} dl={with_dl_path} err={with_err}"
                 );
             }
         }
@@ -6090,11 +6206,63 @@ items:
         assert!(!app.update_modal_open);
         assert!(!app.update_modal_detached);
 
-        // Deferred viewport Escape clears open/detached via pending_actions cleanly
+        // `open_installer` dispatches `CoreCommand::OpenDownloadedInstaller` directly
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 680.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.apply_update_dialog_actions(
+                    ctx,
+                    &long_snap,
+                    false,
+                    UpdateDialogActions {
+                        open_installer: true,
+                        ..Default::default()
+                    },
+                );
+            },
+        );
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(CoreCommand::OpenDownloadedInstaller)
+        ));
+
+        // Detached viewport ReadyManual with downloaded_path renders cleanly and does not enqueue
+        // spurious pending_actions; clicking Escape still closes cleanly
+        {
+            let mut w = app.snapshot.write();
+            w.app_update.status = AppUpdateStatus::ReadyManual;
+            w.app_update.downloaded_path = Some(std::path::PathBuf::from(
+                "/tmp/clash-macaron-macos-arm64.dmg",
+            ));
+            w.app_update.last_error = Some("auto-open test warning".to_string());
+        }
         app.update_modal_open = true;
         app.update_modal_detached = true;
         app.sync_update_window_flags();
         let vp_ctx = egui::Context::default();
+        let _ = vp_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(540.0, 560.0))),
+                ..Default::default()
+            },
+            |vp| {
+                render_detached_update_viewport_frame(
+                    vp,
+                    egui::ViewportClass::Deferred,
+                    &app.snapshot,
+                    &app.cmd_tx,
+                    &app.win_ctrl,
+                    &app.detached_update,
+                );
+            },
+        );
+        assert!(app.detached_update.pending_actions.lock().is_empty());
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Deferred viewport Escape clears open/detached via pending_actions cleanly
         let esc_input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(540.0, 560.0))),
             events: vec![egui::Event::Key {

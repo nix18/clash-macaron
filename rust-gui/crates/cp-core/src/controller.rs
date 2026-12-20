@@ -2110,6 +2110,7 @@ pub(crate) struct ControllerState {
     mihomo_cfg: ControledMihomoConfig,
     live_listener_ports: Option<(u16, u16, u16)>,
     live_tun_enabled: Option<bool>,
+    clash_rs_tun_suppressed: bool,
     live_outbound_mode: Option<OutboundMode>,
     profile_cfg: ProfileConfig,
     override_cfg: OverrideConfig,
@@ -2133,6 +2134,7 @@ pub(crate) struct ControllerState {
     exit_ip_probe_seq: Arc<AtomicU64>,
     latency_probe_seq: Arc<AtomicU64>,
     pending_app_update: Option<updater::CheckedAppUpdate>,
+    installer_open_inflight: Arc<AtomicBool>,
     widget_publisher: WidgetSnapshotPublisher,
 }
 
@@ -2369,6 +2371,70 @@ pub(crate) const fn should_suppress_clash_rs_tun_for_os(
     enforces_tun_auth: bool,
 ) -> bool {
     enforces_tun_auth && is_clash_rs && tun_enabled && !attached_external && !tun_authorized
+}
+
+/// Returns `true` if the compiled config enables DNS and contains any `https://` DoH upstream URL
+/// whose path is neither empty/`/` nor `/dns-query`, or carries a query string (which
+/// `clash-rs v0.13.0` silently ignores by sending all DoH requests to `/dns-query`).
+pub(crate) fn has_clash_rs_custom_doh_path_in_root(root: &serde_yaml_ng::Mapping) -> bool {
+    let Some(dns) = root.get("dns").and_then(serde_yaml_ng::Value::as_mapping) else {
+        return false;
+    };
+    if dns.get("enable").and_then(serde_yaml_ng::Value::as_bool) != Some(true) {
+        return false;
+    }
+
+    let is_custom_doh = |raw: &str| -> bool {
+        let trimmed = raw.trim();
+        let before_frag = trimmed.split('#').next().unwrap_or(trimmed).trim();
+        let Ok(parsed) = url::Url::parse(before_frag) else {
+            return false;
+        };
+        if !parsed.scheme().eq_ignore_ascii_case("https") {
+            return false;
+        }
+        let path = parsed.path().trim_end_matches('/');
+        (!path.is_empty() && !path.eq_ignore_ascii_case("/dns-query")) || parsed.query().is_some()
+    };
+
+    for key in [
+        "nameserver",
+        "fallback",
+        "proxy-server-nameserver",
+        "default-nameserver",
+    ] {
+        if let Some(seq) = dns.get(key).and_then(serde_yaml_ng::Value::as_sequence) {
+            if seq
+                .iter()
+                .filter_map(serde_yaml_ng::Value::as_str)
+                .any(is_custom_doh)
+            {
+                return true;
+            }
+        }
+    }
+
+    if let Some(policy) = dns
+        .get("nameserver-policy")
+        .and_then(serde_yaml_ng::Value::as_mapping)
+    {
+        for (_, val) in policy {
+            match val {
+                serde_yaml_ng::Value::String(s) if is_custom_doh(s) => return true,
+                serde_yaml_ng::Value::Sequence(seq)
+                    if seq
+                        .iter()
+                        .filter_map(serde_yaml_ng::Value::as_str)
+                        .any(is_custom_doh) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    false
 }
 
 pub(crate) fn parse_live_outbound_mode(remote_cfg: &serde_json::Value) -> Option<OutboundMode> {
@@ -2724,35 +2790,47 @@ impl ControllerState {
         }
     }
 
-    fn compile_work_config(&self) -> Result<PathBuf> {
+    fn will_suppress_clash_rs_tun(&self) -> bool {
         let tun_authorized = platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core);
-        if should_suppress_clash_rs_tun_for_os(
+        should_suppress_clash_rs_tun_for_os(
             self.app_cfg.core.is_clash_rs(),
             self.mihomo_cfg.tun.enable,
             self.process_mgr.is_attached_external(),
             tun_authorized,
             cfg!(any(target_os = "macos", windows)),
-        ) {
+        )
+    }
+
+    fn compile_work_config_with_suppression(&self) -> Result<(PathBuf, bool)> {
+        let suppressed = self.will_suppress_clash_rs_tun();
+        if suppressed {
             // `clash-rs` hard-exits on TUN permission denied (unlike Mihomo which stays up in
             // proxy-only mode). Disable `tun.enable` strictly in the compiled runtime file while
             // keeping saved `mihomo.yaml` intact so the UI/tray can surface "TUN pending auth".
             let mut effective_mihomo = self.mihomo_cfg.clone();
             effective_mihomo.tun.enable = false;
-            return factory::compile_runtime_config(
+            let path = factory::compile_runtime_config(
                 &self.data_dir,
                 &self.app_cfg,
                 &effective_mihomo,
                 &self.profile_cfg,
                 &self.override_cfg,
-            );
+            )?;
+            return Ok((path, true));
         }
-        factory::compile_runtime_config(
+        let path = factory::compile_runtime_config(
             &self.data_dir,
             &self.app_cfg,
             &self.mihomo_cfg,
             &self.profile_cfg,
             &self.override_cfg,
-        )
+        )?;
+        Ok((path, false))
+    }
+
+    fn compile_work_config(&self) -> Result<PathBuf> {
+        self.compile_work_config_with_suppression()
+            .map(|(path, _)| path)
     }
 
     /// Synthesizes `candidate_yaml` into an isolated staging file and validates it via `mihomo -t`
@@ -2993,8 +3071,9 @@ impl ControllerState {
         if self.is_shutdown_requested() {
             return;
         }
-        let compiled_path = match self.compile_work_config() {
-            Ok(p) => p,
+        let (compiled_path, initial_suppressed) = match self.compile_work_config_with_suppression()
+        {
+            Ok(pair) => pair,
             Err(err) => {
                 self.toast(
                     ToastLevel::Error,
@@ -3066,8 +3145,11 @@ impl ControllerState {
                     snap.metrics.is_elevated = is_elevated;
                     snap.metrics.attached_external = was_attached;
                 }
+                let reclaimed_suppressed = self.process_mgr.take_reclaimed_tun_suppressed();
                 self.live_listener_ports = None;
                 self.live_tun_enabled = None;
+                self.clash_rs_tun_suppressed =
+                    !was_attached && reclaimed_suppressed.unwrap_or(initial_suppressed);
                 self.live_outbound_mode = None;
                 self.restart_realtime_streams(&client);
                 self.refresh_core_views(&client).await;
@@ -3123,7 +3205,7 @@ impl ControllerState {
 
                 if !was_attached {
                     if self.app_cfg.core.is_clash_rs() {
-                        self.warn_if_clash_rs_non_loopback_controller();
+                        self.warn_clash_rs_runtime_compat();
                     }
                     let _ = self.reconcile_enabled_system_proxy(None, true).await;
                 }
@@ -3156,6 +3238,7 @@ impl ControllerState {
             Err(err) => {
                 self.live_listener_ports = None;
                 self.live_tun_enabled = None;
+                self.clash_rs_tun_suppressed = false;
                 self.live_outbound_mode = None;
                 {
                     let mut snap = self.snapshot.write();
@@ -3187,7 +3270,14 @@ impl ControllerState {
         let prev_sys_port =
             prev_sys_port_override.unwrap_or_else(|| self.active_system_proxy_port());
         let was_attached = self.process_mgr.is_attached_external();
-        let compiled_path = self.compile_work_config()?;
+        let (compiled_path, mut compiled_suppressed) =
+            self.compile_work_config_with_suppression()?;
+        let effective_force_restart = force_process_restart
+            || (!was_attached
+                && self.app_cfg.core.is_clash_rs()
+                && self.mihomo_cfg.tun.enable
+                && self.clash_rs_tun_suppressed
+                && !compiled_suppressed);
         let reload_res = abort_on_shutdown!(
             self.shutdown_req_rx,
             self.process_mgr.reload_or_restart(
@@ -3195,7 +3285,7 @@ impl ControllerState {
                 &self.app_cfg,
                 &self.mihomo_cfg,
                 &compiled_path,
-                force_process_restart,
+                effective_force_restart,
             )
         );
         let (client, version) = match reload_res {
@@ -3203,6 +3293,12 @@ impl ControllerState {
             Err(err) => {
                 let now_attached = self.process_mgr.is_attached_external();
                 self.snapshot.write().metrics.attached_external = now_attached;
+                if !now_attached && self.process_mgr.client().is_none() {
+                    self.clash_rs_tun_suppressed = false;
+                }
+                if was_attached && !now_attached {
+                    self.sync_configs_to_snapshot();
+                }
                 // If an external core disappeared during reload and we fell back to spawning an
                 // unauthorized managed `clash-rs` with `tun.enable: true`, recompile with runtime
                 // TUN suppression and retry once so proxy mode stays alive.
@@ -3219,7 +3315,9 @@ impl ControllerState {
                 if !retry_suppressed {
                     return Err(err);
                 }
-                let suppressed_path = self.compile_work_config()?;
+                let (suppressed_path, suppressed_flag) =
+                    self.compile_work_config_with_suppression()?;
+                compiled_suppressed = suppressed_flag;
                 abort_on_shutdown!(
                     self.shutdown_req_rx,
                     self.process_mgr.reload_or_restart(
@@ -3237,6 +3335,10 @@ impl ControllerState {
             crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core);
         let is_elevated = platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core);
         let attached_external = self.process_mgr.is_attached_external();
+        let _ = self.process_mgr.take_reclaimed_tun_suppressed();
+        if was_attached && !attached_external {
+            self.sync_configs_to_snapshot();
+        }
         {
             let mut snap = self.snapshot.write();
             snap.core_running = true;
@@ -3248,6 +3350,7 @@ impl ControllerState {
         }
         self.live_listener_ports = None;
         self.live_tun_enabled = None;
+        self.clash_rs_tun_suppressed = compiled_suppressed && !attached_external;
         self.live_outbound_mode = None;
         self.restart_realtime_streams(&client);
         self.refresh_core_views(&client).await;
@@ -3258,7 +3361,7 @@ impl ControllerState {
         Ok(auto_disabled)
     }
 
-    fn warn_if_clash_rs_non_loopback_controller(&mut self) {
+    fn warn_clash_rs_runtime_compat(&mut self) {
         let compiled_path = dirs::work_config_path(&self.data_dir);
         let Ok(raw_yaml) = std::fs::read_to_string(&compiled_path) else {
             return;
@@ -3266,6 +3369,28 @@ impl ControllerState {
         let Ok(serde_yaml_ng::Value::Mapping(root)) = serde_yaml_ng::from_str(&raw_yaml) else {
             return;
         };
+        self.warn_clash_rs_non_loopback_controller_in_root(&root);
+        if has_clash_rs_custom_doh_path_in_root(&root) {
+            let is_en = self.app_cfg.language == AppLanguage::EnUs;
+            let msg = match (is_en, self.app_cfg.control_dns) {
+                (true, true) => {
+                    "Current DNS config uses a custom-path or query DoH URL (Clash RS only supports standard /dns-query). Replace it with standard DoH/UDP in DNS settings if resolution times out."
+                }
+                (true, false) => {
+                    "Active profile DNS uses a custom-path or query DoH URL (Clash RS only supports standard /dns-query). Enable \"Override Profile DNS\" in Settings and use standard DoH/UDP if resolution times out."
+                }
+                (false, true) => {
+                    "当前 DNS 配置包含自定义路径或带查询参数的 DoH（Clash RS 仅支持标准 /dns-query 路径），若节点解析超时请在 DNS 设置中改用标准 DoH/UDP"
+                }
+                (false, false) => {
+                    "当前订阅 DNS 包含自定义路径或带查询参数的 DoH（Clash RS 仅支持标准 /dns-query 路径），若节点解析超时请在设置中开启「接管 DNS 配置」并改用标准 DoH/UDP"
+                }
+            };
+            self.toast(ToastLevel::Warning, msg);
+        }
+    }
+
+    fn warn_clash_rs_non_loopback_controller_in_root(&mut self, root: &serde_yaml_ng::Mapping) {
         let ext_ctl = root
             .get("external-controller")
             .and_then(serde_yaml_ng::Value::as_str)
@@ -4229,7 +4354,7 @@ impl ControllerState {
                                 ));
                             }
                             (self.repaint_notify)();
-                            self.warn_if_clash_rs_non_loopback_controller();
+                            self.warn_clash_rs_runtime_compat();
                             self.toast(
                                 ToastLevel::Success,
                                 format!("已安装并切换至 Clash RS {installed_tag}"),
@@ -4616,6 +4741,16 @@ impl ControllerState {
                 path,
                 is_windows_nsis,
             } => {
+                if self.is_shutdown_requested() {
+                    return true;
+                }
+                let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("installer")
+                    .to_string();
+
                 #[cfg(windows)]
                 if is_windows_nsis {
                     {
@@ -4624,8 +4759,14 @@ impl ControllerState {
                         snap.app_update.downloaded_path = Some(path.clone());
                         snap.app_update.sha256_verified = true;
                         snap.app_update.last_error = None;
-                        snap.app_update.status_message =
-                            Some("三方 SHA-256 校验通过，正在请求授权并静默升级...".to_string());
+                        snap.app_update.status_message = Some(
+                            if is_en {
+                                "Triple SHA-256 verified. Requesting elevation for silent upgrade..."
+                            } else {
+                                "三方 SHA-256 校验通过，正在请求授权并静默升级..."
+                            }
+                            .to_string(),
+                        );
                     }
                     (self.repaint_notify)();
 
@@ -4656,22 +4797,34 @@ impl ControllerState {
                                 snap.app_update.status = AppUpdateStatus::ReadyManual;
                                 snap.app_update.last_error = Some(msg.clone());
                                 snap.app_update.status_message = Some(
-                                    "无法自动启动安装程序，请点击「打开安装包」手动升级"
-                                        .to_string(),
+                                    if is_en {
+                                        "Could not launch the installer automatically. Click \"Open Installer\" to upgrade manually."
+                                    } else {
+                                        "无法自动启动安装程序，请点击「打开安装包」手动升级"
+                                    }
+                                    .to_string(),
                                 );
                             }
                             self.toast(ToastLevel::Warning, msg);
                             return true;
                         }
                         Err(join_err) => {
-                            let msg = format!("启动更新安装程序后台任务异常: {join_err}");
+                            let msg = if is_en {
+                                format!("Failed to spawn update installer task: {join_err}")
+                            } else {
+                                format!("启动更新安装程序后台任务异常: {join_err}")
+                            };
                             {
                                 let mut snap = self.snapshot.write();
                                 snap.app_update.status = AppUpdateStatus::ReadyManual;
                                 snap.app_update.last_error = Some(msg.clone());
                                 snap.app_update.status_message = Some(
-                                    "无法自动启动安装程序，请点击「打开安装包」手动升级"
-                                        .to_string(),
+                                    if is_en {
+                                        "Could not launch the installer automatically. Click \"Open Installer\" to upgrade manually."
+                                    } else {
+                                        "无法自动启动安装程序，请点击「打开安装包」手动升级"
+                                    }
+                                    .to_string(),
                                 );
                             }
                             self.toast(ToastLevel::Warning, msg);
@@ -4683,23 +4836,139 @@ impl ControllerState {
                 #[cfg(not(windows))]
                 let _ = is_windows_nsis;
 
+                #[cfg(target_os = "macos")]
+                if updater::is_macos_auto_open_installer(&path) {
+                    {
+                        let mut snap = self.snapshot.write();
+                        snap.app_update.status = AppUpdateStatus::Installing;
+                        snap.app_update.downloaded_path = Some(path.clone());
+                        snap.app_update.sha256_verified = true;
+                        snap.app_update.last_error = None;
+                        snap.app_update.status_message = Some(
+                            if is_en {
+                                "Triple SHA-256 verified. Opening installer automatically..."
+                            } else {
+                                "更新包已通过三方 SHA-256 校验，正在自动打开安装包..."
+                            }
+                            .to_string(),
+                        );
+                    }
+                    (self.repaint_notify)();
+
+                    let updates_dir = self.data_dir.join("updates");
+                    let mut shutdown_rx = self.shutdown_req_rx.clone();
+                    let open_outcome = tokio::select! {
+                        biased;
+                        Ok(_) = shutdown_rx.wait_for(|&requested| requested) => None,
+                        res = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            updater::open_verified_macos_installer_async(&updates_dir, &path),
+                        ) => Some(res),
+                    };
+
+                    if self.is_shutdown_requested() {
+                        return true;
+                    }
+
+                    match open_outcome {
+                        Some(Ok(Ok(()))) => {
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.app_update.status = AppUpdateStatus::ReadyManual;
+                                snap.app_update.last_error = None;
+                                snap.app_update.status_message = Some(
+                                    if is_en {
+                                        "Triple SHA-256 verified and installer opened automatically. Follow the window prompt to complete the update."
+                                    } else {
+                                        "更新包已通过三方 SHA-256 校验并已自动打开安装包，请按窗口提示完成替换升级"
+                                    }
+                                    .to_string(),
+                                );
+                            }
+                            self.toast(
+                                ToastLevel::Success,
+                                if is_en {
+                                    format!("Update verified and installer opened: {file_name}")
+                                } else {
+                                    format!("更新包校验通过，已自动打开安装包: {file_name}")
+                                },
+                            );
+                        }
+                        Some(Ok(Err(err))) => {
+                            let msg = format!("{err:#}");
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.app_update.status = AppUpdateStatus::ReadyManual;
+                                snap.app_update.last_error = Some(msg.clone());
+                                snap.app_update.status_message = Some(
+                                    if is_en {
+                                        "Package verified, but auto-open failed. Click \"Open Installer\" to upgrade manually."
+                                    } else {
+                                        "更新包已通过三方 SHA-256 校验，但自动打开失败，请点击「打开安装包」手动升级"
+                                    }
+                                    .to_string(),
+                                );
+                            }
+                            self.toast(
+                                ToastLevel::Warning,
+                                if is_en {
+                                    format!(
+                                        "Package verified, failed to auto-open installer: {msg}"
+                                    )
+                                } else {
+                                    format!("更新包已校验通过，自动打开安装包失败: {msg}")
+                                },
+                            );
+                        }
+                        Some(Err(_elapsed)) => {
+                            let msg = if is_en {
+                                "Timed out waiting for macOS to open the installer (10s)."
+                                    .to_string()
+                            } else {
+                                "调用系统自动打开安装包超时（10s）".to_string()
+                            };
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.app_update.status = AppUpdateStatus::ReadyManual;
+                                snap.app_update.last_error = Some(msg.clone());
+                                snap.app_update.status_message = Some(
+                                    if is_en {
+                                        "Package verified, but auto-open timed out. Click \"Open Installer\" to upgrade manually."
+                                    } else {
+                                        "更新包已通过三方 SHA-256 校验，自动打开超时，请点击「打开安装包」手动升级"
+                                    }
+                                    .to_string(),
+                                );
+                            }
+                            self.toast(ToastLevel::Warning, msg);
+                        }
+                        None => {}
+                    }
+                    return true;
+                }
+
                 {
                     let mut snap = self.snapshot.write();
                     snap.app_update.status = AppUpdateStatus::ReadyManual;
                     snap.app_update.downloaded_path = Some(path.clone());
                     snap.app_update.sha256_verified = true;
                     snap.app_update.last_error = None;
-                    snap.app_update.status_message =
-                        Some("更新包已通过三方 SHA-256 校验，请打开安装包完成替换升级".to_string());
+                    snap.app_update.status_message = Some(
+                        if is_en {
+                            "Triple SHA-256 verified. Click \"Open Installer\" to complete the update."
+                        } else {
+                            "更新包已通过三方 SHA-256 校验，请点击「打开安装包」完成替换升级"
+                        }
+                        .to_string(),
+                    );
                 }
                 self.toast(
                     ToastLevel::Success,
-                    format!(
-                        "更新包已下载并校验通过: {}",
-                        path.file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("installer")
-                    ),
+                    if is_en {
+                        format!("Update package downloaded and verified: {file_name}")
+                    } else {
+                        format!("更新包已下载并校验通过: {file_name}")
+                    },
                 );
             }
 
@@ -5088,7 +5357,9 @@ impl ControllerState {
                 return;
             }
             let prev_sys_port = self.active_system_proxy_port();
-            let compiled_opt = self.compile_work_config().ok();
+            let compiled_pair = self.compile_work_config_with_suppression().ok();
+            let compiled_opt = compiled_pair.as_ref().map(|(p, _)| p.clone());
+            let compiled_suppressed = compiled_pair.as_ref().is_some_and(|(_, s)| *s);
             if self.app_cfg.core.is_clash_rs() && compiled_opt.is_none() {
                 self.mihomo_cfg.tun.enable = prev;
                 self.live_tun_enabled = prev_live_tun;
@@ -5098,6 +5369,27 @@ impl ControllerState {
                     ToastLevel::Error,
                     "编译 Clash RS 运行配置失败，已回滚 TUN 状态",
                 );
+                return;
+            }
+            let needs_unsuppress_restart = !self.process_mgr.is_attached_external()
+                && self.app_cfg.core.is_clash_rs()
+                && enable
+                && self.clash_rs_tun_suppressed
+                && !compiled_suppressed;
+            if needs_unsuppress_restart {
+                match self.apply_compiled_config(true).await {
+                    Ok(()) => {
+                        self.toast(ToastLevel::Success, "TUN 虚拟网卡模式已启用");
+                    }
+                    Err(err) => {
+                        self.mihomo_cfg.tun.enable = prev;
+                        self.live_tun_enabled = prev_live_tun;
+                        let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
+                        let _ = self.compile_work_config();
+                        self.sync_configs_to_snapshot();
+                        self.toast(ToastLevel::Error, format!("重启启用 TUN 模式失败: {err:#}"));
+                    }
+                }
                 return;
             }
             let is_full_reload = !self.process_mgr.is_attached_external()
@@ -5122,6 +5414,8 @@ impl ControllerState {
                     if is_full_reload {
                         self.live_listener_ports = None;
                         self.live_tun_enabled = None;
+                        self.clash_rs_tun_suppressed =
+                            compiled_suppressed && !self.process_mgr.is_attached_external();
                         self.live_outbound_mode = None;
                         self.refresh_core_views(&client).await;
                         let _ = self
@@ -5226,7 +5520,7 @@ impl ControllerState {
                 match self.apply_compiled_config(true).await {
                     Ok(()) => {
                         if self.app_cfg.core.is_clash_rs() {
-                            self.warn_if_clash_rs_non_loopback_controller();
+                            self.warn_clash_rs_runtime_compat();
                         }
                         self.toast(
                             ToastLevel::Success,
@@ -5553,19 +5847,25 @@ impl ControllerState {
 
                 #[cfg(target_os = "macos")]
                 {
+                    let core_label = if self.app_cfg.core.is_clash_rs() {
+                        "Clash RS"
+                    } else {
+                        "Mihomo"
+                    };
                     if platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core) {
                         self.sync_active_core_path_to_snapshot();
                         let need_restart_for_suppressed_tun =
                             !self.process_mgr.is_attached_external()
                                 && self.app_cfg.core.is_clash_rs()
                                 && self.mihomo_cfg.tun.enable
-                                && self.live_tun_enabled != Some(true);
+                                && self.clash_rs_tun_suppressed;
                         if need_restart_for_suppressed_tun && !self.is_shutdown_requested() {
                             match self.apply_compiled_config(true).await {
-                                Ok(()) => self.toast(
+                                Ok(()) if !self.is_shutdown_requested() => self.toast(
                                     ToastLevel::Success,
-                                    "Mihomo/Clash RS 内核已具备永久 TUN 权限，已重启启用 TUN",
+                                    format!("{core_label} 内核已具备永久 TUN 权限，已重启启用 TUN"),
                                 ),
+                                Ok(()) => {}
                                 Err(err) if !self.is_shutdown_requested() => self.toast(
                                     ToastLevel::Warning,
                                     format!("内核已具备权限，但重启启用 TUN 时出现提示: {err:#}"),
@@ -5575,7 +5875,7 @@ impl ControllerState {
                         } else if !self.is_shutdown_requested() {
                             self.toast(
                                 ToastLevel::Info,
-                                "Mihomo 内核已具备永久 TUN 权限，无需重复授权或管理员重启",
+                                format!("{core_label} 内核已具备永久 TUN 权限，无需重复授权或管理员重启"),
                             );
                         }
                         return true;
@@ -5583,7 +5883,9 @@ impl ControllerState {
 
                     self.toast(
                         ToastLevel::Info,
-                        "正在请求一次性授予 Mihomo 内核 TUN 权限（界面保持当前用户运行，托盘与 Dock 完全正常）...",
+                        format!(
+                            "正在请求一次性授予 {core_label} 内核 TUN 权限（界面保持当前用户运行，托盘与 Dock 完全正常）..."
+                        ),
                     );
                     let dir_for_grant = self.data_dir.clone();
                     let variant = self.app_cfg.core;
@@ -5599,15 +5901,18 @@ impl ControllerState {
                                 !self.process_mgr.is_attached_external()
                                     && self.app_cfg.core.is_clash_rs()
                                     && self.mihomo_cfg.tun.enable
-                                    && self.live_tun_enabled != Some(true);
+                                    && self.clash_rs_tun_suppressed;
                             if (granted || need_restart_for_suppressed_tun)
                                 && !self.is_shutdown_requested()
                             {
                                 match self.apply_compiled_config(true).await {
-                                    Ok(()) => self.toast(
+                                    Ok(()) if !self.is_shutdown_requested() => self.toast(
                                         ToastLevel::Success,
-                                        "已为 Mihomo 内核授予永久 TUN 权限，今后启动默认生效（无需以管理员重启界面）",
+                                        format!(
+                                            "已为 {core_label} 内核授予永久 TUN 权限，今后启动默认生效（无需以管理员重启界面）"
+                                        ),
                                     ),
+                                    Ok(()) => {}
                                     Err(err) if !self.is_shutdown_requested() => self.toast(
                                         ToastLevel::Warning,
                                         format!("内核权限已授予，但重启内核时出现提示: {err:#}"),
@@ -5617,7 +5922,9 @@ impl ControllerState {
                             } else if !self.is_shutdown_requested() {
                                 self.toast(
                                     ToastLevel::Success,
-                                    "Mihomo 内核已具备永久 TUN 权限，今后启动默认生效",
+                                    format!(
+                                        "{core_label} 内核已具备永久 TUN 权限，今后启动默认生效"
+                                    ),
                                 );
                             }
                         }
@@ -5753,7 +6060,7 @@ impl ControllerState {
                         Ok(Ok(_)) => {
                             self.sync_active_core_path_to_snapshot();
                         }
-                        Ok(Err(err)) => {
+                        Ok(Err(err)) if !self.is_shutdown_requested() => {
                             if variant.is_clash_rs() {
                                 self.toast(
                                     ToastLevel::Warning,
@@ -5772,7 +6079,7 @@ impl ControllerState {
                                 ),
                             );
                         }
-                        Err(join_err) => {
+                        Err(join_err) if !self.is_shutdown_requested() => {
                             if variant.is_clash_rs() {
                                 self.toast(
                                     ToastLevel::Error,
@@ -5787,6 +6094,9 @@ impl ControllerState {
                                 ToastLevel::Error,
                                 format!("执行 macOS 内核权限授权任务异常: {join_err}"),
                             );
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            return true;
                         }
                     }
                     if self.is_shutdown_requested() {
@@ -5811,7 +6121,7 @@ impl ControllerState {
                 match self.apply_compiled_config(true).await {
                     Ok(()) => {
                         if variant.is_clash_rs() {
-                            self.warn_if_clash_rs_non_loopback_controller();
+                            self.warn_clash_rs_runtime_compat();
                         }
                         self.toast(
                             ToastLevel::Success,
@@ -6341,48 +6651,288 @@ impl ControllerState {
             }
 
             CoreCommand::OpenDownloadedInstaller => {
-                let target_opt = self
-                    .snapshot
-                    .read()
-                    .app_update
-                    .downloaded_path
-                    .clone()
-                    .filter(|p| p.exists())
-                    .or_else(|| {
-                        let dir = self.data_dir.join("updates");
-                        dir.is_dir().then_some(dir)
-                    });
-                let Some(target) = target_opt else {
-                    self.toast(ToastLevel::Warning, "尚未下载任何更新安装包");
+                {
+                    let snap = self.snapshot.read();
+                    if matches!(
+                        snap.app_update.status,
+                        AppUpdateStatus::Downloading
+                            | AppUpdateStatus::Verifying
+                            | AppUpdateStatus::Installing
+                    ) {
+                        return true;
+                    }
+                }
+                if self.installer_open_inflight.swap(true, Ordering::AcqRel) {
                     return true;
-                };
+                }
+                struct ResetInflightGuard(Arc<AtomicBool>);
+                impl Drop for ResetInflightGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let inflight_guard = ResetInflightGuard(Arc::clone(&self.installer_open_inflight));
+
+                let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                let updates_dir = self.data_dir.join("updates");
+                let downloaded_opt = self.snapshot.read().app_update.downloaded_path.clone();
+                let validated_installer = downloaded_opt.as_ref().and_then(|p| {
+                    updater::validate_verified_update_installer_path(&updates_dir, p).ok()
+                });
+                let safe_updates_dir = updater::validate_updates_dir_path(&updates_dir).ok();
+
+                if validated_installer.is_none() && safe_updates_dir.is_none() {
+                    let msg = if is_en {
+                        "No downloaded update installer found."
+                    } else {
+                        "尚未下载任何更新安装包"
+                    };
+                    {
+                        let mut snap = self.snapshot.write();
+                        if snap.app_update.status == AppUpdateStatus::ReadyManual
+                            && snap.app_update.downloaded_path == downloaded_opt
+                        {
+                            snap.app_update.downloaded_path = None;
+                            snap.app_update.sha256_verified = false;
+                            snap.app_update.last_error = Some(msg.to_string());
+                            snap.app_update.status_message = Some(msg.to_string());
+                        }
+                    }
+                    self.toast(ToastLevel::Warning, msg);
+                    return true;
+                }
                 let snap_clone = Arc::clone(&self.snapshot);
                 let notify_clone = Arc::clone(&self.repaint_notify);
-                tokio::task::spawn_blocking(move || match open::that(&target) {
-                    Ok(()) => push_toast_and_notify(
-                        &snap_clone,
-                        &notify_clone,
-                        ToastLevel::Info,
-                        format!("已打开更新文件: {}", target.display()),
-                    ),
-                    Err(err) => {
-                        if let Some(parent) = target.parent() {
-                            if open::that(parent).is_ok() {
+                let had_downloaded_path = downloaded_opt.is_some();
+                #[cfg(target_os = "macos")]
+                let mut shutdown_rx = self.shutdown_req_rx.clone();
+
+                tokio::spawn(async move {
+                    let _guard = inflight_guard;
+                    if let Some(installer) = validated_installer {
+                        #[cfg(target_os = "macos")]
+                        let open_res: Result<(), String> = {
+                            let open_fut = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                updater::open_verified_macos_installer_async(
+                                    &updates_dir,
+                                    &installer,
+                                ),
+                            );
+                            let outcome = tokio::select! {
+                                biased;
+                                Ok(_) = shutdown_rx.wait_for(|&r| r) => return,
+                                res = open_fut => res,
+                            };
+                            match outcome {
+                                Ok(Ok(())) => Ok(()),
+                                Ok(Err(err)) => Err(format!("{err:#}")),
+                                Err(_) => Err(if is_en {
+                                    "Timed out waiting for macOS to open the installer (10s)."
+                                        .to_string()
+                                } else {
+                                    "调用系统打开安装包超时（10s）".to_string()
+                                }),
+                            }
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let open_res: Result<(), String> = {
+                            let inst_for_open = installer.clone();
+                            match tokio::task::spawn_blocking(move || open::that(&inst_for_open))
+                                .await
+                            {
+                                Ok(Ok(())) => Ok(()),
+                                Ok(Err(e)) => Err(e.to_string()),
+                                Err(j) => Err(j.to_string()),
+                            }
+                        };
+
+                        match open_res {
+                            Ok(()) => {
+                                {
+                                    let mut snap = snap_clone.write();
+                                    if snap.app_update.status == AppUpdateStatus::ReadyManual
+                                        && snap.app_update.downloaded_path == downloaded_opt
+                                    {
+                                        snap.app_update.last_error = None;
+                                        snap.app_update.status_message = Some(
+                                            if is_en {
+                                                "Installer opened. Follow the system prompt to complete the update."
+                                            } else {
+                                                "已打开更新安装包，请按系统提示完成替换升级"
+                                            }
+                                            .to_string(),
+                                        );
+                                    }
+                                }
                                 push_toast_and_notify(
                                     &snap_clone,
                                     &notify_clone,
                                     ToastLevel::Info,
-                                    format!("已打开更新目录: {}", parent.display()),
+                                    if is_en {
+                                        format!("Opened installer: {}", installer.display())
+                                    } else {
+                                        format!("已打开更新文件: {}", installer.display())
+                                    },
+                                );
+                                return;
+                            }
+                            Err(err) => {
+                                if let Some(dir) = safe_updates_dir {
+                                    let dir_for_open = dir.clone();
+                                    if matches!(
+                                        tokio::task::spawn_blocking(move || open::that(
+                                            &dir_for_open
+                                        ))
+                                        .await,
+                                        Ok(Ok(()))
+                                    ) {
+                                        {
+                                            let mut snap = snap_clone.write();
+                                            if snap.app_update.status
+                                                == AppUpdateStatus::ReadyManual
+                                                && snap.app_update.downloaded_path == downloaded_opt
+                                            {
+                                                snap.app_update.last_error = Some(err.clone());
+                                                snap.app_update.status_message = Some(
+                                                    if is_en {
+                                                        "Could not launch the installer directly; opened the updates folder instead."
+                                                    } else {
+                                                        "直接打开安装包失败，已为您打开更新目录，请手动运行安装包"
+                                                    }
+                                                    .to_string(),
+                                                );
+                                            }
+                                        }
+                                        push_toast_and_notify(
+                                            &snap_clone,
+                                            &notify_clone,
+                                            ToastLevel::Info,
+                                            if is_en {
+                                                format!("Opened updates folder: {}", dir.display())
+                                            } else {
+                                                format!("已打开更新目录: {}", dir.display())
+                                            },
+                                        );
+                                        return;
+                                    }
+                                }
+                                {
+                                    let mut snap = snap_clone.write();
+                                    if snap.app_update.status == AppUpdateStatus::ReadyManual
+                                        && snap.app_update.downloaded_path == downloaded_opt
+                                    {
+                                        snap.app_update.last_error = Some(err.clone());
+                                        snap.app_update.status_message = Some(
+                                            if is_en {
+                                                "Failed to open update installer. Check file permissions and try again."
+                                            } else {
+                                                "打开更新安装包失败，请检查文件权限后重试"
+                                            }
+                                            .to_string(),
+                                        );
+                                    }
+                                }
+                                push_toast_and_notify(
+                                    &snap_clone,
+                                    &notify_clone,
+                                    ToastLevel::Error,
+                                    if is_en {
+                                        format!("Failed to open update installer: {err}")
+                                    } else {
+                                        format!("打开更新安装包失败: {err}")
+                                    },
                                 );
                                 return;
                             }
                         }
-                        push_toast_and_notify(
-                            &snap_clone,
-                            &notify_clone,
-                            ToastLevel::Error,
-                            format!("打开更新安装包失败: {err}"),
-                        );
+                    }
+                    if let Some(dir) = safe_updates_dir {
+                        let dir_for_open = dir.clone();
+                        match tokio::task::spawn_blocking(move || open::that(&dir_for_open)).await {
+                            Ok(Ok(())) => {
+                                {
+                                    let mut snap = snap_clone.write();
+                                    if snap.app_update.status == AppUpdateStatus::ReadyManual
+                                        && snap.app_update.downloaded_path == downloaded_opt
+                                    {
+                                        if had_downloaded_path {
+                                            snap.app_update.downloaded_path = None;
+                                            snap.app_update.sha256_verified = false;
+                                            snap.app_update.last_error = Some(
+                                                if is_en {
+                                                    "Downloaded installer file is missing; opened the updates folder instead."
+                                                } else {
+                                                    "原安装包文件已不存在，已为您打开更新目录"
+                                                }
+                                                .to_string(),
+                                            );
+                                        }
+                                        snap.app_update.status_message = Some(if is_en {
+                                            format!("Opened updates folder: {}", dir.display())
+                                        } else {
+                                            format!("已打开更新目录: {}", dir.display())
+                                        });
+                                    }
+                                }
+                                push_toast_and_notify(
+                                    &snap_clone,
+                                    &notify_clone,
+                                    ToastLevel::Info,
+                                    if is_en {
+                                        format!("Opened updates folder: {}", dir.display())
+                                    } else {
+                                        format!("已打开更新目录: {}", dir.display())
+                                    },
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                let err_str = err.to_string();
+                                {
+                                    let mut snap = snap_clone.write();
+                                    if snap.app_update.status == AppUpdateStatus::ReadyManual
+                                        && snap.app_update.downloaded_path == downloaded_opt
+                                    {
+                                        if had_downloaded_path {
+                                            snap.app_update.downloaded_path = None;
+                                            snap.app_update.sha256_verified = false;
+                                        }
+                                        snap.app_update.last_error = Some(err_str.clone());
+                                        snap.app_update.status_message = Some(
+                                            if is_en {
+                                                "Failed to open updates folder."
+                                            } else {
+                                                "打开更新目录失败"
+                                            }
+                                            .to_string(),
+                                        );
+                                    }
+                                }
+                                push_toast_and_notify(
+                                    &snap_clone,
+                                    &notify_clone,
+                                    ToastLevel::Error,
+                                    if is_en {
+                                        format!("Failed to open updates folder: {err_str}")
+                                    } else {
+                                        format!("打开更新目录失败: {err_str}")
+                                    },
+                                );
+                            }
+                            Err(join_err) => {
+                                let err_str = join_err.to_string();
+                                push_toast_and_notify(
+                                    &snap_clone,
+                                    &notify_clone,
+                                    ToastLevel::Error,
+                                    if is_en {
+                                        format!("Failed to open updates folder: {err_str}")
+                                    } else {
+                                        format!("打开更新目录失败: {err_str}")
+                                    },
+                                );
+                            }
+                        }
                     }
                 });
             }
@@ -8800,6 +9350,9 @@ impl ControllerState {
                 } else {
                     let _ = self.compile_work_config();
                 }
+                if self.app_cfg.core.is_clash_rs() && !self.process_mgr.is_attached_external() {
+                    self.warn_clash_rs_runtime_compat();
+                }
                 self.toast(
                     ToastLevel::Success,
                     if self.app_cfg.core.supports_sniffer() {
@@ -9064,7 +9617,10 @@ impl ControllerState {
             }
 
             CoreCommand::QuitWithoutCore => {
-                self.process_mgr.detach_core_on_exit(&self.data_dir);
+                self.process_mgr.detach_core_on_exit_with_tun_suppressed(
+                    &self.data_dir,
+                    Some(self.clash_rs_tun_suppressed),
+                );
                 self.sync_exit_cleanup_state();
                 return false;
             }
@@ -9365,6 +9921,7 @@ pub async fn start_core_runtime(
             mihomo_cfg,
             live_listener_ports: None,
             live_tun_enabled: None,
+            clash_rs_tun_suppressed: false,
             live_outbound_mode: None,
             profile_cfg,
             override_cfg,
@@ -9388,6 +9945,7 @@ pub async fn start_core_runtime(
             exit_ip_probe_seq: Arc::new(AtomicU64::new(0)),
             latency_probe_seq: Arc::new(AtomicU64::new(0)),
             pending_app_update: None,
+            installer_open_inflight: Arc::new(AtomicBool::new(false)),
             widget_publisher,
         };
 

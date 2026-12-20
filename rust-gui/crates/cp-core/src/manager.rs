@@ -338,8 +338,17 @@ fn current_euid() -> u32 {
 }
 
 #[cfg(unix)]
-pub(crate) fn prepare_secure_unix_socket_dir(dir: &Path, euid: u32) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+fn current_egid() -> u32 {
+    // SAFETY: `getegid` is a thread-safe POSIX syscall with no pointer arguments.
+    unsafe { libc::getegid() }
+}
+
+#[cfg(unix)]
+fn prepare_secure_unix_socket_dir_with_gid(dir: &Path, euid: u32, egid: u32) -> Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
     match fs::symlink_metadata(dir) {
         Ok(_) => {}
@@ -356,32 +365,89 @@ pub(crate) fn prepare_secure_unix_socket_dir(dir: &Path, euid: u32) -> Result<()
         }
     }
 
-    let meta = fs::symlink_metadata(dir)
-        .with_context(|| format!("读取 Unix Socket 目录元数据失败: {}", dir.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    let c_dir = CString::new(dir.as_os_str().as_bytes())
+        .with_context(|| format!("Unix Socket 目录路径包含非法 NUL 字节: {}", dir.display()))?;
+    // Open with `O_DIRECTORY | O_NOFOLLOW` so ownership/permission checks and adjustments operate on
+    // the exact directory inode without TOCTOU symlink swaps.
+    let raw_fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+            anyhow::bail!(
+                "Unix Socket 目录不是安全真实目录（拒绝符号链接或非目录）: {}",
+                dir.display()
+            );
+        }
+        return Err(err)
+            .with_context(|| format!("打开 Unix Socket 安全目录失败: {}", dir.display()));
+    }
+    // SAFETY: `raw_fd >= 0` is a freshly opened owned file descriptor from `libc::open`.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("读取 Unix Socket 目录元数据失败: {}", dir.display()));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
         anyhow::bail!(
             "Unix Socket 目录不是安全真实目录（拒绝符号链接或非目录）: {}",
             dir.display()
         );
     }
-    if meta.uid() != euid {
+    if st.st_uid != euid as libc::uid_t {
         anyhow::bail!(
             "Unix Socket 目录属主不匹配 (expected uid={}, actual uid={}): {}",
             euid,
-            meta.uid(),
+            st.st_uid,
             dir.display()
         );
     }
-    if (meta.mode() & 0o077) != 0 {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("收敛 Unix Socket 目录 0o700 权限失败: {}", dir.display()))?;
+    if (st.st_mode & 0o7777) != 0o700 && unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("收敛 Unix Socket 目录 0o700 权限失败: {}", dir.display()));
     }
+
+    // Align the directory group to `egid` so on macOS/BSD (where `/tmp` defaults to group `wheel`),
+    // a `setuid root` core (`clash-rs`) creating sockets inside this `0700` directory assigns them
+    // group `egid` (`staff`), letting `umask(0o007)` produce `0770 root:<egid>` sockets without
+    // ever setting world-writable bits.
+    let mut gid_aligned = st.st_gid == egid as libc::gid_t;
+    if !gid_aligned {
+        let rc = unsafe { libc::fchown(dir_fd.as_raw_fd(), libc::uid_t::MAX, egid as libc::gid_t) };
+        if rc == 0 {
+            gid_aligned = true;
+        } else {
+            let err = std::io::Error::last_os_error();
+            tracing::warn!(
+                dir = %dir.display(),
+                expected_gid = egid,
+                actual_gid = st.st_gid,
+                error = %err,
+                "failed to align Unix Socket directory group to current egid"
+            );
+        }
+    }
+    Ok(gid_aligned)
+}
+
+#[cfg(all(unix, test))]
+pub(crate) fn prepare_secure_unix_socket_dir(dir: &Path, euid: u32) -> Result<()> {
+    let _ = prepare_secure_unix_socket_dir_with_gid(dir, euid, current_egid())?;
     Ok(())
 }
 
 #[cfg(unix)]
 fn resolve_managed_unix_socket_dir(euid: u32) -> Result<PathBuf> {
     use std::os::unix::fs::MetadataExt;
+
+    let egid = current_egid();
+    let mut unaligned_xdg: Option<PathBuf> = None;
 
     if let Some(xdg_runtime) = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
@@ -393,15 +459,142 @@ fn resolve_managed_unix_socket_dir(euid: u32) -> Result<PathBuf> {
         });
         if xdg_valid {
             let candidate = xdg_runtime.join("mihomo-party");
-            if prepare_secure_unix_socket_dir(&candidate, euid).is_ok() {
-                return Ok(candidate);
+            if let Ok(gid_aligned) = prepare_secure_unix_socket_dir_with_gid(&candidate, euid, egid)
+            {
+                if gid_aligned {
+                    return Ok(candidate);
+                }
+                unaligned_xdg = Some(candidate);
             }
         }
     }
 
     let fallback = PathBuf::from(format!("/tmp/mihomo-party-{euid}"));
-    prepare_secure_unix_socket_dir(&fallback, euid)?;
-    Ok(fallback)
+    match prepare_secure_unix_socket_dir_with_gid(&fallback, euid, egid) {
+        Ok(true) => Ok(fallback),
+        Ok(false) => Ok(unaligned_xdg.unwrap_or(fallback)),
+        Err(err) => unaligned_xdg.ok_or(err),
+    }
+}
+
+/// Ensures `dir` is a real non-symlink directory owned by `euid` with strict `0o700` permissions
+/// (without mutating its group), using `O_DIRECTORY | O_NOFOLLOW` to prevent TOCTOU swaps.
+#[cfg(unix)]
+fn ensure_private_dir_0700(dir: &Path, euid: u32) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| format!("创建私有工作目录失败: {}", dir.display()))?;
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("检查私有目录状态失败: {}", dir.display()));
+        }
+    }
+
+    let c_dir = CString::new(dir.as_os_str().as_bytes())
+        .with_context(|| format!("目录路径包含非法 NUL 字节: {}", dir.display()))?;
+    let raw_fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("拒绝非真实目录或符号链接: {}", dir.display()));
+    }
+    // SAFETY: `raw_fd >= 0` is a freshly opened owned file descriptor from `libc::open`.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("读取私有目录元数据失败: {}", dir.display()));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != euid as libc::uid_t {
+        anyhow::bail!(
+            "私有目录类型或属主校验失败 (expected uid={}, actual uid={}): {}",
+            euid,
+            st.st_uid,
+            dir.display()
+        );
+    }
+    if (st.st_mode & 0o7777) != 0o700 && unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("收敛目录 0o700 权限失败: {}", dir.display()));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UnixIpcPermContext {
+    pub is_clash_rs: bool,
+    pub bin_uid: u32,
+    pub bin_mode: u32,
+    pub sock_dir_uid: u32,
+    pub sock_dir_gid: u32,
+    pub sock_dir_mode: u32,
+    pub euid: u32,
+    pub egid: u32,
+}
+
+#[cfg(unix)]
+pub(crate) const fn needs_group_writable_ipc_umask_from_meta(ctx: UnixIpcPermContext) -> bool {
+    ctx.is_clash_rs
+        && (ctx.bin_mode & 0o4000) != 0
+        && ctx.bin_uid != ctx.euid
+        && ctx.sock_dir_uid == ctx.euid
+        && ctx.sock_dir_gid == ctx.egid
+        && (ctx.sock_dir_mode & 0o7777) == 0o700
+}
+
+#[cfg(unix)]
+fn needs_group_writable_ipc_umask(
+    is_clash_rs: bool,
+    core_bin: &Path,
+    endpoint: &IpcEndpoint,
+    euid: u32,
+    egid: u32,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    if !is_clash_rs {
+        return false;
+    }
+    let IpcEndpoint::UnixSocket(sock_path) = endpoint else {
+        return false;
+    };
+    let Some(sock_dir) = sock_path.parent() else {
+        return false;
+    };
+    let Ok(bin_meta) = fs::metadata(core_bin) else {
+        return false;
+    };
+    let Ok(dir_meta) = fs::symlink_metadata(sock_dir) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return false;
+    }
+    needs_group_writable_ipc_umask_from_meta(UnixIpcPermContext {
+        is_clash_rs: true,
+        bin_uid: bin_meta.uid(),
+        bin_mode: bin_meta.mode(),
+        sock_dir_uid: dir_meta.uid(),
+        sock_dir_gid: dir_meta.gid(),
+        sock_dir_mode: dir_meta.mode(),
+        euid,
+        egid,
+    })
 }
 
 #[cfg(unix)]
@@ -462,6 +655,8 @@ pub struct DetachedCoreMarker {
     pub secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_suppressed: Option<bool>,
 }
 
 pub(crate) fn load_detached_core_marker(data_dir: &Path) -> Option<DetachedCoreMarker> {
@@ -783,6 +978,7 @@ where
 pub struct CoreProcessManager {
     managed_child: Option<Child>,
     reclaimed_pid: Option<u32>,
+    reclaimed_tun_suppressed: Option<bool>,
     active_client: Option<MihomoClient>,
     attached_external: bool,
     allow_attach: bool,
@@ -805,6 +1001,7 @@ impl CoreProcessManager {
         Self {
             managed_child: None,
             reclaimed_pid: None,
+            reclaimed_tun_suppressed: None,
             active_client: None,
             attached_external: false,
             allow_attach,
@@ -821,10 +1018,15 @@ impl CoreProcessManager {
         self.attached_external
     }
 
+    pub fn take_reclaimed_tun_suppressed(&mut self) -> Option<bool> {
+        self.reclaimed_tun_suppressed.take()
+    }
+
     fn adopt_reclaimed_detached(&mut self, client: MihomoClient, marker: DetachedCoreMarker) {
         self.active_client = Some(client.clone());
         self.attached_external = false;
         self.reclaimed_pid = marker.pid.filter(|&p| p > 1 && p != std::process::id());
+        self.reclaimed_tun_suppressed = marker.tun_suppressed;
         #[cfg(unix)]
         if let IpcEndpoint::UnixSocket(ref sock_path) = client.endpoint() {
             self.managed_unix_socket = Some(sock_path.clone());
@@ -954,17 +1156,54 @@ impl CoreProcessManager {
             self.managed_unix_socket = Some(sock_path.clone());
         }
 
+        let is_clash_rs = variant.is_clash_rs() || is_clash_rs_binary(&core_bin);
+        let core_label = if is_clash_rs { "Clash RS" } else { "Mihomo" };
+
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut std_cmd = std::process::Command::new(&core_bin);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             std_cmd.process_group(0);
+            let euid = current_euid();
+            let egid = current_egid();
+            if needs_group_writable_ipc_umask(is_clash_rs, &core_bin, &endpoint, euid, egid) {
+                // Harden `work_dir` to `0700` owned by `euid` before setting child `umask(0o007)`
+                // so any files created by `setuid root` `clash-rs` inside `work_dir` (even in
+                // portable mode or custom `--data-dir`) remain strictly unreachable to other local
+                // users sharing primary group `staff`/`users`.
+                match ensure_private_dir_0700(&work_dir, euid) {
+                    Ok(()) => {
+                        // `clash-rs` binds its Unix IPC socket without calling `chmod` (unlike
+                        // Mihomo's `0o666`), so a `setuid root` binary under default `umask 022`
+                        // produces a `0755 root:<gid>` socket that rejects `connect()` from the
+                        // unprivileged GUI with `EACCES`. Both `sock_dir` and `work_dir` are now
+                        // verified `0700` owned by `euid`, and `sock_dir` has `gid == egid`, so
+                        // `umask(0o007)` yields a `0770 root:<egid>` socket connectable by the GUI
+                        // and invisible to all other users.
+                        // SAFETY: `libc::umask` is async-signal-safe per POSIX.1-2008 and only
+                        // affects the forked child process before `execve`.
+                        unsafe {
+                            std_cmd.pre_exec(|| {
+                                libc::umask(0o007);
+                                Ok(())
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            work_dir = %work_dir.display(),
+                            error = %err,
+                            "skipping child umask(0o007) because work_dir could not be hardened to 0700"
+                        );
+                    }
+                }
+            }
         }
 
         let mut cmd = Command::from(std_cmd);
         configure_hidden_command(&mut cmd);
-        if variant.is_clash_rs() || is_clash_rs_binary(&core_bin) {
+        if is_clash_rs {
             cmd.env("CLASH_RS_COMPATIBILITY_MODE", "1");
         }
         cmd.arg("-d").arg(&work_dir).arg("-f").arg(compiled_config);
@@ -996,29 +1235,88 @@ impl CoreProcessManager {
             .stdout(stdout_stdio)
             .stderr(stderr_stdio);
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("拉起 Mihomo 内核进程失败: {}", core_bin.display()))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                #[cfg(unix)]
+                if let Some(sock_path) = self.managed_unix_socket.take() {
+                    let _ = fs::remove_file(sock_path);
+                }
+                return Err(err).with_context(|| {
+                    format!("拉起 {core_label} 内核进程失败: {}", core_bin.display())
+                });
+            }
+        };
 
         let client = MihomoClient::new(endpoint);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
 
         loop {
-            if let Some(status) = child.try_wait().context("检查 Mihomo 子进程状态失败")? {
-                anyhow::bail!("Mihomo 内核进程启动后异常退出 (status={status})");
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    #[cfg(unix)]
+                    if let Some(sock_path) = self.managed_unix_socket.take() {
+                        let _ = fs::remove_file(sock_path);
+                    }
+                    anyhow::bail!("{core_label} 内核进程启动后异常退出 (status={status})");
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    #[cfg(unix)]
+                    if let Some(sock_path) = self.managed_unix_socket.take() {
+                        let _ = fs::remove_file(sock_path);
+                    }
+                    return Err(err).with_context(|| format!("检查 {core_label} 子进程状态失败"));
+                }
             }
 
-            if let Ok(version) = client.get_version().await {
-                self.managed_child = Some(child);
-                self.reclaimed_pid = None;
-                self.active_client = Some(client.clone());
-                self.attached_external = false;
-                return Ok((client, version));
-            }
+            let last_probe_err = match client.get_version().await {
+                Ok(version) => {
+                    self.managed_child = Some(child);
+                    self.reclaimed_pid = None;
+                    self.reclaimed_tun_suppressed = None;
+                    self.active_client = Some(client.clone());
+                    self.attached_external = false;
+                    return Ok((client, version));
+                }
+                Err(err) => format!("{err:#}"),
+            };
 
             if tokio::time::Instant::now() >= deadline {
-                let _ = child.kill().await;
-                anyhow::bail!("等待 Mihomo 内核 IPC 控制端点就绪超时 (10s)");
+                #[cfg(unix)]
+                {
+                    if let Some(pid) = child.id().filter(|&p| p > 1 && p != std::process::id()) {
+                        // SAFETY: `pid` is our own live child process; send SIGINT first so the
+                        // core can cleanly tear down TUN routes before falling back to SIGKILL.
+                        unsafe {
+                            let _ = libc::kill(pid as libc::pid_t, libc::SIGINT);
+                        }
+                        if tokio::time::timeout(Duration::from_millis(600), child.wait())
+                            .await
+                            .is_err()
+                        {
+                            let _ = child.start_kill();
+                            let _ =
+                                tokio::time::timeout(Duration::from_millis(1_000), child.wait())
+                                    .await;
+                        }
+                    } else {
+                        let _ = child.start_kill();
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(1_000), child.wait()).await;
+                    }
+                    if let Some(sock_path) = self.managed_unix_socket.take() {
+                        let _ = fs::remove_file(sock_path);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(1_000), child.wait()).await;
+                }
+                anyhow::bail!(
+                    "等待 {core_label} 内核 IPC 控制端点就绪超时 (10s)（最后探测错误: {last_probe_err}）"
+                );
             }
 
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1029,6 +1327,14 @@ impl CoreProcessManager {
     /// after GUI exit (`CoreCommand::QuitWithoutCore`), recording `<data_dir>/work/detached-core.json`
     /// so the next GUI launch reclaims full ownership of it.
     pub fn detach_core_on_exit(&mut self, data_dir: &Path) {
+        self.detach_core_on_exit_with_tun_suppressed(data_dir, None);
+    }
+
+    pub fn detach_core_on_exit_with_tun_suppressed(
+        &mut self,
+        data_dir: &Path,
+        tun_suppressed: Option<bool>,
+    ) {
         let child_pid = if let Some(child) = self.managed_child.take() {
             let pid = child.id();
             std::mem::forget(child);
@@ -1043,6 +1349,7 @@ impl CoreProcessManager {
                     endpoint: client.endpoint().display_name(),
                     secret: client.endpoint().secret().map(str::to_string),
                     pid: child_pid,
+                    tun_suppressed,
                 };
                 if let Err(err) = save_detached_core_marker(data_dir, &marker) {
                     tracing::warn!(
@@ -1055,6 +1362,7 @@ impl CoreProcessManager {
 
         self.attached_external = true;
         self.reclaimed_pid = None;
+        self.reclaimed_tun_suppressed = None;
         #[cfg(unix)]
         {
             self.managed_unix_socket = None;
@@ -1092,6 +1400,7 @@ impl CoreProcessManager {
         if let Some(pid) = self.reclaimed_pid.take() {
             terminate_reclaimed_pid(pid).await;
         }
+        self.reclaimed_tun_suppressed = None;
         if !self.attached_external {
             self.active_client = None;
         }
@@ -1157,5 +1466,113 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_dir_aligns_group_to_egid_and_rejects_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let seq = MGR_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("cp_mgr_sock_gid_{}_{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let euid = current_euid();
+        let egid = current_egid();
+
+        let sock_dir = root.join("ipc");
+        fs::create_dir(&sock_dir).unwrap();
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let aligned = prepare_secure_unix_socket_dir_with_gid(&sock_dir, euid, egid).unwrap();
+        assert!(
+            aligned,
+            "dir owned by current euid must align to current egid"
+        );
+
+        let meta = fs::symlink_metadata(&sock_dir).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o700);
+        assert_eq!(meta.uid(), euid);
+        assert_eq!(meta.gid(), egid);
+
+        // `ensure_private_dir_0700` tightens 0755 -> 0700 and rejects symlinks & regular files
+        let work_dir = root.join("work");
+        fs::create_dir(&work_dir).unwrap();
+        fs::set_permissions(&work_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir_0700(&work_dir, euid).unwrap();
+        let work_meta = fs::symlink_metadata(&work_dir).unwrap();
+        assert_eq!(work_meta.mode() & 0o7777, 0o700);
+
+        // Symlinked directory must be rejected without following
+        let link_dir = root.join("ipc-link");
+        std::os::unix::fs::symlink(&sock_dir, &link_dir).unwrap();
+        assert!(prepare_secure_unix_socket_dir_with_gid(&link_dir, euid, egid).is_err());
+        assert!(ensure_private_dir_0700(&link_dir, euid).is_err());
+
+        // Regular file must be rejected
+        let fake_file = root.join("not-a-dir");
+        fs::write(&fake_file, b"x").unwrap();
+        assert!(prepare_secure_unix_socket_dir_with_gid(&fake_file, euid, egid).is_err());
+        assert!(ensure_private_dir_0700(&fake_file, euid).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setuid_clash_rs_group_writable_ipc_umask_matrix() {
+        let base = UnixIpcPermContext {
+            is_clash_rs: true,
+            bin_uid: 0,
+            bin_mode: 0o104755,
+            sock_dir_uid: 501,
+            sock_dir_gid: 20,
+            sock_dir_mode: 0o040700,
+            euid: 501,
+            egid: 20,
+        };
+        // Setuid root clash-rs launched by uid=501 gid=20 with 0700 501:20 dir -> true
+        assert!(needs_group_writable_ipc_umask_from_meta(base));
+        // Mihomo (not clash-rs) -> false
+        assert!(!needs_group_writable_ipc_umask_from_meta(
+            UnixIpcPermContext {
+                is_clash_rs: false,
+                ..base
+            }
+        ));
+        // Non-setuid clash-rs -> false
+        assert!(!needs_group_writable_ipc_umask_from_meta(
+            UnixIpcPermContext {
+                bin_uid: 501,
+                bin_mode: 0o100755,
+                ..base
+            }
+        ));
+        // Already running as root (bin_uid == euid) -> false
+        assert!(!needs_group_writable_ipc_umask_from_meta(
+            UnixIpcPermContext {
+                sock_dir_uid: 0,
+                sock_dir_gid: 0,
+                euid: 0,
+                egid: 0,
+                ..base
+            }
+        ));
+        // Directory still owned by group wheel (gid=0 != egid=20) -> false
+        assert!(!needs_group_writable_ipc_umask_from_meta(
+            UnixIpcPermContext {
+                sock_dir_gid: 0,
+                ..base
+            }
+        ));
+        // Directory not strictly 0700 (e.g. 0755) -> false
+        assert!(!needs_group_writable_ipc_umask_from_meta(
+            UnixIpcPermContext {
+                sock_dir_mode: 0o040755,
+                ..base
+            }
+        ));
     }
 }

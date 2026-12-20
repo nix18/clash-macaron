@@ -1593,6 +1593,154 @@ where
     Ok(final_path)
 }
 
+/// Returns `true` when `path` is a macOS installer package (`.dmg` or `.pkg`) suitable for
+/// automatic opening after triple SHA-256 verification completes.
+pub fn is_macos_auto_open_installer(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dmg") || ext.eq_ignore_ascii_case("pkg"))
+}
+
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Validates that `installer_path` is a non-symlink regular file directly inside `updates_dir`
+/// with a safe single-segment filename, returning the validated path (stripped of Windows `\\?\`
+/// verbatim prefix so shell launchers like `open::that` accept it).
+pub fn validate_verified_update_installer_path(
+    updates_dir: &Path,
+    installer_path: &Path,
+) -> Result<PathBuf> {
+    let file_name = installer_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("更新安装包路径缺少合法文件名")?;
+    let safe_name = dirs::validate_safe_id(file_name)?;
+
+    let dir_meta = fs::symlink_metadata(updates_dir)
+        .with_context(|| format!("读取更新目录状态失败: {}", updates_dir.display()))?;
+    if is_symlink_or_reparse_point(&dir_meta) || !dir_meta.file_type().is_dir() {
+        anyhow::bail!(
+            "拒绝通过非真实更新目录打开安装包: {}",
+            updates_dir.display()
+        );
+    }
+
+    let orig_meta = fs::symlink_metadata(installer_path)
+        .with_context(|| format!("更新安装包不存在或无法读取: {}", installer_path.display()))?;
+    if is_symlink_or_reparse_point(&orig_meta) || !orig_meta.file_type().is_file() {
+        anyhow::bail!(
+            "拒绝打开符号链接或非普通文件形式的安装包: {}",
+            installer_path.display()
+        );
+    }
+
+    let canon_dir = fs::canonicalize(updates_dir)
+        .with_context(|| format!("规范化更新目录失败: {}", updates_dir.display()))?;
+    let expected_path = canon_dir.join(safe_name);
+    let file_meta = fs::symlink_metadata(&expected_path)
+        .with_context(|| format!("更新安装包不存在或无法读取: {}", expected_path.display()))?;
+    if is_symlink_or_reparse_point(&file_meta) || !file_meta.file_type().is_file() {
+        anyhow::bail!(
+            "拒绝打开符号链接或非普通文件形式的安装包: {}",
+            expected_path.display()
+        );
+    }
+
+    let canon_file = fs::canonicalize(installer_path)
+        .with_context(|| format!("规范化更新安装包路径失败: {}", installer_path.display()))?;
+    if canon_file != expected_path {
+        anyhow::bail!(
+            "拒绝打开位于更新目录之外的文件: {}",
+            installer_path.display()
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        Ok(crate::platform::strip_windows_extended_prefix(
+            &expected_path,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(expected_path)
+    }
+}
+
+/// Validates that `updates_dir` is a real non-symlink/non-reparse-point directory and returns a
+/// normalized path safe to pass to OS shell openers.
+pub fn validate_updates_dir_path(updates_dir: &Path) -> Result<PathBuf> {
+    let dir_meta = fs::symlink_metadata(updates_dir)
+        .with_context(|| format!("读取更新目录状态失败: {}", updates_dir.display()))?;
+    if is_symlink_or_reparse_point(&dir_meta) || !dir_meta.file_type().is_dir() {
+        anyhow::bail!(
+            "拒绝打开符号链接或非真实更新目录: {}",
+            updates_dir.display()
+        );
+    }
+    let canon_dir = fs::canonicalize(updates_dir)
+        .with_context(|| format!("规范化更新目录失败: {}", updates_dir.display()))?;
+    #[cfg(windows)]
+    {
+        Ok(crate::platform::strip_windows_extended_prefix(&canon_dir))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(canon_dir)
+    }
+}
+
+/// Opens a triple-SHA256-verified macOS update installer (`.dmg`/`.pkg`) via `/usr/bin/open --`
+/// asynchronously with `kill_on_drop(true)` so timeout or app shutdown cancels cleanly without
+/// leaking blocking threads or orphaned subprocesses.
+#[cfg(target_os = "macos")]
+pub async fn open_verified_macos_installer_async(
+    updates_dir: &Path,
+    installer_path: &Path,
+) -> Result<()> {
+    let safe_path = validate_verified_update_installer_path(updates_dir, installer_path)?;
+    let output = tokio::process::Command::new("/usr/bin/open")
+        .arg("--")
+        .arg(&safe_path)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .with_context(|| {
+            format!(
+                "调用 macOS open 打开更新安装包失败: {}",
+                safe_path.display()
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            stderr
+        };
+        anyhow::bail!(
+            "打开 macOS 更新安装包失败 ({}): {detail}",
+            safe_path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Launches the Windows NSIS installer elevated via UAC (`ShellExecuteW` `"runas"`)
 /// with silent auto-relaunch flags (`/S --updated --force-run`).
 #[cfg(windows)]
@@ -2153,5 +2301,81 @@ files:
         assert_eq!(validate_clash_rs_tag("V0.13.0").unwrap(), "V0.13.0");
         assert!(validate_clash_rs_tag("v1..2").is_err());
         assert!(validate_clash_rs_tag("main").is_err());
+    }
+
+    #[test]
+    fn macos_auto_open_installer_extension_and_path_validation() {
+        assert!(is_macos_auto_open_installer(Path::new(
+            "/tmp/Clash-Macaron-macos-arm64.dmg"
+        )));
+        assert!(is_macos_auto_open_installer(Path::new("installer.DMG")));
+        assert!(is_macos_auto_open_installer(Path::new("installer.pkg")));
+        assert!(!is_macos_auto_open_installer(Path::new("app.tar.gz")));
+        assert!(!is_macos_auto_open_installer(Path::new("setup.exe")));
+        assert!(!is_macos_auto_open_installer(Path::new("app.dmg.sha256")));
+
+        let root = make_temp_dir("installer_path_guard");
+        let updates_dir = root.join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+
+        let valid_dmg = updates_dir.join("clash-macaron-macos-arm64.dmg");
+        fs::write(&valid_dmg, b"dmg-bytes").unwrap();
+        let validated = validate_verified_update_installer_path(&updates_dir, &valid_dmg).unwrap();
+        let expected = {
+            let canon = fs::canonicalize(&valid_dmg).unwrap();
+            #[cfg(windows)]
+            {
+                crate::platform::strip_windows_extended_prefix(&canon)
+            }
+            #[cfg(not(windows))]
+            {
+                canon
+            }
+        };
+        assert_eq!(validated, expected);
+        assert!(
+            !validated.to_string_lossy().starts_with(r"\\?\"),
+            "validated installer path must not retain Windows verbatim prefix"
+        );
+        assert!(validate_updates_dir_path(&updates_dir).is_ok());
+        assert!(validate_updates_dir_path(&valid_dmg).is_err());
+
+        // Reject files outside `updates_dir` even with matching basename
+        let outside_dmg = root.join("clash-macaron-macos-arm64.dmg");
+        fs::write(&outside_dmg, b"outside").unwrap();
+        assert!(validate_verified_update_installer_path(&updates_dir, &outside_dmg).is_err());
+
+        // Reject subdirectories inside `updates_dir`
+        let sub_dir = updates_dir.join("nested.dmg");
+        fs::create_dir(&sub_dir).unwrap();
+        assert!(validate_verified_update_installer_path(&updates_dir, &sub_dir).is_err());
+
+        // Reject traversal names
+        assert!(validate_verified_update_installer_path(
+            &updates_dir,
+            &updates_dir.join("..").join("clash-macaron-macos-arm64.dmg")
+        )
+        .is_err());
+
+        #[cfg(unix)]
+        {
+            // Reject symlink inside `updates_dir`
+            let link_in = updates_dir.join("link.dmg");
+            std::os::unix::fs::symlink(&valid_dmg, &link_in).unwrap();
+            assert!(validate_verified_update_installer_path(&updates_dir, &link_in).is_err());
+
+            // Reject outside symlink pointing to valid file inside `updates_dir`
+            let link_out = root.join("alias.dmg");
+            std::os::unix::fs::symlink(&valid_dmg, &link_out).unwrap();
+            assert!(validate_verified_update_installer_path(&updates_dir, &link_out).is_err());
+
+            // Reject symlinked `updates_dir`
+            let link_dir = root.join("updates-link");
+            std::os::unix::fs::symlink(&updates_dir, &link_dir).unwrap();
+            assert!(validate_verified_update_installer_path(&link_dir, &valid_dmg).is_err());
+            assert!(validate_updates_dir_path(&link_dir).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

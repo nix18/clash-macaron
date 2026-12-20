@@ -3470,6 +3470,7 @@ async fn detached_core_marker_reclaim_and_direct_file_log_rotation() {
         endpoint: format!("http://{addr}"),
         secret: None,
         pid: None,
+        tun_suppressed: None,
     };
     save_detached_core_marker(tmp.path(), &marker).unwrap();
     assert!(dirs::detached_core_marker_path(tmp.path()).exists());
@@ -3517,6 +3518,7 @@ async fn detached_core_marker_reclaim_and_direct_file_log_rotation() {
             endpoint: "http://127.0.0.1:1".to_string(),
             secret: None,
             pid: None,
+            tun_suppressed: None,
         },
     )
     .unwrap();
@@ -5947,4 +5949,91 @@ async fn controller_update_tun_and_dns_policy_validates_persists_and_compiles() 
     let _ = handle.cmd_tx.send(CoreCommand::Shutdown);
     let mut done_rx = handle.shutdown_done_rx.clone();
     let _ = tokio::time::timeout(Duration::from_secs(3), done_rx.wait_for(|d| *d)).await;
+}
+
+#[test]
+fn clash_rs_custom_doh_path_detector_flags_non_standard_paths_only() {
+    let parse_root = |yaml: &str| -> serde_yaml_ng::Mapping {
+        match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(yaml).unwrap() {
+            serde_yaml_ng::Value::Mapping(m) => m,
+            other => panic!("expected YAML mapping, got {other:?}"),
+        }
+    };
+
+    // Standard `/dns-query`, bare https host, UDP, DoT -> false
+    assert!(!crate::controller::has_clash_rs_custom_doh_path_in_root(
+        &parse_root(
+            r#"
+dns:
+  enable: true
+  nameserver:
+    - "https://dns.alidns.com/dns-query"
+    - "https://1.1.1.1/dns-query#DIRECT"
+    - "https://doh.pub/"
+    - "tls://dns.pub:853"
+    - "223.5.5.5"
+"#,
+        )
+    ));
+
+    // Disabled DNS -> false even with custom path
+    assert!(!crate::controller::has_clash_rs_custom_doh_path_in_root(
+        &parse_root(
+            r#"
+dns:
+  enable: false
+  nameserver:
+    - "https://doh.example.com:8443/api-query/token123"
+"#,
+        )
+    ));
+
+    // Custom DoH path in nameserver -> true
+    assert!(crate::controller::has_clash_rs_custom_doh_path_in_root(
+        &parse_root(
+            r#"
+dns:
+  enable: true
+  nameserver:
+    - "https://doh.example.com:39933/api-query/abc123#DIRECT"
+"#,
+        )
+    ));
+
+    // Omitted dns.enable -> false even with custom path
+    assert!(!crate::controller::has_clash_rs_custom_doh_path_in_root(
+        &parse_root(
+            r#"
+dns:
+  nameserver:
+    - "https://doh.example.com:8443/api-query/token123"
+"#,
+        )
+    ));
+
+    // Standard `/dns-query` with query string -> true (`clash-rs` discards query params too)
+    assert!(crate::controller::has_clash_rs_custom_doh_path_in_root(
+        &parse_root(
+            r#"
+dns:
+  enable: true
+  nameserver:
+    - "https://doh.example.com/dns-query?token=xyz"
+"#,
+        )
+    ));
+
+    // Custom DoH path in nameserver-policy -> true
+    assert!(crate::controller::has_clash_rs_custom_doh_path_in_root(
+        &parse_root(
+            r#"
+dns:
+  enable: true
+  nameserver:
+    - "223.5.5.5"
+  nameserver-policy:
+    "+.example.com": "https://dns.nextdns.io/abc123"
+"#,
+        )
+    ));
 }

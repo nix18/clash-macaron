@@ -2618,7 +2618,11 @@ impl SettingsViewState {
                                     }
                                 }
                             };
-                            let status_txt = upd.status_message.as_deref().unwrap_or(default_stage);
+                            let status_txt = upd
+                                .status_message
+                                .as_deref()
+                                .filter(|m| !m.trim().is_empty())
+                                .unwrap_or(default_stage);
 
                             Frame::new()
                                 .fill(palette.sky.wash)
@@ -2654,13 +2658,19 @@ impl SettingsViewState {
                                             20.0,
                                             right_w,
                                             320.0,
-                                            |ui, _| {
-                                                ui.label(
-                                                    RichText::new(status_txt)
-                                                        .size(FONT_CAPTION)
-                                                        .strong()
-                                                        .color(palette.sky.ink),
-                                                );
+                                            |ui, left_w| {
+                                                ui.vertical(|ui| {
+                                                    ui.set_max_width(left_w);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(status_txt)
+                                                                .size(FONT_CAPTION)
+                                                                .strong()
+                                                                .color(palette.sky.ink),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
                                             },
                                             |ui| {
                                                 ui.label(
@@ -2672,11 +2682,14 @@ impl SettingsViewState {
                                             },
                                         );
                                     } else {
-                                        ui.label(
-                                            RichText::new(status_txt)
-                                                .size(FONT_CAPTION)
-                                                .strong()
-                                                .color(palette.sky.ink),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(status_txt)
+                                                    .size(FONT_CAPTION)
+                                                    .strong()
+                                                    .color(palette.sky.ink),
+                                            )
+                                            .wrap(),
                                         );
                                     }
 
@@ -2701,14 +2714,35 @@ impl SettingsViewState {
                         }
                         AppUpdateStatus::ReadyManual => {
                             self.app_notice_tracker.reset();
-                            let open_lbl = if i18n.is_zh() {
-                                "打开安装包"
+                            let has_installer = upd.downloaded_path.is_some();
+                            let open_lbl = if has_installer {
+                                if i18n.is_zh() {
+                                    "打开安装包"
+                                } else {
+                                    "Open Installer"
+                                }
+                            } else if i18n.is_zh() {
+                                "打开更新目录"
                             } else {
-                                "Open Installer"
+                                "Open Updates Folder"
+                            };
+                            let has_err = upd
+                                .last_error
+                                .as_deref()
+                                .is_some_and(|e| !e.trim().is_empty());
+                            let card_triad = if has_err || !has_installer {
+                                palette.peach
+                            } else {
+                                palette.mint
+                            };
+                            let hdr_icon = if has_err || !has_installer {
+                                VectorIcon::AlertTriangle
+                            } else {
+                                VectorIcon::CheckCircle
                             };
                             Frame::new()
-                                .fill(palette.mint.wash)
-                                .stroke(Stroke::new(1.0_f32, palette.mint.border))
+                                .fill(card_triad.wash)
+                                .stroke(Stroke::new(1.0_f32, card_triad.border))
                                 .corner_radius(CornerRadius::same(12))
                                 .inner_margin(Margin::symmetric(14, 12))
                                 .show(ui, |ui| {
@@ -2730,11 +2764,23 @@ impl SettingsViewState {
                                                     ui.spacing_mut().item_spacing.x = 6.0;
                                                     ui_icon(
                                                         ui,
-                                                        VectorIcon::CheckCircle,
+                                                        hdr_icon,
                                                         14.0,
-                                                        palette.mint.ink,
+                                                        card_triad.ink,
                                                     );
-                                                    let hdr_msg = if upd.sha256_verified {
+                                                    let hdr_msg = if !has_installer {
+                                                        if i18n.is_zh() {
+                                                            "更新安装包不存在，请重新下载或查看更新目录"
+                                                        } else {
+                                                            "Installer file missing; re-download or inspect updates folder"
+                                                        }
+                                                    } else if has_err {
+                                                        if i18n.is_zh() {
+                                                            "安装包已校验，需手动打开"
+                                                        } else {
+                                                            "Installer verified; manual open required"
+                                                        }
+                                                    } else if upd.sha256_verified {
                                                         if i18n.is_zh() {
                                                             "SHA-256 校验通过，安装包已就绪"
                                                         } else {
@@ -2749,15 +2795,46 @@ impl SettingsViewState {
                                                         RichText::new(hdr_msg)
                                                             .size(FONT_BODY)
                                                             .strong()
-                                                            .color(palette.mint.ink),
+                                                            .color(card_triad.ink),
                                                     );
                                                 });
+                                                if let Some(msg) = upd
+                                                    .status_message
+                                                    .as_deref()
+                                                    .filter(|m| !m.trim().is_empty())
+                                                {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(msg)
+                                                                .size(FONT_CAPTION)
+                                                                .color(card_triad.ink),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                if let Some(err_detail) = upd
+                                                    .last_error
+                                                    .as_deref()
+                                                    .filter(|e| !e.trim().is_empty())
+                                                {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(err_detail)
+                                                                .size(FONT_MICRO)
+                                                                .color(palette.sakura.ink),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
                                                 if let Some(ref p) = upd.downloaded_path {
-                                                    ui.label(
-                                                        RichText::new(p.display().to_string())
-                                                            .size(FONT_MICRO)
-                                                            .monospace()
-                                                            .color(palette.text_secondary),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(p.display().to_string())
+                                                                .size(FONT_MICRO)
+                                                                .monospace()
+                                                                .color(palette.text_secondary),
+                                                        )
+                                                        .wrap(),
                                                     );
                                                 }
                                             });
