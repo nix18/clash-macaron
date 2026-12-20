@@ -17,7 +17,8 @@ use cp_types::{
     IpGeoInfo, IpProviderKind, LogEntry, LogLevel, MihomoDnsAnswer, NetworkLatencyTarget,
     OpenDirTarget, OutboundMode, OverrideConfig, OverrideItem, ProfileConfig, ProfileCustomRules,
     ProxyGroupView, ResourceMetrics, RoutePreviewOutcome, RoutePreviewQuery, RuleExtraInfo,
-    RuleItem, SysProxyConfig, ToastLevel, ToastMessage, UiSnapshot, WidgetAction,
+    RuleItem, SysProxyConfig, ToastLevel, ToastMessage, UiSnapshot, UpdateCheckInterval,
+    WidgetAction,
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -354,6 +355,7 @@ enum InternalEvent {
         manual: bool,
         result: Result<updater::CheckedAppUpdate>,
     },
+    AppUpdateTimerTick,
     AppUpdateDownloaded {
         path: PathBuf,
         is_windows_nsis: bool,
@@ -2122,6 +2124,7 @@ pub(crate) struct ControllerState {
     relaunch_after_shutdown: bool,
     exit_cleanup: EmergencyExitCleanup,
     profile_updaters: HashMap<String, (String, tokio::task::JoinHandle<()>)>,
+    app_update_scheduler: Option<(UpdateCheckInterval, tokio::task::JoinHandle<()>)>,
     inflight_scheduled_updates: Arc<Mutex<HashSet<String>>>,
     route_preview_seq: Arc<AtomicU64>,
     exit_ip_probe_seq: Arc<AtomicU64>,
@@ -2522,6 +2525,89 @@ impl ControllerState {
 
     fn toast(&self, level: ToastLevel, text: impl Into<String>) {
         push_toast_and_notify(&self.snapshot, &self.repaint_notify, level, text);
+    }
+
+    fn reconcile_app_update_scheduler(&mut self, run_startup_check: bool) {
+        if self.is_shutdown_requested() {
+            return;
+        }
+        let effective_interval = if self.app_cfg.auto_check_update {
+            self.app_cfg.update_check_interval
+        } else {
+            UpdateCheckInterval::Never
+        };
+        let Some(period) = effective_interval.as_duration() else {
+            if let Some((_, handle)) = self.app_update_scheduler.take() {
+                handle.abort();
+            }
+            return;
+        };
+        if !run_startup_check {
+            if let Some((cur_interval, _)) = self.app_update_scheduler.as_ref() {
+                if *cur_interval == effective_interval {
+                    return;
+                }
+            }
+        }
+        if let Some((_, handle)) = self.app_update_scheduler.take() {
+            handle.abort();
+        }
+        let tx = self.internal_tx.clone();
+        let handle = tokio::spawn(async move {
+            if run_startup_check {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                if tx.send(InternalEvent::AppUpdateTimerTick).is_err() {
+                    return;
+                }
+            }
+            loop {
+                tokio::time::sleep(period).await;
+                if tx.send(InternalEvent::AppUpdateTimerTick).is_err() {
+                    break;
+                }
+            }
+        });
+        self.app_update_scheduler = Some((effective_interval, handle));
+    }
+
+    fn trigger_app_update_check(&mut self, manual: bool) {
+        {
+            let mut snap = self.snapshot.write();
+            if matches!(
+                snap.app_update.status,
+                AppUpdateStatus::Checking
+                    | AppUpdateStatus::Downloading
+                    | AppUpdateStatus::Verifying
+                    | AppUpdateStatus::Installing
+            ) {
+                return;
+            }
+            snap.app_update.status = AppUpdateStatus::Checking;
+            snap.app_update.last_error = None;
+            snap.app_update.last_check_was_manual = manual;
+            if manual {
+                snap.app_update.status_message = Some(
+                    if self.app_cfg.language == AppLanguage::EnUs {
+                        "Checking for updates..."
+                    } else {
+                        "正在检查应用更新..."
+                    }
+                    .to_string(),
+                );
+            }
+        }
+        (self.repaint_notify)();
+
+        let release_repo = self.release_repo.clone();
+        let display_ver = self.display_version.clone();
+        let is_portable = self.snapshot.read().metrics.is_portable;
+        let net = self.updater_network_config();
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result =
+                updater::check_app_update(&release_repo, &display_ver, is_portable, &net).await;
+            let _ = tx.send(InternalEvent::AppUpdateChecked { manual, result });
+        });
     }
 
     /// Synchronizes background subscription auto-update timers (`autoUpdate: true` + numeric minutes
@@ -3922,17 +4008,44 @@ impl ControllerState {
                 }
             },
 
+            InternalEvent::AppUpdateTimerTick => {
+                if !self.is_shutdown_requested()
+                    && self.app_cfg.auto_check_update
+                    && self.app_cfg.update_check_interval != UpdateCheckInterval::Never
+                {
+                    self.trigger_app_update_check(false);
+                }
+            }
+
             InternalEvent::AppUpdateChecked { manual, result } => match result {
                 Ok(checked) => {
                     let latest_ver = checked.manifest.version.clone();
+                    let latest_norm = latest_ver.trim().trim_start_matches('v');
+                    let ignored_norm = self
+                        .app_cfg
+                        .ignored_update_version
+                        .trim()
+                        .trim_start_matches('v');
+                    let is_ignored =
+                        !ignored_norm.is_empty() && ignored_norm.eq_ignore_ascii_case(latest_norm);
                     let is_newer = checked.is_newer;
                     let has_asset = checked.asset.is_some();
+                    let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                    let checked_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
                     {
                         let mut snap = self.snapshot.write();
                         snap.app_update.latest_version = Some(latest_ver.clone());
                         snap.app_update.release_tag = Some(checked.release_tag.clone());
                         snap.app_update.release_date = checked.manifest.release_date.clone();
                         snap.app_update.release_url = Some(checked.release_url.clone());
+                        snap.app_update.release_notes = if is_newer {
+                            checked.release_notes.clone()
+                        } else {
+                            None
+                        };
                         snap.app_update.asset_name = checked.asset.as_ref().map(|a| a.url.clone());
                         snap.app_update.asset_size =
                             checked.asset.as_ref().map(|a| a.size).unwrap_or(0);
@@ -3940,36 +4053,51 @@ impl ControllerState {
                         snap.app_update.downloaded_path = None;
                         snap.app_update.sha256_verified = false;
                         snap.app_update.last_error = None;
+                        snap.app_update.last_checked_unix_ms = checked_ms;
+                        snap.app_update.last_check_was_manual = manual;
                         if is_newer {
                             snap.app_update.status = AppUpdateStatus::Available;
                             snap.app_update.status_message = Some(if has_asset {
-                                format!("发现新版本 v{latest_ver}，可一键下载校验更新")
+                                if is_en {
+                                    format!("Update v{latest_ver} available for download")
+                                } else {
+                                    format!("发现新版本 v{latest_ver}，可一键下载校验更新")
+                                }
+                            } else if is_en {
+                                format!("Update v{latest_ver} available on GitHub Releases")
                             } else {
                                 format!("发现新版本 v{latest_ver}，请前往发布页下载")
                             });
+                            if manual || !is_ignored {
+                                snap.app_update.popup_seq =
+                                    snap.app_update.popup_seq.saturating_add(1);
+                            }
                         } else {
                             snap.app_update.status = AppUpdateStatus::UpToDate;
-                            snap.app_update.status_message =
-                                Some(format!("当前已是最新版本 v{}", self.display_version));
+                            snap.app_update.status_message = Some(if is_en {
+                                format!("Already up to date (v{})", self.display_version)
+                            } else {
+                                format!("当前已是最新版本 v{}", self.display_version)
+                            });
                         }
                     }
                     self.pending_app_update = Some(checked);
                     (self.repaint_notify)();
 
-                    if is_newer && manual {
-                        self.toast(
-                            ToastLevel::Info,
-                            format!("发现新版本 Clash Macaron v{latest_ver}"),
-                        );
-                    } else if !is_newer && manual {
+                    if !is_newer && manual {
                         self.toast(
                             ToastLevel::Success,
-                            format!("当前已是最新版本 v{}", self.display_version),
+                            if is_en {
+                                format!("Already up to date (v{})", self.display_version)
+                            } else {
+                                format!("当前已是最新版本 v{}", self.display_version)
+                            },
                         );
                     }
                 }
                 Err(err) => {
                     let msg = format!("{err:#}");
+                    let is_en = self.app_cfg.language == AppLanguage::EnUs;
                     if manual {
                         {
                             let mut snap = self.snapshot.write();
@@ -3977,9 +4105,16 @@ impl ControllerState {
                             snap.app_update.last_error = Some(msg.clone());
                             snap.app_update.status_message = None;
                         }
-                        self.toast(ToastLevel::Error, format!("检查应用更新失败: {msg}"));
+                        self.toast(
+                            ToastLevel::Error,
+                            if is_en {
+                                format!("Failed to check for updates: {msg}")
+                            } else {
+                                format!("检查应用更新失败: {msg}")
+                            },
+                        );
                     } else {
-                        tracing::debug!(error = %msg, "quiet startup app update check failed");
+                        tracing::debug!(error = %msg, "quiet scheduled app update check failed");
                         {
                             let mut snap = self.snapshot.write();
                             if snap.app_update.status == AppUpdateStatus::Checking {
@@ -5158,36 +5293,68 @@ impl ControllerState {
             }
 
             CoreCommand::CheckAppUpdate { manual } => {
-                {
-                    let mut snap = self.snapshot.write();
-                    if matches!(
-                        snap.app_update.status,
-                        AppUpdateStatus::Checking
-                            | AppUpdateStatus::Downloading
-                            | AppUpdateStatus::Verifying
-                            | AppUpdateStatus::Installing
-                    ) {
-                        return true;
-                    }
-                    snap.app_update.status = AppUpdateStatus::Checking;
-                    snap.app_update.last_error = None;
-                    if manual {
-                        snap.app_update.status_message = Some("正在检查应用更新...".to_string());
-                    }
-                }
-                (self.repaint_notify)();
+                self.trigger_app_update_check(manual);
+            }
 
-                let release_repo = self.release_repo.clone();
-                let display_ver = self.display_version.clone();
-                let is_portable = self.snapshot.read().metrics.is_portable;
-                let net = self.updater_network_config();
-                let tx = self.internal_tx.clone();
-                tokio::spawn(async move {
-                    let result =
-                        updater::check_app_update(&release_repo, &display_ver, is_portable, &net)
-                            .await;
-                    let _ = tx.send(InternalEvent::AppUpdateChecked { manual, result });
-                });
+            CoreCommand::SetUpdateCheckInterval(interval) => {
+                self.app_cfg.update_check_interval = interval;
+                self.app_cfg.auto_check_update = interval != UpdateCheckInterval::Never;
+                let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
+                    self.toast(
+                        ToastLevel::Error,
+                        if is_en {
+                            format!("Failed to save update check interval: {err:#}")
+                        } else {
+                            format!("保存检查更新频率失败: {err:#}")
+                        },
+                    );
+                    return true;
+                }
+                self.sync_configs_to_snapshot();
+                self.reconcile_app_update_scheduler(false);
+                self.toast(
+                    ToastLevel::Success,
+                    if is_en {
+                        format!("Update check interval set to {}", interval.label_en())
+                    } else {
+                        format!("检查更新频率已设为: {}", interval.label_zh())
+                    },
+                );
+            }
+
+            CoreCommand::IgnoreUpdateVersion(ver_opt) => {
+                let normalized = ver_opt
+                    .map(|s| s.trim().trim_start_matches('v').to_string())
+                    .unwrap_or_default();
+                let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                self.app_cfg.ignored_update_version = normalized.clone();
+                if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
+                    self.toast(
+                        ToastLevel::Error,
+                        if is_en {
+                            format!("Failed to save ignored update version: {err:#}")
+                        } else {
+                            format!("保存忽略版本设置失败: {err:#}")
+                        },
+                    );
+                    return true;
+                }
+                self.sync_configs_to_snapshot();
+                self.toast(
+                    ToastLevel::Info,
+                    if normalized.is_empty() {
+                        if is_en {
+                            "Cleared ignored update version".to_string()
+                        } else {
+                            "已取消忽略更新版本".to_string()
+                        }
+                    } else if is_en {
+                        format!("Ignored update version v{normalized}")
+                    } else {
+                        format!("已忽略版本 v{normalized}（后续有新版本时仍会提醒）")
+                    },
+                );
             }
 
             CoreCommand::DownloadAndInstallAppUpdate => {
@@ -7736,7 +7903,13 @@ impl ControllerState {
                 self.app_cfg.release_window_on_close = release_window_on_close;
                 self.app_cfg.hide_unavailable_proxies = hide_unavailable_proxies;
                 self.app_cfg.disable_animations = disable_animations;
+                let prev_auto_check = self.app_cfg.auto_check_update;
                 self.app_cfg.auto_check_update = auto_check_update;
+                if auto_check_update
+                    && self.app_cfg.update_check_interval == UpdateCheckInterval::Never
+                {
+                    self.app_cfg.update_check_interval = UpdateCheckInterval::Hourly;
+                }
                 self.app_cfg.github_proxy = github_proxy.trim().to_string();
                 self.app_cfg.enable_smart_override = enable_smart_override;
                 self.app_cfg.smart_core_use_light_gbm = smart_use_light_gbm;
@@ -7753,6 +7926,9 @@ impl ControllerState {
                     return true;
                 }
                 self.sync_configs_to_snapshot();
+                if auto_check_update != prev_auto_check {
+                    self.reconcile_app_update_scheduler(false);
+                }
 
                 if silent_start != prev_silent_start
                     && !self.is_shutdown_requested()
@@ -7932,6 +8108,9 @@ impl ControllerState {
     }
 
     async fn execute_shutdown(&mut self) {
+        if let Some((_, handle)) = self.app_update_scheduler.take() {
+            handle.abort();
+        }
         for (_, (_, handle)) in self.profile_updaters.drain() {
             handle.abort();
         }
@@ -8193,21 +8372,7 @@ pub async fn start_core_runtime(
         });
     }
 
-    // Quiet one-shot startup app update check 8 seconds after runtime initialization
-    if app_cfg.auto_check_update {
-        let cmd_tx_upd = cmd_tx.clone();
-        let mut shutdown_upd_rx = shutdown_req_rx.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(8)) => {
-                    let _ = cmd_tx_upd.send(CoreCommand::CheckAppUpdate { manual: false });
-                }
-                _ = shutdown_upd_rx.wait_for(|&req| req) => {}
-            }
-        });
-    }
-
-    // Main controller event loop
+    // Main controller event loop (startup + periodic app update checks are scheduled inside `state`)
     {
         let snap_loop = Arc::clone(&snapshot);
         let notify_loop = Arc::clone(&repaint_notify);
@@ -8239,6 +8404,7 @@ pub async fn start_core_runtime(
             relaunch_after_shutdown: false,
             exit_cleanup: emergency_cleanup.clone(),
             profile_updaters: HashMap::new(),
+            app_update_scheduler: None,
             inflight_scheduled_updates: Arc::new(Mutex::new(HashSet::new())),
             route_preview_seq: Arc::new(AtomicU64::new(0)),
             exit_ip_probe_seq: Arc::new(AtomicU64::new(0)),
@@ -8250,6 +8416,7 @@ pub async fn start_core_runtime(
         tokio::spawn(async move {
             state.initial_connect_or_start().await;
             state.reconcile_profile_auto_updaters(true);
+            state.reconcile_app_update_scheduler(true);
             loop {
                 if state.is_shutdown_requested() {
                     // Drain remaining fast commands up to `CoreCommand::Shutdown`, skipping background fetch results

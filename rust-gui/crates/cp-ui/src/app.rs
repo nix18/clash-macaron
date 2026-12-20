@@ -4,8 +4,11 @@ use crate::desktop_widget::{
 };
 use crate::floating_pill::{apply_pill_action, show_floating_pill};
 use crate::i18n::{I18n, TextKey};
-use crate::icons::{icon_ghost_button, paint_icon, ui_icon, VectorIcon};
+use crate::icons::{
+    icon_ghost_button, icon_primary_button, icon_secondary_button, paint_icon, ui_icon, VectorIcon,
+};
 use crate::macaron_art::{paint_ambient_glows, paint_mascot_badge};
+use crate::primitives::macaron_pill_badge;
 use crate::theme::{
     apply_theme, install_system_fonts, resolve_is_dark, tint_fill, ThemePalette, CONTROL_HEIGHT,
     FONT_BODY, FONT_CAPTION, FONT_MICRO, FONT_TITLE,
@@ -17,13 +20,13 @@ use crate::views::{
     traffic_logs::TrafficLogsViewState,
 };
 use cp_types::{
-    format_speed, AppLanguage, AppUpdateStatus, CoreCommand, NavPage, ThemeMode, ToastLevel,
-    ToastMessage, TrafficSample, UiSnapshot, WindowController,
+    format_bytes, format_speed, AppLanguage, AppUpdateStatus, CoreCommand, NavPage, ThemeMode,
+    ToastLevel, ToastMessage, TrafficSample, UiSnapshot, WindowController,
 };
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Label,
     LayerId, Layout, Margin, Modifiers, Order, PointerButton, Pos2, Rect, ResizeDirection,
-    RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder,
+    RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder,
     ViewportCommand, WidgetText,
 };
 use parking_lot::RwLock;
@@ -91,6 +94,8 @@ pub struct ClashPartyNativeApp {
     settings_view: SettingsViewState,
     dismissed_toast_ids: HashSet<u64>,
     local_toast: Option<LocalUiToast>,
+    update_modal_open: bool,
+    seen_update_popup_seq: u64,
 }
 
 impl ClashPartyNativeApp {
@@ -167,6 +172,8 @@ impl ClashPartyNativeApp {
             settings_view: SettingsViewState::default(),
             dismissed_toast_ids: HashSet::new(),
             local_toast: None,
+            update_modal_open: false,
+            seen_update_popup_seq: 0,
         }
     }
 
@@ -701,14 +708,32 @@ impl ClashPartyNativeApp {
                         }
                     });
 
-                // Top brand header: draggable in frameless mode, Macaron mascot medallion + title + Sky version pill
+                // Top brand header: draggable left zone (mascot + title + Sky version pill) + refined update button
+                let brand_row_w = ui.available_width();
+                let (brand_full_rect, _) =
+                    ui.allocate_exact_size(vec2(brand_row_w, 42.0), Sense::hover());
+                let upd_btn_size = 26.0;
+                let upd_btn_rect = Rect::from_min_size(
+                    pos2(
+                        brand_full_rect.right() - upd_btn_size,
+                        brand_full_rect.center().y - upd_btn_size * 0.5,
+                    ),
+                    vec2(upd_btn_size, upd_btn_size),
+                );
+                let brand_rect = Rect::from_min_max(
+                    brand_full_rect.min,
+                    pos2(
+                        (upd_btn_rect.left() - 6.0).max(brand_full_rect.left() + 60.0),
+                        brand_full_rect.bottom(),
+                    ),
+                );
                 let brand_sense = if frameless {
                     Sense::click_and_drag()
                 } else {
                     Sense::hover()
                 };
-                let (brand_rect, brand_resp) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 42.0), brand_sense);
+                let brand_resp =
+                    ui.interact(brand_rect, Id::new("cp_brand_drag_area"), brand_sense);
                 if frameless {
                     if brand_resp.drag_started_by(PointerButton::Primary) {
                         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
@@ -742,7 +767,7 @@ impl ClashPartyNativeApp {
 
                     let raw_ver = snap.display_version.trim().trim_start_matches('v');
                     let ver_label = if raw_ver.is_empty() {
-                        "Rust v2.0.5.12".to_string()
+                        "Rust v2.0.5".to_string()
                     } else {
                         format!("Rust v{raw_ver}")
                     };
@@ -791,6 +816,29 @@ impl ClashPartyNativeApp {
                         ver_galley,
                         palette.sky.ink,
                     );
+                }
+
+                // Harmonious check-for-updates icon button beside the logo
+                let upd_btn_resp =
+                    render_brand_update_button(ui, ctx, upd_btn_rect, snap, &palette, i18n);
+                if upd_btn_resp.clicked() {
+                    match snap.app_update.status {
+                        AppUpdateStatus::Checking => {}
+                        AppUpdateStatus::Available
+                        | AppUpdateStatus::Downloading
+                        | AppUpdateStatus::Verifying
+                        | AppUpdateStatus::Installing
+                        | AppUpdateStatus::ReadyManual => {
+                            self.update_modal_open = true;
+                        }
+                        AppUpdateStatus::Idle
+                        | AppUpdateStatus::UpToDate
+                        | AppUpdateStatus::Error => {
+                            let _ = self
+                                .cmd_tx
+                                .send(CoreCommand::CheckAppUpdate { manual: true });
+                        }
+                    }
                 }
 
                 ui.add_space(10.0);
@@ -973,9 +1021,14 @@ impl ClashPartyNativeApp {
                     vec2(right_w, CONTROL_HEIGHT),
                 );
 
-                // Optional Lavender Macaron app update badge when a newer release is available
-                let update_label = if snap.app_update.status == AppUpdateStatus::Available {
-                    let ver_raw = snap
+                // Optional Lavender Macaron app update badge when a newer non-ignored release is available
+                let is_latest_ignored = {
+                    let ig = snap
+                        .app_config
+                        .ignored_update_version
+                        .trim()
+                        .trim_start_matches('v');
+                    let lv = snap
                         .app_update
                         .latest_version
                         .as_deref()
@@ -983,20 +1036,32 @@ impl ClashPartyNativeApp {
                         .unwrap_or("")
                         .trim()
                         .trim_start_matches('v');
-                    Some(if i18n.is_zh() {
-                        if ver_raw.is_empty() {
-                            "发现新版本".to_string()
-                        } else {
-                            format!("新版本 v{ver_raw}")
-                        }
-                    } else if ver_raw.is_empty() {
-                        "Update Ready".to_string()
-                    } else {
-                        format!("Update v{ver_raw}")
-                    })
-                } else {
-                    None
+                    !ig.is_empty() && ig.eq_ignore_ascii_case(lv)
                 };
+                let update_label =
+                    if snap.app_update.status == AppUpdateStatus::Available && !is_latest_ignored {
+                        let ver_raw = snap
+                            .app_update
+                            .latest_version
+                            .as_deref()
+                            .or(snap.app_update.release_tag.as_deref())
+                            .unwrap_or("")
+                            .trim()
+                            .trim_start_matches('v');
+                        Some(if i18n.is_zh() {
+                            if ver_raw.is_empty() {
+                                "发现新版本".to_string()
+                            } else {
+                                format!("新版本 v{ver_raw}")
+                            }
+                        } else if ver_raw.is_empty() {
+                            "Update Ready".to_string()
+                        } else {
+                            format!("Update v{ver_raw}")
+                        })
+                    } else {
+                        None
+                    };
 
                 // Left zone: Current page title + Command Palette trigger capsule + optional update pill
                 let mut left_ui = ui.new_child(
@@ -1063,15 +1128,15 @@ impl ClashPartyNativeApp {
                         left_ui.add_space(8.0);
                         let max_pill_w = (rem - 8.0).max(50.0);
                         let tip = if i18n.is_zh() {
-                            "前往设置查看并更新应用"
+                            "查看新版本更新内容"
                         } else {
-                            "Open Settings to view and install update"
+                            "View release notes and update"
                         };
                         if render_update_available_pill(&mut left_ui, label, max_pill_w, &palette)
                             .on_hover_text(tip)
                             .clicked()
                         {
-                            self.current_page = NavPage::Settings;
+                            self.update_modal_open = true;
                         }
                     }
                 }
@@ -1440,6 +1505,604 @@ impl ClashPartyNativeApp {
         }
     }
 
+    fn render_update_modal(&mut self, ctx: &egui::Context, snap: &UiSnapshot, i18n: I18n) {
+        if !self.update_modal_open {
+            return;
+        }
+        let palette = self.palette;
+        let upd = &snap.app_update;
+        let is_zh = i18n.is_zh();
+        let cur_ver = {
+            let v = snap.display_version.trim().trim_start_matches('v');
+            if v.is_empty() {
+                "current".to_string()
+            } else {
+                format!("v{v}")
+            }
+        };
+        let raw_latest = upd
+            .latest_version
+            .as_deref()
+            .or(upd.release_tag.as_deref())
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('v');
+        let latest_ver_display = if raw_latest.is_empty() {
+            if is_zh {
+                "新版本".to_string()
+            } else {
+                "New Version".to_string()
+            }
+        } else {
+            format!("v{raw_latest}")
+        };
+
+        let esc_pressed = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let screen = ctx.available_rect();
+        let modal_w = (screen.width() - 40.0).clamp(320.0, 520.0);
+        let max_notes_h = (screen.height() - 290.0).clamp(120.0, 300.0);
+
+        // Translucent backdrop scrim
+        let scrim_resp = egui::Area::new(Id::new("cp_update_modal_scrim"))
+            .order(Order::Foreground)
+            .movable(false)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(
+                        palette.text_primary.r(),
+                        palette.text_primary.g(),
+                        palette.text_primary.b(),
+                        if palette.is_dark { 115 } else { 58 },
+                    ),
+                );
+                resp
+            })
+            .inner;
+
+        let mut close_skip = esc_pressed || scrim_resp.clicked();
+        let mut ignore_version = false;
+        let mut start_download = false;
+        let mut open_release_page = false;
+        let mut open_settings = false;
+        let mut retry_check = false;
+
+        let title = match upd.status {
+            AppUpdateStatus::Downloading => {
+                if is_zh {
+                    "正在下载更新"
+                } else {
+                    "Downloading Update"
+                }
+            }
+            AppUpdateStatus::Verifying => {
+                if is_zh {
+                    "正在校验安装包"
+                } else {
+                    "Verifying Installer"
+                }
+            }
+            AppUpdateStatus::Installing => {
+                if is_zh {
+                    "正在启动安装"
+                } else {
+                    "Starting Installer"
+                }
+            }
+            AppUpdateStatus::ReadyManual => {
+                if is_zh {
+                    "更新包已就绪"
+                } else {
+                    "Update Ready"
+                }
+            }
+            AppUpdateStatus::Error => {
+                if is_zh {
+                    "更新失败"
+                } else {
+                    "Update Failed"
+                }
+            }
+            _ => {
+                if is_zh {
+                    "发现新版本"
+                } else {
+                    "Update Available"
+                }
+            }
+        };
+
+        let badge_icon = match upd.status {
+            AppUpdateStatus::ReadyManual => VectorIcon::CheckCircle,
+            AppUpdateStatus::Error => VectorIcon::AlertTriangle,
+            AppUpdateStatus::Downloading
+            | AppUpdateStatus::Verifying
+            | AppUpdateStatus::Installing => VectorIcon::Download,
+            _ => VectorIcon::Sparkle,
+        };
+        let badge_triad = match upd.status {
+            AppUpdateStatus::ReadyManual => palette.mint,
+            AppUpdateStatus::Error => palette.sakura,
+            AppUpdateStatus::Downloading
+            | AppUpdateStatus::Verifying
+            | AppUpdateStatus::Installing => palette.sky,
+            _ => palette.lavender,
+        };
+
+        egui::Area::new(Id::new("cp_update_modal_card"))
+            .order(Order::Foreground)
+            .movable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(palette.bg_panel)
+                    .stroke(Stroke::new(1.0_f32, palette.border_strong))
+                    .corner_radius(CornerRadius::same(16))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 10],
+                        blur: 28,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if palette.is_dark { 110 } else { 32 }),
+                    })
+                    .inner_margin(Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w);
+                        ui.spacing_mut().item_spacing.y = 12.0;
+
+                        // Header row: pastel icon badge + title + version/date pills + close button
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let (badge_rect, _) =
+                                ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
+                            ui.painter().circle(
+                                badge_rect.center(),
+                                19.0,
+                                badge_triad.wash,
+                                Stroke::new(1.0_f32, badge_triad.border),
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(badge_rect.center(), vec2(18.0, 18.0)),
+                                badge_icon,
+                                badge_triad.ink,
+                            );
+
+                            let text_w = (modal_w - 38.0 - 28.0 - 20.0).max(120.0);
+                            ui.vertical(|ui| {
+                                ui.set_width(text_w);
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.label(
+                                    RichText::new(title)
+                                        .size(FONT_TITLE + 1.0)
+                                        .strong()
+                                        .color(palette.text_primary),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                    macaron_pill_badge(
+                                        ui,
+                                        &format!("{cur_ver} -> {latest_ver_display}"),
+                                        palette.lavender,
+                                    );
+                                    if let Some(ref dt) = upd.release_date {
+                                        if !dt.trim().is_empty() {
+                                            macaron_pill_badge(ui, dt.trim(), palette.mint);
+                                        }
+                                    }
+                                });
+                            });
+
+                            let (close_rect, close_resp) =
+                                ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                            if close_resp.hovered() {
+                                ui.painter().circle_filled(
+                                    close_rect.center(),
+                                    13.0,
+                                    palette.bg_card_hover,
+                                );
+                            }
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(close_rect.center(), vec2(13.0, 13.0)),
+                                VectorIcon::Close,
+                                if close_resp.hovered() {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_muted
+                                },
+                            );
+                            if close_resp
+                                .on_hover_text(if is_zh { "跳过本次提醒" } else { "Skip for now" })
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                close_skip = true;
+                            }
+                        });
+
+                        if let Some(ref asset) = upd.asset_name {
+                            let asset_txt = if upd.asset_size > 0 {
+                                format!("{asset}  ({})", format_bytes(upd.asset_size))
+                            } else {
+                                asset.clone()
+                            };
+                            ui.label(
+                                RichText::new(asset_txt)
+                                    .size(FONT_MICRO)
+                                    .monospace()
+                                    .color(palette.text_muted),
+                            );
+                        }
+
+                        // Status banner for active download / verify / install / ready / error states
+                        match upd.status {
+                            AppUpdateStatus::Downloading
+                            | AppUpdateStatus::Verifying
+                            | AppUpdateStatus::Installing => {
+                                let ratio = if upd.asset_size > 0 {
+                                    (upd.downloaded_bytes as f32 / upd.asset_size as f32)
+                                        .clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let status_line = upd
+                                    .status_message
+                                    .as_deref()
+                                    .unwrap_or(if is_zh {
+                                        "正在处理更新..."
+                                    } else {
+                                        "Processing update..."
+                                    });
+                                Frame::new()
+                                    .fill(palette.sky.wash)
+                                    .stroke(Stroke::new(1.0_f32, palette.sky.border))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        ui.label(
+                                            RichText::new(status_line)
+                                                .size(FONT_CAPTION)
+                                                .strong()
+                                                .color(palette.sky.ink),
+                                        );
+                                        if upd.status == AppUpdateStatus::Downloading {
+                                            let bar = egui::ProgressBar::new(ratio)
+                                                .desired_height(8.0)
+                                                .corner_radius(CornerRadius::same(4))
+                                                .fill(palette.sky.ink)
+                                                .text(if upd.asset_size > 0 {
+                                                    format!(
+                                                        "{} / {} ({:.0}%)",
+                                                        format_bytes(upd.downloaded_bytes),
+                                                        format_bytes(upd.asset_size),
+                                                        ratio * 100.0
+                                                    )
+                                                } else {
+                                                    format_bytes(upd.downloaded_bytes)
+                                                });
+                                            ui.add(bar);
+                                        }
+                                    });
+                            }
+                            AppUpdateStatus::ReadyManual => {
+                                Frame::new()
+                                    .fill(palette.mint.wash)
+                                    .stroke(Stroke::new(1.0_f32, palette.mint.border))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(
+                                                upd.status_message.as_deref().unwrap_or(if is_zh {
+                                                    "安装包已下载并校验完成，请前往设置打开安装。"
+                                                } else {
+                                                    "Installer verified. Open Settings to install."
+                                                }),
+                                            )
+                                            .size(FONT_CAPTION)
+                                            .color(palette.mint.ink),
+                                        );
+                                    });
+                            }
+                            AppUpdateStatus::Error => {
+                                Frame::new()
+                                    .fill(palette.sakura.wash)
+                                    .stroke(Stroke::new(1.0_f32, palette.sakura.border))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(
+                                                upd.last_error.as_deref().unwrap_or(if is_zh {
+                                                    "更新失败，请检查网络或镜像设置后重试。"
+                                                } else {
+                                                    "Update failed. Check network or mirror settings."
+                                                }),
+                                            )
+                                            .size(FONT_CAPTION)
+                                            .color(palette.sakura.ink),
+                                        );
+                                    });
+                            }
+                            _ => {}
+                        }
+
+                        // Scrollable release notes card
+                        Frame::new()
+                            .fill(palette.bg_card)
+                            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(14, 12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ScrollArea::vertical()
+                                    .id_salt("cp_update_modal_notes_scroll")
+                                    .max_height(max_notes_h)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        if let Some(ref notes) = upd.release_notes {
+                                            render_release_notes_lite(ui, notes, &palette);
+                                        } else {
+                                            ui.label(
+                                                RichText::new(if is_zh {
+                                                    "暂未获取到更新说明，可点击下方「发布页」在浏览器查看完整更新日志。"
+                                                } else {
+                                                    "Release notes are unavailable right now. Click Release Page below to view full details on GitHub."
+                                                })
+                                                .size(FONT_BODY)
+                                                .color(palette.text_muted),
+                                            );
+                                        }
+                                    });
+                            });
+
+                        // Footer action bar (pure left-to-right, zero reverse horizontal layout)
+                        let footer_w = ui.available_width();
+                        let footer_h = CONTROL_HEIGHT;
+                        let (footer_rect, _) =
+                            ui.allocate_exact_size(vec2(footer_w, footer_h), Sense::hover());
+                        let left_rect = Rect::from_min_size(
+                            footer_rect.min,
+                            vec2((footer_w * 0.45).max(110.0), footer_h),
+                        );
+                        let right_rect = Rect::from_min_max(
+                            pos2(left_rect.right() + 8.0, footer_rect.top()),
+                            footer_rect.max,
+                        );
+
+                        let mut left_ui = ui.new_child(
+                            UiBuilder::new()
+                                .id_salt("cp_update_modal_footer_left")
+                                .max_rect(left_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        left_ui.spacing_mut().item_spacing.x = 12.0;
+
+                        let mut right_ui = ui.new_child(
+                            UiBuilder::new()
+                                .id_salt("cp_update_modal_footer_right")
+                                .max_rect(right_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        right_ui.spacing_mut().item_spacing.x = 8.0;
+
+                        match upd.status {
+                            AppUpdateStatus::Available => {
+                                if left_ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(if is_zh {
+                                                "忽略该版本"
+                                            } else {
+                                                "Ignore Version"
+                                            })
+                                            .size(FONT_CAPTION)
+                                            .color(palette.text_muted),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    ignore_version = true;
+                                }
+                                if left_ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(if is_zh {
+                                                "发布页"
+                                            } else {
+                                                "Release Page"
+                                            })
+                                            .size(FONT_CAPTION)
+                                            .color(palette.accent_primary),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    open_release_page = true;
+                                }
+
+                                let skip_lbl = if is_zh { "跳过" } else { "Skip" };
+                                let upd_lbl = if is_zh { "立即更新" } else { "Update Now" };
+                                let skip_w = measure_plain_btn_w(&right_ui, skip_lbl, false);
+                                let upd_w = measure_plain_btn_w(&right_ui, upd_lbl, true);
+                                let pad = (right_ui.available_width() - skip_w - 8.0 - upd_w).max(0.0);
+                                right_ui.add_space(pad);
+                                if icon_secondary_button(&mut right_ui, None, skip_lbl, &palette)
+                                    .clicked()
+                                {
+                                    close_skip = true;
+                                }
+                                if icon_primary_button(
+                                    &mut right_ui,
+                                    Some(VectorIcon::Download),
+                                    upd_lbl,
+                                    &palette,
+                                )
+                                .clicked()
+                                {
+                                    start_download = true;
+                                }
+                            }
+                            AppUpdateStatus::Downloading
+                            | AppUpdateStatus::Verifying
+                            | AppUpdateStatus::Installing => {
+                                let bg_lbl = if is_zh {
+                                    "后台继续"
+                                } else {
+                                    "Run in Background"
+                                };
+                                let bg_w = measure_plain_btn_w(&right_ui, bg_lbl, false);
+                                let pad = (right_ui.available_width() - bg_w).max(0.0);
+                                right_ui.add_space(pad);
+                                if icon_secondary_button(&mut right_ui, None, bg_lbl, &palette)
+                                    .clicked()
+                                {
+                                    close_skip = true;
+                                }
+                            }
+                            AppUpdateStatus::ReadyManual => {
+                                if left_ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(if is_zh {
+                                                "发布页"
+                                            } else {
+                                                "Release Page"
+                                            })
+                                            .size(FONT_CAPTION)
+                                            .color(palette.accent_primary),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    open_release_page = true;
+                                }
+                                let close_lbl = if is_zh { "关闭" } else { "Close" };
+                                let set_lbl = if is_zh {
+                                    "前往设置"
+                                } else {
+                                    "Open Settings"
+                                };
+                                let close_w = measure_plain_btn_w(&right_ui, close_lbl, false);
+                                let set_w = measure_plain_btn_w(&right_ui, set_lbl, true);
+                                let pad =
+                                    (right_ui.available_width() - close_w - 8.0 - set_w).max(0.0);
+                                right_ui.add_space(pad);
+                                if icon_secondary_button(&mut right_ui, None, close_lbl, &palette)
+                                    .clicked()
+                                {
+                                    close_skip = true;
+                                }
+                                if icon_primary_button(
+                                    &mut right_ui,
+                                    Some(VectorIcon::Sliders),
+                                    set_lbl,
+                                    &palette,
+                                )
+                                .clicked()
+                                {
+                                    open_settings = true;
+                                }
+                            }
+                            AppUpdateStatus::Error => {
+                                if left_ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(if is_zh {
+                                                "发布页"
+                                            } else {
+                                                "Release Page"
+                                            })
+                                            .size(FONT_CAPTION)
+                                            .color(palette.accent_primary),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    open_release_page = true;
+                                }
+                                let close_lbl = if is_zh { "关闭" } else { "Close" };
+                                let retry_lbl = if is_zh { "重试" } else { "Retry" };
+                                let close_w = measure_plain_btn_w(&right_ui, close_lbl, false);
+                                let retry_w = measure_plain_btn_w(&right_ui, retry_lbl, true);
+                                let pad =
+                                    (right_ui.available_width() - close_w - 8.0 - retry_w).max(0.0);
+                                right_ui.add_space(pad);
+                                if icon_secondary_button(&mut right_ui, None, close_lbl, &palette)
+                                    .clicked()
+                                {
+                                    close_skip = true;
+                                }
+                                if icon_primary_button(
+                                    &mut right_ui,
+                                    Some(VectorIcon::Refresh),
+                                    retry_lbl,
+                                    &palette,
+                                )
+                                .clicked()
+                                {
+                                    retry_check = true;
+                                }
+                            }
+                            _ => {
+                                let close_lbl = if is_zh { "关闭" } else { "Close" };
+                                let close_w = measure_plain_btn_w(&right_ui, close_lbl, false);
+                                let pad = (right_ui.available_width() - close_w).max(0.0);
+                                right_ui.add_space(pad);
+                                if icon_secondary_button(&mut right_ui, None, close_lbl, &palette)
+                                    .clicked()
+                                {
+                                    close_skip = true;
+                                }
+                            }
+                        }
+                    });
+            });
+
+        if open_release_page {
+            let _ = self.cmd_tx.send(CoreCommand::OpenReleasePage);
+        }
+        if start_download {
+            let _ = self.cmd_tx.send(CoreCommand::DownloadAndInstallAppUpdate);
+        }
+        if retry_check {
+            let _ = self
+                .cmd_tx
+                .send(CoreCommand::CheckAppUpdate { manual: true });
+        }
+        if open_settings {
+            self.current_page = NavPage::Settings;
+            self.update_modal_open = false;
+        } else if ignore_version {
+            if !raw_latest.is_empty() {
+                if let Some(mut w) = self.snapshot.try_write() {
+                    w.app_config.ignored_update_version = raw_latest.to_string();
+                }
+                let _ = self.cmd_tx.send(CoreCommand::IgnoreUpdateVersion(Some(
+                    raw_latest.to_string(),
+                )));
+            }
+            self.update_modal_open = false;
+        } else if close_skip {
+            self.update_modal_open = false;
+        }
+    }
+
     fn render_toasts(&mut self, ctx: &egui::Context, snap: &UiSnapshot) {
         let now_ms = current_unix_ms();
         let palette = self.palette;
@@ -1737,13 +2400,27 @@ impl eframe::App for ClashPartyNativeApp {
             self.render_frameless_resize_borders(ctx, is_maximized);
         }
 
+        // Auto-open the update dialog when a check finds an update (held back while hidden to tray)
+        if !self.hidden_to_tray
+            && snap.app_update.popup_seq > self.seen_update_popup_seq
+            && snap.app_update.status == AppUpdateStatus::Available
+        {
+            self.seen_update_popup_seq = snap.app_update.popup_seq;
+            self.update_modal_open = true;
+        }
+
+        // Update available / release notes modal dialog
+        self.render_update_modal(ctx, &snap, i18n);
+
         // Bottom-right auto-dismissing Toast notification stack
         self.render_toasts(ctx, &snap);
 
         // Gentle 1s heartbeat only while live-telemetry pages, secondary viewports, or toasts are active
         let has_toasts = !snap.toasts.is_empty() || self.local_toast.is_some();
+        let checking_update = snap.app_update.status == AppUpdateStatus::Checking;
         if (!self.hidden_to_tray
             && (has_toasts
+                || checking_update
                 || matches!(
                     self.current_page,
                     NavPage::Connections
@@ -1756,8 +2433,399 @@ impl eframe::App for ClashPartyNativeApp {
                 snap.app_config.show_floating_window,
             )
         {
-            ctx.request_repaint_after(Duration::from_millis(1000));
+            ctx.request_repaint_after(Duration::from_millis(if checking_update {
+                if snap.app_config.disable_animations {
+                    250
+                } else {
+                    32
+                }
+            } else {
+                1000
+            }));
         }
+    }
+}
+
+fn paint_rotated_update_arrows(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    angle: f32,
+    color: Color32,
+) {
+    let stroke = Stroke::new((radius * 0.22).clamp(1.25, 1.85), color);
+    let arc_count = 10usize;
+    for base in [0.0_f32, std::f32::consts::PI] {
+        let start = base + angle + 0.35;
+        let end = base + angle + std::f32::consts::PI - 0.55;
+        let pts: Vec<Pos2> = (0..=arc_count)
+            .map(|i| {
+                let t = start + (end - start) * (i as f32 / arc_count as f32);
+                pos2(center.x + radius * t.cos(), center.y + radius * t.sin())
+            })
+            .collect();
+        if let Some(&tip) = pts.last() {
+            let tangent = end + std::f32::consts::FRAC_PI_2;
+            let wing = radius * 0.44;
+            let left = pos2(
+                tip.x - wing * (tangent - 0.72).cos(),
+                tip.y - wing * (tangent - 0.72).sin(),
+            );
+            let right = pos2(
+                tip.x - wing * (tangent + 0.72).cos(),
+                tip.y - wing * (tangent + 0.72).sin(),
+            );
+            painter.add(Shape::line(pts, stroke));
+            painter.add(Shape::line(vec![left, tip, right], stroke));
+        }
+    }
+}
+
+fn format_update_checked_ago(last_ms: u64, is_zh: bool) -> Option<String> {
+    if last_ms == 0 {
+        return None;
+    }
+    let now_ms = current_unix_ms();
+    let elapsed_s = now_ms.saturating_sub(last_ms) / 1000;
+    Some(if elapsed_s < 60 {
+        if is_zh {
+            "刚刚检查".to_string()
+        } else {
+            "Checked just now".to_string()
+        }
+    } else if elapsed_s < 3600 {
+        let mins = elapsed_s / 60;
+        if is_zh {
+            format!("{mins} 分钟前检查")
+        } else {
+            format!("Checked {mins}m ago")
+        }
+    } else {
+        let hrs = elapsed_s / 3600;
+        if is_zh {
+            format!("{hrs} 小时前检查")
+        } else {
+            format!("Checked {hrs}h ago")
+        }
+    })
+}
+
+fn render_brand_update_button(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    rect: Rect,
+    snap: &UiSnapshot,
+    palette: &ThemePalette,
+    i18n: I18n,
+) -> egui::Response {
+    let is_zh = i18n.is_zh();
+    let upd = &snap.app_update;
+    let is_ignored_avail = {
+        let ig = snap
+            .app_config
+            .ignored_update_version
+            .trim()
+            .trim_start_matches('v');
+        let lv = upd
+            .latest_version
+            .as_deref()
+            .or(upd.release_tag.as_deref())
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('v');
+        upd.status == AppUpdateStatus::Available && !ig.is_empty() && ig.eq_ignore_ascii_case(lv)
+    };
+    let resp = ui.interact(rect, Id::new("cp_brand_check_update_btn"), Sense::click());
+    let hovered = resp.hovered() || resp.has_focus();
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let center = rect.center();
+        let radius = rect.width().min(rect.height()) * 0.5;
+
+        let (bg, border, icon_col) = match upd.status {
+            AppUpdateStatus::Available if !is_ignored_avail => (
+                if hovered {
+                    tint_fill(palette.lavender.ink, 0.22)
+                } else {
+                    palette.lavender.wash
+                },
+                palette.lavender.border,
+                palette.lavender.ink,
+            ),
+            AppUpdateStatus::Checking => (
+                palette.lavender.wash,
+                palette.lavender.border,
+                palette.lavender.ink,
+            ),
+            AppUpdateStatus::Downloading
+            | AppUpdateStatus::Verifying
+            | AppUpdateStatus::Installing => {
+                (palette.sky.wash, palette.sky.border, palette.sky.ink)
+            }
+            AppUpdateStatus::ReadyManual => {
+                (palette.mint.wash, palette.mint.border, palette.mint.ink)
+            }
+            AppUpdateStatus::Error => (
+                if hovered {
+                    palette.sakura.wash
+                } else {
+                    Color32::TRANSPARENT
+                },
+                if hovered {
+                    palette.sakura.border
+                } else {
+                    Color32::TRANSPARENT
+                },
+                palette.sakura.ink,
+            ),
+            AppUpdateStatus::Idle | AppUpdateStatus::UpToDate | AppUpdateStatus::Available => (
+                if hovered {
+                    palette.bg_card_hover
+                } else {
+                    tint_fill(palette.sky.ink, 0.06)
+                },
+                if hovered {
+                    palette.border_strong
+                } else {
+                    Color32::TRANSPARENT
+                },
+                if hovered {
+                    palette.accent_primary
+                } else {
+                    palette.text_muted
+                },
+            ),
+        };
+
+        painter.circle(center, radius, bg, Stroke::new(1.0_f32, border));
+
+        match upd.status {
+            AppUpdateStatus::Available if !is_ignored_avail => {
+                paint_icon(
+                    painter,
+                    Rect::from_center_size(center, vec2(12.5, 12.5)),
+                    VectorIcon::Download,
+                    icon_col,
+                );
+                let dot_pos = pos2(rect.right() - 4.0, rect.top() + 4.0);
+                painter.circle(
+                    dot_pos,
+                    3.6,
+                    palette.sakura.ink,
+                    Stroke::new(1.2_f32, palette.bg_sidebar),
+                );
+            }
+            AppUpdateStatus::Checking => {
+                let angle = if snap.app_config.disable_animations {
+                    0.0
+                } else {
+                    (ctx.input(|i| i.time) as f32 * 5.2) % std::f32::consts::TAU
+                };
+                paint_rotated_update_arrows(painter, center, 6.2, angle, icon_col);
+            }
+            AppUpdateStatus::Downloading
+            | AppUpdateStatus::Verifying
+            | AppUpdateStatus::Installing => {
+                let ratio = if upd.asset_size > 0 {
+                    (upd.downloaded_bytes as f32 / upd.asset_size as f32).clamp(0.08, 1.0)
+                } else {
+                    0.35
+                };
+                let start = -std::f32::consts::FRAC_PI_2;
+                let end = start + std::f32::consts::TAU * ratio;
+                let ring_pts: Vec<Pos2> = (0..=20)
+                    .map(|i| {
+                        let t = start + (end - start) * (i as f32 / 20.0);
+                        pos2(
+                            center.x + (radius - 1.5) * t.cos(),
+                            center.y + (radius - 1.5) * t.sin(),
+                        )
+                    })
+                    .collect();
+                painter.add(Shape::line(ring_pts, Stroke::new(2.0_f32, palette.sky.ink)));
+                paint_icon(
+                    painter,
+                    Rect::from_center_size(center, vec2(11.5, 11.5)),
+                    VectorIcon::Download,
+                    icon_col,
+                );
+            }
+            AppUpdateStatus::ReadyManual => {
+                paint_icon(
+                    painter,
+                    Rect::from_center_size(center, vec2(13.0, 13.0)),
+                    VectorIcon::CheckCircle,
+                    icon_col,
+                );
+            }
+            _ => {
+                paint_rotated_update_arrows(painter, center, 6.0, 0.0, icon_col);
+            }
+        }
+    }
+
+    let ago = format_update_checked_ago(upd.last_checked_unix_ms, is_zh);
+    let tip = match upd.status {
+        AppUpdateStatus::Checking => {
+            if is_zh {
+                "正在检查更新...".to_string()
+            } else {
+                "Checking for updates...".to_string()
+            }
+        }
+        AppUpdateStatus::Available => {
+            let ver = upd
+                .latest_version
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('v');
+            if is_zh {
+                if ver.is_empty() {
+                    "发现新版本，点击查看更新内容".to_string()
+                } else {
+                    format!("发现新版本 v{ver}，点击查看更新内容")
+                }
+            } else if ver.is_empty() {
+                "Update available. Click to view release notes".to_string()
+            } else {
+                format!("Update v{ver} available. Click to view release notes")
+            }
+        }
+        AppUpdateStatus::Downloading | AppUpdateStatus::Verifying | AppUpdateStatus::Installing => {
+            if is_zh {
+                "正在更新，点击查看进度".to_string()
+            } else {
+                "Update in progress. Click to view details".to_string()
+            }
+        }
+        AppUpdateStatus::ReadyManual => {
+            if is_zh {
+                "更新包已就绪，点击查看".to_string()
+            } else {
+                "Update package ready. Click to view".to_string()
+            }
+        }
+        AppUpdateStatus::Error => {
+            if is_zh {
+                "上次检查更新失败，点击重试".to_string()
+            } else {
+                "Last update check failed. Click to retry".to_string()
+            }
+        }
+        AppUpdateStatus::UpToDate => {
+            let base = if is_zh {
+                "当前已是最新版本，点击重新检查"
+            } else {
+                "Up to date. Click to check again"
+            };
+            match ago {
+                Some(a) => format!("{base} ({a})"),
+                None => base.to_string(),
+            }
+        }
+        AppUpdateStatus::Idle => {
+            let base = if is_zh {
+                "检查更新"
+            } else {
+                "Check for updates"
+            };
+            match ago {
+                Some(a) => format!("{base} ({a})"),
+                None => base.to_string(),
+            }
+        }
+    };
+
+    resp.on_hover_text(tip)
+        .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn measure_plain_btn_w(ui: &Ui, label: &str, with_icon: bool) -> f32 {
+    let text_w = WidgetText::from(RichText::new(label).size(FONT_CAPTION).strong())
+        .into_galley(
+            ui,
+            Some(TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Button,
+        )
+        .size()
+        .x
+        .ceil();
+    text_w + 26.0 + if with_icon { 18.0 } else { 0.0 }
+}
+
+fn strip_inline_md(line: &str) -> String {
+    line.replace("**", "").replace('`', "")
+}
+
+fn render_release_notes_lite(ui: &mut Ui, raw: &str, palette: &ThemePalette) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            ui.add_space(4.0);
+            continue;
+        }
+        if let Some(h) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(strip_inline_md(h.trim()))
+                    .size(FONT_BODY)
+                    .strong()
+                    .color(palette.text_primary),
+            );
+            continue;
+        }
+        if let Some(bullet) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            let clean = strip_inline_md(bullet.trim());
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 15.0), Sense::hover());
+                ui.painter().circle_filled(
+                    pos2(dot_rect.center().x, dot_rect.top() + 8.0),
+                    2.5,
+                    palette.lavender.ink,
+                );
+                if let Some((prefix, rest)) = bullet.trim().split_once("**：") {
+                    let prefix_clean = prefix.trim_start_matches("**").trim();
+                    let rest_clean = strip_inline_md(rest.trim());
+                    ui.label(
+                        RichText::new(format!("{prefix_clean}：{rest_clean}"))
+                            .size(FONT_CAPTION)
+                            .color(palette.text_secondary),
+                    );
+                } else if let Some((prefix, rest)) = bullet.trim().split_once("**:") {
+                    let prefix_clean = prefix.trim_start_matches("**").trim();
+                    let rest_clean = strip_inline_md(rest.trim());
+                    ui.label(
+                        RichText::new(format!("{prefix_clean}: {rest_clean}"))
+                            .size(FONT_CAPTION)
+                            .color(palette.text_secondary),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(clean)
+                            .size(FONT_CAPTION)
+                            .color(palette.text_secondary),
+                    );
+                }
+            });
+            continue;
+        }
+        ui.label(
+            RichText::new(strip_inline_md(trimmed))
+                .size(FONT_CAPTION)
+                .color(palette.text_secondary),
+        );
     }
 }
 
@@ -2880,6 +3948,8 @@ items:
             settings_view: SettingsViewState::default(),
             dismissed_toast_ids: HashSet::new(),
             local_toast: None,
+            update_modal_open: false,
+            seen_update_popup_seq: 0,
         };
 
         let pages = [
@@ -2990,6 +4060,8 @@ items:
             settings_view: SettingsViewState::default(),
             dismissed_toast_ids: HashSet::new(),
             local_toast: None,
+            update_modal_open: false,
+            seen_update_popup_seq: 0,
         };
 
         // 1. Initial sync updates window chrome (native hook on macOS without stripping rounded
@@ -3165,6 +4237,8 @@ items:
             settings_view: SettingsViewState::default(),
             dismissed_toast_ids: HashSet::new(),
             local_toast: None,
+            update_modal_open: false,
+            seen_update_popup_seq: 0,
         };
 
         // Waking from minimized records `last_wake_at` and suppresses stale Frame-2 `is_minimized`
@@ -3336,6 +4410,8 @@ items:
             settings_view: SettingsViewState::default(),
             dismissed_toast_ids: HashSet::new(),
             local_toast: None,
+            update_modal_open: false,
+            seen_update_popup_seq: 0,
         };
 
         fn find_rect_by_height(shape: &Shape, target_h: f32) -> Option<Rect> {
@@ -3561,6 +4637,8 @@ items:
             settings_view: SettingsViewState::default(),
             dismissed_toast_ids: HashSet::new(),
             local_toast: None,
+            update_modal_open: false,
+            seen_update_popup_seq: 0,
         };
 
         // Closing main window to tray while desktop widget is enabled:
@@ -3683,6 +4761,8 @@ items:
             settings_view: SettingsViewState::default(),
             dismissed_toast_ids: HashSet::new(),
             local_toast: None,
+            update_modal_open: false,
+            seen_update_popup_seq: 0,
         };
 
         // 1. Hide with release_window_on_close = true purges CJK font atlas and arms 2-frame flush.
@@ -3773,6 +4853,8 @@ items:
             settings_view: SettingsViewState::default(),
             dismissed_toast_ids: HashSet::new(),
             local_toast: None,
+            update_modal_open: false,
+            seen_update_popup_seq: 0,
         };
 
         // 1. Close main window while Desktop Widget is open:
@@ -3925,6 +5007,100 @@ items:
             2,
             "external tray hide with active widget must trim main-window memory immediately"
         );
+    }
+
+    #[test]
+    fn update_modal_auto_opens_on_new_popup_seq_and_renders_cleanly() {
+        let ctx = egui::Context::default();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut snap = UiSnapshot {
+            display_version: "2.0.5.14".to_string(),
+            ..Default::default()
+        };
+        snap.app_update.status = AppUpdateStatus::Available;
+        snap.app_update.latest_version = Some("2.0.5.15".to_string());
+        snap.app_update.release_date = Some("2026-12-20".to_string());
+        snap.app_update.release_notes =
+            Some("### 更新内容\n\n- **新增**：定时检查更新与更新弹窗\n".to_string());
+        snap.app_update.asset_name = Some("clash-macaron-macos-2.0.5.15-arm64.dmg".to_string());
+        snap.app_update.asset_size = 88 * 1024 * 1024;
+        snap.app_update.popup_seq = 1;
+
+        let ctrl = Arc::new(HeadlessWinCtrl::new(true));
+        let mut app = ClashPartyNativeApp {
+            snapshot: Arc::new(RwLock::new(snap.clone())),
+            cmd_tx,
+            data_dir: PathBuf::from("/tmp/cp-test-update-modal"),
+            current_page: NavPage::Proxies,
+            palette: ThemePalette::for_dark_flag(false),
+            applied_theme_key: None,
+            last_use_window_frame: None,
+            floating_pill_was_visible: false,
+            floating_pill_layer_sync_frames: 0,
+            fonts_purged_for_hibernation: false,
+            hibernation_purge_level: HibernationPurgeLevel::None,
+            hibernation_purge_flush_frames: 0,
+            macos_pre_hibernate_size: None,
+            macos_pending_show_after_resize: false,
+            tray_available: true,
+            hidden_to_tray: false,
+            last_wake_at: None,
+            ui_hibernating: Arc::new(AtomicBool::new(false)),
+            win_ctrl: ctrl,
+            shutdown_dispatched: false,
+            desktop_widget: DesktopWidgetState::default(),
+            command_palette: CommandPaletteState::default(),
+            proxies_view: ProxiesViewState::default(),
+            profiles_view: ProfilesViewState::default(),
+            overrides_view: OverridesViewState::default(),
+            connections_view: ConnectionsViewState::default(),
+            rules_view: RulesViewState::default(),
+            network_view: NetworkViewState::default(),
+            traffic_logs_view: TrafficLogsViewState::default(),
+            settings_view: SettingsViewState::default(),
+            dismissed_toast_ids: HashSet::new(),
+            local_toast: None,
+            update_modal_open: false,
+            seen_update_popup_seq: 0,
+        };
+
+        // First frame simulates opening modal automatically when popup_seq advances while visible
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 680.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            let i18n = I18n::new(AppLanguage::ZhCn);
+            app.render_sidebar(ctx, &snap, i18n, false);
+            if !app.hidden_to_tray
+                && snap.app_update.popup_seq > app.seen_update_popup_seq
+                && snap.app_update.status == AppUpdateStatus::Available
+            {
+                app.seen_update_popup_seq = snap.app_update.popup_seq;
+                app.update_modal_open = true;
+            }
+            app.render_update_modal(ctx, &snap, i18n);
+        });
+        assert!(app.update_modal_open);
+        assert_eq!(app.seen_update_popup_seq, 1);
+
+        // Press Escape -> Skip closes modal without emitting IgnoreUpdateVersion
+        let esc_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 680.0))),
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc_input, |ctx| {
+            app.render_update_modal(ctx, &snap, I18n::new(AppLanguage::ZhCn));
+        });
+        assert!(!app.update_modal_open);
+        assert!(cmd_rx.try_recv().is_err());
     }
 
     #[test]

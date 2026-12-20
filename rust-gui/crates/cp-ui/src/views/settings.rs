@@ -16,8 +16,8 @@ use cp_types::{
     format_bytes, format_nameserver_policy_text, normalize_route_exclude_cidr,
     parse_nameserver_policy_text, AppLanguage, AppUpdateStatus, CoreCommand, CoreVariant,
     DesktopWidgetSize, FindProcessMode, MihomoDnsConfig, MihomoSnifferConfig, OpenDirTarget,
-    SmartCoreStrategy, SysProxyConfig, ThemeMode, TunConfig, UiSnapshot, DEFAULT_PAC_SCRIPT,
-    DEFAULT_PRIVATE_ROUTE_EXCLUDES,
+    SmartCoreStrategy, SysProxyConfig, ThemeMode, TunConfig, UiSnapshot, UpdateCheckInterval,
+    DEFAULT_PAC_SCRIPT, DEFAULT_PRIVATE_ROUTE_EXCLUDES,
 };
 use egui::{
     pos2, vec2, Align, ComboBox, CornerRadius, DragValue, Frame, Layout, Margin, RichText,
@@ -1982,32 +1982,88 @@ impl SettingsViewState {
             },
         );
 
-        let mut auto_check = snap.app_config.auto_check_update;
-        let mut auto_check_changed = false;
+        let cur_interval = if snap.app_config.auto_check_update {
+            snap.app_config.update_check_interval
+        } else {
+            UpdateCheckInterval::Never
+        };
+        let ignored_ver = snap
+            .app_config
+            .ignored_update_version
+            .trim()
+            .trim_start_matches('v')
+            .to_string();
 
         settings_group_card(ui, palette, |ui| {
-            settings_row(
-                ui,
-                "row_app_auto_update",
-                if i18n.is_zh() {
-                    "自动检查更新"
-                } else {
-                    "Auto-check updates"
-                },
-                Some(if i18n.is_zh() {
-                    "启动应用时在后台检查 GitHub 新版本发布"
-                } else {
-                    "Automatically check GitHub Releases for updates on startup"
-                }),
-                36.0,
-                false,
-                palette,
-                |ui| {
-                    if toggle_switch(ui, &mut auto_check, palette).changed() {
-                        auto_check_changed = true;
+            Frame::new()
+                .inner_margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
+
+                    render_title_and_subtitle(
+                        ui,
+                        if i18n.is_zh() {
+                            "检查更新频率"
+                        } else {
+                            "Update Check Interval"
+                        },
+                        Some(if i18n.is_zh() {
+                            "启动时及按选定频率在后台检查 GitHub 新版本；发现更新时弹出更新内容窗口"
+                        } else {
+                            "Checks GitHub Releases on startup and at the selected interval, showing a modal with release notes when an update is found"
+                        }),
+                        ui.available_width(),
+                        palette,
+                    );
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for &interval in UpdateCheckInterval::ALL {
+                            let lbl = if i18n.is_zh() {
+                                interval.label_zh()
+                            } else {
+                                interval.label_en()
+                            };
+                            let active = cur_interval == interval;
+                            if macaron_preset_chip(ui, lbl, active, palette).clicked() && !active {
+                                let auto_check = interval != UpdateCheckInterval::Never;
+                                if let Some(mut w) = snapshot_lock.try_write() {
+                                    w.app_config.update_check_interval = interval;
+                                    w.app_config.auto_check_update = auto_check;
+                                }
+                                let _ = cmd_tx.send(CoreCommand::SetUpdateCheckInterval(interval));
+                            }
+                        }
+                    });
+
+                    if !ignored_ver.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                            macaron_pill_badge(
+                                ui,
+                                &if i18n.is_zh() {
+                                    format!("已忽略 v{ignored_ver}")
+                                } else {
+                                    format!("Ignored v{ignored_ver}")
+                                },
+                                palette.peach,
+                            );
+                            let clear_lbl = if i18n.is_zh() {
+                                "取消忽略"
+                            } else {
+                                "Unignore"
+                            };
+                            if compact_ghost_button(ui, None, clear_lbl, palette).clicked() {
+                                if let Some(mut w) = snapshot_lock.try_write() {
+                                    w.app_config.ignored_update_version.clear();
+                                }
+                                let _ = cmd_tx.send(CoreCommand::IgnoreUpdateVersion(None));
+                            }
+                        });
                     }
-                },
-            );
+                });
+            wavy_divider(ui, palette);
 
             // GitHub Mirror / Proxy Presets + Editable Input + Apply
             let mirror_resp = Frame::new()
@@ -2530,12 +2586,6 @@ impl SettingsViewState {
                     }
                 });
         });
-
-        if auto_check_changed {
-            dispatch_updated_prefs(snap, snapshot_lock, cmd_tx, |cfg| {
-                cfg.auto_check_update = auto_check;
-            });
-        }
     }
 
     fn render_network_ports_section(

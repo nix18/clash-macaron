@@ -1227,6 +1227,14 @@ pub struct AppConfig {
     pub disable_app_log: bool,
     #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
     pub auto_check_update: bool,
+    #[serde(default, deserialize_with = "deserialize_update_check_interval")]
+    pub update_check_interval: UpdateCheckInterval,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub ignored_update_version: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub github_proxy: String,
     #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
@@ -1353,6 +1361,94 @@ fn deserialize_sider_width<'de, D: serde::Deserializer<'de>>(
         .unwrap_or_else(default_sider_width))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateCheckInterval {
+    #[default]
+    Hourly,
+    SixHours,
+    Daily,
+    Weekly,
+    Never,
+}
+
+impl UpdateCheckInterval {
+    pub const ALL: &'static [Self] = &[
+        Self::Hourly,
+        Self::SixHours,
+        Self::Daily,
+        Self::Weekly,
+        Self::Never,
+    ];
+
+    pub const fn as_duration(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Hourly => Some(std::time::Duration::from_secs(3600)),
+            Self::SixHours => Some(std::time::Duration::from_secs(6 * 3600)),
+            Self::Daily => Some(std::time::Duration::from_secs(24 * 3600)),
+            Self::Weekly => Some(std::time::Duration::from_secs(7 * 24 * 3600)),
+            Self::Never => None,
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Hourly => "每小时",
+            Self::SixHours => "每 6 小时",
+            Self::Daily => "每天",
+            Self::Weekly => "每周",
+            Self::Never => "永不检查",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Hourly => "Every hour",
+            Self::SixHours => "Every 6h",
+            Self::Daily => "Daily",
+            Self::Weekly => "Weekly",
+            Self::Never => "Never",
+        }
+    }
+}
+
+fn deserialize_update_check_interval<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<UpdateCheckInterval, D::Error> {
+    let raw = Option::<String>::deserialize(deserializer).unwrap_or(None);
+    Ok(match raw.as_deref().map(str::trim) {
+        Some(s)
+            if s.eq_ignore_ascii_case("6h")
+                || s.eq_ignore_ascii_case("six-hours")
+                || s.eq_ignore_ascii_case("six_hours") =>
+        {
+            UpdateCheckInterval::SixHours
+        }
+        Some(s)
+            if s.eq_ignore_ascii_case("1d")
+                || s.eq_ignore_ascii_case("24h")
+                || s.eq_ignore_ascii_case("daily") =>
+        {
+            UpdateCheckInterval::Daily
+        }
+        Some(s)
+            if s.eq_ignore_ascii_case("1w")
+                || s.eq_ignore_ascii_case("7d")
+                || s.eq_ignore_ascii_case("weekly") =>
+        {
+            UpdateCheckInterval::Weekly
+        }
+        Some(s)
+            if s.eq_ignore_ascii_case("never")
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("none") =>
+        {
+            UpdateCheckInterval::Never
+        }
+        _ => UpdateCheckInterval::Hourly,
+    })
+}
+
 fn deserialize_desktop_widget_size<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<DesktopWidgetSize, D::Error> {
@@ -1401,6 +1497,8 @@ impl Default for AppConfig {
             auto_close_connection_only_group: true,
             disable_app_log: false,
             auto_check_update: true,
+            update_check_interval: UpdateCheckInterval::Hourly,
+            ignored_update_version: String::new(),
             github_proxy: String::new(),
             spin_floating_icon: true,
             specific_core_version: None,
@@ -2279,6 +2377,7 @@ pub struct AppUpdateSnapshot {
     pub release_tag: Option<String>,
     pub release_date: Option<String>,
     pub release_url: Option<String>,
+    pub release_notes: Option<String>,
     pub asset_name: Option<String>,
     pub asset_size: u64,
     pub downloaded_bytes: u64,
@@ -2286,6 +2385,9 @@ pub struct AppUpdateSnapshot {
     pub sha256_verified: bool,
     pub status_message: Option<String>,
     pub last_error: Option<String>,
+    pub popup_seq: u64,
+    pub last_checked_unix_ms: u64,
+    pub last_check_was_manual: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -2645,6 +2747,8 @@ pub enum CoreCommand {
     CheckAppUpdate {
         manual: bool,
     },
+    SetUpdateCheckInterval(UpdateCheckInterval),
+    IgnoreUpdateVersion(Option<String>),
     DownloadAndInstallAppUpdate,
     OpenReleasePage,
     OpenDownloadedInstaller,
@@ -3276,5 +3380,42 @@ items:
         let decoded: MihomoDnsConfig =
             serde_yaml_ng::from_str(&yaml).expect("deserialize dns with policy");
         assert_eq!(decoded.nameserver_policy, policy);
+    }
+
+    #[test]
+    fn update_check_interval_yaml_aliases_and_ignored_version_roundtrip() {
+        let def_cfg: AppConfig = serde_yaml_ng::from_str("{}").expect("empty yaml defaults");
+        assert!(def_cfg.auto_check_update);
+        assert_eq!(def_cfg.update_check_interval, UpdateCheckInterval::Hourly);
+        assert!(def_cfg.ignored_update_version.is_empty());
+
+        for (raw, expected) in [
+            ("1h", UpdateCheckInterval::Hourly),
+            ("hourly", UpdateCheckInterval::Hourly),
+            ("6h", UpdateCheckInterval::SixHours),
+            ("six-hours", UpdateCheckInterval::SixHours),
+            ("1d", UpdateCheckInterval::Daily),
+            ("daily", UpdateCheckInterval::Daily),
+            ("1w", UpdateCheckInterval::Weekly),
+            ("weekly", UpdateCheckInterval::Weekly),
+            ("never", UpdateCheckInterval::Never),
+            ("unknown", UpdateCheckInterval::Hourly),
+        ] {
+            let y = format!("updateCheckInterval: {raw}\n");
+            let parsed: AppConfig = serde_yaml_ng::from_str(&y).expect("parse interval alias");
+            assert_eq!(parsed.update_check_interval, expected, "raw={raw}");
+        }
+
+        let cfg = AppConfig {
+            update_check_interval: UpdateCheckInterval::SixHours,
+            ignored_update_version: "2.0.5.15".to_string(),
+            ..Default::default()
+        };
+        let yaml = serde_yaml_ng::to_string(&cfg).expect("serialize app config");
+        assert!(yaml.contains("updateCheckInterval: six-hours"));
+        assert!(yaml.contains("ignoredUpdateVersion: 2.0.5.15"));
+        let decoded: AppConfig = serde_yaml_ng::from_str(&yaml).expect("roundtrip app config");
+        assert_eq!(decoded.update_check_interval, UpdateCheckInterval::SixHours);
+        assert_eq!(decoded.ignored_update_version, "2.0.5.15");
     }
 }

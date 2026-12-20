@@ -91,9 +91,16 @@ pub struct CheckedAppUpdate {
     pub manifest: LatestRustManifest,
     pub release_tag: String,
     pub release_url: String,
+    pub release_notes: Option<String>,
     pub is_newer: bool,
     pub asset: Option<ReleaseManifestFile>,
     pub asset_download_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseMeta {
+    #[serde(default)]
+    body: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1065,8 +1072,70 @@ fn build_asset_download_url(repo: &str, tag: &str, asset_url: &str) -> Result<St
     ))
 }
 
+/// Strips the bulky SHA-256 artifact checksum table from GitHub Release markdown so
+/// the update dialog shows concise human-readable notes.
+pub fn clean_release_notes_for_dialog(raw: &str) -> Option<String> {
+    let mut lines = Vec::new();
+    let mut prev_blank = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.starts_with("### 产物与校验")
+            || lower.starts_with("### artifacts")
+            || lower.starts_with("### checksums")
+        {
+            break;
+        }
+        if trimmed.is_empty() {
+            if !lines.is_empty() && !prev_blank {
+                lines.push(String::new());
+            }
+            prev_blank = true;
+        } else {
+            lines.push(line.trim_end().to_string());
+            prev_blank = false;
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    let joined = lines.join("\n").trim().to_string();
+    if joined.is_empty() {
+        return None;
+    }
+    const MAX_NOTES_CHARS: usize = 4000;
+    if joined.chars().count() > MAX_NOTES_CHARS {
+        let mut truncated: String = joined.chars().take(MAX_NOTES_CHARS).collect();
+        truncated.push_str("\n...");
+        Some(truncated)
+    } else {
+        Some(joined)
+    }
+}
+
+async fn fetch_release_notes(
+    repo: &str,
+    release_tag: &str,
+    net: &UpdaterNetworkConfig,
+) -> Option<String> {
+    let safe_repo = sanitize_release_repo(repo);
+    let safe_tag = validate_release_tag(release_tag).ok()?;
+    let api_url = format!("https://api.github.com/repos/{safe_repo}/releases/tags/{safe_tag}");
+    let raw_json = fetch_text_with_fallback(
+        &api_url,
+        net,
+        false,
+        Some("application/vnd.github+json"),
+        Duration::from_secs(10),
+    )
+    .await
+    .ok()?;
+    let meta: GitHubReleaseMeta = serde_json::from_str(&raw_json).ok()?;
+    clean_release_notes_for_dialog(&meta.body)
+}
+
 /// Checks `https://github.com/{release_repo}/releases/latest/download/latest-rust.yml`
-/// and resolves version comparison and current platform asset metadata.
+/// and resolves version comparison, platform asset metadata, and release notes.
 pub async fn check_app_update(
     release_repo: &str,
     current_display_version: &str,
@@ -1102,12 +1171,18 @@ pub async fn check_app_update(
         Some(a) => Some(build_asset_download_url(&repo, &release_tag, &a.url)?),
         None => None,
     };
+    let release_notes = if is_newer {
+        fetch_release_notes(&repo, &release_tag, net).await
+    } else {
+        None
+    };
 
     Ok(CheckedAppUpdate {
         release_repo: repo,
         manifest,
         release_tag,
         release_url,
+        release_notes,
         is_newer,
         asset,
         asset_download_url,
@@ -1658,5 +1733,28 @@ files:
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_release_notes_strips_checksum_table_and_truncates_utf8_safely() {
+        let raw = "\
+## Clash Macaron v2.0.5.15\n\n\n\
+### 更新内容\n\n\
+- **新增**：定时检查更新与更新弹窗\n\n\
+### 产物与校验 (SHA-256)\n\n\
+| 文件名 | 大小 | SHA-256 |\n\
+| `app.dmg` | 88 MB | `deadbeef` |\n";
+        let cleaned = clean_release_notes_for_dialog(raw).expect("notes retained");
+        assert!(cleaned.contains("定时检查更新与更新弹窗"));
+        assert!(!cleaned.contains("产物与校验"));
+        assert!(!cleaned.contains("deadbeef"));
+        assert!(!cleaned.contains("\n\n\n"));
+
+        assert!(clean_release_notes_for_dialog("   \n\n### 产物与校验 (SHA-256)\n| a |").is_none());
+
+        let long_cjk = "更新内容".repeat(1200);
+        let truncated = clean_release_notes_for_dialog(&long_cjk).expect("truncated notes");
+        assert!(truncated.ends_with("\n..."));
+        assert!(truncated.chars().count() <= 4005);
     }
 }
