@@ -458,9 +458,9 @@ async fn run_hidden_flush_sequence<F: FnMut() + Send>(
 }
 
 #[cfg(windows)]
-fn post_hidden_root_paint(hwnd_raw: isize) {
+fn post_hidden_root_paint(hwnd_raw: isize) -> bool {
     if hwnd_raw == 0 {
-        return;
+        return false;
     }
     let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
     // SAFETY: Queues an explicit non-blocking `WM_PAINT` directly to the owning UI thread's
@@ -469,8 +469,185 @@ fn post_hidden_root_paint(hwnd_raw: isize) {
     // without showing or focusing the hidden main window (zero visual flash).
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_PAINT};
-        let _ = PostMessageW(hwnd, WM_PAINT, 0, 0);
+        PostMessageW(hwnd, WM_PAINT, 0, 0) != 0
     }
+}
+
+#[cfg(windows)]
+static ROOT_MINIMIZE_ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+#[cfg(windows)]
+static ROOT_MINIMIZE_WAKER: OnceLock<Mutex<Option<std::sync::Weak<NativeWindowWaker>>>> =
+    OnceLock::new();
+
+#[cfg(windows)]
+unsafe extern "system" fn root_minimize_subclass_wnd_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, WM_NCDESTROY, WM_SIZE, WNDPROC,
+    };
+
+    let orig_raw = ROOT_MINIMIZE_ORIG_WNDPROC.load(Ordering::Acquire);
+    let orig_proc: WNDPROC = if orig_raw != 0 {
+        Some(std::mem::transmute::<
+            isize,
+            unsafe extern "system" fn(
+                windows_sys::Win32::Foundation::HWND,
+                u32,
+                windows_sys::Win32::Foundation::WPARAM,
+                windows_sys::Win32::Foundation::LPARAM,
+            ) -> windows_sys::Win32::Foundation::LRESULT,
+        >(orig_raw))
+    } else {
+        None
+    };
+
+    if msg == WM_NCDESTROY {
+        if orig_raw != 0 {
+            #[cfg(target_pointer_width = "64")]
+            {
+                let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                    hwnd,
+                    windows_sys::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
+                    orig_raw,
+                );
+            }
+            #[cfg(target_pointer_width = "32")]
+            {
+                let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongW(
+                    hwnd,
+                    windows_sys::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
+                    orig_raw as i32,
+                );
+            }
+            ROOT_MINIMIZE_ORIG_WNDPROC.store(0, Ordering::Release);
+        }
+        if let Some(slot) = ROOT_MINIMIZE_WAKER.get() {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        }
+    }
+
+    let result = if let Some(prev) = orig_proc {
+        CallWindowProcW(Some(prev), hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    };
+
+    // `WM_SIZE(SIZE_MINIMIZED)` is a non-queued (sent) message delivered directly to `WndProc`
+    // (bypassing `PeekMessageW` / `with_msg_hook`). Intercept it right after `winit` updates
+    // iconic state so any pending `WaitUntil` repaint timer or `RepaintNext` from `Resized(0, 0)`
+    // is immediately collapsed and drained via `WM_PAINT` back into `ControlFlow::Wait`.
+    if msg == WM_SIZE && wparam == WIN32_SIZE_MINIMIZED {
+        if let Some(waker) = ROOT_MINIMIZE_WAKER
+            .get()
+            .and_then(|slot| slot.lock().ok())
+            .and_then(|guard| guard.as_ref().and_then(std::sync::Weak::upgrade))
+        {
+            waker.on_win32_minimized();
+        }
+    }
+
+    result
+}
+
+#[cfg(windows)]
+fn install_win32_minimize_subclass(hwnd_raw: isize, waker: &Arc<NativeWindowWaker>) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let slot = ROOT_MINIMIZE_WAKER.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(Arc::downgrade(waker));
+    }
+    if ROOT_MINIMIZE_ORIG_WNDPROC.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
+    let new_proc = root_minimize_subclass_wnd_proc as *const () as isize;
+    // SAFETY: Subclasses the process's own main `winit` HWND on the UI thread, preserving the
+    // previous `WNDPROC` in `ROOT_MINIMIZE_ORIG_WNDPROC` and restoring it on `WM_NCDESTROY`.
+    let prev = unsafe {
+        #[cfg(target_pointer_width = "64")]
+        {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
+                new_proc,
+            )
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongW(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
+                new_proc as i32,
+            ) as isize
+        }
+    };
+    if prev != 0 && prev != new_proc {
+        ROOT_MINIMIZE_ORIG_WNDPROC.store(prev, Ordering::Release);
+    }
+}
+
+#[cfg(any(windows, test))]
+const WIN32_MSG_PAINT: u32 = 0x000F;
+#[cfg(any(windows, test))]
+const WIN32_MSG_INPUT: u32 = 0x00FF;
+#[cfg(windows)]
+const WIN32_SIZE_MINIMIZED: usize = 1;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Win32HiddenMsgDecision {
+    PassThrough,
+    Swallow,
+    PostCoalescedPaintAndPassThrough,
+}
+
+/// Pure Win32 `msg_hook` decision engine preventing `eframe 0.31` / `winit 0.30` from latching
+/// permanently into `ControlFlow::Poll` (100% of 1 core) when the root HWND is hidden (`SW_HIDE`)
+/// or minimized (`IsIconic`):
+/// - Swallows `WM_INPUT` (raw mouse motion; caller runs `DefWindowProcW` for `RIM_INPUT` cleanup)
+///   while no `eframe` window is visible, avoiding `eframe`'s initial `focused_viewport: Some(ROOT)`
+///   + `DeviceEvent::MouseMotion` trap.
+/// - Pairs any `Winit::WakeupMsg` (`UserEvent::RequestRepaint`) received while suppressed with a
+///   single coalesced `WM_PAINT` so `eframe` immediately drains `RedrawRequested` back to `Wait`.
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn decide_win32_hidden_msg(
+    msg_id: u32,
+    msg_hwnd: isize,
+    root_hwnd: isize,
+    root_suppressed: bool,
+    update_window_open: bool,
+    winit_wakeup_msg_id: u32,
+    hidden_paint_queued: &AtomicBool,
+) -> Win32HiddenMsgDecision {
+    if root_hwnd == 0 {
+        return Win32HiddenMsgDecision::PassThrough;
+    }
+    if msg_id == WIN32_MSG_PAINT && msg_hwnd == root_hwnd {
+        hidden_paint_queued.store(false, Ordering::Release);
+        return Win32HiddenMsgDecision::PassThrough;
+    }
+    if !root_suppressed || update_window_open {
+        return Win32HiddenMsgDecision::PassThrough;
+    }
+    if msg_id == WIN32_MSG_INPUT {
+        return Win32HiddenMsgDecision::Swallow;
+    }
+    if winit_wakeup_msg_id != 0
+        && msg_id == winit_wakeup_msg_id
+        && !hidden_paint_queued.swap(true, Ordering::AcqRel)
+    {
+        return Win32HiddenMsgDecision::PostCoalescedPaintAndPassThrough;
+    }
+    Win32HiddenMsgDecision::PassThrough
 }
 
 #[cfg(windows)]
@@ -2084,6 +2261,8 @@ struct NativeWindowWaker {
     tray_sync_pending: AtomicBool,
     last_widget_visible: AtomicBool,
     update_window_open: AtomicBool,
+    #[cfg(windows)]
+    hidden_paint_queued: AtomicBool,
     widget_ui_scale_bits: AtomicU32,
     rt_handle: Option<tokio::runtime::Handle>,
     snapshot: cp_ui::tray::SharedUiSnapshot,
@@ -2111,10 +2290,47 @@ impl NativeWindowWaker {
             tray_sync_pending: AtomicBool::new(false),
             last_widget_visible: AtomicBool::new(false),
             update_window_open: AtomicBool::new(false),
+            #[cfg(windows)]
+            hidden_paint_queued: AtomicBool::new(false),
             widget_ui_scale_bits: AtomicU32::new(1.0_f32.to_bits()),
             rt_handle,
             snapshot,
         }
+    }
+
+    #[cfg(windows)]
+    fn clear_hidden_paint_queued(&self) {
+        self.hidden_paint_queued.store(false, Ordering::Release);
+    }
+
+    /// On Windows, collapses any future `WaitUntil` repaint deadline stored in `eframe`'s
+    /// `windows_next_repaint_times[ROOT]` (e.g. a 1000ms telemetry/toast tick scheduled on the last
+    /// visible frame) down to `Instant::now()` via `ctx.request_repaint()` and immediately posts a
+    /// coalesced `WM_PAINT` so `eframe` pops the entry and returns cleanly to `ControlFlow::Wait`.
+    #[cfg(windows)]
+    fn collapse_pending_root_repaint_on_suppress(&self) {
+        let raw = self.hwnd_raw.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        if let Ok(guard) = self.egui_ctx.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+        if !self.hidden_paint_queued.swap(true, Ordering::AcqRel) && !post_hidden_root_paint(raw) {
+            self.hidden_paint_queued.store(false, Ordering::Release);
+        }
+    }
+
+    /// Called by the Win32 `WndProc` subclass right after `winit` handles a non-queued
+    /// `WM_SIZE(SIZE_MINIMIZED)` so any pre-minimize `WaitUntil` deadline or `RepaintNext` from
+    /// `Resized(0, 0)` is collapsed and drained back into `ControlFlow::Wait`.
+    #[cfg(windows)]
+    fn on_win32_minimized(&self) {
+        self.collapse_pending_root_repaint_on_suppress();
+        let trim_gen = self.trim_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.schedule_hidden_settle_and_trim(trim_gen, false, false);
     }
 
     fn is_main_window_hidden(&self) -> bool {
@@ -2220,7 +2436,7 @@ impl NativeWindowWaker {
                     Duration::from_millis(HIDDEN_FLUSH_FIRST_MS),
                     Duration::from_millis(HIDDEN_FLUSH_SECOND_DELTA_MS),
                     move || {
-                        post_hidden_root_paint(hwnd_for_fn.load(Ordering::Acquire));
+                        let _ = post_hidden_root_paint(hwnd_for_fn.load(Ordering::Acquire));
                     },
                 ));
             } else {
@@ -2238,7 +2454,7 @@ impl NativeWindowWaker {
                         ) {
                             return;
                         }
-                        post_hidden_root_paint(hwnd_ref.load(Ordering::Acquire));
+                        let _ = post_hidden_root_paint(hwnd_ref.load(Ordering::Acquire));
 
                         std::thread::sleep(Duration::from_millis(HIDDEN_FLUSH_SECOND_DELTA_MS));
                         if !should_execute_hidden_flush(
@@ -2251,7 +2467,7 @@ impl NativeWindowWaker {
                         ) {
                             return;
                         }
-                        post_hidden_root_paint(hwnd_ref.load(Ordering::Acquire));
+                        let _ = post_hidden_root_paint(hwnd_ref.load(Ordering::Acquire));
                     });
             }
         }
@@ -2299,6 +2515,8 @@ impl WindowController for NativeWindowWaker {
         self.trim_generation.fetch_add(1, Ordering::AcqRel);
         self.visible_flag.store(true, Ordering::Release);
         self.main_window_hidden.store(false, Ordering::Release);
+        #[cfg(windows)]
+        self.clear_hidden_paint_queued();
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         self.tray_sync_pending.store(false, Ordering::Release);
         self.last_show_ms.store(now_unix_ms(), Ordering::Release);
@@ -2406,10 +2624,11 @@ impl WindowController for NativeWindowWaker {
                     use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE};
                     let _ = ShowWindowAsync(hwnd, SW_HIDE);
                 }
-                // Drive the hidden root directly with `WM_PAINT` (without queuing a trailing
-                // `UserEvent::RequestRepaint` via `egui`, which would trigger `ControlFlow::Poll`
-                // once `WS_VISIBLE` is cleared).
-                post_hidden_root_paint(raw);
+                // Collapse any future `WaitUntil` repaint deadline queued on the last visible frame
+                // (e.g. 1000ms toast/telemetry tick) to `Instant::now()` and immediately drain it
+                // via `WM_PAINT` so `eframe` leaves `windows_next_repaint_times` empty and rests in
+                // `ControlFlow::Wait` (0% CPU).
+                self.collapse_pending_root_repaint_on_suppress();
                 true
             } else {
                 false
@@ -2561,12 +2780,16 @@ impl WindowController for NativeWindowWaker {
                 if self.update_window_open.load(Ordering::Acquire) {
                     ctx.request_repaint_of(cp_ui::update_window_viewport_id());
                 }
-                // On Windows, NEVER call `ctx.request_repaint()` for a suppressed (`SW_HIDE` or
-                // `IsIconic`) root HWND because `eframe` enters `ControlFlow::Poll` when Win32
-                // drops `RedrawWindow`.
+                // On Windows (and Linux Wayland), NEVER call `ctx.request_repaint()` for a
+                // suppressed (`SW_HIDE` / `IsIconic` / hidden Wayland surface) root window unless
+                // explicitly waking it, because `eframe` enters `ControlFlow::Poll` when the OS
+                // withholds `WM_PAINT` / `wl_surface.frame`.
                 #[cfg(windows)]
                 let allow_egui_root_repaint = !root_suppressed || raw == 0;
-                #[cfg(not(windows))]
+                #[cfg(target_os = "linux")]
+                let allow_egui_root_repaint =
+                    !root_suppressed || should_force_wake || !cp_ui::is_linux_wayland_session();
+                #[cfg(not(any(windows, target_os = "linux")))]
                 let allow_egui_root_repaint = true;
 
                 if allow_egui_root_repaint
@@ -2837,7 +3060,7 @@ impl WindowController for NativeWindowWaker {
             let raw = self.hwnd_raw.load(Ordering::Acquire);
             if raw != 0 && (self.main_window_hidden.load(Ordering::Acquire) || is_hwnd_iconic(raw))
             {
-                post_hidden_root_paint(raw);
+                let _ = post_hidden_root_paint(raw);
                 let hwnd_ref = Arc::clone(&self.hwnd_raw);
                 let hidden_ref = Arc::clone(&self.main_window_hidden);
                 let rt = self
@@ -2852,7 +3075,7 @@ impl WindowController for NativeWindowWaker {
                             if cur != 0
                                 && (hidden_ref.load(Ordering::Acquire) || is_hwnd_iconic(cur))
                             {
-                                post_hidden_root_paint(cur);
+                                let _ = post_hidden_root_paint(cur);
                             } else {
                                 return;
                             }
@@ -2865,6 +3088,8 @@ impl WindowController for NativeWindowWaker {
 
     fn schedule_hibernation_trim(&self, release_window_on_close: bool) {
         let trim_gen = self.trim_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        #[cfg(windows)]
+        self.collapse_pending_root_repaint_on_suppress();
         // Always schedule the 2 Windows hidden settle/flush `WM_PAINT` pulses (restoring
         // `ControlFlow::Wait` and flushing purged fonts), and run delayed working-set trims
         // when `release_window_on_close` is enabled.
@@ -3030,6 +3255,8 @@ fn apply_secondary_viewport_auto_hidpi(
 
 impl eframe::App for ClashPartyAppShell {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.win_waker.clear_hidden_paint_queued();
         eframe::App::update(&mut self.inner, ctx, frame);
 
         let is_hibernating = self.ui_hibernating.load(Ordering::Acquire);
@@ -3466,6 +3693,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         .with_title(format!("Clash Macaron v{DISPLAY_VERSION}"))
         .with_app_id("clash-macaron")
         .with_visible(initial_visible)
+        .with_active(initial_visible)
         .with_inner_size([init_width, init_height])
         .with_min_inner_size([840.0, 560.0])
         .with_maximized(saved_win.is_maximized);
@@ -3507,8 +3735,69 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         }));
     }
 
+    #[cfg(windows)]
+    let event_loop_builder: Option<eframe::EventLoopBuilderHook> = {
+        let waker_for_hook = Arc::clone(&win_waker);
+        Some(Box::new(move |builder| {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                DefWindowProcW, RegisterWindowMessageW, MSG,
+            };
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+
+            let wakeup_name: Vec<u16> = "Winit::WakeupMsg\0".encode_utf16().collect();
+            // SAFETY: `wakeup_name` is a valid NUL-terminated UTF-16 message name matching winit's
+            // `USER_EVENT_MSG_ID`.
+            let winit_wakeup_msg_id = unsafe { RegisterWindowMessageW(wakeup_name.as_ptr()) };
+
+            builder.with_msg_hook(move |raw_msg| {
+                if raw_msg.is_null() {
+                    return false;
+                }
+                // SAFETY: `winit` passes a valid pointer to the dequeued Win32 `MSG` struct.
+                let msg = unsafe { &*(raw_msg as *const MSG) };
+                let root_hwnd = waker_for_hook.hwnd_raw.load(Ordering::Acquire);
+                let root_suppressed = root_hwnd != 0
+                    && (waker_for_hook.main_window_hidden.load(Ordering::Acquire)
+                        || is_hwnd_iconic(root_hwnd));
+                let update_open = waker_for_hook.update_window_open.load(Ordering::Acquire);
+                match decide_win32_hidden_msg(
+                    msg.message,
+                    msg.hwnd as isize,
+                    root_hwnd,
+                    root_suppressed,
+                    update_open,
+                    winit_wakeup_msg_id,
+                    &waker_for_hook.hidden_paint_queued,
+                ) {
+                    Win32HiddenMsgDecision::PassThrough => false,
+                    Win32HiddenMsgDecision::Swallow => {
+                        // Win32 requires `DefWindowProcW` for `WM_INPUT` (`RIM_INPUT`) so `win32k`
+                        // frees internal raw-input buffers without invoking winit's `WndProc`.
+                        if !msg.hwnd.is_null() {
+                            // SAFETY: `msg.hwnd` is a valid window handle from the dequeued `MSG`.
+                            unsafe {
+                                let _ =
+                                    DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
+                            }
+                        }
+                        true
+                    }
+                    Win32HiddenMsgDecision::PostCoalescedPaintAndPassThrough => {
+                        if !post_hidden_root_paint(root_hwnd) {
+                            waker_for_hook.clear_hidden_paint_queued();
+                        }
+                        false
+                    }
+                }
+            });
+        }))
+    };
+    #[cfg(not(windows))]
+    let event_loop_builder: Option<eframe::EventLoopBuilderHook> = None;
+
     let native_options = eframe::NativeOptions {
         viewport,
+        event_loop_builder,
         ..Default::default()
     };
 
@@ -3532,6 +3821,8 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
         Box::new(move |cc| {
             let hwnd = cp_ui::floating_pill::extract_win32_hwnd(cc);
             waker_for_creator.set_hwnd(hwnd);
+            #[cfg(windows)]
+            install_win32_minimize_subclass(hwnd, &waker_for_creator);
             #[cfg(target_os = "macos")]
             {
                 let ns_window = macos_native::extract_macos_ns_window(cc);
@@ -4525,7 +4816,9 @@ mod tests {
             true,
             Duration::from_millis(10),
             Duration::from_millis(15),
-            move || post_hidden_root_paint(hwnd_raw_for_flush),
+            move || {
+                let _ = post_hidden_root_paint(hwnd_raw_for_flush);
+            },
         ));
         unsafe {
             pump_messages(main_hwnd.0);
@@ -4557,7 +4850,9 @@ mod tests {
                     true,
                     Duration::from_millis(120),
                     Duration::from_millis(20),
-                    move || post_hidden_root_paint(hwnd_raw_for_flush),
+                    move || {
+                        let _ = post_hidden_root_paint(hwnd_raw_for_flush);
+                    },
                 ));
                 tokio::task::yield_now().await;
                 waker_ref.trim_generation.fetch_add(1, Ordering::AcqRel);
@@ -4688,6 +4983,154 @@ mod tests {
         assert_eq!(
             raw_os.events[0],
             egui::Event::PointerMoved(egui::pos2(120.0, 60.0))
+        );
+    }
+
+    #[test]
+    fn win32_hidden_msg_hook_blocks_raw_input_and_coalesces_wakeup_cleanly() {
+        let root: isize = 0x1234;
+        let other: isize = 0x5678;
+        let wakeup_id: u32 = 0xC123;
+        let paint_queued = AtomicBool::new(false);
+
+        // 1. Before root HWND is recorded (`root == 0`), every message passes through
+        assert_eq!(
+            decide_win32_hidden_msg(WIN32_MSG_INPUT, 0, 0, true, false, wakeup_id, &paint_queued),
+            Win32HiddenMsgDecision::PassThrough
+        );
+
+        // 2. While visible & not minimized (`root_suppressed == false`), WM_INPUT & Wakeup pass through
+        assert_eq!(
+            decide_win32_hidden_msg(
+                WIN32_MSG_INPUT,
+                root,
+                root,
+                false,
+                false,
+                wakeup_id,
+                &paint_queued,
+            ),
+            Win32HiddenMsgDecision::PassThrough
+        );
+        assert_eq!(
+            decide_win32_hidden_msg(
+                wakeup_id,
+                other,
+                root,
+                false,
+                false,
+                wakeup_id,
+                &paint_queued,
+            ),
+            Win32HiddenMsgDecision::PassThrough
+        );
+
+        // 3. While suppressed with no detached update window, WM_INPUT is swallowed
+        assert_eq!(
+            decide_win32_hidden_msg(
+                WIN32_MSG_INPUT,
+                other,
+                root,
+                true,
+                false,
+                wakeup_id,
+                &paint_queued,
+            ),
+            Win32HiddenMsgDecision::Swallow
+        );
+        // When detached update window IS open, WM_INPUT and Wakeup pass through untouched
+        assert_eq!(
+            decide_win32_hidden_msg(
+                WIN32_MSG_INPUT,
+                other,
+                root,
+                true,
+                true,
+                wakeup_id,
+                &paint_queued,
+            ),
+            Win32HiddenMsgDecision::PassThrough
+        );
+        assert_eq!(
+            decide_win32_hidden_msg(wakeup_id, other, root, true, true, wakeup_id, &paint_queued,),
+            Win32HiddenMsgDecision::PassThrough
+        );
+        assert!(!paint_queued.load(Ordering::Acquire));
+
+        // 4. Unregistered wakeup_id == 0 never triggers on WM_NULL (0)
+        assert_eq!(
+            decide_win32_hidden_msg(0, other, root, true, false, 0, &paint_queued),
+            Win32HiddenMsgDecision::PassThrough
+        );
+        assert!(!paint_queued.load(Ordering::Acquire));
+
+        // 5. While suppressed, Winit::WakeupMsg posts ONE coalesced WM_PAINT until root WM_PAINT arrives
+        assert_eq!(
+            decide_win32_hidden_msg(
+                wakeup_id,
+                other,
+                root,
+                true,
+                false,
+                wakeup_id,
+                &paint_queued,
+            ),
+            Win32HiddenMsgDecision::PostCoalescedPaintAndPassThrough
+        );
+        assert!(paint_queued.load(Ordering::Acquire));
+        assert_eq!(
+            decide_win32_hidden_msg(
+                wakeup_id,
+                other,
+                root,
+                true,
+                false,
+                wakeup_id,
+                &paint_queued,
+            ),
+            Win32HiddenMsgDecision::PassThrough
+        );
+
+        // WM_PAINT for a non-root HWND must NOT clear the root coalesce guard
+        assert_eq!(
+            decide_win32_hidden_msg(
+                WIN32_MSG_PAINT,
+                other,
+                root,
+                true,
+                false,
+                wakeup_id,
+                &paint_queued,
+            ),
+            Win32HiddenMsgDecision::PassThrough
+        );
+        assert!(paint_queued.load(Ordering::Acquire));
+
+        // WM_PAINT on root HWND clears the coalesce guard (even after root wakes up)
+        assert_eq!(
+            decide_win32_hidden_msg(
+                WIN32_MSG_PAINT,
+                root,
+                root,
+                false,
+                false,
+                wakeup_id,
+                &paint_queued,
+            ),
+            Win32HiddenMsgDecision::PassThrough
+        );
+        assert!(!paint_queued.load(Ordering::Acquire));
+        assert_eq!(
+            decide_win32_hidden_msg(
+                wakeup_id,
+                other,
+                root,
+                true,
+                false,
+                wakeup_id,
+                &paint_queued,
+            ),
+            Win32HiddenMsgDecision::PostCoalescedPaintAndPassThrough
         );
     }
 }

@@ -321,6 +321,37 @@ pub fn compute_mascot_angular_velocity(
 }
 
 #[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CapsuleSnapView {
+    core_running: bool,
+    sys_proxy: bool,
+    tun: bool,
+    mode: OutboundMode,
+    language: AppLanguage,
+    spin_floating_icon: bool,
+    disable_animations: bool,
+    up_bps: u64,
+    down_bps: u64,
+}
+
+#[cfg(any(windows, test))]
+impl CapsuleSnapView {
+    fn capture(snap: &UiSnapshot) -> Self {
+        Self {
+            core_running: snap.core_running,
+            sys_proxy: snap.app_config.sys_proxy.enable,
+            tun: snap.mihomo_config.tun.enable,
+            mode: snap.mihomo_config.mode,
+            language: snap.app_config.language,
+            spin_floating_icon: snap.app_config.spin_floating_icon,
+            disable_animations: snap.app_config.disable_animations,
+            up_bps: snap.traffic_current.up,
+            down_bps: snap.traffic_current.down,
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CapsuleRenderKey {
     is_dark: bool,
@@ -336,18 +367,23 @@ struct CapsuleRenderKey {
 
 #[cfg(any(windows, test))]
 impl CapsuleRenderKey {
+    #[cfg(test)]
     fn from_state(snap: &UiSnapshot, is_dark: bool, rotation_rad: f32) -> Self {
+        Self::from_view(CapsuleSnapView::capture(snap), is_dark, rotation_rad)
+    }
+
+    fn from_view(view: CapsuleSnapView, is_dark: bool, rotation_rad: f32) -> Self {
         let norm = rotation_rad.rem_euclid(TAU) / TAU;
         let angle_step = ((norm * 720.0).round() as u16) % 720;
         Self {
             is_dark,
-            core_running: snap.core_running,
-            sys_proxy: snap.app_config.sys_proxy.enable,
-            tun: snap.mihomo_config.tun.enable,
-            mode: snap.mihomo_config.mode,
-            language: snap.app_config.language,
-            up_text: cp_types::format_speed(snap.traffic_current.up),
-            down_text: cp_types::format_speed(snap.traffic_current.down),
+            core_running: view.core_running,
+            sys_proxy: view.sys_proxy,
+            tun: view.tun,
+            mode: view.mode,
+            language: view.language,
+            up_text: cp_types::format_speed(view.up_bps),
+            down_text: cp_types::format_speed(view.down_bps),
             angle_step,
         }
     }
@@ -921,7 +957,7 @@ mod win32_capsule {
     const LOGICAL_CAPSULE_W: f32 = PILL_WIDTH;
     const LOGICAL_CAPSULE_H: f32 = PILL_HEIGHT;
     const TIMER_ID_ANIM: usize = 1;
-    const ANIM_INTERVAL_MS: u32 = 50;
+    const ANIM_INTERVAL_MS: u32 = 66;
 
     pub(super) const WM_APP_CAPSULE_SYNC: u32 = WM_APP + 0x51;
     pub(super) const WM_APP_CAPSULE_QUIT: u32 = WM_APP + 0x52;
@@ -1659,7 +1695,7 @@ mod win32_capsule {
         unsafe fn render_and_present(
             &mut self,
             hwnd: HWND,
-            snap: &UiSnapshot,
+            view: CapsuleSnapView,
             is_dark: bool,
             rotation_rad: f32,
         ) {
@@ -1670,12 +1706,12 @@ mod win32_capsule {
             let s = self.scale;
 
             let colors = MacaronPillColors::for_dark(is_dark);
-            let is_zh = I18n::new(snap.app_config.language).is_zh();
+            let is_zh = I18n::new(view.language).is_zh();
             let badge = resolve_pill_status_badge(
-                snap.core_running,
-                snap.app_config.sys_proxy.enable,
-                snap.mihomo_config.tun.enable,
-                snap.mihomo_config.mode,
+                view.core_running,
+                view.sys_proxy,
+                view.tun,
+                view.mode,
                 is_zh,
                 &colors,
             );
@@ -1832,8 +1868,8 @@ mod win32_capsule {
                 colors.down_mint,
             );
 
-            let up_str = format_speed(snap.traffic_current.up);
-            let down_str = format_speed(snap.traffic_current.down);
+            let up_str = format_speed(view.up_bps);
+            let down_str = format_speed(view.down_bps);
 
             let text_left = (SPEED_TEXT_LEFT * s).round() as i32;
             let text_right = (SPEED_TEXT_RIGHT * s).round() as i32;
@@ -1973,11 +2009,11 @@ mod win32_capsule {
             }
         }
 
-        unsafe fn paint_if_dirty(&mut self, hwnd: HWND, snap: &UiSnapshot, is_dark: bool) {
-            let next_key = CapsuleRenderKey::from_state(snap, is_dark, self.rotation_rad);
+        unsafe fn paint_if_dirty(&mut self, hwnd: HWND, view: CapsuleSnapView, is_dark: bool) {
+            let next_key = CapsuleRenderKey::from_view(view, is_dark, self.rotation_rad);
             if self.last_render_key.as_ref() != Some(&next_key) {
                 self.surface
-                    .render_and_present(hwnd, snap, is_dark, self.rotation_rad);
+                    .render_and_present(hwnd, view, is_dark, self.rotation_rad);
                 self.last_render_key = Some(next_key);
             }
         }
@@ -2027,9 +2063,9 @@ mod win32_capsule {
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                     if self.is_shown || self.want_visible.load(Ordering::Acquire) {
-                        let snap = self.snapshot.read().clone();
+                        let view = CapsuleSnapView::capture(&self.snapshot.read());
                         let is_dark = self.want_dark.load(Ordering::Acquire);
-                        self.paint_if_dirty(hwnd, &snap, is_dark);
+                        self.paint_if_dirty(hwnd, view, is_dark);
                     }
                     if suggested_rect.is_none() {
                         self.persist_current_rect(hwnd);
@@ -2083,14 +2119,14 @@ mod win32_capsule {
                 if !self.is_shown {
                     self.reconcile_dpi_and_display(hwnd, None, None);
                 }
-                let snap = self.snapshot.read().clone();
+                let view = CapsuleSnapView::capture(&self.snapshot.read());
                 let omega = compute_mascot_angular_velocity(
-                    snap.traffic_current.up,
-                    snap.traffic_current.down,
-                    snap.app_config.spin_floating_icon,
-                    snap.app_config.disable_animations,
+                    view.up_bps,
+                    view.down_bps,
+                    view.spin_floating_icon,
+                    view.disable_animations,
                 );
-                self.paint_if_dirty(hwnd, &snap, is_dark);
+                self.paint_if_dirty(hwnd, view, is_dark);
                 if !self.is_shown {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     self.is_shown = true;
@@ -2111,12 +2147,12 @@ mod win32_capsule {
                 return;
             }
             let is_dark = self.want_dark.load(Ordering::Acquire);
-            let snap = self.snapshot.read().clone();
+            let view = CapsuleSnapView::capture(&self.snapshot.read());
             let omega = compute_mascot_angular_velocity(
-                snap.traffic_current.up,
-                snap.traffic_current.down,
-                snap.app_config.spin_floating_icon,
-                snap.app_config.disable_animations,
+                view.up_bps,
+                view.down_bps,
+                view.spin_floating_icon,
+                view.disable_animations,
             );
             let now = Instant::now();
             if omega > 0.0 {
@@ -2126,12 +2162,12 @@ mod win32_capsule {
                     .clamp(0.0, 0.25);
                 self.last_anim_tick = now;
                 self.rotation_rad = (self.rotation_rad + omega * dt).rem_euclid(TAU);
-                self.paint_if_dirty(hwnd, &snap, is_dark);
+                self.paint_if_dirty(hwnd, view, is_dark);
             } else {
                 self.last_anim_tick = now;
                 // Stop timer immediately at rest (0 Hz), painting once if speed just dropped to 0
                 self.ensure_anim_timer(hwnd, false);
-                self.paint_if_dirty(hwnd, &snap, is_dark);
+                self.paint_if_dirty(hwnd, view, is_dark);
             }
         }
 
@@ -4437,6 +4473,32 @@ mod tests {
             cp_types::FLOATING_PILL_WINDOW_TITLE,
             "Clash Macaron Traffic Pill"
         );
+
+        let mut snap = UiSnapshot {
+            core_running: true,
+            ..Default::default()
+        };
+        snap.app_config.sys_proxy.enable = true;
+        snap.app_config.spin_floating_icon = true;
+        snap.app_config.disable_animations = false;
+        snap.traffic_current.up = 1024;
+        snap.traffic_current.down = 4096;
+        let view = CapsuleSnapView::capture(&snap);
+        assert!(view.core_running);
+        assert!(view.sys_proxy);
+        assert!(!view.tun);
+        assert!(view.spin_floating_icon);
+        assert!(!view.disable_animations);
+        assert!(
+            compute_mascot_angular_velocity(
+                view.up_bps,
+                view.down_bps,
+                view.spin_floating_icon,
+                view.disable_animations,
+            ) > 0.0
+        );
+        let key = CapsuleRenderKey::from_view(view, false, 0.5);
+        assert_eq!(key, CapsuleRenderKey::from_state(&snap, false, 0.5));
 
         let src = include_str!("floating_pill.rs");
         let forbidden_rtl = ["Layout::", "right_", "to_", "left"].concat();

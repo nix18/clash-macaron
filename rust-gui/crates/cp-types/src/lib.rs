@@ -3080,7 +3080,7 @@ impl UiSnapshot {
 impl Default for UiSnapshot {
     fn default() -> Self {
         Self {
-            display_version: "2.0.6.1".to_string(),
+            display_version: "2.0.6.2".to_string(),
             upstream_version: "2.0.6".to_string(),
             release_repo: "nix18/clash-macaron".to_string(),
             core_version: String::new(),

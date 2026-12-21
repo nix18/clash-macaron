@@ -47,6 +47,37 @@ const fn has_active_secondary_viewport(
     !cfg!(any(windows, target_os = "macos")) && (show_desktop_widget || show_floating_window)
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub fn is_wayland_env(
+    wayland_display: Option<&str>,
+    wayland_socket: Option<&str>,
+    winit_unix_backend: Option<&str>,
+) -> bool {
+    let has_wayland = wayland_display.is_some_and(|v| !v.trim().is_empty())
+        || wayland_socket.is_some_and(|v| !v.trim().is_empty());
+    let forced_x11 = winit_unix_backend.is_some_and(|v| v.trim().eq_ignore_ascii_case("x11"));
+    has_wayland && !forced_x11
+}
+
+/// Returns `true` on Linux when running under a Wayland session (matching `winit 0.30`'s
+/// `WAYLAND_DISPLAY` / `WAYLAND_SOCKET` / `WINIT_UNIX_BACKEND=x11` selection), cached once.
+#[cfg(target_os = "linux")]
+pub fn is_linux_wayland_session() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let display = std::env::var("WAYLAND_DISPLAY").ok();
+        let socket = std::env::var("WAYLAND_SOCKET").ok();
+        let backend = std::env::var("WINIT_UNIX_BACKEND").ok();
+        is_wayland_env(display.as_deref(), socket.as_deref(), backend.as_deref())
+    })
+}
+
+/// Always returns `false` on non-Linux platforms.
+#[cfg(not(target_os = "linux"))]
+pub const fn is_linux_wayland_session() -> bool {
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HibernationPurgeLevel {
     None,
@@ -227,22 +258,12 @@ impl ClashPartyNativeApp {
     }
 
     fn sync_floating_pill_native_layer(&mut self, ctx: &egui::Context, visible: bool) {
-        if cfg!(any(windows, target_os = "macos")) || !visible {
-            self.floating_pill_was_visible = false;
-            self.floating_pill_layer_sync_frames = 0;
-            return;
-        }
-        if !self.floating_pill_was_visible {
-            self.floating_pill_was_visible = true;
-            self.floating_pill_layer_sync_frames = 6;
-        }
-        if self.floating_pill_layer_sync_frames > 0 {
-            self.win_ctrl.sync_floating_pill_window();
-            self.floating_pill_layer_sync_frames -= 1;
-            if self.floating_pill_layer_sync_frames > 0 {
-                ctx.request_repaint_after(Duration::from_millis(80));
-            }
-        }
+        // `win_ctrl.sync_floating_pill_window()` is a no-op outside legacy non-native macOS builds,
+        // and both Windows & macOS now use standalone native OS floating capsules, so skip on all
+        // platforms to avoid pointless 80ms root repaints (especially harmful on Linux Wayland).
+        let _ = (ctx, visible);
+        self.floating_pill_was_visible = false;
+        self.floating_pill_layer_sync_frames = 0;
     }
 
     fn ensure_fonts_loaded(&mut self, ctx: &egui::Context) {
@@ -335,12 +356,27 @@ impl ClashPartyNativeApp {
                 self.fonts_purged_for_hibernation = true;
             }
             #[cfg(target_os = "macos")]
-            self.shrink_macos_main_window_if_needed(ctx);
-            self.hibernation_purge_flush_frames = 2;
-            // On Windows, `NativeWindowWaker` drives the 2 hidden flush frames via explicit
-            // `PostMessageW(WM_PAINT)` pulses so `eframe` never enters `ControlFlow::Poll`.
-            #[cfg(not(windows))]
-            ctx.request_repaint_after(Duration::from_millis(80));
+            {
+                self.shrink_macos_main_window_if_needed(ctx);
+                self.hibernation_purge_flush_frames = 2;
+                // On macOS, `winit`'s `pending_redraw` always delivers `RedrawRequested` even while
+                // `NSWindow` is hidden, flushing the shrunk 64x64 Retina IOSurface & font atlas.
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+            #[cfg(windows)]
+            {
+                self.hibernation_purge_flush_frames = 2;
+                // On Windows, `NativeWindowWaker` drives the 2 hidden flush frames via explicit
+                // `PostMessageW(WM_PAINT)` pulses so `eframe` never enters `ControlFlow::Poll`.
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                // On Linux (especially Wayland where hidden surfaces stop receiving
+                // `wl_surface.frame` callbacks), avoid scheduling `request_repaint_after` on a
+                // hidden root viewport so `eframe` never spins in `ControlFlow::Poll`.
+                self.hibernation_purge_flush_frames = 0;
+                self.win_ctrl.trim_memory();
+            }
         } else {
             self.win_ctrl.trim_memory();
         }
@@ -352,9 +388,9 @@ impl ClashPartyNativeApp {
             if self.hibernation_purge_flush_frames == 0 {
                 self.win_ctrl.trim_memory();
             } else {
-                #[cfg(not(windows))]
+                #[cfg(target_os = "macos")]
                 ctx.request_repaint_after(Duration::from_millis(80));
-                #[cfg(windows)]
+                #[cfg(not(target_os = "macos"))]
                 let _ = ctx;
             }
         }
@@ -433,9 +469,12 @@ impl ClashPartyNativeApp {
             }
             // Desktop widget and detached update window run as independent
             // `ViewportClass::Deferred` viewports with their own repaint timers, so root stays at
-            // 0Hz while hidden/minimized (avoiding Windows `ControlFlow::Poll` spin). Only the
-            // non-Windows immediate floating pill requires periodic root ticks.
-            if !cfg!(any(windows, target_os = "macos")) && snap.app_config.show_floating_window {
+            // 0Hz while hidden/minimized (avoiding Windows & Linux Wayland `ControlFlow::Poll`
+            // spin). Only the Linux X11 immediate floating pill requires periodic root ticks.
+            if !cfg!(any(windows, target_os = "macos"))
+                && !is_linux_wayland_session()
+                && snap.app_config.show_floating_window
+            {
                 ctx.request_repaint_after(Duration::from_millis(1000));
             }
         } else {
@@ -943,11 +982,12 @@ impl ClashPartyNativeApp {
         snap: &UiSnapshot,
         i18n: I18n,
         is_maximized: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         let palette = self.palette;
         let frameless = !snap.app_config.use_window_frame;
         let right_margin: i8 = if frameless { 12 } else { 20 };
         let mut close_clicked = false;
+        let mut minimize_clicked = false;
 
         egui::TopBottomPanel::top("cp_top_status_header")
             .exact_height(48.0)
@@ -1368,6 +1408,7 @@ impl ClashPartyNativeApp {
                     .clicked()
                     {
                         self.last_wake_at = None;
+                        minimize_clicked = true;
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                     }
 
@@ -1428,7 +1469,7 @@ impl ClashPartyNativeApp {
                 );
             });
 
-        close_clicked
+        (close_clicked, minimize_clicked)
     }
 
     fn render_central_panel(&mut self, ctx: &egui::Context, snap: &UiSnapshot, i18n: I18n) {
@@ -2018,7 +2059,12 @@ impl eframe::App for ClashPartyNativeApp {
                 self.purge_resources_for_hibernation(ctx, release_window_on_close);
             }
             self.step_hibernation_flush_frame(ctx);
-            self.ui_hibernating.store(true, Ordering::Release);
+            let was_hibernating = self.ui_hibernating.swap(true, Ordering::AcqRel);
+            if cfg!(windows) && effective_minimized && !self.hidden_to_tray && !was_hibernating {
+                // Collapse any pre-minimize `WaitUntil` repaint timer (e.g. 1000ms telemetry/toast
+                // tick) before returning so `eframe` never spins in `ControlFlow::Poll` while iconic.
+                self.win_ctrl.schedule_hibernation_trim(false);
+            }
             return;
         }
         self.prepare_active_frame_resources(
@@ -2096,11 +2142,14 @@ impl eframe::App for ClashPartyNativeApp {
         self.handle_global_shortcuts(ctx);
 
         self.render_sidebar(ctx, &snap, i18n, is_maximized);
-        let custom_close_clicked = self.render_top_header(ctx, &snap, i18n, is_maximized);
+        let (custom_close_clicked, custom_minimize_clicked) =
+            self.render_top_header(ctx, &snap, i18n, is_maximized);
         self.render_central_panel(ctx, &snap, i18n);
 
         if custom_close_clicked {
             self.handle_close_action(ctx, &mut snap, false);
+        } else if custom_minimize_clicked && cfg!(windows) {
+            self.win_ctrl.schedule_hibernation_trim(false);
         }
 
         let palette = self.palette;
@@ -2185,6 +2234,7 @@ impl eframe::App for ClashPartyNativeApp {
             AppUpdateStatus::Downloading | AppUpdateStatus::Verifying | AppUpdateStatus::Installing
         );
         if (!self.hidden_to_tray
+            && !custom_minimize_clicked
             && (has_toasts
                 || checking_update
                 || downloading_update
@@ -5663,16 +5713,23 @@ items:
             HibernationPurgeLevel::FullHibernation
         );
         assert!(app.fonts_purged_for_hibernation);
-        assert_eq!(app.hibernation_purge_flush_frames, 2);
-        assert_eq!(ctrl_concrete.trim_memory_count.load(Ordering::Acquire), 0);
-
-        // 2. Two idle hidden flush steps drain TexturesDelta and trigger trim_memory() exactly once.
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            app.step_hibernation_flush_frame(ctx);
+        if cfg!(any(windows, target_os = "macos")) {
+            assert_eq!(app.hibernation_purge_flush_frames, 2);
             assert_eq!(ctrl_concrete.trim_memory_count.load(Ordering::Acquire), 0);
-            app.step_hibernation_flush_frame(ctx);
-        });
-        assert_eq!(ctrl_concrete.trim_memory_count.load(Ordering::Acquire), 1);
+
+            // 2. Two idle hidden flush steps drain TexturesDelta and trigger trim_memory() exactly once.
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                app.step_hibernation_flush_frame(ctx);
+                assert_eq!(ctrl_concrete.trim_memory_count.load(Ordering::Acquire), 0);
+                app.step_hibernation_flush_frame(ctx);
+            });
+            assert_eq!(ctrl_concrete.trim_memory_count.load(Ordering::Acquire), 1);
+        } else {
+            // Linux avoids scheduling `request_repaint_after(80ms)` flush frames on hidden surfaces
+            // (preventing Wayland `ControlFlow::Poll` spin) and trims immediately.
+            assert_eq!(app.hibernation_purge_flush_frames, 0);
+            assert_eq!(ctrl_concrete.trim_memory_count.load(Ordering::Acquire), 1);
+        }
 
         // 3. Re-calling purge while already purged is idempotent (no duplicate trim).
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -5833,7 +5890,10 @@ items:
             app.fonts_purged_for_hibernation,
             "closing last Desktop Widget while hidden must purge heavy CJK font atlas"
         );
-        assert_eq!(app.hibernation_purge_flush_frames, 2);
+        assert_eq!(
+            app.hibernation_purge_flush_frames, 0,
+            "Linux avoids hidden flush timers on Wayland and trims immediately"
+        );
         assert!(ui_hibernating.load(Ordering::Acquire));
         assert_eq!(
             ctrl_concrete
@@ -5893,8 +5953,8 @@ items:
         assert!(!app.fonts_purged_for_hibernation);
         assert_eq!(
             ctrl_concrete.trim_memory_count.load(Ordering::Acquire),
-            2,
-            "external tray hide with active widget must trim main-window memory immediately"
+            3,
+            "external tray hide with active widget must trim main-window memory immediately (steps 1, 2, and 5)"
         );
     }
 
@@ -6427,5 +6487,17 @@ items:
                 || (0xFE00..=0xFE0F).contains(&cp);
             assert!(!forbidden, "forbidden symbol U+{cp:04X} ('{ch}') in app.rs");
         }
+    }
+
+    #[test]
+    fn linux_wayland_session_detector_handles_display_socket_and_x11_override() {
+        assert!(is_wayland_env(Some("wayland-0"), None, None));
+        assert!(is_wayland_env(None, Some("3"), None));
+        assert!(is_wayland_env(Some("wayland-1"), None, Some("wayland")));
+        assert!(!is_wayland_env(Some("wayland-0"), None, Some("x11")));
+        assert!(!is_wayland_env(Some("wayland-0"), None, Some(" X11 ")));
+        assert!(!is_wayland_env(None, Some("3"), Some("x11")));
+        assert!(!is_wayland_env(Some("  "), Some(" "), None));
+        assert!(!is_wayland_env(None, None, None));
     }
 }
