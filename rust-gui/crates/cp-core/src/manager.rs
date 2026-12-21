@@ -252,10 +252,13 @@ pub async fn validate_config_with_core_timeout(
     timeout_dur: Duration,
 ) -> Result<()> {
     dirs::sync_bundled_geo_files_to_work_dir(work_dir);
+    let is_clash_rs = is_clash_rs_binary(core_binary);
+    #[cfg(target_os = "macos")]
+    precreate_user_owned_mihomo_cache_db(work_dir, is_clash_rs, core_binary);
 
     let mut cmd = Command::new(core_binary);
     configure_hidden_command(&mut cmd);
-    if is_clash_rs_binary(core_binary) {
+    if is_clash_rs {
         cmd.env("CLASH_RS_COMPATIBILITY_MODE", "1");
     }
     cmd.kill_on_drop(true)
@@ -478,7 +481,9 @@ fn resolve_managed_unix_socket_dir(euid: u32) -> Result<PathBuf> {
 }
 
 /// Ensures `dir` is a real non-symlink directory owned by `euid` with strict `0o700` permissions
-/// (without mutating its group), using `O_DIRECTORY | O_NOFOLLOW` to prevent TOCTOU swaps.
+/// and aligns its group to `egid` (best-effort) so files created inside by a `setuid root`
+/// `clash-rs` core under `umask(0o007)` inherit the GUI user's primary group (`staff` on macOS)
+/// and remain readable/writable on subsequent unprivileged launches.
 #[cfg(unix)]
 fn ensure_private_dir_0700(dir: &Path, euid: u32) -> Result<()> {
     use std::ffi::CString;
@@ -531,7 +536,77 @@ fn ensure_private_dir_0700(dir: &Path, euid: u32) -> Result<()> {
         return Err(std::io::Error::last_os_error())
             .with_context(|| format!("收敛目录 0o700 权限失败: {}", dir.display()));
     }
+    let egid = current_egid();
+    if st.st_gid != egid as libc::gid_t {
+        let _ = unsafe { libc::fchown(dir_fd.as_raw_fd(), libc::uid_t::MAX, egid as libc::gid_t) };
+    }
     Ok(())
+}
+
+/// On macOS, before spawning a `setuid root` Mihomo core from an unprivileged GUI user, pre-creates
+/// an absent `<work_dir>/cache.db` as an empty `0o600` file owned by the normal GUI user so Go's
+/// `bbolt` initializes it in-place without leaving a `root:wheel 0600` cache file that would lock
+/// out future pre-authorization launches. Skipped for `clash-rs` (which rejects 0-byte DB files).
+#[cfg(target_os = "macos")]
+fn precreate_user_owned_mihomo_cache_db(work_dir: &Path, is_clash_rs: bool, core_bin: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if is_clash_rs
+        || crate::platform::is_process_elevated()
+        || !crate::platform::is_macos_binary_setuid_root(core_bin)
+    {
+        return;
+    }
+    if fs::create_dir_all(work_dir).is_err() {
+        return;
+    }
+    let cache_path = work_dir.join("cache.db");
+    if let Err(err) = fs::symlink_metadata(&cache_path) {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&cache_path);
+        }
+    }
+}
+
+/// Returns `true` when `<data_dir>/work/cache.db` exists (or its parent cannot be read) yet the
+/// current user lacks read/write access (e.g. `root:wheel 0600` left by a `setuid root` core).
+pub fn is_work_cache_unreadable_by_current_user(data_dir: &Path) -> bool {
+    let cache_path = dirs::work_dir(data_dir).join("cache.db");
+    match fs::symlink_metadata(&cache_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return false;
+            }
+            matches!(
+                fs::OpenOptions::new().read(true).write(true).open(&cache_path),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied
+            )
+        }
+        Err(err) => err.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
+
+/// Returns `true` when `<data_dir>/work/cache.db` is missing, empty (0 bytes), or unreadable by
+/// the current user — meaning the core cannot restore prior selections from `cache.db` on its own.
+pub fn is_work_cache_unreadable_or_missing(data_dir: &Path) -> bool {
+    let cache_path = dirs::work_dir(data_dir).join("cache.db");
+    match fs::symlink_metadata(&cache_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.len() == 0 {
+                return true;
+            }
+            matches!(
+                fs::OpenOptions::new().read(true).write(true).open(&cache_path),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied
+            )
+        }
+        Err(_) => true,
+    }
 }
 
 #[cfg(unix)]
@@ -1018,6 +1093,18 @@ impl CoreProcessManager {
         self.attached_external
     }
 
+    /// Returns the OS PID of the currently managed (spawned or reclaimed) core process, or `None`
+    /// when stopped or attached to an external core.
+    pub fn active_managed_pid(&self) -> Option<u32> {
+        if self.attached_external {
+            return None;
+        }
+        self.managed_child
+            .as_ref()
+            .and_then(Child::id)
+            .or(self.reclaimed_pid)
+    }
+
     pub fn take_reclaimed_tun_suppressed(&mut self) -> Option<bool> {
         self.reclaimed_tun_suppressed.take()
     }
@@ -1158,6 +1245,9 @@ impl CoreProcessManager {
 
         let is_clash_rs = variant.is_clash_rs() || is_clash_rs_binary(&core_bin);
         let core_label = if is_clash_rs { "Clash RS" } else { "Mihomo" };
+
+        #[cfg(target_os = "macos")]
+        precreate_user_owned_mihomo_cache_db(&work_dir, is_clash_rs, &core_bin);
 
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut std_cmd = std::process::Command::new(&core_bin);
@@ -1510,6 +1600,7 @@ mod tests {
         ensure_private_dir_0700(&work_dir, euid).unwrap();
         let work_meta = fs::symlink_metadata(&work_dir).unwrap();
         assert_eq!(work_meta.mode() & 0o7777, 0o700);
+        assert_eq!(work_meta.gid(), egid);
 
         // Symlinked directory must be rejected without following
         let link_dir = root.join("ipc-link");

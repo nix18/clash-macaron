@@ -719,6 +719,105 @@ pub fn current_process_rss_bytes() -> u64 {
     }
 }
 
+#[cfg(windows)]
+unsafe fn query_windows_handle_private_bytes(
+    proc_handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<u64> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::HANDLE;
+
+    #[repr(C)]
+    struct SystemInfo {
+        oem_id: u32,
+        dw_page_size: u32,
+        lp_minimum_application_address: *mut c_void,
+        lp_maximum_application_address: *mut c_void,
+        dw_active_processor_mask: usize,
+        dw_number_of_processors: u32,
+        dw_processor_type: u32,
+        dw_allocation_granularity: u32,
+        w_processor_level: u16,
+        w_processor_revision: u16,
+    }
+
+    #[repr(C)]
+    struct ProcessMemoryCountersEx {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemInfo(lp_system_info: *mut SystemInfo);
+        fn K32QueryWorkingSet(h_process: HANDLE, pv: *mut c_void, cb: u32) -> i32;
+        fn K32GetProcessMemoryInfo(
+            process: HANDLE,
+            ppsmemcounters: *mut ProcessMemoryCountersEx,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let mut sys_info: SystemInfo = std::mem::zeroed();
+    GetSystemInfo(&mut sys_info as *mut SystemInfo);
+    let page_size = if sys_info.dw_page_size == 0 {
+        4096u64
+    } else {
+        u64::from(sys_info.dw_page_size)
+    };
+
+    let mut capacity: usize = 8192;
+    for _ in 0..5 {
+        let mut ws_buf = vec![0usize; capacity];
+        let byte_len = ws_buf.len().saturating_mul(std::mem::size_of::<usize>());
+        let Ok(cb) = u32::try_from(byte_len) else {
+            break;
+        };
+        let ok = K32QueryWorkingSet(proc_handle, ws_buf.as_mut_ptr().cast::<c_void>(), cb);
+        if ok != 0 {
+            if let Some(private_ws) = count_windows_private_working_set_bytes(&ws_buf, page_size) {
+                if private_ws > 0 {
+                    return Some(private_ws);
+                }
+            }
+            break;
+        }
+        let needed_entries = ws_buf[0];
+        if needed_entries == 0 || needed_entries > 16_777_216 {
+            break;
+        }
+        let grown = needed_entries
+            .saturating_add(needed_entries / 4)
+            .saturating_add(1024);
+        if grown <= capacity {
+            capacity = capacity.saturating_mul(2);
+        } else {
+            capacity = grown;
+        }
+    }
+
+    let mut ex: ProcessMemoryCountersEx = std::mem::zeroed();
+    ex.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
+    let ok = K32GetProcessMemoryInfo(proc_handle, &mut ex as *mut ProcessMemoryCountersEx, ex.cb);
+    if ok != 0 {
+        if ex.private_usage > 0 {
+            return Some(ex.private_usage as u64);
+        }
+        if ex.working_set_size > 0 {
+            return Some(ex.working_set_size as u64);
+        }
+    }
+    None
+}
+
 /// Samples current GUI process dedicated Private Working Set / anonymous resident memory in bytes:
 /// - Windows: `K32QueryWorkingSet` (`!Shared`, `Flags & 0x100 == 0`) * `GetSystemInfo().dwPageSize`,
 ///   matching Windows Task Manager's primary "Memory (Private Working Set)" column, with fallback
@@ -728,106 +827,13 @@ pub fn current_process_rss_bytes() -> u64 {
 pub fn current_process_private_bytes() -> u64 {
     #[cfg(windows)]
     {
-        use std::ffi::c_void;
-        use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-        #[repr(C)]
-        struct SystemInfo {
-            oem_id: u32,
-            dw_page_size: u32,
-            lp_minimum_application_address: *mut c_void,
-            lp_maximum_application_address: *mut c_void,
-            dw_active_processor_mask: usize,
-            dw_number_of_processors: u32,
-            dw_processor_type: u32,
-            dw_allocation_granularity: u32,
-            w_processor_level: u16,
-            w_processor_revision: u16,
-        }
-
-        #[repr(C)]
-        struct ProcessMemoryCountersEx {
-            cb: u32,
-            page_fault_count: u32,
-            peak_working_set_size: usize,
-            working_set_size: usize,
-            quota_peak_paged_pool_usage: usize,
-            quota_paged_pool_usage: usize,
-            quota_peak_non_paged_pool_usage: usize,
-            quota_non_paged_pool_usage: usize,
-            pagefile_usage: usize,
-            peak_pagefile_usage: usize,
-            private_usage: usize,
-        }
-
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetSystemInfo(lp_system_info: *mut SystemInfo);
-            fn K32QueryWorkingSet(h_process: HANDLE, pv: *mut c_void, cb: u32) -> i32;
-            fn K32GetProcessMemoryInfo(
-                process: HANDLE,
-                ppsmemcounters: *mut ProcessMemoryCountersEx,
-                cb: u32,
-            ) -> i32;
-        }
-
-        // SAFETY: `GetSystemInfo`, `K32QueryWorkingSet`, and `K32GetProcessMemoryInfo` write only
-        // within the bounds of the passed stack structs or `ws_buf` slice (`cb` bytes).
+        // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle for the current process,
+        // and `query_windows_handle_private_bytes` writes only within bounds of local buffers.
         unsafe {
-            let mut sys_info: SystemInfo = std::mem::zeroed();
-            GetSystemInfo(&mut sys_info as *mut SystemInfo);
-            let page_size = if sys_info.dw_page_size == 0 {
-                4096u64
-            } else {
-                u64::from(sys_info.dw_page_size)
-            };
-
-            let proc_handle = GetCurrentProcess();
-            let mut capacity: usize = 8192;
-            for _ in 0..5 {
-                let mut ws_buf = vec![0usize; capacity];
-                let byte_len = ws_buf.len().saturating_mul(std::mem::size_of::<usize>());
-                let Ok(cb) = u32::try_from(byte_len) else {
-                    break;
-                };
-                let ok = K32QueryWorkingSet(proc_handle, ws_buf.as_mut_ptr().cast::<c_void>(), cb);
-                if ok != 0 {
-                    if let Some(private_ws) =
-                        count_windows_private_working_set_bytes(&ws_buf, page_size)
-                    {
-                        if private_ws > 0 {
-                            return private_ws;
-                        }
-                    }
-                    break;
-                }
-                let needed_entries = ws_buf[0];
-                if needed_entries == 0 || needed_entries > 16_777_216 {
-                    break;
-                }
-                let grown = needed_entries
-                    .saturating_add(needed_entries / 4)
-                    .saturating_add(1024);
-                if grown <= capacity {
-                    capacity = capacity.saturating_mul(2);
-                } else {
-                    capacity = grown;
-                }
-            }
-
-            let mut ex: ProcessMemoryCountersEx = std::mem::zeroed();
-            ex.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
-            let ok = K32GetProcessMemoryInfo(
-                proc_handle,
-                &mut ex as *mut ProcessMemoryCountersEx,
-                ex.cb,
-            );
-            if ok != 0 && ex.private_usage > 0 {
-                ex.private_usage as u64
-            } else {
-                current_process_rss_bytes()
-            }
+            query_windows_handle_private_bytes(GetCurrentProcess())
+                .unwrap_or_else(current_process_rss_bytes)
         }
     }
 
@@ -861,6 +867,111 @@ pub fn current_process_private_bytes() -> u64 {
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         current_process_rss_bytes()
+    }
+}
+
+/// Samples dedicated Private Working Set / physical memory footprint (in bytes) of an arbitrary
+/// local OS process by `pid`, using the exact same metric shown in Windows Task Manager's primary
+/// Memory column (`K32QueryWorkingSet` `!Shared` private pages, falling back to
+/// `K32GetProcessMemoryInfo`), macOS Activity Monitor (`proc_pid_rusage` `ri_phys_footprint`), and
+/// Linux `/proc/{pid}/status` (`RssAnon` / `VmRSS`). Returns `None` if `pid` is 0, exited, or
+/// access is denied (e.g. macOS `setuid root` child queried by an unprivileged user), allowing the
+/// caller to fall back cleanly to the core's `/memory` WebSocket counter.
+pub fn process_private_bytes(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    if pid == std::process::id() {
+        let bytes = current_process_private_bytes();
+        return (bytes > 0).then_some(bytes);
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+
+        const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+        const PROCESS_VM_READ: u32 = 0x0010;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> HANDLE;
+        }
+
+        struct OwnedWinHandle(HANDLE);
+        impl Drop for OwnedWinHandle {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: Handle was opened by `OpenProcess` and is owned exclusively here.
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        // SAFETY: `OpenProcess` returns either NULL or an owned handle guarded by `OwnedWinHandle`.
+        unsafe {
+            let mut raw = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+            if raw.is_null() {
+                raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            }
+            if raw.is_null() {
+                return None;
+            }
+            let handle = OwnedWinHandle(raw);
+            query_windows_handle_private_bytes(handle.0).filter(|&b| b > 0)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            if let Some(private_bytes) = parse_linux_status_private_bytes(&status) {
+                if private_bytes > 0 {
+                    return Some(private_bytes);
+                }
+            }
+        }
+        if let Ok(statm) = std::fs::read_to_string(format!("/proc/{pid}/statm")) {
+            let page_size = linux_page_size_bytes();
+            if let Some(rss) = parse_linux_statm_rss_bytes(&statm, page_size) {
+                if rss > 0 {
+                    return Some(rss);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(c_pid) = libc::c_int::try_from(pid) else {
+            return None;
+        };
+        // SAFETY: `rusage_info_v2` matches `RUSAGE_INFO_V2` layout in macOS `libproc`.
+        unsafe {
+            let mut info: libc::rusage_info_v2 = std::mem::zeroed();
+            let rc = libc::proc_pid_rusage(
+                c_pid,
+                libc::RUSAGE_INFO_V2,
+                (&mut info as *mut libc::rusage_info_v2).cast::<libc::rusage_info_t>(),
+            );
+            if rc == 0 && info.ri_phys_footprint > 0 {
+                return Some(info.ri_phys_footprint);
+            }
+        }
+        None
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        None
     }
 }
 
@@ -1434,9 +1545,72 @@ pub(crate) fn build_macos_grant_core_osascript(
     )
 }
 
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn dir_contains_uid(
+    dir: &Path,
+    skip_dir: &Path,
+    target_uid: u32,
+    max_depth: usize,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    if dir == skip_dir {
+        return false;
+    }
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) => return err.kind() == std::io::ErrorKind::PermissionDenied,
+    };
+    if meta.uid() == target_uid {
+        return true;
+    }
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() || max_depth == 0 {
+        return false;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) => return err.kind() == std::io::ErrorKind::PermissionDenied,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let path = entry.path();
+        if path == skip_dir {
+            continue;
+        }
+        if dir_contains_uid(&path, skip_dir, target_uid, max_depth - 1) {
+            return true;
+        }
+    }
+    false
+}
+
+/// On macOS, returns `true` when `data_dir` (excluding `cores/`) still contains any `root`-owned
+/// (`uid == 0`) or permission-denied user config / cache files that should be repaired to the
+/// logged-in user during authorization. Always returns `false` on non-macOS or when already root.
+pub fn has_root_owned_user_files(data_dir: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if is_process_elevated() {
+            return false;
+        }
+        let cores_dir = dirs::cores_dir(data_dir);
+        dir_contains_uid(data_dir, &cores_dir, 0, 4)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = data_dir;
+        false
+    }
+}
+
 /// Grants persistent `setuid root` TUN privileges to the active macOS core binary without ever
-/// restarting the Cocoa GUI process as `root`. Returns `Ok(true)` if authorization was applied
-/// now, or `Ok(false)` if the active core binary was already `setuid root`.
+/// restarting the Cocoa GUI process as `root`. Returns `Ok(true)` if authorization or ownership
+/// repair was applied now, or `Ok(false)` if the active core binary was already `setuid root` and
+/// no root-owned user files needed healing.
 pub fn grant_macos_core_privileges(
     data_dir: &Path,
     active_variant: cp_types::CoreVariant,
@@ -1493,7 +1667,7 @@ pub fn grant_macos_core_privileges(
         let all_already_suid = target_bins
             .iter()
             .all(|(p, _)| is_macos_binary_setuid_root(p));
-        if active_already_suid && all_already_suid {
+        if active_already_suid && all_already_suid && !has_root_owned_user_files(data_dir) {
             return Ok(false);
         }
 

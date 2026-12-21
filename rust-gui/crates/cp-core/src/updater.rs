@@ -1,6 +1,6 @@
 use crate::dirs;
 use anyhow::{Context, Result};
-use cp_types::{ClashRsRepoSource, FourPartVersion};
+use cp_types::{ClashRsRepoSource, CoreVariant, FourPartVersion};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -80,6 +80,12 @@ pub struct StagedSpecificCore {
     pub target_path: PathBuf,
     pub backup_path: PathBuf,
     pub smoke_version: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClashRsStageOutcome {
+    AlreadyLatest { tag: String, version: String },
+    Staged(StagedSpecificCore),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -609,6 +615,65 @@ pub async fn fetch_latest_clash_rs_version(
     sanitize_clash_rs_version_token(&raw)
 }
 
+/// Fetches the latest upstream version string for a Mihomo channel (`Stable`, `Alpha`, or `Smart`).
+/// Returns `Ok(None)` for `MihomoSpecific` and `ClashRs`.
+pub async fn fetch_latest_mihomo_channel_version(
+    net: &UpdaterNetworkConfig,
+    variant: CoreVariant,
+) -> Result<Option<String>> {
+    let url = match variant {
+        CoreVariant::Mihomo => MIHOMO_STABLE_VERSION_URL,
+        CoreVariant::MihomoAlpha => MIHOMO_ALPHA_VERSION_URL,
+        CoreVariant::MihomoSmart => MIHOMO_SMART_VERSION_URL,
+        CoreVariant::MihomoSpecific | CoreVariant::ClashRs => return Ok(None),
+    };
+    let raw = fetch_text_with_fallback(url, net, true, None, Duration::from_secs(15)).await?;
+    Ok(Some(sanitize_version_token(&raw)?))
+}
+
+/// Pure check deciding whether an already-installed Clash RS binary matches the target release:
+/// - Matching SHA-256 digest (covers Windows/Linux, `<data_dir>/cores/clash-rs`, and `latest` tags)
+/// - Or, when `allow_version_fallback` is true (macOS ad-hoc `codesign` on bundled
+///   `Contents/Resources/sidecar/clash-rs` whose file digest differs from GitHub's unsigned asset)
+///   and the remote tag is versioned (not `latest`), an exact normalized version match (preserving
+///   intentional Fork <-> Official source switches).
+pub(crate) fn is_installed_clash_rs_already_latest(
+    local_sha256: Option<&str>,
+    expected_sha256: &str,
+    local_version: Option<&str>,
+    remote_tag: &str,
+    allow_version_fallback: bool,
+) -> bool {
+    if local_sha256.is_some_and(|h| h.eq_ignore_ascii_case(expected_sha256)) {
+        return true;
+    }
+    if allow_version_fallback && !remote_tag.trim().eq_ignore_ascii_case("latest") {
+        if let Some(lv) = local_version {
+            if cp_types::is_core_version_up_to_date(lv, remote_tag, false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn format_clash_rs_already_latest_version(
+    local_ver: Option<&str>,
+    safe_tag: &str,
+) -> String {
+    local_ver
+        .map(cp_types::normalize_core_version)
+        .filter(|v| !v.is_empty() && v != "unknown")
+        .map(|v| {
+            if v.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                format!("v{v}")
+            } else {
+                v
+            }
+        })
+        .unwrap_or_else(|| safe_tag.to_string())
+}
+
 /// Fetches latest upstream version strings for Mihomo Stable, Clash RS, Alpha, and Smart cores concurrently.
 pub async fn check_latest_core_versions(
     net: &UpdaterNetworkConfig,
@@ -714,15 +779,22 @@ pub fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Result<S
     found.with_context(|| format!("未在 SHA256SUMS 中找到 {target} 的校验摘要"))
 }
 
-/// Downloads the latest Clash RS binary from `source` (`nix18/clash-rs` or `oxi-proxy/clash-rs`),
-/// verifies its SHA-256 in memory against `SHA256SUMS` pinned to `{safe_tag}` fetched directly from
-/// GitHub (no third-party mirror trust for checksum metadata), writes to a unique non-symlink temp
-/// file, sets `0o755` on Unix, and smoke-tests `-v`.
-pub async fn stage_clash_rs_core(
+/// Checks whether the installed Clash RS binary already matches the latest release from `source`,
+/// returning `ClashRsStageOutcome::AlreadyLatest` without downloading when up to date. Otherwise
+/// invokes `on_download_start(&safe_tag)`, downloads the release binary, verifies its SHA-256 in
+/// memory against `SHA256SUMS` pinned to `{safe_tag}` fetched directly from GitHub (no third-party
+/// mirror trust for checksum metadata), writes to a unique non-symlink temp file, sets `0o755` on
+/// Unix, and smoke-tests `-v`.
+pub async fn stage_clash_rs_core_checked<F>(
     data_dir: &Path,
     net: &UpdaterNetworkConfig,
     source: ClashRsRepoSource,
-) -> Result<StagedSpecificCore> {
+    active_clash_rs_version: Option<&str>,
+    on_download_start: F,
+) -> Result<ClashRsStageOutcome>
+where
+    F: FnOnce(&str) + Send,
+{
     let asset_name = clash_rs_release_asset_name(std::env::consts::OS, std::env::consts::ARCH)?;
     // Resolve the authoritative release tag directly from GitHub (local proxy allowed, third-party
     // mirrors skipped) and pin SHA256SUMS + binary download to that exact tag so `latest` nightly
@@ -741,6 +813,60 @@ pub async fn stage_clash_rs_core(
                 )
             })?;
     let expected_sha256 = parse_sha256sums_for_asset(&sums_text, asset_name)?;
+
+    if let Some(existing_bin) =
+        crate::manager::locate_core_binary_app_dirs_only(data_dir, CoreVariant::ClashRs)
+    {
+        let existing_for_hash = existing_bin.clone();
+        let local_sha256 =
+            tokio::task::spawn_blocking(move || compute_file_sha256_hex(&existing_for_hash).ok())
+                .await
+                .ok()
+                .flatten();
+
+        let active_ver = active_clash_rs_version
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("unknown"))
+            .map(str::to_string);
+        let allow_ver_fallback = cfg!(target_os = "macos");
+
+        let sha_matches = local_sha256
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(&expected_sha256));
+
+        let local_ver = if sha_matches {
+            if active_ver.is_some() {
+                active_ver
+            } else if safe_tag.eq_ignore_ascii_case("latest") {
+                smoke_test_core_binary(&existing_bin).await.ok()
+            } else {
+                Some(safe_tag.clone())
+            }
+        } else if allow_ver_fallback
+            && !safe_tag.eq_ignore_ascii_case("latest")
+            && active_ver.is_none()
+        {
+            smoke_test_core_binary(&existing_bin).await.ok()
+        } else {
+            active_ver
+        };
+
+        if is_installed_clash_rs_already_latest(
+            local_sha256.as_deref(),
+            &expected_sha256,
+            local_ver.as_deref(),
+            &safe_tag,
+            allow_ver_fallback,
+        ) {
+            let version = format_clash_rs_already_latest_version(local_ver.as_deref(), &safe_tag);
+            return Ok(ClashRsStageOutcome::AlreadyLatest {
+                tag: safe_tag,
+                version,
+            });
+        }
+    }
+
+    on_download_start(&safe_tag);
     let download_url = format!("{download_base}/{encoded_tag}/{asset_name}");
 
     let bin_bytes =
@@ -825,13 +951,22 @@ pub async fn stage_clash_rs_core(
         }
     };
 
-    Ok(StagedSpecificCore {
+    Ok(ClashRsStageOutcome::Staged(StagedSpecificCore {
         tag: safe_tag,
         tmp_path,
         target_path,
         backup_path,
         smoke_version,
-    })
+    }))
+}
+
+/// Convenience wrapper running [`stage_clash_rs_core_checked`] with default no-op progress callback.
+pub async fn stage_clash_rs_core(
+    data_dir: &Path,
+    net: &UpdaterNetworkConfig,
+    source: ClashRsRepoSource,
+) -> Result<ClashRsStageOutcome> {
+    stage_clash_rs_core_checked(data_dir, net, source, None, |_| {}).await
 }
 
 /// Validates a `MetaCubeX/mihomo` release tag (must start with `v` and contain only safe filename chars).
@@ -2457,6 +2592,91 @@ files:
             assert!(validate_verified_update_installer_path(&link_dir, &valid_dmg).is_err());
             assert!(validate_updates_dir_path(&link_dir).is_err());
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clash_rs_already_latest_check_handles_sha256_codesign_and_source_switch() {
+        let root = make_temp_dir("clash_rs_sha256_check");
+        let bin = root.join("clash-rs");
+        fs::write(&bin, b"clash-rs-test-payload").unwrap();
+        let digest = compute_file_sha256_hex(&bin).expect("compute sha256");
+        assert_eq!(digest.len(), 64);
+
+        // 1. Exact SHA-256 match treats even `latest` nightly tag as already up to date
+        assert!(is_installed_clash_rs_already_latest(
+            Some(&digest),
+            &digest.to_ascii_uppercase(),
+            None,
+            "latest",
+            false
+        ));
+
+        // 2. Mismatched SHA-256 (e.g. macOS ad-hoc `codesign` on bundled sidecar) skips
+        //    re-download ONLY when `allow_version_fallback` is true AND versioned tag matches
+        assert!(is_installed_clash_rs_already_latest(
+            Some(&digest),
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            Some("clash-rs 0.13.0.3"),
+            "v0.13.0.3",
+            true
+        ));
+        assert!(!is_installed_clash_rs_already_latest(
+            Some(&digest),
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            Some("clash-rs 0.13.0.3"),
+            "v0.13.0.3",
+            false
+        ));
+
+        // 3. Mismatched SHA-256 on `latest` nightly tag MUST NOT skip download
+        assert!(!is_installed_clash_rs_already_latest(
+            Some(&digest),
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            Some("clash-rs 0.13.0.3"),
+            "latest",
+            true
+        ));
+
+        // 4. Fork (v0.13.0.3) -> Official (v0.13.0) switch MUST NOT be skipped
+        assert!(!is_installed_clash_rs_already_latest(
+            Some(&digest),
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            Some("clash-rs 0.13.0.3"),
+            "v0.13.0",
+            true
+        ));
+
+        // 5. Older local version, missing hash, or `unknown` local version MUST download
+        assert!(!is_installed_clash_rs_already_latest(
+            Some(&digest),
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            Some("clash-rs 0.13.0.2"),
+            "v0.13.0.3",
+            true
+        ));
+        assert!(!is_installed_clash_rs_already_latest(
+            None,
+            &digest,
+            Some("unknown"),
+            "v0.13.0.3",
+            true
+        ));
+
+        // 6. Display version formatting never emits `"vlatest"`
+        assert_eq!(
+            format_clash_rs_already_latest_version(None, "latest"),
+            "latest"
+        );
+        assert_eq!(
+            format_clash_rs_already_latest_version(Some("latest"), "latest"),
+            "latest"
+        );
+        assert_eq!(
+            format_clash_rs_already_latest_version(Some("clash-rs 0.13.0.3"), "v0.13.0.3"),
+            "v0.13.0.3"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

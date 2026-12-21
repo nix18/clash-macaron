@@ -767,6 +767,29 @@ fn merge_controlled_mihomo_config(
         if !root.contains_key("rules") {
             root.insert(ykey("rules"), Value::Sequence(vec![ykey("MATCH,DIRECT")]));
         }
+
+        // Upstream parity (`src/main/utils/template.ts`): default `profile.store-selected: true`
+        // and `profile.store-fake-ip: true` when unset so both Mihomo and Clash RS persist
+        // selected proxy nodes and fake-ip mappings in `work/cache.db` unless the user explicitly
+        // configured `false`.
+        let profile_entry = root
+            .entry(ykey("profile"))
+            .or_insert_with(|| Value::Mapping(Mapping::new()));
+        if !matches!(profile_entry, Value::Mapping(_)) {
+            *profile_entry = Value::Mapping(Mapping::new());
+        }
+        if let Value::Mapping(profile_map) = profile_entry {
+            if !profile_map.contains_key("store-selected")
+                || matches!(profile_map.get("store-selected"), Some(Value::Null))
+            {
+                profile_map.insert(ykey("store-selected"), Value::Bool(true));
+            }
+            if !profile_map.contains_key("store-fake-ip")
+                || matches!(profile_map.get("store-fake-ip"), Some(Value::Null))
+            {
+                profile_map.insert(ykey("store-fake-ip"), Value::Bool(true));
+            }
+        }
     }
 
     if app_cfg.core.is_clash_rs() {

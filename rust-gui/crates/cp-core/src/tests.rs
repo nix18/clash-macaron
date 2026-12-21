@@ -6037,3 +6037,409 @@ dns:
         )
     ));
 }
+
+#[test]
+fn compiled_runtime_config_defaults_store_selected_and_preserves_explicit_false() {
+    use cp_types::MihomoDnsConfig;
+
+    let dir = TempTestDir::new("store_selected_default");
+    let data_dir = dir.path();
+    dirs::ensure_data_subdirs(data_dir).unwrap();
+
+    let app_cfg = AppConfig::default();
+    let mut mihomo_cfg = ControledMihomoConfig::default();
+    let dns = MihomoDnsConfig {
+        enhanced_mode: "fake-ip".to_string(),
+        ..Default::default()
+    };
+    mihomo_cfg.dns = Some(dns);
+
+    let profile_cfg = ProfileConfig {
+        current: Some("p1".to_string()),
+        ..Default::default()
+    };
+    let override_cfg = OverrideConfig::default();
+
+    // 1. Profile without `profile:` section gets `store-selected: true` and `store-fake-ip: true`
+    fs::write(
+        dirs::profile_file_path(data_dir, "p1"),
+        "proxies: []\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    let compiled_path = factory::compile_runtime_config(
+        data_dir,
+        &app_cfg,
+        &mihomo_cfg,
+        &profile_cfg,
+        &override_cfg,
+    )
+    .expect("compile runtime config");
+    let doc: Value = serde_yaml_ng::from_str(&fs::read_to_string(&compiled_path).unwrap()).unwrap();
+    assert_eq!(doc["profile"]["store-selected"], Value::Bool(true));
+    assert_eq!(doc["profile"]["store-fake-ip"], Value::Bool(true));
+
+    // 2. Explicit `store-selected: false` in user profile is preserved untouched
+    fs::write(
+        dirs::profile_file_path(data_dir, "p1"),
+        "profile:\n  store-selected: false\n  store-fake-ip: false\nproxies: []\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    let compiled_path2 = factory::compile_runtime_config(
+        data_dir,
+        &app_cfg,
+        &mihomo_cfg,
+        &profile_cfg,
+        &override_cfg,
+    )
+    .expect("compile runtime config with explicit false");
+    let doc2: Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(&compiled_path2).unwrap()).unwrap();
+    assert_eq!(doc2["profile"]["store-selected"], Value::Bool(false));
+    assert_eq!(doc2["profile"]["store-fake-ip"], Value::Bool(false));
+}
+
+#[test]
+fn selected_nodes_store_roundtrip_and_work_cache_readability() {
+    use cp_types::{ProxyGroupView, ProxyNodeView};
+
+    let dir = TempTestDir::new("selected_nodes_store");
+    let data_dir = dir.path();
+    dirs::ensure_data_subdirs(data_dir).unwrap();
+
+    // Missing, empty, or malformed `selected-nodes.json` safely fall back to empty map
+    assert!(dirs::load_selected_nodes(data_dir).is_empty());
+    fs::write(dirs::selected_nodes_path(data_dir), "   \n").unwrap();
+    assert!(dirs::load_selected_nodes(data_dir).is_empty());
+    fs::write(dirs::selected_nodes_path(data_dir), "{not valid json").unwrap();
+    assert!(dirs::load_selected_nodes(data_dir).is_empty());
+
+    // Missing, 0-byte, or non-regular `work/cache.db` triggers replay fallback cleanly
+    assert!(manager::is_work_cache_unreadable_or_missing(data_dir));
+    assert!(!manager::is_work_cache_unreadable_by_current_user(data_dir));
+    let cache_path = dirs::work_dir(data_dir).join("cache.db");
+    fs::create_dir(&cache_path).unwrap();
+    assert!(manager::is_work_cache_unreadable_or_missing(data_dir));
+    assert!(!manager::is_work_cache_unreadable_by_current_user(data_dir));
+    fs::remove_dir(&cache_path).unwrap();
+    fs::write(&cache_path, b"").unwrap();
+    assert!(manager::is_work_cache_unreadable_or_missing(data_dir));
+    fs::write(&cache_path, b"non-empty-cache-db").unwrap();
+    assert!(!manager::is_work_cache_unreadable_or_missing(data_dir));
+
+    // GUI-owned `selected-nodes.json` persists per-profile selections cleanly
+    let mut store = dirs::SelectedNodesStore::new();
+    let mut prof_map = BTreeMap::new();
+    prof_map.insert("PROXY".to_string(), "HK 01".to_string());
+    prof_map.insert("Media".to_string(), "JP 02".to_string());
+    prof_map.insert("Auto".to_string(), "US 01".to_string());
+    prof_map.insert("Stale".to_string(), "DeletedNode".to_string());
+    store.insert("prof_main".to_string(), prof_map.clone());
+    dirs::save_selected_nodes(data_dir, &store).expect("save selected-nodes.json");
+    let loaded = dirs::load_selected_nodes(data_dir);
+    assert_eq!(loaded, store);
+
+    // Replay planner only targets `Selector`/`select` groups whose live `now` differs and node exists
+    assert!(crate::controller::is_selector_group_type("Selector"));
+    assert!(crate::controller::is_selector_group_type("select"));
+    assert!(!crate::controller::is_selector_group_type("URLTest"));
+    assert!(!crate::controller::is_selector_group_type("Fallback"));
+
+    let mk_node = |name: &str| ProxyNodeView {
+        name: name.to_string(),
+        proxy_type: "Shadowsocks".to_string(),
+        delay_ms: None,
+        alive: true,
+        udp: true,
+        smart_weight: None,
+        provider_name: None,
+    };
+    let groups = vec![
+        ProxyGroupView {
+            name: "PROXY".to_string(),
+            group_type: "Selector".to_string(),
+            now: "US 01".to_string(),
+            all: vec![mk_node("US 01"), mk_node("HK 01")],
+            hidden: false,
+            testing: false,
+            tested_count: 0,
+            total_test_count: 0,
+        },
+        ProxyGroupView {
+            name: "Media".to_string(),
+            group_type: "select".to_string(),
+            now: "JP 02".to_string(), // already matches saved -> skip
+            all: vec![mk_node("JP 02"), mk_node("SG 01")],
+            hidden: false,
+            testing: false,
+            tested_count: 0,
+            total_test_count: 0,
+        },
+        ProxyGroupView {
+            name: "Auto".to_string(),
+            group_type: "URLTest".to_string(), // non-selector -> skip
+            now: "SG 01".to_string(),
+            all: vec![mk_node("SG 01"), mk_node("US 01")],
+            hidden: false,
+            testing: false,
+            tested_count: 0,
+            total_test_count: 0,
+        },
+        ProxyGroupView {
+            name: "Stale".to_string(),
+            group_type: "Selector".to_string(),
+            now: "US 01".to_string(),
+            all: vec![mk_node("US 01")], // saved node no longer present -> skip
+            hidden: false,
+            testing: false,
+            tested_count: 0,
+            total_test_count: 0,
+        },
+    ];
+    let planned = crate::controller::plan_selected_node_replays(&groups, &prof_map);
+    assert_eq!(planned, vec![("PROXY".to_string(), "HK 01".to_string())]);
+
+    // Stopped manager reports no active managed PID
+    assert_eq!(
+        manager::CoreProcessManager::new().active_managed_pid(),
+        None
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = fs::symlink_metadata(data_dir).unwrap().uid();
+        let cores_dir = dirs::cores_dir(data_dir);
+        fs::write(cores_dir.join("mihomo"), b"bin").unwrap();
+        assert!(platform::dir_contains_uid(data_dir, &cores_dir, my_uid, 4));
+        assert!(!platform::dir_contains_uid(data_dir, data_dir, my_uid, 4));
+        assert!(!platform::dir_contains_uid(
+            data_dir,
+            &cores_dir,
+            u32::MAX - 1,
+            4
+        ));
+    }
+}
+
+#[test]
+fn load_config_with_backup_distinguishes_permission_denied_from_corruption() {
+    let dir = TempTestDir::new("perm_fallback_vs_corrupt");
+    let cfg_path = dir.path().join("config.yaml");
+    fs::write(&cfg_path, "core: clash-rs\n").unwrap();
+
+    // 1. PermissionDenied (even wrapped with anyhow context) sets `permission_fallback = true`,
+    //    preserves original file untouched, and creates zero `.bak` files
+    let perm_err = anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "EACCES",
+    ))
+    .context("failed to read YAML config");
+    assert!(crate::controller::err_is_permission_denied(&perm_err));
+
+    let mut warnings = Vec::new();
+    let mut perm_fallback = false;
+    let cfg: AppConfig = crate::controller::load_config_with_backup(
+        || Err(perm_err),
+        &cfg_path,
+        "应用配置 ",
+        &mut warnings,
+        &mut perm_fallback,
+    );
+    assert_eq!(cfg.core, AppConfig::default().core);
+    assert!(perm_fallback);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("权限"));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "core: clash-rs\n");
+    let bak_count = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".bak."))
+        .count();
+    assert_eq!(bak_count, 0, "PermissionDenied must not create .bak files");
+
+    // 2. Non-permission YAML corruption keeps `permission_fallback = false` and creates `.bak`
+    let parse_err = anyhow::anyhow!("invalid YAML syntax");
+    assert!(!crate::controller::err_is_permission_denied(&parse_err));
+    let mut corrupt_warnings = Vec::new();
+    let mut corrupt_perm = false;
+    let _: AppConfig = crate::controller::load_config_with_backup(
+        || Err(parse_err),
+        &cfg_path,
+        "应用配置 ",
+        &mut corrupt_warnings,
+        &mut corrupt_perm,
+    );
+    assert!(!corrupt_perm);
+    let bak_count_after = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".bak."))
+        .count();
+    assert_eq!(bak_count_after, 1, "YAML corruption must back up original");
+}
+
+#[test]
+fn process_private_bytes_samples_live_process_and_handles_invalid_pids() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    assert_eq!(platform::process_private_bytes(0), None);
+    assert_eq!(platform::process_private_bytes(u32::MAX), None);
+    let self_pid = std::process::id();
+    let self_mem = platform::process_private_bytes(self_pid)
+        .expect("current process private bytes must be readable");
+    assert!(self_mem > 0);
+
+    // Spawn a zero-network single-process child that emits one readiness byte to stdout and then
+    // blocks on stdin until terminated (no orphaned grandchild processes, no startup race).
+    #[cfg(windows)]
+    let mut child = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "echo r& set /p _="])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("spawn windows child")
+    };
+    #[cfg(unix)]
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "printf r; exec sleep 30"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn unix child");
+
+    // Wait for readiness byte so loader/working-set initialization has completed
+    let mut ready = [0u8; 1];
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_exact(&mut ready);
+    }
+
+    let child_pid = child.id();
+    let mut child_mem = None;
+    for _ in 0..10 {
+        if let Some(bytes) = platform::process_private_bytes(child_pid).filter(|&b| b > 0) {
+            child_mem = Some(bytes);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    drop(child.stdin.take());
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        child_mem.is_some_and(|b| b > 0),
+        "live child process private working set must be > 0, got {child_mem:?}"
+    );
+}
+
+#[tokio::test]
+async fn realtime_memory_ws_yields_when_os_mem_active() {
+    use crate::ipc::{IpcEndpoint, MihomoClient};
+    use futures_util::SinkExt;
+    use parking_lot::RwLock;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let frames_sent = Arc::new(AtomicUsize::new(0));
+    let frames_sent_srv = Arc::clone(&frames_sent);
+
+    // Deterministic mock WS server: unbounded accept loop, keeps non-`/memory` streams open so
+    // they never churn, and streams `/memory` frames continuously while counting delivered frames.
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sent = Arc::clone(&frames_sent_srv);
+            tokio::spawn(async move {
+                let mut is_memory = false;
+                let callback =
+                    |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        is_memory = req.uri().path().starts_with("/memory");
+                        Ok(resp)
+                    };
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
+                    return;
+                };
+                if is_memory {
+                    loop {
+                        if ws
+                            .send(Message::Text(r#"{"inuse":123456,"oslimit":0}"#.into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        sent.fetch_add(1, Ordering::Release);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            });
+        }
+    });
+
+    let endpoint = IpcEndpoint::Http {
+        base_url: format!("http://{addr}"),
+        secret: None,
+    };
+    let client = MihomoClient::new(endpoint);
+    let snap = Arc::new(RwLock::new(UiSnapshot::default()));
+    snap.write().metrics.core_inuse_bytes = 55_000_000;
+    let os_mem_active = Arc::new(AtomicBool::new(true));
+    let repaints = Arc::new(AtomicUsize::new(0));
+    let repaints_cb = Arc::clone(&repaints);
+    let guard = ipc::spawn_realtime_streams_with_hibernation_and_os_mem(
+        client,
+        "info".to_string(),
+        Arc::clone(&snap),
+        Arc::new(parking_lot::Mutex::new(ipc::ConnectionTracker::default())),
+        Arc::new(AtomicBool::new(false)),
+        Arc::clone(&os_mem_active),
+        Arc::new(move || {
+            repaints_cb.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+
+    // Phase 1: wait until at least 3 `/memory` frames have genuinely been delivered while
+    // `os_mem_active == true`, verifying zero overwrites AND zero spurious repaints.
+    for _ in 0..80 {
+        if frames_sent.load(Ordering::Acquire) >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        frames_sent.load(Ordering::Acquire) >= 3,
+        "mock /memory stream must deliver frames before Phase 1 assertion"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(snap.read().metrics.core_inuse_bytes, 55_000_000);
+    assert_eq!(repaints.load(Ordering::Relaxed), 0);
+
+    // Phase 2: once OS sampler yields (`false`), `/memory` WS resumes updating & repainting
+    os_mem_active.store(false, Ordering::Relaxed);
+    for _ in 0..80 {
+        if snap.read().metrics.core_inuse_bytes == 123_456 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(snap.read().metrics.core_inuse_bytes, 123_456);
+    assert!(repaints.load(Ordering::Relaxed) >= 1);
+
+    guard.stop();
+    server.abort();
+}

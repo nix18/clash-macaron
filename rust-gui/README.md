@@ -38,7 +38,7 @@ rust-gui/
     └── cp-app/                 # [Layer 4] 程序入口、Windows PE 资源注入、CLI 参数与生命周期管理
 ```
 
-- **`cp-types`**：定义与上游 `config.yaml`、`mihomo.yaml`、`profile.yaml`、`override.yaml` 对应的无损结构体，以及四段版本类型 `FourPartVersion`（展示 `2.0.5.22`、Cargo SemVer `2.0.5+22`、Git Tag `v2.0.5.22`、订阅兼容前缀 `2.0.5`、Windows PE 64 位整数版本号）和 `UiSnapshot` / `CoreCommand`。
+- **`cp-types`**：定义与上游 `config.yaml`、`mihomo.yaml`、`profile.yaml`、`override.yaml` 对应的无损结构体，以及四段版本类型 `FourPartVersion`（展示 `2.0.6.1`、Cargo SemVer `2.0.6+1`、Git Tag `v2.0.6.1`、订阅兼容前缀 `2.0.6`、Windows PE 64 位整数版本号）和 `UiSnapshot` / `CoreCommand`。
 - **`cp-core`**：负责数据目录解析（标准目录 / `PORTABLE` 便携模式）、运行时配置编译（`check_and_compile_runtime_config`）、多内核 Sidecar 守护管理（`mihomo` / `clash-rs` / `mihomo-alpha` / `mihomo-smart` / `mihomo-specific`）、Named Pipe / Unix Socket / HTTP IPC 与 WebSocket 流量/内存/连接/日志消费、并发流式测速、纯 Rust MaxMind MMDB/MetaDB 路由推演、内核与应用自更新，以及系统代理控制。
 - **`cp-ui`**：基于 `eframe` (`glow`) 渲染浅色/深色双主题界面，包含代理、订阅、覆写与资源、连接、规则、网络诊断、流量与日志、设置 8 个页面；Windows 使用按需创建的原生 Win32 `HMENU` 托盘菜单与进程内 `196×48` 悬浮窗。
 - **`cp-app`**：`build.rs` 读取根目录 `rust-version.json` 注入版本变量，并在 Windows 目标写入 `build/icon.ico` 及四段式 `FILEVERSION` / `PRODUCTVERSION`；`main.rs` 负责 CLI 子命令、Tokio 运行时与窗体事件循环桥接。
@@ -78,6 +78,7 @@ Clash Macaron 与上游 Electron 版 Clash Party 共用 `mihomo-party` 数据目
   - 直连 GitHub 解析最新标签（兼容正式版 `v*` 与 nightly `latest` 标签）并固定拉取 `SHA256SUMS`，内存校验通过后经 `create_new` + `O_NOFOLLOW` 写入临时文件并执行 `-v` 冒烟校验；升级/重装绕过 `POST /upgrade` 统一走校验路径并支持失败回滚。
   - 编译期自动注入 `CLASH_RS_COMPATIBILITY_MODE=1`，移除不支持字段（`tcp-concurrent`、`find-process-mode`、`sniffer`、`dns.use-system-hosts`、`dns.direct-nameserver`），清理零值/空值顶层端口及非 `utun`（macOS）/ `auto-redirect`（Linux）TUN 参数，默认 `mmdb: country.mmdb`，强制 `mcp.enable: false`，无条件规范化 `bind-address`（去方括号、小写 `localhost`、`allow-lan: false` 时回落 `127.0.0.1`），管理模式下端口/TUN 走 `PUT /configs` 全量重载并拦截外部附着 Clash RS 覆写；对非回环 `external-controller` 缺少 `secret` 或 CORS 配置发出启动提示。
   - UI（设置页、规则、代理、连接、命令面板、托盘、顶栏）自动置灰/隐藏不支持项，接管 DNS 时实时拦截 `quic://` 与 `system` 地址并统一 `core_op_busy` 互斥；macOS 显式传入应用图标避免 `eframe 0.31` 覆盖 Dock 图标；特权操作限定应用受控目录（排除 `cwd` 祖先目录与 `PATH`），macOS `setuid` 授权通过清环境 `/usr/bin/perl`（`O_NOFOLLOW | O_NONBLOCK`、`st_nlink == 1`、流式 SHA-256、`fchown`/`fchmod`），Linux `setcap` 与 Windows 防火墙拒绝符号链接并校验受控目录边界及绝对路径。
+- **内核更新预检、macOS 授权前节点/配置保留与 OS 进程私有内存对齐（`v2.0.6.1`）**：同步上游 `origin/smart_core` 至 `v2.0.6`；升级 Mihomo（Stable/Alpha/Smart/历史版）与 Clash RS（Fork/官方源）前先校验当前本地版本或 SHA-256，已是最新时直接提示并跳过无谓下载/重启；编译运行时配置默认写入 `profile.store-selected: true`，预防 macOS `setuid root` 内核留存 `root:0600` `work/cache.db` 并维护用户可读写 `selected-nodes.json` 与授权后自动重载修复后的配置文件，确保 macOS 授权前即保留既有节点选择与用户设置；内核内存采样升级为读取托管内核 OS 私有工作集（Windows `K32QueryWorkingSet` 非共享页对齐任务管理器主内存列、macOS `proc_pid_rusage`、Linux `/proc/<pid>/status`），并防止 `/memory` WebSocket 回写闪烁。
 
 ---
 
@@ -114,10 +115,10 @@ cargo build --release -p cp-app
 
 ```powershell
 makensis /NOCD `
-  /DVERSION=2.0.5.22 `
+  /DVERSION=2.0.6.1 `
   /DARCH=x64 `
   /DDIST_DIR="C:\path\to\dist-stage" `
-  /DOUT_FILE="C:\path\to\clash-macaron-windows-2.0.5.22-x64-setup.exe" `
+  /DOUT_FILE="C:\path\to\clash-macaron-windows-2.0.6.1-x64-setup.exe" `
   rust-gui/installer/clash-party-rust.nsi
 ```
 
@@ -129,18 +130,18 @@ makensis /NOCD `
 
 ```json
 {
-  "upstreamBase": "2.0.5",
-  "forkPatch": 22,
-  "releaseVersion": "2.0.5.22",
-  "cargoVersion": "2.0.5+22",
+  "upstreamBase": "2.0.6",
+  "forkPatch": 1,
+  "releaseVersion": "2.0.6.1",
+  "cargoVersion": "2.0.6+1",
   "releaseRepo": "nix18/clash-macaron",
-  "lastSyncedUpstreamCommit": "dac28881"
+  "lastSyncedUpstreamCommit": "bffdfbc0"
 }
 ```
 
-- **同基线迭代**：上游版本未变时递增 `forkPatch`（如 `2.0.5.22` / `2.0.5+22`）。
-- **上游升版**：上游升至如 `2.0.6` 时更新 `upstreamBase` 并将 `forkPatch` 重置为 `1`（`2.0.6.1` / `2.0.6+1`）。
-- **订阅 UA 兼容**：请求头保留上游三段版本前缀 `mihomo.party/v2.0.5 (clash.meta; clash-macaron/2.0.5.22)`。
+- **同基线迭代**：上游版本未变时递增 `forkPatch`（如 `2.0.6.1` / `2.0.6+1`）。
+- **上游升版**：上游升至新基线时更新 `upstreamBase` 并将 `forkPatch` 重置为 `1`（如 `2.0.6.1` / `2.0.6+1`）。
+- **订阅 UA 兼容**：请求头保留上游三段版本前缀 `mihomo.party/v2.0.6 (clash.meta; clash-macaron/2.0.6.1)`。
 
 ### 同步流程 / Sync Workflow
 
@@ -164,6 +165,6 @@ makensis /NOCD `
    cargo test --manifest-path rust-gui/Cargo.toml --workspace --locked
    cargo build --manifest-path rust-gui/Cargo.toml --release --locked -p cp-app
    # 如 tag 正文包含 `### Release Notes (English)` 等 Markdown 标题，务必使用 `--cleanup=verbatim` 防止 Git 过滤 `#` 开头行
-   git tag -a --cleanup=verbatim v2.0.5.22 -F release-notes.txt
-   git push origin rust-native v2.0.5.22
+   git tag -a --cleanup=verbatim v2.0.6.1 -F release-notes.txt
+   git push origin rust-native v2.0.6.1
    ```

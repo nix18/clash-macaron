@@ -3080,8 +3080,8 @@ impl UiSnapshot {
 impl Default for UiSnapshot {
     fn default() -> Self {
         Self {
-            display_version: "2.0.5.12".to_string(),
-            upstream_version: "2.0.5".to_string(),
+            display_version: "2.0.6.1".to_string(),
+            upstream_version: "2.0.6".to_string(),
             release_repo: "nix18/clash-macaron".to_string(),
             core_version: String::new(),
             core_running: false,
@@ -3157,6 +3157,95 @@ pub fn format_bytes(bytes: u64) -> String {
 /// Human-readable throughput formatter (`12.4 MB/s`, `0 B/s`).
 pub fn format_speed(bytes_per_sec: u64) -> String {
     format!("{}/s", format_bytes(bytes_per_sec))
+}
+
+/// Normalizes a core version string (from `GET /version`, `-v` smoke test, or release tag)
+/// for equality and ordering comparisons across Mihomo Stable / Alpha / Smart and Clash RS.
+pub fn normalize_core_version(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mut s = lower.as_str();
+    loop {
+        if let Some(rest) = s.strip_prefix("mihomo ") {
+            s = rest.trim();
+        } else if let Some(rest) = s
+            .strip_prefix("clash-rs ")
+            .or_else(|| s.strip_prefix("clash-rs-"))
+            .or_else(|| s.strip_prefix("clash-rs/"))
+        {
+            s = rest.trim();
+        } else if let Some(rest) = s.strip_prefix("meta ") {
+            s = rest.trim();
+        } else {
+            break;
+        }
+    }
+    let token = s.split_whitespace().next().unwrap_or("");
+    token
+        .strip_prefix("smart-")
+        .unwrap_or(token)
+        .trim_start_matches('v')
+        .to_string()
+}
+
+/// Returns `true` when `active` and `remote` normalize to the same non-empty core version token.
+pub fn core_versions_match(active: &str, remote: &str) -> bool {
+    let a = normalize_core_version(active);
+    let r = normalize_core_version(remote);
+    !a.is_empty() && a != "unknown" && a == r
+}
+
+/// Parses a 3- or 4-part numeric core version tuple `(major, minor, patch, rev, is_stable)`.
+pub fn parse_core_version_tuple(raw: &str) -> Option<(u32, u32, u32, u32, bool)> {
+    let norm = normalize_core_version(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    let before_build = norm.split(['+', ' ']).next().unwrap_or("").trim();
+    let is_prerelease = before_build.contains('-');
+    let numeric = before_build.split('-').next().unwrap_or("").trim();
+    let mut parts = numeric.split('.').map(|p| p.parse::<u32>().ok());
+    let (Some(Some(major)), Some(Some(minor)), Some(Some(patch))) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let rev = match parts.next() {
+        Some(Some(r)) => r,
+        Some(None) => return None,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, rev, !is_prerelease))
+}
+
+/// Compares two semantic core version tuples when both parse as 3- or 4-part numeric versions.
+pub fn compare_core_version_tuple(active: &str, remote: &str) -> Option<std::cmp::Ordering> {
+    let a = parse_core_version_tuple(active)?;
+    let r = parse_core_version_tuple(remote)?;
+    Some(a.cmp(&r))
+}
+
+/// Returns `true` when `active` is already up to date with `remote`.
+/// When `allow_newer_tuple` is `true` (Mihomo Stable/Alpha/Smart), a strictly higher numeric
+/// semver tuple is also considered up to date; when `false` (e.g. Clash RS Fork vs Official
+/// source switches), only an exact normalized version match counts.
+pub fn is_core_version_up_to_date(active: &str, remote: &str, allow_newer_tuple: bool) -> bool {
+    let a = normalize_core_version(active);
+    let r = normalize_core_version(remote);
+    if a.is_empty() || r.is_empty() || a == "unknown" || r == "unknown" {
+        return false;
+    }
+    if a == r {
+        return true;
+    }
+    if allow_newer_tuple {
+        if let Some(ord) = compare_core_version_tuple(&a, &r) {
+            return ord == std::cmp::Ordering::Greater;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -3527,5 +3616,71 @@ items:
         let decoded: AppConfig = serde_yaml_ng::from_str(&yaml).expect("roundtrip app config");
         assert_eq!(decoded.update_check_interval, UpdateCheckInterval::SixHours);
         assert_eq!(decoded.ignored_update_version, "2.0.5.15");
+    }
+
+    #[test]
+    fn core_version_normalization_and_up_to_date_comparison() {
+        assert_eq!(
+            normalize_core_version("Mihomo Meta v1.19.35 windows amd64"),
+            "1.19.35"
+        );
+        assert_eq!(normalize_core_version("smart-v1.19.10"), "1.19.10");
+        assert_eq!(
+            normalize_core_version("alpha-smart-1348c4d"),
+            "alpha-smart-1348c4d"
+        );
+        assert_eq!(
+            normalize_core_version("clash-rs 0.13.0.3 (git abc123)"),
+            "0.13.0.3"
+        );
+
+        assert!(core_versions_match("v1.19.35", "1.19.35"));
+        assert!(core_versions_match("clash-rs 0.13.0.3", "v0.13.0.3"));
+        assert!(!core_versions_match("unknown", "unknown"));
+        assert!(!core_versions_match("", ""));
+
+        // Mihomo channel allows strictly newer local semver tuple to be treated as up to date,
+        // while distinct prereleases with equal numeric tuple still trigger upgrade
+        assert!(is_core_version_up_to_date("v1.19.35", "v1.19.35", true));
+        assert!(is_core_version_up_to_date("v1.19.36", "v1.19.35", true));
+        assert!(!is_core_version_up_to_date("v1.19.34", "v1.19.35", true));
+        assert!(!is_core_version_up_to_date(
+            "v1.19.35-rc1",
+            "v1.19.35-rc2",
+            true
+        ));
+        assert!(is_core_version_up_to_date("v1.19.35", "v1.19.35-rc2", true));
+        assert!(!is_core_version_up_to_date(
+            "v1.19.35-rc2",
+            "v1.19.35",
+            true
+        ));
+        assert!(is_core_version_up_to_date(
+            "alpha-148bb6b",
+            "alpha-148bb6b",
+            true
+        ));
+        assert!(!is_core_version_up_to_date(
+            "alpha-148bb6b",
+            "alpha-999ffff",
+            true
+        ));
+
+        // Clash RS exact match preserves intentional Fork (0.13.0.3) -> Official (0.13.0) switch
+        assert!(is_core_version_up_to_date(
+            "clash-rs 0.13.0.3",
+            "v0.13.0.3",
+            false
+        ));
+        assert!(!is_core_version_up_to_date(
+            "clash-rs 0.13.0.3",
+            "v0.13.0",
+            false
+        ));
+        assert!(!is_core_version_up_to_date(
+            "clash-rs 0.13.0",
+            "v0.13.0.3",
+            false
+        ));
     }
 }

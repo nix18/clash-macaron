@@ -3,8 +3,8 @@ use crate::factory;
 use crate::geoip;
 use crate::ipc::{
     apply_connection_snapshot_with_tracker, push_log_entry_bounded,
-    spawn_realtime_streams_with_hibernation, ConnectionTracker, CoreUpgradeOutcome, MihomoClient,
-    RealtimeStreamsGuard,
+    spawn_realtime_streams_with_hibernation_and_os_mem, ConnectionTracker, CoreUpgradeOutcome,
+    MihomoClient, RealtimeStreamsGuard,
 };
 use crate::manager::CoreProcessManager;
 use crate::platform;
@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -354,7 +354,7 @@ enum InternalEvent {
     ClashRsCoreStaged {
         source: ClashRsRepoSource,
         source_gen: u64,
-        result: Result<updater::StagedSpecificCore>,
+        result: Result<updater::ClashRsStageOutcome>,
     },
     AppUpdateChecked {
         manual: bool,
@@ -366,6 +366,10 @@ enum InternalEvent {
         is_windows_nsis: bool,
     },
     AppUpdateDownloadFailed(String),
+    PersistSelectedNode {
+        group: String,
+        proxy: String,
+    },
     DelayedInitialRefresh,
 }
 
@@ -1990,11 +1994,65 @@ pub fn parse_exit_ip_geo_json(provider: IpProviderKind, raw_json: &str) -> Resul
     })
 }
 
-fn load_config_with_backup<T, F>(
+pub(crate) fn err_is_permission_denied(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::PermissionDenied)
+    })
+}
+
+pub(crate) fn is_selector_group_type(group_type: &str) -> bool {
+    let t = group_type.trim();
+    t.eq_ignore_ascii_case("selector") || t.eq_ignore_ascii_case("select")
+}
+
+/// Computes the ordered `(group_name, target_proxy)` pairs to replay onto a managed core from
+/// GUI-owned `selected-nodes.json`, filtering strictly to `Selector`/`select` groups whose live
+/// `now` differs from `saved` and whose candidate list still contains the saved node.
+pub(crate) fn plan_selected_node_replays(
+    groups: &[ProxyGroupView],
+    saved: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    groups
+        .iter()
+        .filter(|g| is_selector_group_type(&g.group_type))
+        .filter_map(|g| {
+            let target = saved.get(&g.name)?;
+            if target == &g.now {
+                return None;
+            }
+            if g.all.iter().any(|n| n.name == *target) {
+                Some((g.name.clone(), target.clone()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn work_config_disables_store_selected(data_dir: &Path) -> bool {
+    let path = dirs::work_config_path(data_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw) else {
+        return false;
+    };
+    doc.as_mapping()
+        .and_then(|m| m.get("profile"))
+        .and_then(serde_yaml_ng::Value::as_mapping)
+        .and_then(|p| p.get("store-selected"))
+        .and_then(serde_yaml_ng::Value::as_bool)
+        == Some(false)
+}
+
+pub(crate) fn load_config_with_backup<T, F>(
     loader: F,
     path: &Path,
     label: &str,
     warnings: &mut Vec<String>,
+    permission_fallback: &mut bool,
 ) -> T
 where
     T: Default,
@@ -2003,6 +2061,19 @@ where
     match loader() {
         Ok(cfg) => cfg,
         Err(err) => {
+            if err_is_permission_denied(&err) {
+                *permission_fallback = true;
+                tracing::warn!(
+                    path = %path.display(),
+                    config = label,
+                    error = %err,
+                    "permission denied reading YAML config; preserving original file on disk and using in-memory defaults until authorized"
+                );
+                warnings.push(format!(
+                    "{label}暂无读取权限（可能是历史权限遗留），请点击授权修复后自动恢复，暂用默认配置 ({err})"
+                ));
+                return T::default();
+            }
             tracing::error!(
                 path = %path.display(),
                 config = label,
@@ -2117,7 +2188,12 @@ pub(crate) struct ControllerState {
     live_outbound_mode: Option<OutboundMode>,
     profile_cfg: ProfileConfig,
     override_cfg: OverrideConfig,
+    config_permission_fallback: bool,
+    selected_nodes: dirs::SelectedNodesStore,
+    last_managed_core_variant: Option<CoreVariant>,
     process_mgr: CoreProcessManager,
+    active_core_pid: Arc<AtomicU32>,
+    core_os_mem_active: Arc<AtomicBool>,
     streams_guard: Option<RealtimeStreamsGuard>,
     conn_tracker: Arc<Mutex<ConnectionTracker>>,
     snapshot: Arc<RwLock<UiSnapshot>>,
@@ -2559,7 +2635,9 @@ impl ControllerState {
                     .run_system_proxy_op(false, fallback_port, sys_cfg)
                     .await;
                 self.app_cfg.sys_proxy.enable = false;
-                let _ = dirs::save_app_config(&self.data_dir, &self.app_cfg);
+                if !self.config_permission_fallback {
+                    let _ = dirs::save_app_config(&self.data_dir, &self.app_cfg);
+                }
                 self.sync_configs_to_snapshot();
                 self.toast(
                     ToastLevel::Warning,
@@ -2570,9 +2648,14 @@ impl ControllerState {
         }
     }
 
+    fn effective_is_elevated(&self) -> bool {
+        platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core)
+            && !self.config_permission_fallback
+    }
+
     fn sync_active_core_path_to_snapshot(&self) {
         let active_path = crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core);
-        let is_elevated = platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core);
+        let is_elevated = self.effective_is_elevated();
         let attached_external = self.process_mgr.is_attached_external();
         let clash_rs_installed = crate::manager::has_installed_clash_rs_core(&self.data_dir);
         let mut snap = self.snapshot.write();
@@ -3005,6 +3088,22 @@ impl ControllerState {
         }
     }
 
+    fn sync_active_core_pid_and_sample_mem(&self) {
+        let pid = self.process_mgr.active_managed_pid().unwrap_or(0);
+        self.active_core_pid.store(pid, Ordering::Relaxed);
+        if pid > 0 {
+            if let Some(os_bytes) = platform::process_private_bytes(pid) {
+                self.core_os_mem_active.store(true, Ordering::Relaxed);
+                self.snapshot.write().metrics.core_inuse_bytes = os_bytes;
+                return;
+            }
+        }
+        self.core_os_mem_active.store(false, Ordering::Relaxed);
+        if pid == 0 && !self.snapshot.read().core_running {
+            self.snapshot.write().metrics.core_inuse_bytes = 0;
+        }
+    }
+
     fn restart_realtime_streams(&mut self, client: &MihomoClient) {
         if let Some(old) = self.streams_guard.take() {
             old.stop();
@@ -3016,12 +3115,13 @@ impl ControllerState {
             base_notify();
             widget_pub.notify_throttled();
         });
-        let guard = spawn_realtime_streams_with_hibernation(
+        let guard = spawn_realtime_streams_with_hibernation_and_os_mem(
             client.clone(),
             self.mihomo_cfg.log_level.clone(),
             Arc::clone(&self.snapshot),
             Arc::clone(&self.conn_tracker),
             Arc::clone(&self.ui_hibernating),
+            Arc::clone(&self.core_os_mem_active),
             stream_notify,
         );
         self.streams_guard = Some(guard);
@@ -3137,8 +3237,7 @@ impl ControllerState {
                 let was_attached = self.process_mgr.is_attached_external();
                 let active_core_path =
                     crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core);
-                let is_elevated =
-                    platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core);
+                let is_elevated = self.effective_is_elevated();
                 {
                     let mut snap = self.snapshot.write();
                     snap.core_running = true;
@@ -3154,6 +3253,7 @@ impl ControllerState {
                 self.clash_rs_tun_suppressed =
                     !was_attached && reclaimed_suppressed.unwrap_or(initial_suppressed);
                 self.live_outbound_mode = None;
+                self.sync_active_core_pid_and_sample_mem();
                 self.restart_realtime_streams(&client);
                 self.refresh_core_views(&client).await;
 
@@ -3181,6 +3281,11 @@ impl ControllerState {
                     {
                         self.refresh_core_views(&client).await;
                     }
+                }
+
+                if !was_attached && !self.is_shutdown_requested() {
+                    self.reconcile_managed_selected_nodes(&client, false).await;
+                    self.last_managed_core_variant = Some(self.app_cfg.core);
                 }
 
                 // Schedule one non-blocking delayed refresh when proxy-providers exist or groups
@@ -3248,7 +3353,9 @@ impl ControllerState {
                     snap.core_running = false;
                     snap.metrics.attached_external = false;
                     snap.metrics.ipc_endpoint.clear();
+                    snap.metrics.core_inuse_bytes = 0;
                 }
+                self.sync_active_core_pid_and_sample_mem();
                 self.widget_publisher.notify_immediate();
                 self.toast(
                     ToastLevel::Warning,
@@ -3316,12 +3423,13 @@ impl ControllerState {
                         cfg!(any(target_os = "macos", windows)),
                     );
                 if !retry_suppressed {
+                    self.sync_active_core_pid_and_sample_mem();
                     return Err(err);
                 }
                 let (suppressed_path, suppressed_flag) =
                     self.compile_work_config_with_suppression()?;
                 compiled_suppressed = suppressed_flag;
-                abort_on_shutdown!(
+                match abort_on_shutdown!(
                     self.shutdown_req_rx,
                     self.process_mgr.reload_or_restart(
                         &self.data_dir,
@@ -3330,13 +3438,19 @@ impl ControllerState {
                         &suppressed_path,
                         true,
                     )
-                )?
+                ) {
+                    Ok(pair) => pair,
+                    Err(retry_err) => {
+                        self.sync_active_core_pid_and_sample_mem();
+                        return Err(retry_err);
+                    }
+                }
             }
         };
 
         let active_core_path =
             crate::manager::locate_core_binary(&self.data_dir, self.app_cfg.core);
-        let is_elevated = platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core);
+        let is_elevated = self.effective_is_elevated();
         let attached_external = self.process_mgr.is_attached_external();
         let _ = self.process_mgr.take_reclaimed_tun_suppressed();
         if was_attached && !attached_external {
@@ -3355,8 +3469,17 @@ impl ControllerState {
         self.live_tun_enabled = None;
         self.clash_rs_tun_suppressed = compiled_suppressed && !attached_external;
         self.live_outbound_mode = None;
+        self.sync_active_core_pid_and_sample_mem();
         self.restart_realtime_streams(&client);
         self.refresh_core_views(&client).await;
+        if !attached_external && !self.is_shutdown_requested() {
+            let switched_engine = self
+                .last_managed_core_variant
+                .is_some_and(|prev| prev.is_clash_rs() != self.app_cfg.core.is_clash_rs());
+            self.reconcile_managed_selected_nodes(&client, switched_engine)
+                .await;
+            self.last_managed_core_variant = Some(self.app_cfg.core);
+        }
         self.sync_exit_cleanup_state();
         let auto_disabled = self
             .reconcile_enabled_system_proxy(prev_sys_port, false)
@@ -3554,8 +3677,120 @@ impl ControllerState {
         self.widget_publisher.notify_immediate();
     }
 
+    fn active_profile_selection_key(&self) -> String {
+        self.profile_cfg
+            .current
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string()
+    }
+
+    fn record_selected_node(&mut self, group: &str, proxy: &str) {
+        let g = group.trim();
+        let p = proxy.trim();
+        if g.is_empty() || p.is_empty() {
+            return;
+        }
+        let key = self.active_profile_selection_key();
+        let entry = self.selected_nodes.entry(key).or_default();
+        if entry.get(g).map(String::as_str) == Some(p) {
+            return;
+        }
+        entry.insert(g.to_string(), p.to_string());
+        if let Err(err) = dirs::save_selected_nodes(&self.data_dir, &self.selected_nodes) {
+            tracing::warn!(error = %err, "failed to persist selected-nodes.json");
+        }
+    }
+
+    fn seed_selected_nodes_from_groups(&mut self, groups: &[ProxyGroupView]) {
+        if groups.is_empty() {
+            return;
+        }
+        let key = self.active_profile_selection_key();
+        let entry = self.selected_nodes.entry(key).or_default();
+        let mut dirty = false;
+        for group in groups {
+            if !is_selector_group_type(&group.group_type) {
+                continue;
+            }
+            let now = group.now.trim();
+            if now.is_empty() {
+                continue;
+            }
+            if entry.get(&group.name).map(String::as_str) != Some(now) {
+                entry.insert(group.name.clone(), now.to_string());
+                dirty = true;
+            }
+        }
+        if dirty {
+            if let Err(err) = dirs::save_selected_nodes(&self.data_dir, &self.selected_nodes) {
+                tracing::warn!(error = %err, "failed to seed selected-nodes.json from live core");
+            }
+        }
+    }
+
+    async fn reconcile_managed_selected_nodes(
+        &mut self,
+        client: &MihomoClient,
+        force_replay: bool,
+    ) {
+        let groups = Arc::clone(&self.snapshot.read().groups);
+        if groups.is_empty() || work_config_disables_store_selected(&self.data_dir) {
+            return;
+        }
+
+        let core_is_privileged =
+            platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core);
+        let cache_exists_nonempty =
+            fs::symlink_metadata(dirs::work_dir(&self.data_dir).join("cache.db"))
+                .is_ok_and(|m| m.file_type().is_file() && m.len() > 0);
+        let core_can_read_cache =
+            !crate::manager::is_work_cache_unreadable_or_missing(&self.data_dir)
+                || (core_is_privileged && cache_exists_nonempty);
+        let need_replay = force_replay || !core_can_read_cache;
+
+        if need_replay {
+            let key = self.active_profile_selection_key();
+            let replay_pairs: Vec<(String, String)> = self
+                .selected_nodes
+                .get(&key)
+                .map(|saved| plan_selected_node_replays(&groups, saved))
+                .unwrap_or_default();
+
+            let mut replayed = 0usize;
+            for (group_name, target_proxy) in replay_pairs {
+                if self.is_shutdown_requested() {
+                    return;
+                }
+                if abort_on_shutdown!(
+                    self.shutdown_req_rx,
+                    client.select_proxy(&group_name, &target_proxy)
+                )
+                .is_ok()
+                {
+                    replayed += 1;
+                }
+            }
+            if replayed > 0 && !self.is_shutdown_requested() {
+                tracing::info!(
+                    count = replayed,
+                    "replayed GUI-saved proxy selections onto managed core"
+                );
+                self.refresh_core_views(client).await;
+                return;
+            }
+        }
+
+        if core_can_read_cache && !need_replay {
+            self.seed_selected_nodes_from_groups(&groups);
+        }
+    }
+
     fn reload_configs_from_disk(&mut self) {
         let mut warnings = Vec::new();
+        let mut perm_fallback = false;
         let data_dir = self.data_dir.clone();
 
         match dirs::load_or_init_app_config(&data_dir) {
@@ -3567,6 +3802,7 @@ impl ControllerState {
                     &path,
                     "应用配置 (config.yaml) ",
                     &mut warnings,
+                    &mut perm_fallback,
                 );
             }
         }
@@ -3579,6 +3815,7 @@ impl ControllerState {
                     &path,
                     "内核配置 (mihomo.yaml) ",
                     &mut warnings,
+                    &mut perm_fallback,
                 );
             }
         }
@@ -3591,6 +3828,7 @@ impl ControllerState {
                     &path,
                     "订阅列表 (profile.yaml) ",
                     &mut warnings,
+                    &mut perm_fallback,
                 );
             }
         }
@@ -3603,13 +3841,31 @@ impl ControllerState {
                     &path,
                     "覆写配置 (override.yaml) ",
                     &mut warnings,
+                    &mut perm_fallback,
                 );
             }
+        }
+        self.config_permission_fallback = perm_fallback;
+        let reloaded_selections = dirs::load_selected_nodes(&data_dir);
+        if !reloaded_selections.is_empty() {
+            self.selected_nodes = reloaded_selections;
         }
 
         for warn_msg in warnings {
             self.toast(ToastLevel::Warning, warn_msg);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn reload_healed_configs_after_macos_auth(&mut self) -> bool {
+        if !self.config_permission_fallback {
+            return false;
+        }
+        self.reload_configs_from_disk();
+        self.reconcile_profile_auto_updaters(false);
+        self.reconcile_app_update_scheduler(false);
+        self.sync_configs_to_snapshot();
+        !self.config_permission_fallback
     }
 
     async fn handle_internal_event(&mut self, event: InternalEvent) -> bool {
@@ -4193,7 +4449,51 @@ impl ControllerState {
                 source_gen,
                 result,
             } => match result {
-                Ok(staged) => {
+                Ok(updater::ClashRsStageOutcome::AlreadyLatest { tag, version }) => {
+                    let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                    let active_is_clash_rs = self.app_cfg.core.is_clash_rs();
+                    let status_text = if active_is_clash_rs {
+                        if is_en {
+                            format!(
+                                "Clash RS core is already up to date ({version} · {})",
+                                source.repo_slug()
+                            )
+                        } else {
+                            format!(
+                                "当前 Clash RS 内核已是最新版本 ({version} · {})",
+                                source.repo_slug()
+                            )
+                        }
+                    } else if is_en {
+                        format!(
+                            "Installed Clash RS is already up to date ({version}); click Activate Clash RS to switch"
+                        )
+                    } else {
+                        format!(
+                            "已安装的 Clash RS 已是最新版本 ({version})，可直接点击「切换至 Clash RS」启用"
+                        )
+                    };
+                    {
+                        let mut snap = self.snapshot.write();
+                        snap.core_update.installing_clash_rs = false;
+                        snap.core_update.clash_rs_installed = true;
+                        if snap.app_config.clash_rs_source == source
+                            && self.clash_rs_source_gen.load(Ordering::Acquire) == source_gen
+                        {
+                            snap.core_update.latest_clash_rs = if tag.eq_ignore_ascii_case("latest")
+                            {
+                                Some(version.clone())
+                            } else {
+                                Some(tag)
+                            };
+                        }
+                        snap.core_update.last_error = None;
+                        snap.core_update.status_message = Some(status_text.clone());
+                    }
+                    (self.repaint_notify)();
+                    self.toast(ToastLevel::Success, status_text);
+                }
+                Ok(updater::ClashRsStageOutcome::Staged(staged)) => {
                     if self.is_shutdown_requested() {
                         let _ = std::fs::remove_file(&staged.tmp_path);
                         self.snapshot.write().core_update.installing_clash_rs = false;
@@ -4226,6 +4526,7 @@ impl ControllerState {
                         guard.stop();
                     }
                     self.process_mgr.stop_managed().await;
+                    self.sync_active_core_pid_and_sample_mem();
 
                     if self.is_shutdown_requested() {
                         let _ = std::fs::remove_file(&staged.tmp_path);
@@ -4274,6 +4575,7 @@ impl ControllerState {
                         .await
                         {
                             Ok(Ok(_)) => {
+                                let _ = self.reload_healed_configs_after_macos_auth();
                                 self.sync_active_core_path_to_snapshot();
                             }
                             Ok(Err(err)) => {
@@ -4504,6 +4806,7 @@ impl ControllerState {
                         guard.stop();
                     }
                     self.process_mgr.stop_managed().await;
+                    self.sync_active_core_pid_and_sample_mem();
 
                     if self.is_shutdown_requested() {
                         let _ = std::fs::remove_file(&staged.tmp_path);
@@ -4811,6 +5114,7 @@ impl ControllerState {
                                 guard.stop();
                             }
                             self.process_mgr.stop_managed().await;
+                            self.sync_active_core_pid_and_sample_mem();
                             {
                                 let mut snap = self.snapshot.write();
                                 snap.core_running = false;
@@ -5012,10 +5316,18 @@ impl ControllerState {
                 self.toast(ToastLevel::Error, format!("下载或校验更新包失败: {msg}"));
             }
 
+            InternalEvent::PersistSelectedNode { group, proxy } => {
+                self.record_selected_node(&group, &proxy);
+            }
+
             InternalEvent::DelayedInitialRefresh => {
                 if !self.is_shutdown_requested() {
                     if let Some(client) = self.process_mgr.client().cloned() {
                         self.refresh_core_views(&client).await;
+                        if !self.process_mgr.is_attached_external() && !self.is_shutdown_requested()
+                        {
+                            self.reconcile_managed_selected_nodes(&client, false).await;
+                        }
                     }
                 }
             }
@@ -5096,6 +5408,9 @@ impl ControllerState {
                 if self.app_cfg.auto_close_connection {
                     let _ =
                         abort_on_shutdown!(self.shutdown_req_rx, client.close_all_connections());
+                }
+                if !self.process_mgr.is_attached_external() {
+                    self.record_selected_node(&group, &proxy);
                 }
                 self.refresh_core_views(&client).await;
                 self.toast(ToastLevel::Success, format!("[{group}] 已切换至 {proxy}"));
@@ -5291,7 +5606,8 @@ impl ControllerState {
         let mut macos_core_just_authorized = false;
         #[cfg(target_os = "macos")]
         if enable
-            && !platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core)
+            && (!platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core)
+                || self.config_permission_fallback)
             && !self.process_mgr.is_attached_external()
         {
             self.toast(
@@ -5306,6 +5622,7 @@ impl ControllerState {
             .await
             {
                 Ok(Ok(granted)) => {
+                    let _ = self.reload_healed_configs_after_macos_auth();
                     self.sync_active_core_path_to_snapshot();
                     macos_core_just_authorized = granted;
                 }
@@ -5677,6 +5994,8 @@ impl ControllerState {
                 let snap_clone = Arc::clone(&self.snapshot);
                 let notify_clone = Arc::clone(&self.repaint_notify);
                 let widget_pub = self.widget_publisher.clone();
+                let internal_tx_best = self.internal_tx.clone();
+                let should_persist_best = !self.process_mgr.is_attached_external();
 
                 tokio::spawn(async move {
                     let chosen = if let Some(pair) = existing_best {
@@ -5700,6 +6019,14 @@ impl ControllerState {
                         Some((best_node, best_ms)) => {
                             match client.select_proxy(&group, &best_node).await {
                                 Ok(()) => {
+                                    if should_persist_best {
+                                        let _ = internal_tx_best.send(
+                                            InternalEvent::PersistSelectedNode {
+                                                group: group.clone(),
+                                                proxy: best_node.clone(),
+                                            },
+                                        );
+                                    }
                                     if auto_close {
                                         let _ = client.close_all_connections().await;
                                     }
@@ -5886,7 +6213,10 @@ impl ControllerState {
                     } else {
                         "Mihomo"
                     };
-                    if platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core) {
+                    if platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core)
+                        && !self.config_permission_fallback
+                        && !platform::has_root_owned_user_files(&self.data_dir)
+                    {
                         self.sync_active_core_path_to_snapshot();
                         let need_restart_for_suppressed_tun =
                             !self.process_mgr.is_attached_external()
@@ -5930,13 +6260,14 @@ impl ControllerState {
 
                     match grant_res {
                         Ok(Ok(granted)) => {
+                            let healed_configs = self.reload_healed_configs_after_macos_auth();
                             self.sync_active_core_path_to_snapshot();
                             let need_restart_for_suppressed_tun =
                                 !self.process_mgr.is_attached_external()
                                     && self.app_cfg.core.is_clash_rs()
                                     && self.mihomo_cfg.tun.enable
                                     && self.clash_rs_tun_suppressed;
-                            if (granted || need_restart_for_suppressed_tun)
+                            if (granted || healed_configs || need_restart_for_suppressed_tun)
                                 && !self.is_shutdown_requested()
                             {
                                 match self.apply_compiled_config(true).await {
@@ -5987,6 +6318,7 @@ impl ControllerState {
                         guard.stop();
                     }
                     self.process_mgr.stop_managed().await;
+                    self.sync_active_core_pid_and_sample_mem();
 
                     let dir_for_admin = self.data_dir.clone();
                     let is_portable = self.snapshot.read().metrics.is_portable;
@@ -6092,6 +6424,7 @@ impl ControllerState {
                     .await
                     {
                         Ok(Ok(_)) => {
+                            let _ = self.reload_healed_configs_after_macos_auth();
                             self.sync_active_core_path_to_snapshot();
                         }
                         Ok(Err(err)) if !self.is_shutdown_requested() => {
@@ -6336,7 +6669,9 @@ impl ControllerState {
                     self.toast(ToastLevel::Warning, "当前内核未运行，无法执行在线升级");
                     return true;
                 };
-                {
+                let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                let active_variant = self.app_cfg.core;
+                let cached_core_ver = {
                     let mut snap = self.snapshot.write();
                     if snap.core_update.upgrading
                         || snap.core_update.installing_clash_rs
@@ -6346,15 +6681,118 @@ impl ControllerState {
                     }
                     snap.core_update.upgrading = true;
                     snap.core_update.last_error = None;
-                    snap.core_update.status_message =
-                        Some("正在在线升级当前运行内核 (POST /upgrade)...".to_string());
-                }
+                    snap.core_update.status_message = Some(
+                        if is_en {
+                            "Checking whether active core is already up to date..."
+                        } else {
+                            "正在检查当前内核是否为最新版本..."
+                        }
+                        .to_string(),
+                    );
+                    snap.core_version.clone()
+                };
                 (self.repaint_notify)();
-                self.toast(ToastLevel::Info, "已发起当前内核在线升级，请稍候...");
 
+                let net = self.updater_network_config();
+                let snap_clone = Arc::clone(&self.snapshot);
+                let notify_clone = Arc::clone(&self.repaint_notify);
                 let tx = self.internal_tx.clone();
                 let tx_err = tx.clone();
                 let handle = tokio::spawn(async move {
+                    let live_ver = client
+                        .get_version()
+                        .await
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("unknown"))
+                        .or_else(|| {
+                            let c = cached_core_ver.trim();
+                            if c.is_empty() || c.eq_ignore_ascii_case("unknown") {
+                                None
+                            } else {
+                                Some(c.to_string())
+                            }
+                        });
+
+                    let remote_opt =
+                        updater::fetch_latest_mihomo_channel_version(&net, active_variant)
+                            .await
+                            .ok()
+                            .flatten();
+
+                    if let Some(ref remote_ver) = remote_opt {
+                        {
+                            let mut snap = snap_clone.write();
+                            match active_variant {
+                                CoreVariant::Mihomo => {
+                                    snap.core_update.latest_stable = Some(remote_ver.clone());
+                                }
+                                CoreVariant::MihomoAlpha => {
+                                    snap.core_update.latest_alpha = Some(remote_ver.clone());
+                                }
+                                CoreVariant::MihomoSmart => {
+                                    snap.core_update.latest_smart = Some(remote_ver.clone());
+                                }
+                                CoreVariant::MihomoSpecific | CoreVariant::ClashRs => {}
+                            }
+                        }
+                        notify_clone();
+
+                        if live_ver.as_deref().is_some_and(|lv| {
+                            cp_types::is_core_version_up_to_date(lv, remote_ver, true)
+                        }) {
+                            let _ = tx.send(InternalEvent::CoreUpgradeFinished(Ok(
+                                CoreUpgradeOutcome::AlreadyLatest {
+                                    version: live_ver.or_else(|| Some(remote_ver.clone())),
+                                    detail: format!("pre-checked up to date with {remote_ver}"),
+                                },
+                            )));
+                            return;
+                        }
+                    }
+
+                    let (status_msg, toast_msg) = match remote_opt {
+                        Some(ref remote_ver) => {
+                            if is_en {
+                                (
+                                    format!(
+                                        "New core version {remote_ver} found, upgrading online..."
+                                    ),
+                                    format!(
+                                        "New core version {remote_ver} found, starting online upgrade..."
+                                    ),
+                                )
+                            } else {
+                                (
+                                    format!(
+                                        "发现新内核版本 ({remote_ver})，正在在线升级 (POST /upgrade)..."
+                                    ),
+                                    format!(
+                                        "发现新内核版本 ({remote_ver})，已发起在线升级，请稍候..."
+                                    ),
+                                )
+                            }
+                        }
+                        None => {
+                            if is_en {
+                                (
+                                    "Upgrading active core online (POST /upgrade)...".to_string(),
+                                    "Started online core upgrade, please wait...".to_string(),
+                                )
+                            } else {
+                                (
+                                    "正在在线升级当前运行内核 (POST /upgrade)...".to_string(),
+                                    "已发起当前内核在线升级，请稍候...".to_string(),
+                                )
+                            }
+                        }
+                    };
+                    {
+                        let mut snap = snap_clone.write();
+                        snap.core_update.status_message = Some(status_msg);
+                    }
+                    push_toast_and_notify(&snap_clone, &notify_clone, ToastLevel::Info, toast_msg);
+
                     let res = client.upgrade_core().await;
                     let _ = tx.send(InternalEvent::CoreUpgradeFinished(res));
                 });
@@ -6428,6 +6866,34 @@ impl ControllerState {
                         return true;
                     }
                 };
+                {
+                    let snap_read = self.snapshot.read();
+                    let already_installed_exact = self.app_cfg.core == CoreVariant::MihomoSpecific
+                        && crate::manager::has_installed_specific_core(&self.data_dir)
+                        && self
+                            .app_cfg
+                            .specific_core_version
+                            .as_deref()
+                            .is_some_and(|v| cp_types::core_versions_match(v, &clean_tag))
+                        && snap_read.core_running
+                        && cp_types::core_versions_match(&snap_read.core_version, &clean_tag);
+                    drop(snap_read);
+                    if already_installed_exact {
+                        let msg = if self.app_cfg.language == AppLanguage::EnUs {
+                            format!("Already running Mihomo {clean_tag}; no re-download needed")
+                        } else {
+                            format!("当前已是指定历史版本 ({clean_tag})，无需重复下载")
+                        };
+                        {
+                            let mut snap = self.snapshot.write();
+                            snap.core_update.last_error = None;
+                            snap.core_update.status_message = Some(msg.clone());
+                        }
+                        (self.repaint_notify)();
+                        self.toast(ToastLevel::Success, msg);
+                        return true;
+                    }
+                }
                 {
                     let mut snap = self.snapshot.write();
                     if snap.core_update.installing_tag.is_some()
@@ -7058,7 +7524,8 @@ impl ControllerState {
                 }
                 let source = self.app_cfg.clash_rs_source;
                 let source_gen = self.clash_rs_source_gen.load(Ordering::Acquire);
-                {
+                let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                let active_clash_rs_ver = {
                     let mut snap = self.snapshot.write();
                     if snap.core_update.installing_clash_rs
                         || snap.core_update.installing_tag.is_some()
@@ -7068,23 +7535,62 @@ impl ControllerState {
                     }
                     snap.core_update.installing_clash_rs = true;
                     snap.core_update.last_error = None;
-                    let is_en = self.app_cfg.language == AppLanguage::EnUs;
                     snap.core_update.status_message = Some(if is_en {
                         format!(
-                            "Downloading & verifying Clash RS from {}...",
+                            "Checking latest Clash RS release from {}...",
                             source.repo_slug()
                         )
                     } else {
-                        format!("正在从 {} 下载并校验 Clash RS...", source.repo_slug())
+                        format!("正在检查 {} 的 Clash RS 最新版本...", source.repo_slug())
                     });
-                }
+                    if self.app_cfg.core.is_clash_rs()
+                        && snap.core_running
+                        && !snap.core_version.trim().is_empty()
+                    {
+                        Some(snap.core_version.clone())
+                    } else {
+                        None
+                    }
+                };
                 (self.repaint_notify)();
                 let data_dir = self.data_dir.clone();
                 let net = self.updater_network_config();
+                let snap_for_cb = Arc::clone(&self.snapshot);
+                let notify_for_cb = Arc::clone(&self.repaint_notify);
+                let source_gen_for_cb = Arc::clone(&self.clash_rs_source_gen);
                 let tx = self.internal_tx.clone();
                 let tx_err = tx.clone();
                 let handle = tokio::spawn(async move {
-                    let result = updater::stage_clash_rs_core(&data_dir, &net, source).await;
+                    let result = updater::stage_clash_rs_core_checked(
+                        &data_dir,
+                        &net,
+                        source,
+                        active_clash_rs_ver.as_deref(),
+                        |remote_tag| {
+                            {
+                                let mut snap = snap_for_cb.write();
+                                if snap.app_config.clash_rs_source == source
+                                    && source_gen_for_cb.load(Ordering::Acquire) == source_gen
+                                    && !remote_tag.eq_ignore_ascii_case("latest")
+                                {
+                                    snap.core_update.latest_clash_rs = Some(remote_tag.to_string());
+                                }
+                                snap.core_update.status_message = Some(if is_en {
+                                    format!(
+                                        "Downloading & verifying Clash RS {remote_tag} from {}...",
+                                        source.repo_slug()
+                                    )
+                                } else {
+                                    format!(
+                                        "发现版本 {remote_tag}，正在从 {} 下载并校验 Clash RS...",
+                                        source.repo_slug()
+                                    )
+                                });
+                            }
+                            (notify_for_cb)();
+                        },
+                    )
+                    .await;
                     let _ = tx.send(InternalEvent::ClashRsCoreStaged {
                         source,
                         source_gen,
@@ -9295,7 +9801,8 @@ impl ControllerState {
                 let mut macos_core_just_authorized = false;
                 #[cfg(target_os = "macos")]
                 if enable
-                    && !platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core)
+                    && (!platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core)
+                        || self.config_permission_fallback)
                     && !self.process_mgr.is_attached_external()
                 {
                     self.toast(
@@ -9310,6 +9817,7 @@ impl ControllerState {
                     .await
                     {
                         Ok(Ok(granted)) => {
+                            let _ = self.reload_healed_configs_after_macos_auth();
                             self.sync_active_core_path_to_snapshot();
                             macos_core_just_authorized = granted;
                         }
@@ -9760,6 +10268,7 @@ impl ControllerState {
                     &self.data_dir,
                     Some(self.clash_rs_tun_suppressed),
                 );
+                self.sync_active_core_pid_and_sample_mem();
                 self.sync_exit_cleanup_state();
                 return false;
             }
@@ -9832,6 +10341,7 @@ impl ControllerState {
         self.live_tun_enabled = None;
         self.live_outbound_mode = None;
         self.process_mgr.stop_managed().await;
+        self.sync_active_core_pid_and_sample_mem();
 
         if self.relaunch_after_shutdown {
             let dir_for_relaunch = self.data_dir.clone();
@@ -9880,32 +10390,39 @@ pub async fn start_core_runtime(
     dirs::sync_bundled_geo_files(&data_dir);
 
     let mut init_warnings = Vec::new();
+    let mut config_permission_fallback = false;
     let app_cfg = load_config_with_backup(
         || dirs::load_or_init_app_config(&data_dir),
         &dirs::app_config_path(&data_dir),
         "应用配置 (config.yaml) ",
         &mut init_warnings,
+        &mut config_permission_fallback,
     );
     let mihomo_cfg = load_config_with_backup(
         || dirs::load_or_init_mihomo_config(&data_dir),
         &dirs::mihomo_config_path(&data_dir),
         "内核配置 (mihomo.yaml) ",
         &mut init_warnings,
+        &mut config_permission_fallback,
     );
     let profile_cfg = load_config_with_backup(
         || dirs::load_or_init_profile_config(&data_dir),
         &dirs::profile_config_path(&data_dir),
         "订阅列表 (profile.yaml) ",
         &mut init_warnings,
+        &mut config_permission_fallback,
     );
     let override_cfg = load_config_with_backup(
         || dirs::load_or_init_override_config(&data_dir),
         &dirs::override_config_path(&data_dir),
         "覆写配置 (override.yaml) ",
         &mut init_warnings,
+        &mut config_permission_fallback,
     );
+    let selected_nodes = dirs::load_selected_nodes(&data_dir);
 
-    let is_elevated = platform::is_core_tun_authorized(&data_dir, app_cfg.core);
+    let is_elevated =
+        platform::is_core_tun_authorized(&data_dir, app_cfg.core) && !config_permission_fallback;
     let auto_launch_enabled = tokio::task::spawn_blocking(platform::check_auto_launch)
         .await
         .unwrap_or(false);
@@ -10003,12 +10520,17 @@ pub async fn start_core_runtime(
         });
     }
 
-    // 2-second GUI process RSS + Private Working Set sampler & expired toast sweeper
+    let active_core_pid = Arc::new(AtomicU32::new(0));
+    let core_os_mem_active = Arc::new(AtomicBool::new(false));
+
+    // 2-second GUI + managed core OS Private Working Set sampler & expired toast sweeper
     // (completely skipped while `ui_hibernating` is true to keep background RAM minimal)
     {
         let snap_metrics = Arc::clone(&snapshot);
         let notify_metrics = Arc::clone(&repaint_notify);
         let hibernating_metrics = Arc::clone(&ui_hibernating);
+        let core_pid_metrics = Arc::clone(&active_core_pid);
+        let core_os_mem_metrics = Arc::clone(&core_os_mem_active);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -10020,16 +10542,32 @@ pub async fn start_core_runtime(
                         }
                         let rss = platform::current_process_rss_bytes();
                         let private_bytes = platform::current_process_private_bytes();
+                        let core_pid = core_pid_metrics.load(Ordering::Relaxed);
+                        let core_os_mem = if core_pid > 0 {
+                            platform::process_private_bytes(core_pid)
+                        } else {
+                            None
+                        };
+                        core_os_mem_metrics.store(core_os_mem.is_some(), Ordering::Relaxed);
                         let now_ms = profile::now_unix_ms();
                         let changed = {
                             let mut snap = snap_metrics.write();
                             let prev_rss = snap.metrics.gui_rss_bytes;
                             let prev_priv = snap.metrics.gui_private_bytes;
+                            let prev_core = snap.metrics.core_inuse_bytes;
                             snap.metrics.gui_rss_bytes = rss;
                             snap.metrics.gui_private_bytes = private_bytes;
+                            if let Some(core_bytes) = core_os_mem {
+                                snap.metrics.core_inuse_bytes = core_bytes;
+                            } else if core_pid == 0 && !snap.core_running {
+                                snap.metrics.core_inuse_bytes = 0;
+                            }
                             let before_toasts = snap.toasts.len();
                             snap.toasts.retain(|t| now_ms.saturating_sub(t.created_unix_ms) < TOAST_TTL_MS);
-                            prev_rss != rss || prev_priv != private_bytes || snap.toasts.len() != before_toasts
+                            prev_rss != rss
+                                || prev_priv != private_bytes
+                                || prev_core != snap.metrics.core_inuse_bytes
+                                || snap.toasts.len() != before_toasts
                         };
                         if changed {
                             notify_metrics();
@@ -10065,7 +10603,12 @@ pub async fn start_core_runtime(
             live_outbound_mode: None,
             profile_cfg,
             override_cfg,
+            config_permission_fallback,
+            selected_nodes,
+            last_managed_core_variant: None,
             process_mgr: CoreProcessManager::with_allow_attach(opts.allow_external_attach),
+            active_core_pid,
+            core_os_mem_active,
             streams_guard: None,
             conn_tracker: Arc::new(Mutex::new(ConnectionTracker::default())),
             snapshot: snap_loop,

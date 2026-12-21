@@ -13,7 +13,8 @@ use crate::theme::{
 };
 use crate::views::{measure_macaron_pill_width, toggle_switch};
 use cp_types::{
-    format_bytes, format_nameserver_policy_text, normalize_route_exclude_cidr,
+    compare_core_version_tuple, core_versions_match, format_bytes, format_nameserver_policy_text,
+    is_core_version_up_to_date, normalize_core_version, normalize_route_exclude_cidr,
     parse_nameserver_policy_text, AppLanguage, AppUpdateStatus, ClashRsRepoSource, CoreCommand,
     CoreVariant, DesktopWidgetSize, FindProcessMode, MihomoDnsConfig, MihomoSnifferConfig,
     OpenDirTarget, SmartCoreStrategy, SysProxyConfig, ThemeMode, TunConfig, UiSnapshot,
@@ -1640,7 +1641,17 @@ impl SettingsViewState {
                         );
 
                         let install_lbl = if installing {
-                            if i18n.is_zh() {
+                            let checking_now =
+                                snap.core_update.status_message.as_deref().is_some_and(|m| {
+                                    m.contains("检查") || m.to_ascii_lowercase().contains("checking")
+                                });
+                            if checking_now {
+                                if i18n.is_zh() {
+                                    "检查中..."
+                                } else {
+                                    "Checking..."
+                                }
+                            } else if i18n.is_zh() {
                                 "下载中..."
                             } else {
                                 "Downloading..."
@@ -1751,7 +1762,7 @@ impl SettingsViewState {
                                         format!("Latest: {remote}")
                                     };
                                     macaron_pill_badge(ui, &latest_badge, palette.lavender);
-                                } else if core_versions_match(active_ver, remote) {
+                                } else if is_core_version_up_to_date(active_ver, remote, true) {
                                     macaron_pill_badge(
                                         ui,
                                         if i18n.is_zh() {
@@ -1784,7 +1795,17 @@ impl SettingsViewState {
                             "Check Versions"
                         };
                         let upgrade_lbl = if snap.core_update.upgrading {
-                            if i18n.is_zh() {
+                            let checking_now =
+                                snap.core_update.status_message.as_deref().is_some_and(|m| {
+                                    m.contains("检查") || m.to_ascii_lowercase().contains("checking")
+                                });
+                            if checking_now {
+                                if i18n.is_zh() {
+                                    "检查中..."
+                                } else {
+                                    "Checking..."
+                                }
+                            } else if i18n.is_zh() {
                                 "升级中..."
                             } else {
                                 "Upgrading..."
@@ -4325,67 +4346,6 @@ fn classify_core_source(
     } else {
         Some(CoreSourceKind::CustomPath)
     }
-}
-
-fn normalize_core_version(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    let mut s = lower.as_str();
-    loop {
-        if let Some(rest) = s.strip_prefix("mihomo ") {
-            s = rest.trim();
-        } else if let Some(rest) = s
-            .strip_prefix("clash-rs ")
-            .or_else(|| s.strip_prefix("clash-rs-"))
-            .or_else(|| s.strip_prefix("clash-rs/"))
-        {
-            s = rest.trim();
-        } else if let Some(rest) = s.strip_prefix("meta ") {
-            s = rest.trim();
-        } else {
-            break;
-        }
-    }
-    s.strip_prefix("smart-")
-        .unwrap_or(s)
-        .trim_start_matches('v')
-        .to_string()
-}
-
-fn core_versions_match(active: &str, remote: &str) -> bool {
-    let a = normalize_core_version(active);
-    let r = normalize_core_version(remote);
-    !a.is_empty() && a == r
-}
-
-fn parse_core_version_tuple(raw: &str) -> Option<(u32, u32, u32, u32, bool)> {
-    let norm = normalize_core_version(raw);
-    if norm.is_empty() {
-        return None;
-    }
-    let before_build = norm.split(['+', ' ']).next().unwrap_or("").trim();
-    let is_prerelease = before_build.contains('-');
-    let numeric = before_build.split('-').next().unwrap_or("").trim();
-    let mut parts = numeric.split('.').map(|p| p.parse::<u32>().ok());
-    let (Some(Some(major)), Some(Some(minor)), Some(Some(patch))) =
-        (parts.next(), parts.next(), parts.next())
-    else {
-        return None;
-    };
-    let rev = match parts.next() {
-        Some(Some(r)) => r,
-        Some(None) => return None,
-        None => 0,
-    };
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch, rev, !is_prerelease))
-}
-
-fn compare_core_version_tuple(active: &str, remote: &str) -> Option<std::cmp::Ordering> {
-    let a = parse_core_version_tuple(active)?;
-    let r = parse_core_version_tuple(remote)?;
-    Some(a.cmp(&r))
 }
 
 fn resolved_core_dir_display(snap: &UiSnapshot) -> String {

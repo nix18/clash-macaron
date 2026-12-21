@@ -26,6 +26,6 @@ pub use instance::{
     acquire_or_handoff, InstanceAcquireOutcome, InstanceHandoffPayload, PrimaryInstanceGuard,
 };
 pub use platform::{
-    current_process_private_bytes, current_process_rss_bytes, reset_windows_firewall_for_cores,
-    trim_current_process_working_set,
+    current_process_private_bytes, current_process_rss_bytes, process_private_bytes,
+    reset_windows_firewall_for_cores, trim_current_process_working_set,
 };

@@ -1688,6 +1688,30 @@ pub fn spawn_realtime_streams_with_hibernation(
     ui_hibernating: Arc<AtomicBool>,
     repaint_notify: Arc<dyn Fn() + Send + Sync>,
 ) -> RealtimeStreamsGuard {
+    spawn_realtime_streams_with_hibernation_and_os_mem(
+        client,
+        log_level,
+        snapshot,
+        conn_tracker,
+        ui_hibernating,
+        Arc::new(AtomicBool::new(false)),
+        repaint_notify,
+    )
+}
+
+/// Like [`spawn_realtime_streams_with_hibernation`], but skips writing `/memory` WebSocket
+/// `sample.inuse` into `snapshot.metrics.core_inuse_bytes` whenever `core_os_mem_active` is `true`
+/// (meaning the OS Private Working Set sampler is actively reporting the exact OS process memory
+/// matching Windows Task Manager / macOS Activity Monitor).
+pub fn spawn_realtime_streams_with_hibernation_and_os_mem(
+    client: MihomoClient,
+    log_level: String,
+    snapshot: Arc<RwLock<UiSnapshot>>,
+    conn_tracker: Arc<Mutex<ConnectionTracker>>,
+    ui_hibernating: Arc<AtomicBool>,
+    core_os_mem_active: Arc<AtomicBool>,
+    repaint_notify: Arc<dyn Fn() + Send + Sync>,
+) -> RealtimeStreamsGuard {
     let (stop_tx, stop_rx) = watch::channel(false);
 
     // 1. `/traffic` stream (active when main window, floating capsule, or desktop widget is enabled)
@@ -1748,11 +1772,13 @@ pub fn spawn_realtime_streams_with_hibernation(
         });
     }
 
-    // 2. `/memory` stream (paused while main window hibernates)
+    // 2. `/memory` stream (paused while main window hibernates; yields to OS Private Working Set
+    // sampler when `core_os_mem_active` is true so core memory matches Task Manager without flicker)
     {
         let endpoint = client.endpoint().clone();
         let snap = Arc::clone(&snapshot);
         let hibernating = Arc::clone(&ui_hibernating);
+        let os_mem_active = Arc::clone(&core_os_mem_active);
         let notify = Arc::clone(&repaint_notify);
         let mut rx = stop_rx.clone();
         tokio::spawn(async move {
@@ -1772,11 +1798,13 @@ pub fn spawn_realtime_streams_with_hibernation(
                 let started = std::time::Instant::now();
                 let _ = run_ws_stream_once(&endpoint, "/memory", &mut rx, &should_pause, |txt| {
                     if let Ok(sample) = serde_json::from_str::<MemorySample>(txt) {
-                        {
-                            let mut guard = snap.write();
-                            guard.metrics.core_inuse_bytes = sample.inuse;
+                        if !os_mem_active.load(Ordering::Relaxed) {
+                            {
+                                let mut guard = snap.write();
+                                guard.metrics.core_inuse_bytes = sample.inuse;
+                            }
+                            notify();
                         }
-                        notify();
                     }
                 })
                 .await;

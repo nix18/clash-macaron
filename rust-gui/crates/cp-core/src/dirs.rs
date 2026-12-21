@@ -249,6 +249,17 @@ pub fn widget_snapshot_path(data_dir: &Path) -> PathBuf {
     data_dir.join("widget-snapshot.json")
 }
 
+pub fn selected_nodes_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("selected-nodes.json")
+}
+
+/// User-owned per-profile map of `group_name -> selected_proxy_name` persisted alongside
+/// `work/cache.db` so proxy selections survive macOS pre-authorization launches (when a prior
+/// `setuid root` core left `work/cache.db` unreadable to the normal user) and core engine
+/// switches (`Mihomo` <-> `Clash RS`).
+pub type SelectedNodesStore =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
 pub fn profiles_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("profiles")
 }
@@ -533,10 +544,22 @@ fn load_or_init_yaml<T>(path: &Path) -> Result<T>
 where
     T: DeserializeOwned + Serialize + Default,
 {
-    if !path.exists() {
-        let default_val = T::default();
-        save_yaml(path, &default_val)?;
-        return Ok(default_val);
+    match path.try_exists() {
+        Ok(false) => {
+            let default_val = T::default();
+            save_yaml(path, &default_val)?;
+            return Ok(default_val);
+        }
+        Ok(true) => {}
+        Err(err) => {
+            tracing::error!(
+                path = %path.display(),
+                error = %err,
+                "failed to stat YAML configuration file"
+            );
+            return Err(err)
+                .with_context(|| format!("failed to access YAML config {}", path.display()));
+        }
     }
 
     let raw = match fs::read_to_string(path) {
@@ -589,6 +612,18 @@ where
 }
 
 fn save_yaml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    // Guard against POSIX `rename(2)` silently destroying an existing unreadable file (e.g., a
+    // `root:wheel 0600` config left inside a user-writable `data_dir` before macOS authorization).
+    if let Err(err) = File::open(path) {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            return Err(err).with_context(|| {
+                format!(
+                    "配置文件 {} 暂无读取权限（请先完成权限授权，已拒绝写入以防覆盖原配置）",
+                    path.display()
+                )
+            });
+        }
+    }
     let serialized = serde_yaml_ng::to_string(value)
         .with_context(|| format!("failed to serialize YAML for {}", path.display()))?;
     atomic_write_str(path, &serialized)
@@ -724,4 +759,25 @@ pub fn load_desktop_widget_state(data_dir: &Path) -> DesktopWidgetSavedState {
 /// Atomically persists desktop widget coordinates to `<data_dir>/desktop-widget.yaml`.
 pub fn save_desktop_widget_state(data_dir: &Path, state: &DesktopWidgetSavedState) -> Result<()> {
     save_yaml(&desktop_widget_state_path(data_dir), state)
+}
+
+/// Loads GUI-owned proxy group selections from `<data_dir>/selected-nodes.json`, safely returning
+/// an empty map when missing or malformed.
+pub fn load_selected_nodes(data_dir: &Path) -> SelectedNodesStore {
+    let path = selected_nodes_path(data_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return SelectedNodesStore::new();
+    };
+    if raw.trim().is_empty() {
+        return SelectedNodesStore::new();
+    }
+    serde_json::from_str::<SelectedNodesStore>(&raw).unwrap_or_default()
+}
+
+/// Atomically persists GUI-owned proxy group selections to `<data_dir>/selected-nodes.json`.
+pub fn save_selected_nodes(data_dir: &Path, store: &SelectedNodesStore) -> Result<()> {
+    let path = selected_nodes_path(data_dir);
+    let json = serde_json::to_vec_pretty(store)
+        .context("failed to serialize SelectedNodesStore to JSON")?;
+    atomic_write(&path, &json)
 }
