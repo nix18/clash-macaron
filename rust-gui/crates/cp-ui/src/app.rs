@@ -5059,22 +5059,18 @@ items:
         }
         assert_eq!(app.last_use_window_frame, Some(true));
 
-        // 1b. Floating pill native layer sync fires 6 frames only on Linux egui fallback
+        // 1b. Floating pill native layer sync is now a zero-repaint no-op on all platforms
+        //     (Windows/macOS use standalone native capsules; Linux avoids 80ms root repaints on Wayland)
         for _ in 0..8 {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 app.sync_floating_pill_native_layer(ctx, true);
             });
         }
-        let expected_after_open = if cfg!(any(windows, target_os = "macos")) {
-            0
-        } else {
-            6
-        };
         assert_eq!(
             ctrl_concrete
                 .floating_pill_sync_count
                 .load(Ordering::Acquire),
-            expected_after_open
+            0
         );
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             app.sync_floating_pill_native_layer(ctx, false);
@@ -5090,7 +5086,7 @@ items:
             ctrl_concrete
                 .floating_pill_sync_count
                 .load(Ordering::Acquire),
-            expected_after_open * 2
+            0
         );
 
         // 2. Custom X close hides to tray with release_window_on_close trim + hibernation
