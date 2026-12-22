@@ -62,12 +62,15 @@ impl TunStackChoice {
 enum DnsEnhancedChoice {
     FakeIp,
     RedirHost,
+    Normal,
 }
 
 impl DnsEnhancedChoice {
     fn from_str_lossy(raw: &str) -> Self {
         if raw.eq_ignore_ascii_case("redir-host") {
             Self::RedirHost
+        } else if raw.eq_ignore_ascii_case("normal") {
+            Self::Normal
         } else {
             Self::FakeIp
         }
@@ -77,6 +80,7 @@ impl DnsEnhancedChoice {
         match self {
             Self::FakeIp => "fake-ip",
             Self::RedirHost => "redir-host",
+            Self::Normal => "normal",
         }
     }
 }
@@ -121,6 +125,7 @@ pub struct SettingsViewState {
     last_ext_dns_sniff_sig: String,
     pub control_dns: bool,
     pub use_nameserver_policy: bool,
+    pub dns_fake_ip_bypass_text: String,
     pub dns_enhanced_mode: String,
     pub dns_ipv6: bool,
     pub dns_fake_ip_range: String,
@@ -177,6 +182,7 @@ impl Default for SettingsViewState {
             last_ext_dns_sniff_sig: String::new(),
             control_dns: false,
             use_nameserver_policy: false,
+            dns_fake_ip_bypass_text: String::new(),
             dns_enhanced_mode: def_dns.enhanced_mode,
             dns_ipv6: def_dns.ipv6,
             dns_fake_ip_range: def_dns.fake_ip_range,
@@ -293,16 +299,46 @@ impl SettingsViewState {
 
         let eff_dns = snap.mihomo_config.dns.clone().unwrap_or_default();
         let eff_sniff = snap.mihomo_config.sniffer.clone().unwrap_or_default();
+        let ext_control_dns = snap
+            .app_config
+            .extra
+            .get("controlDns")
+            .and_then(serde_yaml_ng::Value::as_bool)
+            .unwrap_or(snap.app_config.control_dns);
         let ext_use_ns_policy = snap
             .app_config
             .extra
             .get("useNameserverPolicy")
             .and_then(serde_yaml_ng::Value::as_bool)
             .unwrap_or(snap.app_config.use_nameserver_policy);
+        let ext_control_sniff = snap
+            .app_config
+            .extra
+            .get("controlSniff")
+            .and_then(serde_yaml_ng::Value::as_bool)
+            .unwrap_or(snap.app_config.control_sniff);
+        let ext_fake_ip_bypass: Vec<String> = if !snap.app_config.dns_fake_ip_bypass.is_empty() {
+            snap.app_config.dns_fake_ip_bypass.clone()
+        } else {
+            snap.app_config
+                .extra
+                .get("dnsFakeIpBypass")
+                .and_then(serde_yaml_ng::Value::as_sequence)
+                .map(|seq| {
+                    seq.iter()
+                        .filter_map(serde_yaml_ng::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let dns_sig = format!(
-            "{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}",
-            snap.app_config.control_dns,
+            "{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}",
+            ext_control_dns,
             ext_use_ns_policy,
+            ext_fake_ip_bypass,
             eff_dns.enhanced_mode,
             eff_dns.ipv6,
             eff_dns.fake_ip_range,
@@ -310,13 +346,14 @@ impl SettingsViewState {
             eff_dns.default_nameserver,
             eff_dns.nameserver,
             eff_dns.nameserver_policy,
-            snap.app_config.control_sniff,
+            ext_control_sniff,
             eff_sniff.parse_pure_ip,
             eff_sniff.override_destination
         );
         if !self.initialized || self.last_ext_dns_sniff_sig != dns_sig {
-            self.control_dns = snap.app_config.control_dns;
+            self.control_dns = ext_control_dns;
             self.use_nameserver_policy = ext_use_ns_policy;
+            self.dns_fake_ip_bypass_text = ext_fake_ip_bypass.join(", ");
             self.dns_enhanced_mode = eff_dns.enhanced_mode;
             self.dns_ipv6 = eff_dns.ipv6;
             self.dns_fake_ip_range = eff_dns.fake_ip_range;
@@ -325,7 +362,7 @@ impl SettingsViewState {
             self.dns_nameserver_text = eff_dns.nameserver.join("\n");
             self.dns_nameserver_policy_text =
                 format_nameserver_policy_text(&eff_dns.nameserver_policy);
-            self.control_sniff = snap.app_config.control_sniff;
+            self.control_sniff = ext_control_sniff;
             self.sniff_parse_pure_ip = eff_sniff.parse_pure_ip;
             self.sniff_override_destination = eff_sniff.override_destination;
             self.last_ext_dns_sniff_sig = dns_sig;
@@ -1624,10 +1661,10 @@ impl SettingsViewState {
                         ui.label(
                             RichText::new(match (source, i18n.is_zh()) {
                                 (ClashRsRepoSource::Fork, true) => {
-                                    "默认使用 nix18/clash-rs 构建，支持自定义路径 DoH 与零端口兼容，可随时切回官方源。"
+                                    "默认使用 nix18/clash-rs 构建，含自定义 DoH 路径、零端口兼容与 Windows 纯 IPv4 网卡 TUN 修复，可随时切回官方源。"
                                 }
                                 (ClashRsRepoSource::Fork, false) => {
-                                    "Uses nix18/clash-rs builds with custom DoH paths and zero-port fixes. Switch back to official anytime."
+                                    "Uses nix18/clash-rs builds with custom DoH paths, zero-port fixes, and Windows IPv4-only TUN UDP fixes. Switch back to official anytime."
                                 }
                                 (ClashRsRepoSource::Official, true) => {
                                     "使用 oxi-proxy/clash-rs 官方构建；需要自定义路径 DoH 等补丁时可切回 Fork 源。"
@@ -3128,6 +3165,41 @@ impl SettingsViewState {
                 },
             );
 
+            let supports_tcp_concurrent = snap.app_config.core.supports_tcp_concurrent();
+            settings_row(
+                ui,
+                "row_tcp_concurrent",
+                if i18n.is_zh() {
+                    "TCP 并发拨号 (tcp-concurrent)"
+                } else {
+                    "TCP Concurrent Dial"
+                },
+                Some(if !supports_tcp_concurrent {
+                    if i18n.is_zh() {
+                        "Clash RS 已内置 Happy Eyeballs 并发建连"
+                    } else {
+                        "Clash RS uses built-in Happy Eyeballs"
+                    }
+                } else if i18n.is_zh() {
+                    "并发尝试多个 DNS 解析 IP，解决内网域名同时返回私网与公网双 IP 时的超时问题"
+                } else {
+                    "Race multiple resolved IPs in parallel to avoid timeouts on dual-IP intranet hosts"
+                }),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    let mut tcp_on = snap.mihomo_config.tcp_concurrent;
+                    ui.add_enabled_ui(supports_tcp_concurrent, |ui| {
+                        if toggle_switch(ui, &mut tcp_on, palette).changed()
+                            && supports_tcp_concurrent
+                        {
+                            let _ = cmd_tx.send(CoreCommand::SetTcpConcurrent(tcp_on));
+                        }
+                    });
+                },
+            );
+
             settings_row(
                 ui,
                 "row_net_mixed_port",
@@ -3682,27 +3754,35 @@ impl SettingsViewState {
                 .iter()
                 .any(|s| s.trim().to_ascii_lowercase().starts_with("quic://"))
         };
-        let clash_rs_has_doq = is_clash_rs
-            && self.control_dns
-            && (has_doq_token(&split_list_tokens(&self.dns_nameserver_text))
-                || has_doq_token(&split_list_tokens(&self.dns_default_ns_text))
-                || (self.use_nameserver_policy
-                    && parsed_ns_policy
-                        .as_ref()
-                        .is_ok_and(|m| m.values().any(|vals| has_doq_token(vals)))));
         let is_system_token = |tokens: &[String]| {
             tokens
                 .iter()
                 .any(|s| s.trim().eq_ignore_ascii_case("system"))
         };
-        let clash_rs_policy_has_system = is_clash_rs
+        let primary_tokens = split_list_tokens(&self.dns_nameserver_text);
+        let bootstrap_tokens = split_list_tokens(&self.dns_default_ns_text);
+
+        let clash_rs_primary_has_doq = is_clash_rs
             && self.control_dns
-            && (is_system_token(&split_list_tokens(&self.dns_nameserver_text))
-                || is_system_token(&split_list_tokens(&self.dns_default_ns_text))
-                || (self.use_nameserver_policy
-                    && parsed_ns_policy
-                        .as_ref()
-                        .is_ok_and(|m| m.values().any(|vals| is_system_token(vals)))));
+            && (has_doq_token(&primary_tokens) || has_doq_token(&bootstrap_tokens));
+        let clash_rs_policy_has_doq = is_clash_rs
+            && self.use_nameserver_policy
+            && parsed_ns_policy
+                .as_ref()
+                .is_ok_and(|m| m.values().any(|vals| has_doq_token(vals)));
+        let clash_rs_has_doq = clash_rs_primary_has_doq || clash_rs_policy_has_doq;
+
+        let clash_rs_primary_has_system = is_clash_rs
+            && self.control_dns
+            && (is_system_token(&primary_tokens) || is_system_token(&bootstrap_tokens));
+        let clash_rs_policy_has_system_only = is_clash_rs
+            && self.use_nameserver_policy
+            && parsed_ns_policy
+                .as_ref()
+                .is_ok_and(|m| m.values().any(|vals| is_system_token(vals)));
+        let clash_rs_policy_has_system =
+            clash_rs_primary_has_system || clash_rs_policy_has_system_only;
+
         let ns_policy_valid = (!self.use_nameserver_policy || parsed_ns_policy.is_ok())
             && !clash_rs_has_doq
             && !clash_rs_policy_has_system;
@@ -3724,24 +3804,45 @@ impl SettingsViewState {
             |ui| {
                 ui.add_enabled_ui(ns_policy_valid, |ui| {
                     if icon_primary_button(ui, None, save_lbl, palette).clicked() {
+                        let dns_fake_ip_bypass: Vec<String> =
+                            split_list_tokens(&self.dns_fake_ip_bypass_text)
+                                .into_iter()
+                                .filter(|t| !is_wildcard_all_token(t))
+                                .collect();
+                        if filter_text_contains_wildcard_all(&self.dns_fake_ip_bypass_text) {
+                            remove_wildcard_all_from_filter_text(&mut self.dns_fake_ip_bypass_text);
+                        }
+
                         let mut next_dns = snap.mihomo_config.dns.clone().unwrap_or_default();
                         next_dns.enable = true;
-                        next_dns.enhanced_mode = self.dns_enhanced_mode.clone();
-                        next_dns.ipv6 = self.dns_ipv6;
-                        if !self.dns_fake_ip_range.trim().is_empty() {
-                            next_dns.fake_ip_range = self.dns_fake_ip_range.trim().to_string();
-                        }
-                        let filters = split_list_tokens(&self.dns_fake_ip_filter_text);
-                        if !filters.is_empty() {
-                            next_dns.fake_ip_filter = filters;
-                        }
-                        let boot_ns = split_list_tokens(&self.dns_default_ns_text);
-                        if !boot_ns.is_empty() {
-                            next_dns.default_nameserver = boot_ns;
-                        }
-                        let main_ns = split_list_tokens(&self.dns_nameserver_text);
-                        if !main_ns.is_empty() {
-                            next_dns.nameserver = main_ns;
+                        if self.control_dns {
+                            let normalized_em = if is_clash_rs
+                                && self.dns_enhanced_mode.eq_ignore_ascii_case("redir-host")
+                            {
+                                "normal".to_string()
+                            } else if !is_clash_rs
+                                && self.dns_enhanced_mode.eq_ignore_ascii_case("normal")
+                            {
+                                "fake-ip".to_string()
+                            } else {
+                                self.dns_enhanced_mode.clone()
+                            };
+                            self.dns_enhanced_mode = normalized_em.clone();
+                            next_dns.enhanced_mode = normalized_em;
+                            next_dns.ipv6 = self.dns_ipv6;
+                            if !self.dns_fake_ip_range.trim().is_empty() {
+                                next_dns.fake_ip_range = self.dns_fake_ip_range.trim().to_string();
+                            }
+                            next_dns.fake_ip_filter =
+                                split_list_tokens(&self.dns_fake_ip_filter_text);
+                            let boot_ns = split_list_tokens(&self.dns_default_ns_text);
+                            if !boot_ns.is_empty() {
+                                next_dns.default_nameserver = boot_ns;
+                            }
+                            let main_ns = split_list_tokens(&self.dns_nameserver_text);
+                            if !main_ns.is_empty() {
+                                next_dns.nameserver = main_ns;
+                            }
                         }
                         if let Ok(ref policy_map) = parsed_ns_policy {
                             next_dns.nameserver_policy = policy_map.clone();
@@ -3756,7 +3857,8 @@ impl SettingsViewState {
                         let _ = cmd_tx.send(CoreCommand::UpdateDnsSnifferSettings {
                             control_dns: self.control_dns,
                             use_nameserver_policy: self.use_nameserver_policy,
-                            dns: next_dns,
+                            dns_fake_ip_bypass,
+                            dns: Box::new(next_dns),
                             control_sniff: self.control_sniff,
                             sniffer: next_sniffer,
                         });
@@ -3766,254 +3868,108 @@ impl SettingsViewState {
         );
 
         settings_group_card(ui, palette, |ui| {
-            settings_row(
-                ui,
-                "row_dns_control",
-                if i18n.is_zh() {
-                    "接管 DNS 配置"
-                } else {
-                    "Override Profile DNS"
-                },
-                Some(if i18n.is_zh() {
-                    "启用后使用下方参数覆写订阅中的 DNS 配置"
-                } else {
-                    "Override profile DNS configuration with the parameters below"
-                }),
-                36.0,
-                false,
-                palette,
-                |ui| {
-                    toggle_switch(ui, &mut self.control_dns, palette);
-                },
-            );
-
-            let cur_em = DnsEnhancedChoice::from_str_lossy(&self.dns_enhanced_mode);
-            let em_opts = [
-                (DnsEnhancedChoice::FakeIp, "fake-ip"),
-                (DnsEnhancedChoice::RedirHost, "redir-host"),
-            ];
-            let em_w = measure_segmented_width(ui, cur_em, &em_opts);
-            settings_row(
-                ui,
-                "row_dns_enhanced",
-                if i18n.is_zh() {
-                    "增强模式"
-                } else {
-                    "Enhanced Mode"
-                },
-                if is_clash_rs {
-                    Some(if i18n.is_zh() {
-                        "Clash RS 固定使用 normal 模式"
-                    } else {
-                        "Clash RS uses normal mode"
-                    })
-                } else {
-                    None
-                },
-                em_w,
-                false,
-                palette,
-                |ui| {
-                    ui.add_enabled_ui(!is_clash_rs, |ui| {
-                        if let Some(next_em) = segmented_control(ui, cur_em, &em_opts, palette) {
-                            self.dns_enhanced_mode = next_em.as_str().to_string();
-                        }
+            // Part 1: Always-merged additive intranet DNS settings
+            let part1_hdr = Frame::new()
+                .inner_margin(Margin {
+                    left: 16,
+                    right: 16,
+                    top: 12,
+                    bottom: 8,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                        macaron_pill_badge(
+                            ui,
+                            if i18n.is_zh() {
+                                "始终合并生效"
+                            } else {
+                                "Always Merged"
+                            },
+                            palette.mint,
+                        );
+                        ui.label(
+                            RichText::new(if i18n.is_zh() {
+                                "以下内网域名设置会自动合并到生效 DNS 中，无需接管订阅主 DNS，不影响订阅自带的 DoH"
+                            } else {
+                                "Merged additively into active DNS without overriding your subscription's primary DoH resolvers"
+                            })
+                            .size(FONT_CAPTION)
+                            .color(palette.text_secondary),
+                        );
                     });
-                },
-            );
+                });
+            paint_row_hairline(ui, part1_hdr.response.rect, palette);
 
-            settings_row(
-                ui,
-                "row_dns_ipv6",
-                if i18n.is_zh() {
-                    "IPv6 域名解析"
-                } else {
-                    "IPv6 DNS Resolution"
-                },
-                None,
-                36.0,
-                false,
-                palette,
-                |ui| {
-                    toggle_switch(ui, &mut self.dns_ipv6, palette);
-                },
-            );
-
-            settings_row(
-                ui,
-                "row_dns_fakeip_range",
-                if i18n.is_zh() {
-                    "Fake-IP 网段"
-                } else {
-                    "Fake-IP Range"
-                },
-                None,
-                210.0,
-                false,
-                palette,
-                |ui| {
-                    text_input_box(
-                        ui,
-                        &mut self.dns_fake_ip_range,
-                        "198.18.0.1/16",
-                        210.0,
-                        palette,
-                    );
-                },
-            );
-
-            let boot_w = ((col_w - 32.0) * 0.50).clamp(240.0, 360.0);
-            settings_row(
-                ui,
-                "row_dns_bootstrap",
-                if i18n.is_zh() {
-                    "引导 DNS (Bootstrap)"
-                } else {
-                    "Bootstrap DNS"
-                },
-                Some(if is_clash_rs {
-                    if i18n.is_zh() {
-                        "解析加密 DNS 域名用的纯 IP（不支持 quic://）"
-                    } else {
-                        "Plain-IP bootstrap resolvers (no quic://)"
-                    }
-                } else if i18n.is_zh() {
-                    "用于解析加密 DNS 服务器域名的纯 IP 地址"
-                } else {
-                    "Plain-IP resolvers used to bootstrap encrypted DoH / DoT servers"
-                }),
-                boot_w,
-                false,
-                palette,
-                |ui| {
-                    text_input_box(
-                        ui,
-                        &mut self.dns_default_ns_text,
-                        "223.5.5.5, 119.29.29.29",
-                        boot_w,
-                        palette,
-                    );
-                },
-            );
-
+            let bypass_has_wildcard =
+                filter_text_contains_wildcard_all(&self.dns_fake_ip_bypass_text);
             settings_multiline_row(
                 ui,
-                "row_dns_fakeip_filter",
+                "row_dns_intranet_bypass",
                 if i18n.is_zh() {
-                    "Fake-IP 豁免列表 (fake-ip-filter)"
+                    "内网域名 Fake-IP 豁免 (返回真实 IP)"
                 } else {
-                    "Fake-IP Filter"
+                    "Intranet Fake-IP Bypass Domains"
                 },
                 Some(if i18n.is_zh() {
-                    "匹配的域名返回真实 IP 地址（逗号或换行分隔）"
+                    "匹配的域名跳过 Fake-IP 返回真实 IP，配合上方 TUN 排除私网段直连公司内网（逗号或换行分隔）"
                 } else {
-                    "Domains returning real IP addresses instead of Fake-IP"
+                    "Return real IPs instead of Fake-IP for intranet domains (comma or newline separated)"
                 }),
-                &mut self.dns_fake_ip_filter_text,
-                "*.lan, *.local, +.msftconnecttest.com",
+                &mut self.dns_fake_ip_bypass_text,
+                "+.corp.local, +.intranet.example",
                 2,
                 false,
                 None,
-                false,
+                bypass_has_wildcard,
                 palette,
             );
-
-            settings_multiline_row(
-                ui,
-                "row_dns_nameservers",
-                if i18n.is_zh() {
-                    "主 DNS 服务器 (nameserver)"
-                } else {
-                    "Primary Nameservers"
-                },
-                Some(if is_clash_rs {
-                    if i18n.is_zh() {
-                        "逗号或换行分隔，支持 UDP / TCP / DoT / DoH（不支持 quic://）"
-                    } else {
-                        "Comma or newline separated (UDP / TCP / DoT / DoH; no quic://)"
-                    }
-                } else if i18n.is_zh() {
-                    "逗号或换行分隔，支持 UDP / TCP / DoT / DoH / DoQ"
-                } else {
-                    "Comma or newline separated (UDP / TCP / DoT / DoH / DoQ)"
-                }),
-                &mut self.dns_nameserver_text,
-                "https://dns.alidns.com/dns-query\nhttps://doh.pub/dns-query",
-                3,
-                true,
-                None,
-                clash_rs_has_doq || clash_rs_policy_has_system,
-                palette,
-            );
-            if clash_rs_has_doq || clash_rs_policy_has_system {
-                let err_resp = Frame::new()
-                    .inner_margin(Margin {
-                        left: 16,
-                        right: 16,
-                        top: 0,
-                        bottom: 8,
-                    })
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if clash_rs_has_doq {
-                            ui.label(
-                                RichText::new(if i18n.is_zh() {
-                                    "Clash RS 不支持 quic:// (DoQ) 上游 DNS（含引导 DNS 与分流策略），请改用 UDP / TCP / tls:// / https://"
-                                } else {
-                                    "Clash RS does not support quic:// (DoQ) upstreams (primary, bootstrap, or policy); use UDP / TCP / tls:// / https://"
-                                })
-                                .size(FONT_MICRO)
-                                .color(palette.danger),
-                            );
-                        }
-                        if clash_rs_policy_has_system {
-                            ui.label(
-                                RichText::new(if i18n.is_zh() {
-                                    "Clash RS 不支持 system 上游 DNS（含引导 DNS、主 DNS 与分流策略），请替换为具体 IP 或 DoH/DoT 地址"
-                                } else {
-                                    "Clash RS does not support 'system' DNS (primary, bootstrap, or policy); replace with an IP or DoH/DoT resolver"
-                                })
-                                .size(FONT_MICRO)
-                                .color(palette.danger),
-                            );
-                        }
-                    });
-                paint_row_hairline(ui, err_resp.response.rect, palette);
+            if bypass_has_wildcard {
+                render_fake_ip_wildcard_warning(
+                    ui,
+                    &mut self.dns_fake_ip_bypass_text,
+                    true,
+                    i18n,
+                    palette,
+                );
             }
 
+            let show_policy_editor =
+                self.use_nameserver_policy || !self.dns_nameserver_policy_text.trim().is_empty();
             settings_row(
                 ui,
                 "row_dns_use_ns_policy",
                 if i18n.is_zh() {
-                    "启用内网域名 DNS 策略 (nameserver-policy)"
+                    "按域名指定内网 DNS (nameserver-policy)"
                 } else {
-                    "Enable Intranet DNS Policy (nameserver-policy)"
+                    "Per-Domain Intranet DNS (nameserver-policy)"
                 },
                 Some(if is_clash_rs {
                     if i18n.is_zh() {
-                        "为指定公司/内网域名指定内网 DNS（不支持 system，需同时开启「接管 DNS 配置」）"
+                        "可选：为指定内网域名指定内网 DNS IP / DoH / DoT（不支持 system），与订阅主 DNS 并存"
                     } else {
-                        "Route corporate/intranet domains to private DNS (no 'system'; requires Override Profile DNS)"
+                        "Optional: route intranet domains to private DNS IP / DoH / DoT (no 'system'), merged with subscription DNS"
                     }
                 } else if i18n.is_zh() {
-                    "为指定公司/内网域名指定系统或内网 DNS（需同时开启「接管 DNS 配置」）"
+                    "可选：为指定内网域名指定系统 DNS (system) 或内网 DNS IP，与订阅主 DNS 并存"
                 } else {
-                    "Route corporate/intranet domains to system or private DNS (requires Override Profile DNS)"
+                    "Optional: route intranet domains to 'system' or private DNS, merged with subscription DNS"
                 }),
                 36.0,
-                false,
+                show_policy_editor,
                 palette,
                 |ui| {
                     toggle_switch(ui, &mut self.use_nameserver_policy, palette);
                 },
             );
 
-            if self.use_nameserver_policy || !self.dns_nameserver_policy_text.trim().is_empty() {
+            if show_policy_editor {
                 Frame::new()
                     .inner_margin(Margin {
                         left: 16,
                         right: 16,
-                        top: 8,
+                        top: 4,
                         bottom: 4,
                     })
                     .show(ui, |ui| {
@@ -4074,6 +4030,10 @@ impl SettingsViewState {
                                         &srv,
                                     );
                                     self.use_nameserver_policy = true;
+                                    sync_policy_domains_to_fake_ip_filter(
+                                        &format!("{dom} = {srv}"),
+                                        &mut self.dns_fake_ip_bypass_text,
+                                    );
                                     self.dns_policy_draft_domain.clear();
                                 }
                             });
@@ -4086,6 +4046,9 @@ impl SettingsViewState {
                 } else {
                     "Sync to Fake-IP Filter"
                 };
+                let has_policy_err = parsed_ns_policy.is_err()
+                    || clash_rs_policy_has_doq
+                    || clash_rs_policy_has_system_only;
                 settings_multiline_row(
                     ui,
                     "row_dns_ns_policy",
@@ -4114,16 +4077,16 @@ impl SettingsViewState {
                     3,
                     true,
                     Some((sync_fakeip_lbl, &mut sync_policy_to_fakeip)),
-                    parsed_ns_policy.is_err(),
+                    has_policy_err,
                     palette,
                 );
                 if sync_policy_to_fakeip {
                     sync_policy_domains_to_fake_ip_filter(
                         &self.dns_nameserver_policy_text,
-                        &mut self.dns_fake_ip_filter_text,
+                        &mut self.dns_fake_ip_bypass_text,
                     );
                 }
-                if let Err(ref err_msg) = parsed_ns_policy {
+                if has_policy_err {
                     let err_resp = Frame::new()
                         .inner_margin(Margin {
                             left: 16,
@@ -4133,16 +4096,299 @@ impl SettingsViewState {
                         })
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(err_msg)
+                            if let Err(ref err_msg) = parsed_ns_policy {
+                                ui.label(
+                                    RichText::new(err_msg)
+                                        .size(FONT_MICRO)
+                                        .color(palette.sakura.ink),
+                                );
+                            }
+                            if clash_rs_policy_has_doq {
+                                ui.label(
+                                    RichText::new(if i18n.is_zh() {
+                                        "Clash RS 不支持在分流策略中使用 quic:// (DoQ)，请改用 UDP / TCP / tls:// / https://"
+                                    } else {
+                                        "Clash RS does not support quic:// (DoQ) in nameserver-policy; use UDP / TCP / tls:// / https://"
+                                    })
                                     .size(FONT_MICRO)
-                                    .color(palette.sakura.ink),
-                            );
+                                    .color(palette.danger),
+                                );
+                            }
+                            if clash_rs_policy_has_system_only {
+                                ui.label(
+                                    RichText::new(if i18n.is_zh() {
+                                        "Clash RS 不支持在分流策略中使用 system，请替换为具体 IP 或 DoH/DoT 地址"
+                                    } else {
+                                        "Clash RS does not support 'system' in nameserver-policy; replace with an IP or DoH/DoT resolver"
+                                    })
+                                    .size(FONT_MICRO)
+                                    .color(palette.danger),
+                                );
+                            }
                         });
                     paint_row_hairline(ui, err_resp.response.rect, palette);
                 }
             }
 
+            // Part 2: Advanced subscription primary DNS override (collapsed when OFF)
+            settings_row(
+                ui,
+                "row_dns_control",
+                if i18n.is_zh() {
+                    "覆写订阅主 DNS (高级)"
+                } else {
+                    "Override Subscription Primary DNS (Advanced)"
+                },
+                Some(if self.control_dns {
+                    if i18n.is_zh() {
+                        "已接管：使用下方参数替换订阅自带的全局 DNS 配置（上方内网豁免仍会自动合并）"
+                    } else {
+                        "Overriding subscription global DNS with the settings below (intranet bypasses still merge)"
+                    }
+                } else if i18n.is_zh() {
+                    "当前沿用订阅自带的主 DNS（推荐）；开启后可自定义全局增强模式、引导 DNS 与主 DNS 服务器"
+                } else {
+                    "Using subscription primary DNS (recommended); enable to replace global DNS parameters"
+                }),
+                36.0,
+                false,
+                palette,
+                |ui| {
+                    toggle_switch(ui, &mut self.control_dns, palette);
+                },
+            );
+
+            if self.control_dns {
+                let raw_em = DnsEnhancedChoice::from_str_lossy(&self.dns_enhanced_mode);
+                let (cur_em, em_opts): (DnsEnhancedChoice, [(DnsEnhancedChoice, &str); 2]) =
+                    if is_clash_rs {
+                        let normalized = if raw_em == DnsEnhancedChoice::RedirHost {
+                            DnsEnhancedChoice::Normal
+                        } else {
+                            raw_em
+                        };
+                        (
+                            normalized,
+                            [
+                                (DnsEnhancedChoice::FakeIp, "fake-ip"),
+                                (DnsEnhancedChoice::Normal, "normal"),
+                            ],
+                        )
+                    } else {
+                        let normalized = if raw_em == DnsEnhancedChoice::Normal {
+                            DnsEnhancedChoice::FakeIp
+                        } else {
+                            raw_em
+                        };
+                        (
+                            normalized,
+                            [
+                                (DnsEnhancedChoice::FakeIp, "fake-ip"),
+                                (DnsEnhancedChoice::RedirHost, "redir-host"),
+                            ],
+                        )
+                    };
+                let em_w = measure_segmented_width(ui, cur_em, &em_opts);
+                settings_row(
+                    ui,
+                    "row_dns_enhanced",
+                    if i18n.is_zh() {
+                        "增强模式"
+                    } else {
+                        "Enhanced Mode"
+                    },
+                    if is_clash_rs {
+                        Some(if i18n.is_zh() {
+                            "Clash RS 支持 fake-ip（TUN 推荐）与 normal 模式，不支持 redir-host"
+                        } else {
+                            "Clash RS supports fake-ip (recommended for TUN) and normal mode (no redir-host)"
+                        })
+                    } else {
+                        None
+                    },
+                    em_w,
+                    false,
+                    palette,
+                    |ui| {
+                        if let Some(next_em) = segmented_control(ui, cur_em, &em_opts, palette) {
+                            self.dns_enhanced_mode = next_em.as_str().to_string();
+                        }
+                    },
+                );
+
+                settings_row(
+                    ui,
+                    "row_dns_ipv6",
+                    if i18n.is_zh() {
+                        "IPv6 域名解析"
+                    } else {
+                        "IPv6 DNS Resolution"
+                    },
+                    None,
+                    36.0,
+                    false,
+                    palette,
+                    |ui| {
+                        toggle_switch(ui, &mut self.dns_ipv6, palette);
+                    },
+                );
+
+                settings_row(
+                    ui,
+                    "row_dns_fakeip_range",
+                    if i18n.is_zh() {
+                        "Fake-IP 网段"
+                    } else {
+                        "Fake-IP Range"
+                    },
+                    None,
+                    210.0,
+                    false,
+                    palette,
+                    |ui| {
+                        text_input_box(
+                            ui,
+                            &mut self.dns_fake_ip_range,
+                            "198.18.0.1/16",
+                            210.0,
+                            palette,
+                        );
+                    },
+                );
+
+                let boot_w = ((col_w - 32.0) * 0.50).clamp(240.0, 360.0);
+                settings_row(
+                    ui,
+                    "row_dns_bootstrap",
+                    if i18n.is_zh() {
+                        "引导 DNS (Bootstrap)"
+                    } else {
+                        "Bootstrap DNS"
+                    },
+                    Some(if is_clash_rs {
+                        if i18n.is_zh() {
+                            "解析加密 DNS 域名用的纯 IP（不支持 quic:// 与 system）"
+                        } else {
+                            "Plain-IP bootstrap resolvers (no quic:// or system)"
+                        }
+                    } else if i18n.is_zh() {
+                        "用于解析加密 DNS 服务器域名的纯 IP 地址"
+                    } else {
+                        "Plain-IP resolvers used to bootstrap encrypted DoH / DoT servers"
+                    }),
+                    boot_w,
+                    false,
+                    palette,
+                    |ui| {
+                        text_input_box(
+                            ui,
+                            &mut self.dns_default_ns_text,
+                            "223.5.5.5, 119.29.29.29",
+                            boot_w,
+                            palette,
+                        );
+                    },
+                );
+
+                let has_primary_err = clash_rs_primary_has_doq || clash_rs_primary_has_system;
+                settings_multiline_row(
+                    ui,
+                    "row_dns_nameservers",
+                    if i18n.is_zh() {
+                        "主 DNS 服务器 (nameserver)"
+                    } else {
+                        "Primary Nameservers"
+                    },
+                    Some(if is_clash_rs {
+                        if i18n.is_zh() {
+                            "逗号或换行分隔，支持 UDP / TCP / DoT / DoH（不支持 quic:// 与 system）"
+                        } else {
+                            "Comma or newline separated (UDP / TCP / DoT / DoH; no quic:// or system)"
+                        }
+                    } else if i18n.is_zh() {
+                        "逗号或换行分隔，支持 UDP / TCP / DoT / DoH / DoQ"
+                    } else {
+                        "Comma or newline separated (UDP / TCP / DoT / DoH / DoQ)"
+                    }),
+                    &mut self.dns_nameserver_text,
+                    "https://dns.alidns.com/dns-query\nhttps://doh.pub/dns-query",
+                    3,
+                    true,
+                    None,
+                    has_primary_err,
+                    palette,
+                );
+                if has_primary_err {
+                    let err_resp = Frame::new()
+                        .inner_margin(Margin {
+                            left: 16,
+                            right: 16,
+                            top: 0,
+                            bottom: 8,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if clash_rs_primary_has_doq {
+                                ui.label(
+                                    RichText::new(if i18n.is_zh() {
+                                        "Clash RS 不支持 quic:// (DoQ) 上游 DNS（含引导 DNS 与主 DNS），请改用 UDP / TCP / tls:// / https://"
+                                    } else {
+                                        "Clash RS does not support quic:// (DoQ) upstreams (primary or bootstrap); use UDP / TCP / tls:// / https://"
+                                    })
+                                    .size(FONT_MICRO)
+                                    .color(palette.danger),
+                                );
+                            }
+                            if clash_rs_primary_has_system {
+                                ui.label(
+                                    RichText::new(if i18n.is_zh() {
+                                        "Clash RS 不支持 system 上游 DNS（含引导 DNS 与主 DNS），请替换为具体 IP 或 DoH/DoT 地址"
+                                    } else {
+                                        "Clash RS does not support 'system' DNS (primary or bootstrap); replace with an IP or DoH/DoT resolver"
+                                    })
+                                    .size(FONT_MICRO)
+                                    .color(palette.danger),
+                                );
+                            }
+                        });
+                    paint_row_hairline(ui, err_resp.response.rect, palette);
+                }
+
+                let filter_has_wildcard =
+                    filter_text_contains_wildcard_all(&self.dns_fake_ip_filter_text);
+                settings_multiline_row(
+                    ui,
+                    "row_dns_fakeip_filter",
+                    if i18n.is_zh() {
+                        "全局 Fake-IP 豁免列表 (fake-ip-filter)"
+                    } else {
+                        "Global Fake-IP Filter (fake-ip-filter)"
+                    },
+                    Some(if i18n.is_zh() {
+                        "完整覆写全局 fake-ip-filter，上方内网域名仍会自动追加合并（逗号或换行分隔）"
+                    } else {
+                        "Replaces global fake-ip-filter; intranet bypass domains above still merge automatically"
+                    }),
+                    &mut self.dns_fake_ip_filter_text,
+                    "*.lan, *.local, +.msftconnecttest.com",
+                    2,
+                    false,
+                    None,
+                    filter_has_wildcard,
+                    palette,
+                );
+                if filter_has_wildcard {
+                    render_fake_ip_wildcard_warning(
+                        ui,
+                        &mut self.dns_fake_ip_filter_text,
+                        false,
+                        i18n,
+                        palette,
+                    );
+                }
+            }
+
+            // Part 3: Sniffer
             let supports_sniffer = snap.app_config.core.supports_sniffer();
             settings_row(
                 ui,
@@ -4822,6 +5068,76 @@ fn append_nameserver_policy_entry(target_text: &mut String, domain: &str, server
     target_text.push_str(&format!("{clean_dom} = {clean_srv}"));
 }
 
+fn is_wildcard_all_token(token: &str) -> bool {
+    cp_types::is_wildcard_all_dns_token(token)
+}
+
+fn filter_text_contains_wildcard_all(raw: &str) -> bool {
+    split_list_tokens(raw)
+        .iter()
+        .any(|token| is_wildcard_all_token(token))
+}
+
+fn remove_wildcard_all_from_filter_text(target_text: &mut String) {
+    let kept: Vec<String> = split_list_tokens(target_text)
+        .into_iter()
+        .filter(|token| !is_wildcard_all_token(token))
+        .collect();
+    *target_text = kept.join(", ");
+}
+
+fn render_fake_ip_wildcard_warning(
+    ui: &mut Ui,
+    target_text: &mut String,
+    is_intranet_bypass: bool,
+    i18n: I18n,
+    palette: &ThemePalette,
+) {
+    let warn_resp = Frame::new()
+        .inner_margin(Margin {
+            left: 16,
+            right: 16,
+            top: 0,
+            bottom: 10,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                let msg = match (is_intranet_bypass, i18n.is_zh()) {
+                    (true, true) => {
+                        "检测到通配符 '*'：会让所有域名绕过 Fake-IP 并影响 TUN 分流，应用时将自动忽略，建议移除。"
+                    }
+                    (true, false) => {
+                        "Wildcard '*' bypasses Fake-IP for all domains and breaks TUN routing; ignored on apply."
+                    }
+                    (false, true) => {
+                        "检测到通配符 '*'：会让全部域名绕过 Fake-IP，可能导致 TUN 域名规则与代理分流异常。"
+                    }
+                    (false, false) => {
+                        "Wildcard '*' disables Fake-IP for all domains and may break TUN domain routing."
+                    }
+                };
+                ui.label(
+                    RichText::new(msg)
+                        .size(FONT_MICRO)
+                        .color(palette.peach.ink),
+                );
+                let remove_lbl = if i18n.is_zh() {
+                    "移除 '*'"
+                } else {
+                    "Remove '*'"
+                };
+                if compact_secondary_button(ui, Some(VectorIcon::Close), remove_lbl, palette)
+                    .clicked()
+                {
+                    remove_wildcard_all_from_filter_text(target_text);
+                }
+            });
+        });
+    paint_row_hairline(ui, warn_resp.response.rect, palette);
+}
+
 fn sync_policy_domains_to_fake_ip_filter(policy_text: &str, fake_ip_filter_text: &mut String) {
     let Ok(policy) = parse_nameserver_policy_text(policy_text) else {
         return;
@@ -4830,8 +5146,8 @@ fn sync_policy_domains_to_fake_ip_filter(policy_text: &str, fake_ip_filter_text:
     let mut seen: std::collections::HashSet<String> =
         filters.iter().map(|s| s.to_ascii_lowercase()).collect();
     for domain in policy.keys() {
-        // Skip Mihomo rule-set / geosite selectors (e.g. `geosite:cn`) which are not plain domain filters
-        if domain.contains(':') {
+        // Skip Mihomo rule-set / geosite selectors (e.g. `geosite:cn`) and catch-all `*`
+        if domain.contains(':') || is_wildcard_all_token(domain) {
             continue;
         }
         if seen.insert(domain.to_ascii_lowercase()) {
@@ -5005,7 +5321,7 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1040.0, 5200.0))),
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1040.0, 5600.0))),
             events,
             ..Default::default()
         };
@@ -5415,6 +5731,21 @@ mod tests {
             "geosite selectors must not be injected into fake-ip-filter"
         );
 
+        let mut wildcard_filter =
+            "*, '*.lan', +.corp.local, '*', \"*\", +.intranet.example".to_string();
+        assert!(filter_text_contains_wildcard_all(&wildcard_filter));
+        remove_wildcard_all_from_filter_text(&mut wildcard_filter);
+        assert!(!filter_text_contains_wildcard_all(&wildcard_filter));
+        let cleaned = split_list_tokens(&wildcard_filter);
+        assert_eq!(
+            cleaned,
+            vec![
+                "'*.lan'".to_string(),
+                "+.corp.local".to_string(),
+                "+.intranet.example".to_string()
+            ]
+        );
+
         // Headless render test: expanded `nameserver-policy` panel & invalid CIDR/policy hints
         let ctx = egui::Context::default();
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -5517,8 +5848,10 @@ mod tests {
             Some(CoreCommand::SetClashRsSource(ClashRsRepoSource::Official))
         ));
 
-        // When Clash RS is active, unsupported options display concise disabled subtitles & Smart stays hidden
+        // When Clash RS is active, control_dns=false hides advanced primary DNS override controls
+        // while still showing additive intranet bypass & per-domain policy rows
         snap.app_config.core = CoreVariant::ClashRs;
+        snap.app_config.control_dns = false;
         snap.core_version = "clash-rs 0.13.0.1".to_string();
         snap.core_update.clash_rs_installed = true;
         snap.core_update.latest_clash_rs = Some("v0.13.0.1".to_string());
@@ -5529,9 +5862,56 @@ mod tests {
         assert!(texts3.iter().any(|t| t == "已是最新"));
         assert!(texts3.iter().any(|t| t == "当前内核不支持"));
         assert!(texts3.iter().any(|t| t == "Clash RS 固定使用 smoltcp"));
-        assert!(texts3.iter().any(|t| t == "Clash RS 固定使用 normal 模式"));
+        assert!(texts3
+            .iter()
+            .any(|t| t == "Clash RS 已内置 Happy Eyeballs 并发建连"));
+        assert!(texts3
+            .iter()
+            .any(|t| t == "内网域名 Fake-IP 豁免 (返回真实 IP)"));
+        assert!(texts3
+            .iter()
+            .any(|t| t == "按域名指定内网 DNS (nameserver-policy)"));
+        assert!(
+            !texts3.iter().any(|t| t == "增强模式"),
+            "control_dns=false must collapse advanced primary DNS override controls"
+        );
+        assert!(
+            !texts3.iter().any(|t| t == "主 DNS 服务器 (nameserver)"),
+            "control_dns=false must hide primary nameservers editor"
+        );
         assert!(!texts3.iter().any(|t| t.contains("已置灰")));
         assert!(!texts3.iter().any(|t| t == "Smart 智能选路参数"));
+
+        // When control_dns=true under Clash RS, enhanced mode shows enabled fake-ip / normal choice (no redir-host)
+        snap.app_config.control_dns = true;
+        let out3b = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts3b = collect_rendered_texts(&out3b);
+        assert!(texts3b
+            .iter()
+            .any(|t| t == "Clash RS 支持 fake-ip（TUN 推荐）与 normal 模式，不支持 redir-host"));
+        assert!(texts3b
+            .iter()
+            .any(|t| t == "Clash RS 已内置 Happy Eyeballs 并发建连"));
+        assert!(texts3b.iter().any(|t| t == "增强模式"));
+        assert!(texts3b.iter().any(|t| t == "fake-ip"));
+        assert!(texts3b.iter().any(|t| t == "normal"));
+        assert!(!texts3b.iter().any(|t| t == "redir-host"));
+
+        // Clash RS with control_dns=false && use_nameserver_policy=true still validates `system` / `quic://`
+        snap.app_config.control_dns = false;
+        snap.app_config.use_nameserver_policy = true;
+        let _ = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        view.dns_nameserver_policy_text = "+.corp.local = system".to_string();
+        let out3c = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts3c = collect_rendered_texts(&out3c);
+        assert!(texts3c
+            .iter()
+            .any(|t| t.contains("Clash RS 不支持在分流策略中使用 system")));
+
+        // Restore clean state for remaining assertions
+        view.use_nameserver_policy = false;
+        view.dns_nameserver_policy_text.clear();
+        snap.app_config.use_nameserver_policy = false;
 
         // Running Fork 0.13.0.1 while viewing Official 0.13.0 must say "可切换至", not "可升级至"
         snap.app_config.clash_rs_source = ClashRsRepoSource::Official;

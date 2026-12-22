@@ -546,6 +546,110 @@ fn parse_proxy_ip_literal(server: &str) -> Option<IpAddr> {
         .and_then(|inner| inner.parse::<IpAddr>().ok())
 }
 
+fn collect_dns_fake_ip_bypass(app_cfg: &AppConfig) -> Vec<String> {
+    let mut entries: Vec<String> = app_cfg
+        .dns_fake_ip_bypass
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if entries.is_empty() {
+        if let Some(seq) = app_cfg
+            .extra
+            .get("dnsFakeIpBypass")
+            .and_then(Value::as_sequence)
+        {
+            entries = seq
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+    }
+    entries
+        .into_iter()
+        .filter(|entry| !cp_types::is_wildcard_all_dns_token(entry))
+        .collect()
+}
+
+fn parse_nameserver_policy_value(val: &Value) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    let Some(map) = val.as_mapping() else {
+        return out;
+    };
+    for (k, v) in map {
+        let Some(key) = k.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let servers: Vec<String> = match v {
+            Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![t.to_string()]
+                }
+            }
+            Value::Sequence(seq) => seq
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !servers.is_empty() {
+            out.insert(key.to_string(), servers);
+        }
+    }
+    out
+}
+
+fn extract_controlled_nameserver_policy(
+    mihomo_cfg: &ControledMihomoConfig,
+) -> BTreeMap<String, Vec<String>> {
+    if let Some(dns) = mihomo_cfg.dns.as_ref() {
+        let mut typed = BTreeMap::new();
+        for (k, vals) in &dns.nameserver_policy {
+            let key = k.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let servers: Vec<String> = vals
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !servers.is_empty() {
+                typed.insert(key.to_string(), servers);
+            }
+        }
+        if !typed.is_empty() {
+            return typed;
+        }
+        if let Some(raw_extra) = dns.extra.get("nameserver-policy") {
+            let parsed = parse_nameserver_policy_value(raw_extra);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    if let Some(raw_extra) = mihomo_cfg
+        .extra
+        .get("dns")
+        .and_then(Value::as_mapping)
+        .and_then(|d| d.get("nameserver-policy"))
+    {
+        return parse_nameserver_policy_value(raw_extra);
+    }
+    BTreeMap::new()
+}
+
 fn merge_controlled_mihomo_config(
     doc: &mut Value,
     app_cfg: &AppConfig,
@@ -671,6 +775,79 @@ fn merge_controlled_mihomo_config(
         if !control_dns && !dns_enabled {
             if let Some(Value::Mapping(tun_map)) = root.get_mut("tun") {
                 tun_map.insert(ykey("dns-hijack"), Value::Sequence(Vec::new()));
+            }
+        } else if dns_enabled {
+            let bypass_entries = collect_dns_fake_ip_bypass(app_cfg);
+            let additive_policy = if use_ns_policy && !control_dns {
+                extract_controlled_nameserver_policy(mihomo_cfg)
+            } else {
+                BTreeMap::new()
+            };
+
+            if let Some(Value::Mapping(dns_map)) = root.get_mut("dns") {
+                // Additive Fake-IP bypass merge (applies regardless of `control_dns`,
+                // ONLY when `fake-ip-filter-mode` is unset/empty or `blacklist`;
+                // `whitelist` inverts semantics and `rule` requires Mihomo rule syntax).
+                let is_blacklist_mode = match dns_map
+                    .get("fake-ip-filter-mode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                {
+                    None | Some("") => true,
+                    Some(mode) => mode.eq_ignore_ascii_case("blacklist"),
+                };
+                if !bypass_entries.is_empty() && is_blacklist_mode {
+                    let mut seq = match dns_map.get("fake-ip-filter") {
+                        Some(Value::Sequence(existing)) => existing.clone(),
+                        _ => Vec::new(),
+                    };
+                    let mut seen: HashSet<String> = seq
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    for entry in bypass_entries {
+                        if seen.insert(entry.to_ascii_lowercase()) {
+                            seq.push(Value::String(entry));
+                        }
+                    }
+                    dns_map.insert(ykey("fake-ip-filter"), Value::Sequence(seq));
+                }
+
+                // Additive `nameserver-policy` merge when `use_ns_policy && !control_dns`:
+                // preserves existing subscription keys (e.g. `+.ts.net`), replacing any
+                // case-insensitive collision so user policy wins unambiguously.
+                if !additive_policy.is_empty() {
+                    let policy_entry = dns_map
+                        .entry(ykey("nameserver-policy"))
+                        .or_insert_with(|| Value::Mapping(Mapping::new()));
+                    if !matches!(policy_entry, Value::Mapping(_)) {
+                        *policy_entry = Value::Mapping(Mapping::new());
+                    }
+                    if let Value::Mapping(policy_map) = policy_entry {
+                        for (domain, servers) in additive_policy {
+                            let stale_keys: Vec<Value> = policy_map
+                                .keys()
+                                .filter(|k| {
+                                    k.as_str().is_some_and(|existing| {
+                                        existing.eq_ignore_ascii_case(&domain)
+                                    })
+                                })
+                                .cloned()
+                                .collect();
+                            for stale in stale_keys {
+                                policy_map.remove(&stale);
+                            }
+                            let yaml_val = if servers.len() == 1 {
+                                Value::String(servers.into_iter().next().unwrap())
+                            } else {
+                                Value::Sequence(servers.into_iter().map(Value::String).collect())
+                            };
+                            policy_map.insert(ykey(&domain), yaml_val);
+                        }
+                    }
+                }
             }
         }
 
@@ -802,6 +979,7 @@ fn merge_controlled_mihomo_config(
 /// Applies runtime config adaptations required by `oxi-proxy/clash-rs` compatibility mode:
 /// - removes unsupported Mihomo-only keys (`tcp-concurrent`, `find-process-mode`, `sniffer`,
 ///   `use-system-hosts`, `direct-nameserver`)
+/// - rewrites unsupported Mihomo `dns.enhanced-mode: redir-host` to `normal` (keeping `fake-ip` / `normal`)
 /// - omits zero-valued/null/empty top-level inbound ports (int, float, or numeric string) so
 ///   `clash-rs` does not bind random `0.0.0.0:0` ports or reject `""`
 /// - on macOS, strips non-`utun` named `tun.device` values so `clash-rs` falls back to `utun1989`
@@ -827,6 +1005,13 @@ fn apply_clash_rs_config_adaptations_for_os(doc: &mut Value, is_macos: bool) {
     if let Some(Value::Mapping(dns)) = root.get_mut("dns") {
         dns.remove("use-system-hosts");
         dns.remove("direct-nameserver");
+        if dns
+            .get("enhanced-mode")
+            .and_then(Value::as_str)
+            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("redir-host"))
+        {
+            dns.insert(ykey("enhanced-mode"), ykey("normal"));
+        }
     }
 
     for port_key in [
@@ -1219,6 +1404,57 @@ tun:
                 .get("bind-address")
                 .and_then(Value::as_str),
             Some("localhost")
+        );
+    }
+
+    #[test]
+    fn clash_rs_config_adaptations_rewrites_redir_host_to_normal_and_preserves_fake_ip() {
+        let mut redir_doc: Value = serde_yaml_ng::from_str(
+            "tcp-concurrent: true\ndns:\n  enable: true\n  enhanced-mode: redir-host\n",
+        )
+        .unwrap();
+        apply_clash_rs_config_adaptations_for_os(&mut redir_doc, false);
+        let root = redir_doc.as_mapping().unwrap();
+        assert!(!root.contains_key("tcp-concurrent"));
+        assert_eq!(
+            root.get("dns")
+                .and_then(|v| v.get("enhanced-mode"))
+                .and_then(Value::as_str),
+            Some("normal")
+        );
+
+        let mut mixed_case_redir: Value =
+            serde_yaml_ng::from_str("dns:\n  enable: true\n  enhanced-mode: \" Redir-Host \"\n")
+                .unwrap();
+        apply_clash_rs_config_adaptations_for_os(&mut mixed_case_redir, false);
+        assert_eq!(
+            mixed_case_redir
+                .get("dns")
+                .and_then(|v| v.get("enhanced-mode"))
+                .and_then(Value::as_str),
+            Some("normal")
+        );
+
+        let mut fake_ip_doc: Value =
+            serde_yaml_ng::from_str("dns:\n  enable: true\n  enhanced-mode: fake-ip\n").unwrap();
+        apply_clash_rs_config_adaptations_for_os(&mut fake_ip_doc, false);
+        assert_eq!(
+            fake_ip_doc
+                .get("dns")
+                .and_then(|v| v.get("enhanced-mode"))
+                .and_then(Value::as_str),
+            Some("fake-ip")
+        );
+
+        let mut normal_doc: Value =
+            serde_yaml_ng::from_str("dns:\n  enable: true\n  enhanced-mode: normal\n").unwrap();
+        apply_clash_rs_config_adaptations_for_os(&mut normal_doc, false);
+        assert_eq!(
+            normal_doc
+                .get("dns")
+                .and_then(|v| v.get("enhanced-mode"))
+                .and_then(Value::as_str),
+            Some("normal")
         );
     }
 }

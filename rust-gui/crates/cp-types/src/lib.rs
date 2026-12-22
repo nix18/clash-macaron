@@ -379,6 +379,10 @@ impl CoreVariant {
         !self.is_clash_rs()
     }
 
+    pub const fn supports_tcp_concurrent(self) -> bool {
+        !self.is_clash_rs()
+    }
+
     pub const fn supports_smart_features(self) -> bool {
         matches!(self, Self::MihomoSmart)
     }
@@ -1304,6 +1308,12 @@ pub struct AppConfig {
     pub control_dns: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub use_nameserver_policy: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub dns_fake_ip_bypass: Vec<String>,
     #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
     pub control_sniff: bool,
     #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
@@ -1579,6 +1589,7 @@ impl Default for AppConfig {
             env_type: default_env_types(),
             control_dns: false,
             use_nameserver_policy: false,
+            dns_fake_ip_bypass: Vec::new(),
             control_sniff: true,
             auto_close_connection_only_group: true,
             disable_app_log: false,
@@ -2898,6 +2909,7 @@ pub enum CoreCommand {
         disabled: bool,
     },
     SetFindProcessMode(FindProcessMode),
+    SetTcpConcurrent(bool),
     RunNetworkLatencyProbe,
     AddNetworkLatencyTarget(NetworkLatencyTarget),
     RemoveNetworkLatencyTarget {
@@ -2967,7 +2979,8 @@ pub enum CoreCommand {
     UpdateDnsSnifferSettings {
         control_dns: bool,
         use_nameserver_policy: bool,
-        dns: MihomoDnsConfig,
+        dns_fake_ip_bypass: Vec<String>,
+        dns: Box<MihomoDnsConfig>,
         control_sniff: bool,
         sniffer: MihomoSnifferConfig,
     },
@@ -3246,6 +3259,50 @@ pub fn is_core_version_up_to_date(active: &str, remote: &str, allow_newer_tuple:
         }
     }
     false
+}
+
+/// Returns `true` when a `fake-ip-filter` / bypass token is a catch-all wildcard (`*`, `'*'`, `"*"`).
+pub fn is_wildcard_all_dns_token(raw: &str) -> bool {
+    raw.trim().trim_matches(|c| c == '\'' || c == '"').trim() == "*"
+}
+
+fn clash_rs_version_at_least(
+    version: &str,
+    min_fork_rev: u32,
+    min_upstream: (u32, u32, u32),
+) -> bool {
+    let lower = version.trim().to_ascii_lowercase();
+    if lower.starts_with("mihomo") || lower.starts_with("meta ") || lower.starts_with("smart-") {
+        return false;
+    }
+    let stripped = lower
+        .strip_prefix("clash-rs ")
+        .or_else(|| lower.strip_prefix("clash-rs-"))
+        .or_else(|| lower.strip_prefix("clash-rs/"))
+        .or_else(|| lower.strip_prefix("clash-rs"))
+        .map(str::trim)
+        .unwrap_or(lower.as_str());
+    let Some((major, minor, patch, rev, is_stable)) = parse_core_version_tuple(stripped) else {
+        return false;
+    };
+    let is_fork_patched = rev >= min_fork_rev && (major, minor, patch) >= (0, 13, 0) && is_stable;
+    let is_upstream_patched = (major, minor, patch) > min_upstream
+        || ((major, minor, patch) == min_upstream && is_stable);
+    is_fork_patched || is_upstream_patched
+}
+
+/// Returns `true` when the running Clash RS version supports custom DoH URL paths/queries
+/// (either a non-prerelease `nix18/clash-rs` 4-part fork build `>= 0.13.0.1` or an upstream
+/// release `>= 0.13.1`).
+pub fn clash_rs_supports_custom_doh_path(version: &str) -> bool {
+    clash_rs_version_at_least(version, 1, (0, 13, 1))
+}
+
+/// Returns `true` when the running Clash RS version includes the Windows IPv4-only NIC
+/// dual-stack UDP interface-binding fix (either a non-prerelease `nix18/clash-rs` fork
+/// build `>= 0.13.0.4` or an upstream release `>= 0.13.1`).
+pub fn clash_rs_supports_win_ipv4_only_tun_udp(version: &str) -> bool {
+    clash_rs_version_at_least(version, 4, (0, 13, 1))
 }
 
 #[cfg(test)]
@@ -3682,5 +3739,48 @@ items:
             "v0.13.0.3",
             false
         ));
+    }
+
+    #[test]
+    fn dns_bypass_serde_wildcard_and_clash_rs_version_capabilities() {
+        assert!(CoreVariant::Mihomo.supports_tcp_concurrent());
+        assert!(CoreVariant::MihomoSmart.supports_tcp_concurrent());
+        assert!(!CoreVariant::ClashRs.supports_tcp_concurrent());
+
+        assert!(is_wildcard_all_dns_token("*"));
+        assert!(is_wildcard_all_dns_token(" '*' "));
+        assert!(is_wildcard_all_dns_token("\"*\""));
+        assert!(!is_wildcard_all_dns_token("*.lan"));
+        assert!(!is_wildcard_all_dns_token("+.corp.local"));
+
+        let default_yaml = serde_yaml_ng::to_string(&AppConfig::default()).expect("serialize");
+        assert!(
+            !default_yaml.contains("dnsFakeIpBypass"),
+            "empty dns_fake_ip_bypass must be omitted when serializing"
+        );
+        let null_cfg: AppConfig =
+            serde_yaml_ng::from_str("dnsFakeIpBypass: null\n").expect("deserialize null");
+        assert!(null_cfg.dns_fake_ip_bypass.is_empty());
+
+        let populated = AppConfig {
+            dns_fake_ip_bypass: vec!["+.corp.local".to_string()],
+            ..Default::default()
+        };
+        let rt_yaml = serde_yaml_ng::to_string(&populated).expect("serialize populated");
+        assert!(rt_yaml.contains("dnsFakeIpBypass"));
+        let decoded: AppConfig = serde_yaml_ng::from_str(&rt_yaml).expect("roundtrip");
+        assert_eq!(decoded.dns_fake_ip_bypass, vec!["+.corp.local".to_string()]);
+
+        // Non-Clash-RS prefixes and versions below 0.13.0 must never match Clash RS capabilities
+        assert!(!clash_rs_supports_custom_doh_path("mihomo v1.19.35"));
+        assert!(!clash_rs_supports_win_ipv4_only_tun_udp("mihomo v1.19.35"));
+        assert!(!clash_rs_supports_win_ipv4_only_tun_udp("smart-v1.19.10"));
+        assert!(!clash_rs_supports_win_ipv4_only_tun_udp("meta v1.19.10"));
+        assert!(!clash_rs_supports_win_ipv4_only_tun_udp("0.12.9.4"));
+        assert!(!clash_rs_supports_win_ipv4_only_tun_udp(
+            "clash-rs 0.13.0.3"
+        ));
+        assert!(clash_rs_supports_win_ipv4_only_tun_udp("clash-rs-0.13.0.4"));
+        assert!(clash_rs_supports_win_ipv4_only_tun_udp("clash-rs/v0.13.1"));
     }
 }

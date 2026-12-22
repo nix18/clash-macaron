@@ -12,6 +12,7 @@ use crate::profile;
 use crate::updater;
 use crate::widget_bridge;
 use anyhow::{Context, Result};
+pub use cp_types::{clash_rs_supports_custom_doh_path, clash_rs_supports_win_ipv4_only_tun_udp};
 use cp_types::{
     AppConfig, AppLanguage, AppUpdateStatus, ClashRsRepoSource, ControledMihomoConfig, CoreCommand,
     CoreVariant, IpGeoInfo, IpProviderKind, LogEntry, LogLevel, MihomoDnsAnswer,
@@ -2516,6 +2517,52 @@ pub(crate) fn has_clash_rs_custom_doh_path_in_root(root: &serde_yaml_ng::Mapping
     false
 }
 
+/// Returns `true` on Windows when compiled TUN is enabled with automatic interface detection
+/// (defaulting to enabled when omitted) and the running Clash RS version is known to predate
+/// the Windows IPv4-only NIC dual-stack UDP binding fix (`v0.13.0.4+` / upstream `0.13.1+`).
+pub(crate) fn should_warn_clash_rs_win_ipv4_only_tun(
+    root: &serde_yaml_ng::Mapping,
+    running_ver: &str,
+    is_windows: bool,
+) -> bool {
+    if !is_windows {
+        return false;
+    }
+    let ver = running_ver.trim();
+    if ver.is_empty() || ver.eq_ignore_ascii_case("unknown") {
+        return false;
+    }
+    let Some(tun) = root.get("tun").and_then(serde_yaml_ng::Value::as_mapping) else {
+        return false;
+    };
+    if tun.get("enable").and_then(serde_yaml_ng::Value::as_bool) != Some(true) {
+        return false;
+    }
+    if tun
+        .get("auto-detect-interface")
+        .and_then(serde_yaml_ng::Value::as_bool)
+        == Some(false)
+    {
+        return false;
+    }
+    !clash_rs_supports_win_ipv4_only_tun_udp(ver)
+}
+
+fn compiled_work_config_dns_enabled(data_dir: &Path) -> bool {
+    let compiled_path = dirs::work_config_path(data_dir);
+    let Ok(raw_yaml) = fs::read_to_string(&compiled_path) else {
+        return false;
+    };
+    let Ok(serde_yaml_ng::Value::Mapping(root)) = serde_yaml_ng::from_str(&raw_yaml) else {
+        return false;
+    };
+    root.get("dns")
+        .and_then(serde_yaml_ng::Value::as_mapping)
+        .and_then(|d| d.get("enable"))
+        .and_then(serde_yaml_ng::Value::as_bool)
+        == Some(true)
+}
+
 pub(crate) fn parse_live_outbound_mode(remote_cfg: &serde_json::Value) -> Option<OutboundMode> {
     match remote_cfg
         .get("mode")
@@ -3497,11 +3544,11 @@ impl ControllerState {
         };
         self.warn_clash_rs_non_loopback_controller_in_root(&root);
         let running_ver = self.snapshot.read().core_version.clone();
+        let is_en = self.app_cfg.language == AppLanguage::EnUs;
+        let ver_display = running_ver.trim();
         if has_clash_rs_custom_doh_path_in_root(&root)
             && !clash_rs_supports_custom_doh_path(&running_ver)
         {
-            let is_en = self.app_cfg.language == AppLanguage::EnUs;
-            let ver_display = running_ver.trim();
             let has_ver = !ver_display.is_empty() && !ver_display.eq_ignore_ascii_case("unknown");
             let msg = if is_en {
                 if !has_ver {
@@ -3513,6 +3560,14 @@ impl ControllerState {
                 "当前 Clash RS 版本仅支持标准 /dns-query 路径，若解析超时请切换至 Fork (nix18) 源并更新内核，或在 DNS 设置中改用标准 DoH/UDP".to_string()
             } else {
                 format!("当前 Clash RS（{ver_display}）仅支持标准 /dns-query 路径，若解析超时请切换至 Fork (nix18) 源并更新内核，或在 DNS 设置中改用标准 DoH/UDP")
+            };
+            self.toast(ToastLevel::Warning, msg);
+        }
+        if should_warn_clash_rs_win_ipv4_only_tun(&root, &running_ver, cfg!(windows)) {
+            let msg = if is_en {
+                format!("This Clash RS build ({ver_display}) may fail UDP DNS interface binding (os error 10022) with TUN on IPv4-only Windows adapters. Update to the latest Fork build (v0.13.0.4+).")
+            } else {
+                format!("当前 Clash RS（{ver_display}）在 Windows 禁用 IPv6 的网卡上开启 TUN 可能导致 UDP DNS 绑定失败 (os error 10022)，建议更新至 Fork 最新版 (v0.13.0.4+)")
             };
             self.toast(ToastLevel::Warning, msg);
         }
@@ -5725,6 +5780,11 @@ impl ControllerState {
             if needs_unsuppress_restart {
                 match self.apply_compiled_config(true).await {
                     Ok(()) => {
+                        if self.app_cfg.core.is_clash_rs()
+                            && !self.process_mgr.is_attached_external()
+                        {
+                            self.warn_clash_rs_runtime_compat();
+                        }
                         self.toast(ToastLevel::Success, "TUN 虚拟网卡模式已启用");
                     }
                     Err(err) => {
@@ -5769,6 +5829,12 @@ impl ControllerState {
                             .await;
                     } else {
                         self.widget_publisher.notify_immediate();
+                    }
+                    if enable
+                        && self.app_cfg.core.is_clash_rs()
+                        && !self.process_mgr.is_attached_external()
+                    {
+                        self.warn_clash_rs_runtime_compat();
                     }
                     let label = if enable { "已启用" } else { "已关闭" };
                     self.toast(ToastLevel::Success, format!("TUN 虚拟网卡模式{label}"));
@@ -8514,6 +8580,69 @@ impl ControllerState {
                 );
             }
 
+            CoreCommand::SetTcpConcurrent(enable) => {
+                if !self.app_cfg.core.supports_tcp_concurrent() {
+                    self.toast(
+                        ToastLevel::Info,
+                        "Clash RS 已内置 Happy Eyeballs 并发建连，无需单独配置 tcp-concurrent",
+                    );
+                    return true;
+                }
+                let prev = self.mihomo_cfg.tcp_concurrent;
+                let prev_extra = self.mihomo_cfg.extra.remove("tcp-concurrent");
+                self.mihomo_cfg.tcp_concurrent = enable;
+                if let Err(err) = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg) {
+                    self.mihomo_cfg.tcp_concurrent = prev;
+                    if let Some(v) = prev_extra {
+                        self.mihomo_cfg
+                            .extra
+                            .insert("tcp-concurrent".to_string(), v);
+                    }
+                    self.toast(
+                        ToastLevel::Error,
+                        format!("保存 TCP 并发拨号设置失败: {err:#}"),
+                    );
+                    return true;
+                }
+                let _ = self.compile_work_config();
+                self.sync_configs_to_snapshot();
+
+                if let Some(client) = self
+                    .process_mgr
+                    .client()
+                    .cloned()
+                    .filter(|_| !self.is_shutdown_requested())
+                {
+                    let patch = serde_json::json!({ "tcp-concurrent": enable });
+                    if let Err(err) =
+                        abort_on_shutdown!(self.shutdown_req_rx, client.patch_configs(&patch))
+                    {
+                        self.mihomo_cfg.tcp_concurrent = prev;
+                        if let Some(v) = prev_extra {
+                            self.mihomo_cfg
+                                .extra
+                                .insert("tcp-concurrent".to_string(), v);
+                        }
+                        let _ = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg);
+                        let _ = self.compile_work_config();
+                        self.sync_configs_to_snapshot();
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("热更新内核 TCP 并发拨号失败: {err:#}"),
+                        );
+                        return true;
+                    }
+                }
+                self.toast(
+                    ToastLevel::Success,
+                    if enable {
+                        "已开启 TCP 并发拨号 (tcp-concurrent)"
+                    } else {
+                        "已关闭 TCP 并发拨号"
+                    },
+                );
+            }
+
             CoreCommand::AddNetworkLatencyTarget(target) => {
                 let parsed_url = match normalize_latency_target_url(&target.url) {
                     Ok(u) => u,
@@ -9930,12 +10059,19 @@ impl ControllerState {
                 } else {
                     let _ = self.compile_work_config();
                 }
+                if enable
+                    && self.app_cfg.core.is_clash_rs()
+                    && !self.process_mgr.is_attached_external()
+                {
+                    self.warn_clash_rs_runtime_compat();
+                }
                 self.toast(ToastLevel::Success, "TUN 虚拟网卡高级设置已保存生效");
             }
 
             CoreCommand::UpdateDnsSnifferSettings {
                 control_dns,
                 use_nameserver_policy,
+                dns_fake_ip_bypass,
                 mut dns,
                 control_sniff,
                 sniffer,
@@ -9950,17 +10086,30 @@ impl ControllerState {
                 let prev_app = self.app_cfg.clone();
                 let prev_mihomo = self.mihomo_cfg.clone();
 
+                let mut seen_bypass = HashSet::new();
+                let cleaned_bypass: Vec<String> = dns_fake_ip_bypass
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !cp_types::is_wildcard_all_dns_token(s)
+                            && seen_bypass.insert(s.to_ascii_lowercase())
+                    })
+                    .collect();
+
                 self.app_cfg.control_dns = control_dns;
                 self.app_cfg.extra.remove("controlDns");
                 self.app_cfg.use_nameserver_policy = use_nameserver_policy;
                 self.app_cfg.extra.remove("useNameserverPolicy");
+                self.app_cfg.dns_fake_ip_bypass = cleaned_bypass;
+                self.app_cfg.extra.remove("dnsFakeIpBypass");
                 if self.app_cfg.core.supports_sniffer() {
                     self.app_cfg.control_sniff = control_sniff;
                     self.app_cfg.extra.remove("controlSniff");
                 }
 
                 dns.extra.remove("nameserver-policy");
-                self.mihomo_cfg.dns = Some(dns);
+                self.mihomo_cfg.dns = Some(*dns);
                 self.mihomo_cfg.extra.remove("dns");
                 if self.app_cfg.core.supports_sniffer() {
                     self.mihomo_cfg.sniffer = Some(sniffer);
@@ -10000,14 +10149,28 @@ impl ControllerState {
                 if self.app_cfg.core.is_clash_rs() && !self.process_mgr.is_attached_external() {
                     self.warn_clash_rs_runtime_compat();
                 }
-                self.toast(
-                    ToastLevel::Success,
-                    if self.app_cfg.core.supports_sniffer() {
-                        "DNS 与域名嗅探设置已保存生效"
-                    } else {
-                        "DNS 设置已保存生效"
-                    },
-                );
+                let additive_dns_requested = !control_dns
+                    && (!self.app_cfg.dns_fake_ip_bypass.is_empty() || use_nameserver_policy);
+                if additive_dns_requested && !compiled_work_config_dns_enabled(&self.data_dir) {
+                    let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                    self.toast(
+                        ToastLevel::Warning,
+                        if is_en {
+                            "Settings saved, but the active profile has DNS disabled so Fake-IP bypass / intranet DNS policy cannot take effect yet. Enable \"Override Subscription Primary DNS (Advanced)\" to apply them."
+                        } else {
+                            "设置已保存，但当前订阅未启用 DNS，附加的 Fake-IP 豁免与内网分流策略暂未生效；如需生效请开启「覆写订阅主 DNS (高级)」"
+                        },
+                    );
+                } else {
+                    self.toast(
+                        ToastLevel::Success,
+                        if self.app_cfg.core.supports_sniffer() {
+                            "DNS 与域名嗅探设置已保存生效"
+                        } else {
+                            "DNS 设置已保存生效"
+                        },
+                    );
+                }
             }
 
             CoreCommand::ResetWindowsFirewall => {
@@ -10742,42 +10905,6 @@ async fn run_single_proxy_delay_test(
     }
 }
 
-/// Returns `true` when the running Clash RS version supports custom DoH URL paths/queries
-/// (either a non-prerelease `nix18/clash-rs` 4-part fork build `>= 0.13.0.1` or an upstream
-/// release `>= 0.13.1`).
-pub fn clash_rs_supports_custom_doh_path(version: &str) -> bool {
-    let lower = version.trim().to_ascii_lowercase();
-    let stripped = lower
-        .strip_prefix("clash-rs ")
-        .or_else(|| lower.strip_prefix("clash-rs-"))
-        .or_else(|| lower.strip_prefix("clash-rs/"))
-        .or_else(|| lower.strip_prefix("clash-rs"))
-        .map(str::trim)
-        .unwrap_or(lower.as_str());
-    let stripped = stripped.strip_prefix('v').unwrap_or(stripped);
-    let before_build = stripped.split(['+', ' ']).next().unwrap_or("").trim();
-    let is_prerelease = before_build.contains('-');
-    let core = before_build.split('-').next().unwrap_or("").trim();
-    let mut parts = core.split('.').map(|p| p.parse::<u32>().ok());
-    let (Some(Some(major)), Some(Some(minor)), Some(Some(patch))) =
-        (parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    let rev = match parts.next() {
-        Some(Some(r)) => r,
-        Some(None) => return false,
-        None => 0,
-    };
-    if parts.next().is_some() {
-        return false;
-    }
-    let is_fork_patched = rev >= 1 && (major, minor, patch) >= (0, 13, 0) && !is_prerelease;
-    let is_upstream_patched = (major, minor, patch) > (0, 13, 1)
-        || ((major, minor, patch) == (0, 13, 1) && !is_prerelease);
-    is_fork_patched || is_upstream_patched
-}
-
 #[cfg(test)]
 mod unit_tests {
     use super::*;
@@ -11168,5 +11295,94 @@ mod unit_tests {
         assert!(!clash_rs_supports_custom_doh_path("0.12.2"));
         assert!(!clash_rs_supports_custom_doh_path(""));
         assert!(!clash_rs_supports_custom_doh_path("unknown"));
+    }
+
+    #[test]
+    fn clash_rs_win_ipv4_only_tun_udp_version_gating_and_warning_conditions() {
+        assert!(!clash_rs_supports_win_ipv4_only_tun_udp("0.13.0"));
+        assert!(!clash_rs_supports_win_ipv4_only_tun_udp("clash-rs 0.13.0"));
+        assert!(!clash_rs_supports_win_ipv4_only_tun_udp("0.13.0.3"));
+        assert!(!clash_rs_supports_win_ipv4_only_tun_udp("v0.13.0.3"));
+        assert!(clash_rs_supports_win_ipv4_only_tun_udp("0.13.0.4"));
+        assert!(clash_rs_supports_win_ipv4_only_tun_udp("v0.13.0.4"));
+        assert!(clash_rs_supports_win_ipv4_only_tun_udp("clash-rs 0.13.0.4"));
+        assert!(clash_rs_supports_win_ipv4_only_tun_udp("0.13.1"));
+        assert!(clash_rs_supports_win_ipv4_only_tun_udp("1.0.0"));
+        assert!(!clash_rs_supports_win_ipv4_only_tun_udp("0.13.1-beta.1"));
+        assert!(!clash_rs_supports_win_ipv4_only_tun_udp("0.13.0.4-alpha.1"));
+        assert!(!clash_rs_supports_win_ipv4_only_tun_udp(""));
+        assert!(!clash_rs_supports_win_ipv4_only_tun_udp("unknown"));
+
+        let parse_root = |yaml: &str| -> serde_yaml_ng::Mapping {
+            match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(yaml).unwrap() {
+                serde_yaml_ng::Value::Mapping(m) => m,
+                other => panic!("expected YAML mapping, got {other:?}"),
+            }
+        };
+
+        let tun_auto_default = parse_root("tun:\n  enable: true\n");
+        let tun_auto_true = parse_root("tun:\n  enable: true\n  auto-detect-interface: true\n");
+        let tun_auto_false = parse_root("tun:\n  enable: true\n  auto-detect-interface: false\n");
+        let tun_disabled = parse_root("tun:\n  enable: false\n  auto-detect-interface: true\n");
+
+        // Windows + TUN enabled + auto-detect-interface != false + old version -> warn
+        assert!(should_warn_clash_rs_win_ipv4_only_tun(
+            &tun_auto_default,
+            "clash-rs 0.13.0.3",
+            true
+        ));
+        assert!(should_warn_clash_rs_win_ipv4_only_tun(
+            &tun_auto_true,
+            "0.13.0",
+            true
+        ));
+        assert!(should_warn_clash_rs_win_ipv4_only_tun(
+            &tun_auto_true,
+            "0.13.1-beta.1",
+            true
+        ));
+
+        // Non-Windows -> never warn
+        assert!(!should_warn_clash_rs_win_ipv4_only_tun(
+            &tun_auto_true,
+            "0.13.0.3",
+            false
+        ));
+
+        // Fixed versions -> never warn
+        assert!(!should_warn_clash_rs_win_ipv4_only_tun(
+            &tun_auto_true,
+            "0.13.0.4",
+            true
+        ));
+        assert!(!should_warn_clash_rs_win_ipv4_only_tun(
+            &tun_auto_true,
+            "0.13.1",
+            true
+        ));
+
+        // Missing/unknown version -> never warn
+        assert!(!should_warn_clash_rs_win_ipv4_only_tun(
+            &tun_auto_true,
+            "",
+            true
+        ));
+        assert!(!should_warn_clash_rs_win_ipv4_only_tun(
+            &tun_auto_true,
+            "unknown",
+            true
+        ));
+
+        // TUN disabled or auto-detect-interface explicitly false -> never warn
+        assert!(!should_warn_clash_rs_win_ipv4_only_tun(
+            &tun_disabled,
+            "0.13.0.3",
+            true
+        ));
+        assert!(!should_warn_clash_rs_win_ipv4_only_tun(
+            &tun_auto_false,
+            "0.13.0.3",
+            true
+        ));
     }
 }

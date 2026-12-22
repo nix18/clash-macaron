@@ -3306,12 +3306,13 @@ async fn custom_rules_overrides_dns_sniffer_providers_and_connection_tracker_e2e
         .send(CoreCommand::UpdateDnsSnifferSettings {
             control_dns: true,
             use_nameserver_policy: false,
-            dns: MihomoDnsConfig {
+            dns_fake_ip_bypass: Vec::new(),
+            dns: Box::new(MihomoDnsConfig {
                 enable: true,
                 fake_ip_range: "198.18.0.1/16".to_string(),
                 nameserver: vec!["https://dns.alidns.com/dns-query".to_string()],
                 ..Default::default()
-            },
+            }),
             control_sniff: true,
             sniffer: MihomoSnifferConfig {
                 enable: true,
@@ -5894,7 +5895,8 @@ async fn controller_update_tun_and_dns_policy_validates_persists_and_compiles() 
         .send(CoreCommand::UpdateDnsSnifferSettings {
             control_dns: true,
             use_nameserver_policy: true,
-            dns,
+            dns_fake_ip_bypass: Vec::new(),
+            dns: Box::new(dns),
             control_sniff: true,
             sniffer: MihomoSnifferConfig::default(),
         })
@@ -6442,4 +6444,589 @@ async fn realtime_memory_ws_yields_when_os_mem_active() {
 
     guard.stop();
     server.abort();
+}
+
+#[test]
+fn additive_intranet_dns_bypass_and_policy_merge_when_control_dns_false() {
+    let tmp = TempTestDir::new("additive-dns-merge");
+    let data_dir = tmp.path();
+    dirs::ensure_data_subdirs(data_dir).expect("ensure subdirs");
+
+    let profile_yaml = r#"
+proxies:
+  - { name: "NodeA", type: ss, server: "192.0.2.1", port: 443, cipher: aes-128-gcm, password: "p" }
+proxy-groups:
+  - { name: "Proxy", type: select, proxies: ["NodeA", "DIRECT"] }
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  default-nameserver:
+    - 192.0.2.1
+  nameserver:
+    - 8.8.8.8
+  fake-ip-filter:
+    - "*.lan"
+    - "+.corp.local"
+  nameserver-policy:
+    "+.ts.net": "100.100.100.100"
+    "+.corp.local": "192.0.2.53"
+rules:
+  - MATCH,Proxy
+"#;
+    fs::write(data_dir.join("profiles").join("sub1.yaml"), profile_yaml).expect("write profile");
+
+    let profile_cfg = ProfileConfig {
+        current: Some("sub1".to_string()),
+        ..Default::default()
+    };
+    let override_cfg = OverrideConfig::default();
+
+    let app_cfg = AppConfig {
+        control_dns: false,
+        use_nameserver_policy: true,
+        dns_fake_ip_bypass: vec![
+            " +.CORP.LOCAL ".to_string(),
+            "+.intranet.example".to_string(),
+            "+.INTRANET.EXAMPLE".to_string(),
+            "*".to_string(),
+            "   ".to_string(),
+        ],
+        ..Default::default()
+    };
+
+    let mut mihomo_cfg = ControledMihomoConfig::default();
+    let mut controlled_dns = cp_types::MihomoDnsConfig {
+        nameserver: vec!["172.16.0.9".to_string()],
+        ..Default::default()
+    };
+    controlled_dns
+        .nameserver_policy
+        .insert("+.corp.local".to_string(), vec!["172.16.0.1".to_string()]);
+    controlled_dns.nameserver_policy.insert(
+        "+.intranet.example".to_string(),
+        vec!["172.16.0.1".to_string(), "system".to_string()],
+    );
+    mihomo_cfg.dns = Some(controlled_dns);
+
+    let out_path = factory::compile_runtime_config(
+        data_dir,
+        &app_cfg,
+        &mihomo_cfg,
+        &profile_cfg,
+        &override_cfg,
+    )
+    .expect("compile runtime config");
+    let doc: Value = serde_yaml_ng::from_str(&fs::read_to_string(&out_path).unwrap()).unwrap();
+
+    // Subscription main DNS & default-nameserver remain untouched
+    assert_eq!(doc["dns"]["nameserver"][0], Value::from("8.8.8.8"));
+    assert_eq!(
+        doc["dns"]["default-nameserver"][0],
+        Value::from("192.0.2.1")
+    );
+
+    // `dns_fake_ip_bypass` appends deduplicated entries and skips wildcard-all `*`
+    let filter: Vec<&str> = doc["dns"]["fake-ip-filter"]
+        .as_sequence()
+        .expect("fake-ip-filter sequence")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(filter, vec!["*.lan", "+.corp.local", "+.intranet.example"]);
+
+    // `nameserver-policy` preserves subscription entries, lets user keys win, and formats 1 vs N servers
+    assert_eq!(
+        doc["dns"]["nameserver-policy"]["+.ts.net"],
+        Value::from("100.100.100.100")
+    );
+    assert_eq!(
+        doc["dns"]["nameserver-policy"]["+.corp.local"],
+        Value::from("172.16.0.1")
+    );
+    let intranet_seq: Vec<&str> = doc["dns"]["nameserver-policy"]["+.intranet.example"]
+        .as_sequence()
+        .expect("multi-server sequence")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(intranet_seq, vec!["172.16.0.1", "system"]);
+
+    // Legacy `extra` fallbacks (`app_cfg.extra["dnsFakeIpBypass"]` & `mihomo_cfg.extra["dns"]["nameserver-policy"]`)
+    let mut legacy_app = AppConfig {
+        control_dns: false,
+        use_nameserver_policy: true,
+        ..Default::default()
+    };
+    legacy_app.extra.insert(
+        "dnsFakeIpBypass".to_string(),
+        Value::Sequence(vec![
+            Value::String("+.legacy.example".to_string()),
+            Value::String("*".to_string()),
+        ]),
+    );
+    let mut legacy_mihomo = ControledMihomoConfig::default();
+    legacy_mihomo.extra.insert(
+        "dns".to_string(),
+        serde_yaml_ng::from_str("nameserver-policy:\n  '+.legacy.example': '172.16.0.1'\n")
+            .unwrap(),
+    );
+    let out_legacy = factory::compile_runtime_config(
+        data_dir,
+        &legacy_app,
+        &legacy_mihomo,
+        &profile_cfg,
+        &override_cfg,
+    )
+    .expect("compile legacy fallback");
+    let doc_legacy: Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(&out_legacy).unwrap()).unwrap();
+    let legacy_filter: Vec<&str> = doc_legacy["dns"]["fake-ip-filter"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        legacy_filter,
+        vec!["*.lan", "+.corp.local", "+.legacy.example"]
+    );
+    assert_eq!(
+        doc_legacy["dns"]["nameserver-policy"]["+.legacy.example"],
+        Value::from("172.16.0.1")
+    );
+    assert_eq!(
+        doc_legacy["dns"]["nameserver-policy"]["+.ts.net"],
+        Value::from("100.100.100.100")
+    );
+}
+
+#[test]
+fn additive_dns_merge_respects_whitelist_mode_disabled_dns_and_control_dns_true() {
+    let tmp = TempTestDir::new("additive-dns-guards");
+    let data_dir = tmp.path();
+    dirs::ensure_data_subdirs(data_dir).expect("ensure subdirs");
+
+    let whitelist_profile = r#"
+proxies:
+  - { name: "NodeA", type: ss, server: "192.0.2.1", port: 443, cipher: aes-128-gcm, password: "p" }
+proxy-groups:
+  - { name: "Proxy", type: select, proxies: ["NodeA", "DIRECT"] }
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter-mode: whitelist
+  fake-ip-filter:
+    - "+.allowed.example"
+  nameserver:
+    - 8.8.8.8
+rules:
+  - MATCH,Proxy
+"#;
+    let disabled_dns_profile = r#"
+proxies:
+  - { name: "NodeA", type: ss, server: "192.0.2.1", port: 443, cipher: aes-128-gcm, password: "p" }
+proxy-groups:
+  - { name: "Proxy", type: select, proxies: ["NodeA", "DIRECT"] }
+dns:
+  enable: false
+  nameserver:
+    - 8.8.8.8
+rules:
+  - MATCH,Proxy
+"#;
+    fs::write(data_dir.join("profiles").join("wl.yaml"), whitelist_profile).unwrap();
+    fs::write(
+        data_dir.join("profiles").join("nodns.yaml"),
+        disabled_dns_profile,
+    )
+    .unwrap();
+
+    let override_cfg = OverrideConfig::default();
+    let mut mihomo_cfg = ControledMihomoConfig::default();
+    mihomo_cfg.tun.enable = true;
+    mihomo_cfg.tun.dns_hijack = vec!["any:53".to_string()];
+    let mut controlled_dns = cp_types::MihomoDnsConfig::default();
+    controlled_dns
+        .fake_ip_filter
+        .push("+.CORP.LOCAL".to_string());
+    controlled_dns
+        .nameserver_policy
+        .insert("+.corp.local".to_string(), vec!["172.16.0.1".to_string()]);
+    mihomo_cfg.dns = Some(controlled_dns);
+
+    // 1. `fake-ip-filter-mode: whitelist` must NOT receive additive bypass entries
+    let app_wl = AppConfig {
+        control_dns: false,
+        use_nameserver_policy: true,
+        dns_fake_ip_bypass: vec!["+.corp.local".to_string(), "+.intranet.example".to_string()],
+        ..Default::default()
+    };
+    let out_wl = factory::compile_runtime_config(
+        data_dir,
+        &app_wl,
+        &mihomo_cfg,
+        &ProfileConfig {
+            current: Some("wl".to_string()),
+            ..Default::default()
+        },
+        &override_cfg,
+    )
+    .unwrap();
+    let doc_wl: Value = serde_yaml_ng::from_str(&fs::read_to_string(&out_wl).unwrap()).unwrap();
+    let wl_filter: Vec<&str> = doc_wl["dns"]["fake-ip-filter"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(wl_filter, vec!["+.allowed.example"]);
+
+    // 2. Disabled profile DNS with `control_dns == false` must NOT enable DNS or keep dns-hijack
+    let out_nodns = factory::compile_runtime_config(
+        data_dir,
+        &app_wl,
+        &mihomo_cfg,
+        &ProfileConfig {
+            current: Some("nodns".to_string()),
+            ..Default::default()
+        },
+        &override_cfg,
+    )
+    .unwrap();
+    let doc_nodns: Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(&out_nodns).unwrap()).unwrap();
+    assert_eq!(doc_nodns["dns"]["enable"], Value::Bool(false));
+    assert!(doc_nodns["dns"]
+        .as_mapping()
+        .unwrap()
+        .get("fake-ip-filter")
+        .is_none());
+    assert!(doc_nodns["dns"]
+        .as_mapping()
+        .unwrap()
+        .get("nameserver-policy")
+        .is_none());
+    assert_eq!(doc_nodns["tun"]["dns-hijack"], Value::Sequence(Vec::new()));
+
+    // 3. `control_dns == true` ALSO merges `dns_fake_ip_bypass` into controlled `fake-ip-filter`
+    let app_ctrl = AppConfig {
+        control_dns: true,
+        use_nameserver_policy: false,
+        dns_fake_ip_bypass: vec![
+            "+.corp.local".to_string(),
+            "+.intranet.example".to_string(),
+            "*".to_string(),
+        ],
+        ..Default::default()
+    };
+    let out_ctrl = factory::compile_runtime_config(
+        data_dir,
+        &app_ctrl,
+        &mihomo_cfg,
+        &ProfileConfig {
+            current: Some("nodns".to_string()),
+            ..Default::default()
+        },
+        &override_cfg,
+    )
+    .unwrap();
+    let doc_ctrl: Value = serde_yaml_ng::from_str(&fs::read_to_string(&out_ctrl).unwrap()).unwrap();
+    let ctrl_filter: Vec<&str> = doc_ctrl["dns"]["fake-ip-filter"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(ctrl_filter.contains(&"+.CORP.LOCAL"));
+    assert_eq!(
+        ctrl_filter
+            .iter()
+            .filter(|s| s.eq_ignore_ascii_case("+.corp.local"))
+            .count(),
+        1,
+        "case-insensitive dedup must avoid duplicate +.corp.local"
+    );
+    assert!(ctrl_filter.contains(&"+.intranet.example"));
+    assert!(!ctrl_filter.contains(&"*"));
+}
+
+#[tokio::test]
+async fn controller_set_tcp_concurrent_and_additive_dns_disabled_profile_warning() {
+    use cp_types::{CoreCommand, MihomoDnsConfig, MihomoSnifferConfig, ToastLevel};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let tmp = TempTestDir::new("ctrl-tcp-concurrent-dns-warn");
+    let data_dir = tmp.path();
+    dirs::ensure_data_subdirs(data_dir).expect("ensure subdirs");
+
+    let mut seed_app = AppConfig::default();
+    seed_app.extra.insert(
+        "dnsFakeIpBypass".to_string(),
+        Value::Sequence(vec![Value::String("+.stale.example".to_string())]),
+    );
+    dirs::save_app_config(data_dir, &seed_app).expect("save seed app");
+
+    let mut seed_mihomo = ControledMihomoConfig {
+        tcp_concurrent: true,
+        ..Default::default()
+    };
+    seed_mihomo
+        .extra
+        .insert("tcp-concurrent".to_string(), Value::Bool(true));
+    dirs::save_mihomo_config(data_dir, &seed_mihomo).expect("save seed mihomo");
+
+    let handle = crate::start_core_runtime(
+        crate::CoreInitOptions {
+            display_version: "2.0.5.12".to_string(),
+            upstream_version: "2.0.5".to_string(),
+            release_repo: "nix18/clash-macaron".to_string(),
+            force_portable: false,
+            startup_instant: std::time::Instant::now(),
+            data_dir_override: Some(data_dir.to_path_buf()),
+            allow_external_attach: false,
+            ui_hibernating: Arc::new(AtomicBool::new(false)),
+        },
+        Arc::new(|| {}),
+    )
+    .await
+    .expect("start core runtime");
+
+    // 1. Toggle `tcp-concurrent` to false -> persists to mihomo.yaml and compiles into work/config.yaml
+    handle
+        .cmd_tx
+        .send(CoreCommand::SetTcpConcurrent(false))
+        .unwrap();
+    for _ in 0..80 {
+        if !handle.snapshot.read().mihomo_config.tcp_concurrent {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let persisted_mihomo = dirs::load_or_init_mihomo_config(data_dir).unwrap();
+    assert!(!persisted_mihomo.tcp_concurrent);
+    assert!(!persisted_mihomo.extra.contains_key("tcp-concurrent"));
+    let compiled_false: Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(dirs::work_config_path(data_dir)).unwrap())
+            .unwrap();
+    assert_eq!(compiled_false["tcp-concurrent"], Value::Bool(false));
+
+    // Toggle back to true
+    handle
+        .cmd_tx
+        .send(CoreCommand::SetTcpConcurrent(true))
+        .unwrap();
+    for _ in 0..80 {
+        if handle.snapshot.read().mihomo_config.tcp_concurrent {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let compiled_true: Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(dirs::work_config_path(data_dir)).unwrap())
+            .unwrap();
+    assert_eq!(compiled_true["tcp-concurrent"], Value::Bool(true));
+
+    // 2. Clash RS compile strips `tcp-concurrent` and rewrites `enhanced-mode: redir-host` -> `normal`
+    let clash_rs_app = AppConfig {
+        core: CoreVariant::ClashRs,
+        control_dns: true,
+        ..Default::default()
+    };
+    let mut clash_rs_mihomo = ControledMihomoConfig {
+        tcp_concurrent: true,
+        dns: Some(MihomoDnsConfig {
+            enable: true,
+            enhanced_mode: "redir-host".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let rs_out = factory::compile_runtime_config(
+        data_dir,
+        &clash_rs_app,
+        &clash_rs_mihomo,
+        &ProfileConfig::default(),
+        &OverrideConfig::default(),
+    )
+    .unwrap();
+    let rs_doc: Value = serde_yaml_ng::from_str(&fs::read_to_string(&rs_out).unwrap()).unwrap();
+    assert!(rs_doc.as_mapping().unwrap().get("tcp-concurrent").is_none());
+    assert_eq!(rs_doc["dns"]["enhanced-mode"], Value::from("normal"));
+
+    clash_rs_mihomo.dns = Some(MihomoDnsConfig {
+        enable: true,
+        enhanced_mode: "fake-ip".to_string(),
+        ..Default::default()
+    });
+    let rs_out2 = factory::compile_runtime_config(
+        data_dir,
+        &clash_rs_app,
+        &clash_rs_mihomo,
+        &ProfileConfig::default(),
+        &OverrideConfig::default(),
+    )
+    .unwrap();
+    let rs_doc2: Value = serde_yaml_ng::from_str(&fs::read_to_string(&rs_out2).unwrap()).unwrap();
+    assert_eq!(rs_doc2["dns"]["enhanced-mode"], Value::from("fake-ip"));
+
+    // 3. `UpdateDnsSnifferSettings` with `!control_dns` + additive bypass on a profile with DNS disabled
+    //    must clean & persist `dns_fake_ip_bypass` and emit an accurate Warning toast.
+    handle
+        .cmd_tx
+        .send(CoreCommand::UpdateDnsSnifferSettings {
+            control_dns: false,
+            use_nameserver_policy: true,
+            dns_fake_ip_bypass: vec![
+                " +.corp.local ".to_string(),
+                "+.CORP.LOCAL".to_string(),
+                " '*' ".to_string(),
+                "  ".to_string(),
+                "+.intranet.example".to_string(),
+            ],
+            dns: Box::new(MihomoDnsConfig::default()),
+            control_sniff: true,
+            sniffer: MihomoSnifferConfig::default(),
+        })
+        .unwrap();
+
+    for _ in 0..80 {
+        if handle
+            .snapshot
+            .read()
+            .toasts
+            .iter()
+            .any(|t| t.level == ToastLevel::Warning && t.text.contains("覆写订阅主 DNS (高级)"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(handle.snapshot.read().toasts.iter().any(|t| {
+        t.level == ToastLevel::Warning && t.text.contains("覆写订阅主 DNS (高级)")
+    }));
+    let persisted_app = dirs::load_or_init_app_config(data_dir).unwrap();
+    assert_eq!(
+        persisted_app.dns_fake_ip_bypass,
+        vec!["+.corp.local".to_string(), "+.intranet.example".to_string()]
+    );
+    assert!(!persisted_app.extra.contains_key("dnsFakeIpBypass"));
+
+    // 4. `fake-ip-filter-mode: rule` must NOT receive raw domain entries, and case-insensitive
+    //    `nameserver-policy` keys must replace subscription collisions cleanly without duplicates.
+    let rule_mode_profile = r#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter-mode: rule
+  fake-ip-filter:
+    - DOMAIN-SUFFIX,lan,real-ip
+    - MATCH,fake-ip
+  nameserver:
+    - https://dns.alidns.com/dns-query
+  nameserver-policy:
+    "+.Corp.Local": "192.0.2.53"
+proxies: []
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [DIRECT]
+rules:
+  - MATCH,DIRECT
+"#;
+    fs::write(
+        dirs::profile_file_path(data_dir, "rule_mode"),
+        rule_mode_profile,
+    )
+    .unwrap();
+    let rule_profile_cfg = ProfileConfig {
+        current: Some("rule_mode".to_string()),
+        ..Default::default()
+    };
+    let mut rule_mihomo = ControledMihomoConfig::default();
+    let mut rule_dns = MihomoDnsConfig::default();
+    rule_dns
+        .nameserver_policy
+        .insert("+.corp.local".to_string(), vec!["172.16.0.1".to_string()]);
+    rule_mihomo.dns = Some(rule_dns);
+    let rule_app = AppConfig {
+        control_dns: false,
+        use_nameserver_policy: true,
+        dns_fake_ip_bypass: vec!["+.corp.local".to_string(), "'*'".to_string()],
+        ..Default::default()
+    };
+    let rule_out = factory::compile_runtime_config(
+        data_dir,
+        &rule_app,
+        &rule_mihomo,
+        &rule_profile_cfg,
+        &OverrideConfig::default(),
+    )
+    .unwrap();
+    let rule_doc: Value = serde_yaml_ng::from_str(&fs::read_to_string(&rule_out).unwrap()).unwrap();
+    let rule_filters: Vec<&str> = rule_doc["dns"]["fake-ip-filter"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        rule_filters,
+        vec!["DOMAIN-SUFFIX,lan,real-ip", "MATCH,fake-ip"]
+    );
+    let rule_policy_map = rule_doc["dns"]["nameserver-policy"].as_mapping().unwrap();
+    assert_eq!(rule_policy_map.len(), 1);
+    assert_eq!(rule_policy_map["+.corp.local"], Value::from("172.16.0.1"));
+
+    // 5. `use_nameserver_policy == false` with `control_dns == false` skips policy merge while still merging bypass
+    let bypass_only_app = AppConfig {
+        control_dns: false,
+        use_nameserver_policy: false,
+        dns_fake_ip_bypass: vec!["+.intranet.example".to_string()],
+        ..Default::default()
+    };
+    let mut bl_profile_path_doc = rule_mode_profile.replace(
+        "fake-ip-filter-mode: rule",
+        "fake-ip-filter-mode: blacklist",
+    );
+    bl_profile_path_doc = bl_profile_path_doc.replace("DOMAIN-SUFFIX,lan,real-ip", "'*.lan'");
+    fs::write(
+        dirs::profile_file_path(data_dir, "bl_mode"),
+        &bl_profile_path_doc,
+    )
+    .unwrap();
+    let bl_profile_cfg = ProfileConfig {
+        current: Some("bl_mode".to_string()),
+        ..Default::default()
+    };
+    let bl_out = factory::compile_runtime_config(
+        data_dir,
+        &bypass_only_app,
+        &rule_mihomo,
+        &bl_profile_cfg,
+        &OverrideConfig::default(),
+    )
+    .unwrap();
+    let bl_doc: Value = serde_yaml_ng::from_str(&fs::read_to_string(&bl_out).unwrap()).unwrap();
+    let bl_filters: Vec<&str> = bl_doc["dns"]["fake-ip-filter"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(bl_filters.contains(&"+.intranet.example"));
+    assert_eq!(
+        bl_doc["dns"]["nameserver-policy"]["+.Corp.Local"],
+        Value::from("192.0.2.53")
+    );
+    assert!(bl_doc["dns"]["nameserver-policy"]
+        .as_mapping()
+        .unwrap()
+        .get("+.corp.local")
+        .is_none());
+
+    let _ = handle.cmd_tx.send(CoreCommand::Shutdown);
+    let mut done_rx = handle.shutdown_done_rx.clone();
+    let _ = tokio::time::timeout(Duration::from_secs(3), done_rx.wait_for(|d| *d)).await;
 }
