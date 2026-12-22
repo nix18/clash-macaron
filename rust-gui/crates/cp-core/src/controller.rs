@@ -355,6 +355,7 @@ enum InternalEvent {
     ClashRsCoreStaged {
         source: ClashRsRepoSource,
         source_gen: u64,
+        pinned_tag: Option<String>,
         result: Result<updater::ClashRsStageOutcome>,
     },
     AppUpdateChecked {
@@ -2710,6 +2711,11 @@ impl ControllerState {
         snap.metrics.is_elevated = is_elevated;
         snap.metrics.attached_external = attached_external;
         snap.core_update.clash_rs_installed = clash_rs_installed;
+        snap.core_update.clash_rs_pinned_version = if clash_rs_installed {
+            self.app_cfg.clash_rs_pinned_version.clone()
+        } else {
+            None
+        };
     }
 
     fn sync_configs_to_snapshot(&self) {
@@ -3218,6 +3224,135 @@ impl ControllerState {
     }
 
     async fn initial_connect_or_start(&mut self) {
+        if self.is_shutdown_requested() {
+            return;
+        }
+        crate::manager::cleanup_stale_user_cores(&self.data_dir);
+
+        let prev_app_ver = self
+            .app_cfg
+            .last_launched_app_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let curr_app_ver = self.display_version.trim();
+        let app_version_changed = prev_app_ver != Some(curr_app_ver);
+        let app_upgraded = match prev_app_ver {
+            None => true,
+            Some(prev) => match (
+                prev.parse::<cp_types::FourPartVersion>(),
+                curr_app_ver.parse::<cp_types::FourPartVersion>(),
+            ) {
+                (Ok(p), Ok(c)) => p < c,
+                _ => prev != curr_app_ver,
+            },
+        };
+
+        let has_detached_marker =
+            crate::manager::load_detached_core_marker(&self.data_dir).is_some();
+        let has_external_core = !has_detached_marker
+            && self.allow_external_attach
+            && crate::manager::discover_existing_mihomo(&self.mihomo_cfg)
+                .await
+                .is_some();
+
+        if !has_external_core {
+            if let Some(pending) = crate::manager::probe_newer_bundled_sidecar(
+                &self.data_dir,
+                self.app_cfg.core,
+                self.app_cfg.clash_rs_source,
+                self.app_cfg.clash_rs_pinned_version.is_some(),
+                app_upgraded,
+            )
+            .await
+            {
+                // If our own detached core is still alive (e.g. QuitWithoutCore before app update),
+                // stop it first so Windows releases the old executable lock and `connect_or_start`
+                // launches the newer bundled sidecar instead of reclaiming the old process.
+                if has_detached_marker {
+                    let _ = self
+                        .process_mgr
+                        .stop_detached_core_if_alive(&self.data_dir)
+                        .await;
+                }
+                if let Some(reconciled) = crate::manager::commit_sidecar_reconcile(pending) {
+                    tracing::info!(
+                        variant = self.app_cfg.core.executable_stem(),
+                        user_version = %reconciled.user_version,
+                        sidecar_version = %reconciled.sidecar_version,
+                        sidecar_path = %reconciled.sidecar_path.display(),
+                        app_upgraded,
+                        "retired older user core binary in favor of newer bundled sidecar"
+                    );
+                    self.sync_active_core_path_to_snapshot();
+                    let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                    let msg = match (app_upgraded, is_en) {
+                        (true, true) => format!(
+                            "Detected newer bundled core ({} > {}) after app update; switched automatically",
+                            reconciled.sidecar_version, reconciled.user_version
+                        ),
+                        (true, false) => format!(
+                            "应用更新后检测到更新的内置内核 ({} > {})，已自动切换至内置最新版",
+                            reconciled.sidecar_version, reconciled.user_version
+                        ),
+                        (false, true) => format!(
+                            "Detected newer bundled core ({} > {}); switched automatically",
+                            reconciled.sidecar_version, reconciled.user_version
+                        ),
+                        (false, false) => format!(
+                            "检测到更新的内置内核 ({} > {})，已自动切换至内置最新版",
+                            reconciled.sidecar_version, reconciled.user_version
+                        ),
+                    };
+                    self.toast(ToastLevel::Info, msg);
+                }
+            }
+
+            // On an app upgrade, also quietly retire stale non-pinned `<data_dir>/cores` copies of
+            // inactive bundled variants (without ever changing `self.app_cfg.core`) so hash-versioned
+            // Alpha/Smart cores are also up to date if the user switches to them later.
+            if app_upgraded && !self.is_shutdown_requested() {
+                for other_variant in [
+                    CoreVariant::Mihomo,
+                    CoreVariant::ClashRs,
+                    CoreVariant::MihomoAlpha,
+                    CoreVariant::MihomoSmart,
+                ] {
+                    if other_variant == self.app_cfg.core {
+                        continue;
+                    }
+                    if let Some(reconciled) =
+                        crate::manager::reconcile_user_core_with_newer_sidecar(
+                            &self.data_dir,
+                            other_variant,
+                            self.app_cfg.clash_rs_source,
+                            self.app_cfg.clash_rs_pinned_version.is_some(),
+                            true,
+                        )
+                        .await
+                    {
+                        tracing::info!(
+                            variant = other_variant.executable_stem(),
+                            user_version = %reconciled.user_version,
+                            sidecar_version = %reconciled.sidecar_version,
+                            "retired stale inactive user core binary after app update"
+                        );
+                    }
+                }
+            }
+        }
+
+        if app_version_changed {
+            self.app_cfg.last_launched_app_version = Some(self.display_version.clone());
+            if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
+                tracing::warn!(
+                    error = %err,
+                    version = %self.display_version,
+                    "failed to persist lastLaunchedAppVersion"
+                );
+            }
+            self.sync_configs_to_snapshot();
+        }
         if self.is_shutdown_requested() {
             return;
         }
@@ -4457,10 +4592,12 @@ impl ControllerState {
                         }
                     }
                     let ver = self.snapshot.read().core_version.clone();
+                    let status_channel = self.app_cfg.core.ui_channel();
                     {
                         let mut snap = self.snapshot.write();
                         snap.core_update.upgrading = false;
                         snap.core_update.last_error = None;
+                        snap.core_update.status_channel = Some(status_channel);
                         snap.core_update.status_message = Some(format!("当前内核已升级 ({ver})"));
                     }
                     self.toast(
@@ -4469,6 +4606,7 @@ impl ControllerState {
                     );
                 }
                 Ok(CoreUpgradeOutcome::AlreadyLatest { version, .. }) => {
+                    let status_channel = self.app_cfg.core.ui_channel();
                     let message = {
                         let mut snap = self.snapshot.write();
                         let ver = version
@@ -4482,6 +4620,7 @@ impl ControllerState {
                         };
                         snap.core_update.upgrading = false;
                         snap.core_update.last_error = None;
+                        snap.core_update.status_channel = Some(status_channel);
                         snap.core_update.status_message = Some(status_text.clone());
                         status_text
                     };
@@ -4489,10 +4628,12 @@ impl ControllerState {
                 }
                 Err(err) => {
                     let msg = format!("Mihomo 内核在线升级失败: {err:#}");
+                    let status_channel = self.app_cfg.core.ui_channel();
                     {
                         let mut snap = self.snapshot.write();
                         snap.core_update.upgrading = false;
                         snap.core_update.last_error = Some(msg.clone());
+                        snap.core_update.status_channel = Some(status_channel);
                         snap.core_update.status_message = None;
                     }
                     self.toast(ToastLevel::Error, msg);
@@ -4502,12 +4643,231 @@ impl ControllerState {
             InternalEvent::ClashRsCoreStaged {
                 source,
                 source_gen,
+                pinned_tag,
                 result,
             } => match result {
                 Ok(updater::ClashRsStageOutcome::AlreadyLatest { tag, version }) => {
+                    if self.is_shutdown_requested() {
+                        let mut snap = self.snapshot.write();
+                        snap.core_update.installing_clash_rs = false;
+                        snap.core_update.clash_rs_installing_tag = None;
+                        return true;
+                    }
                     let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                    if pinned_tag.is_some() && self.app_cfg.core != CoreVariant::ClashRs {
+                        if self.process_mgr.is_attached_external() {
+                            let msg = if is_en {
+                                "Currently attached to an external core; stop it or restart before switching to Clash RS"
+                                    .to_string()
+                            } else {
+                                "当前已附着到外部运行中的内核，请先停止外部内核或重启后再切换至 Clash RS"
+                                    .to_string()
+                            };
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.core_update.installing_clash_rs = false;
+                                snap.core_update.clash_rs_installing_tag = None;
+                                snap.core_update.status_channel = Some(CoreVariant::ClashRs);
+                                snap.core_update.last_error = Some(msg.clone());
+                                snap.core_update.status_message = None;
+                            }
+                            (self.repaint_notify)();
+                            self.toast(ToastLevel::Warning, msg);
+                            return true;
+                        }
+
+                        #[cfg(target_os = "macos")]
+                        let mut clash_rs_auth_note: Option<String> = None;
+                        #[cfg(target_os = "macos")]
+                        if self.mihomo_cfg.tun.enable
+                            && !self.process_mgr.is_attached_external()
+                            && !platform::is_core_tun_authorized(
+                                &self.data_dir,
+                                CoreVariant::ClashRs,
+                            )
+                        {
+                            self.toast(
+                                ToastLevel::Info,
+                                "正在请求为 Clash RS 内核授予 TUN 权限...",
+                            );
+                            let dir_for_grant = self.data_dir.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                platform::grant_macos_core_privileges(
+                                    &dir_for_grant,
+                                    CoreVariant::ClashRs,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(_)) => {
+                                    let _ = self.reload_healed_configs_after_macos_auth();
+                                    self.sync_active_core_path_to_snapshot();
+                                }
+                                Ok(Err(err)) => {
+                                    clash_rs_auth_note = Some(format!(
+                                        "Clash RS 已就绪，但未完成 TUN 授权（暂以纯代理模式启动，如需 TUN 请点击顶栏「待授权」）：{err:#}"
+                                    ));
+                                }
+                                Err(join_err) => {
+                                    clash_rs_auth_note = Some(format!(
+                                        "Clash RS 已就绪，但授权任务异常（暂以纯代理模式启动）：{join_err}"
+                                    ));
+                                }
+                            }
+                            if self.is_shutdown_requested() {
+                                let mut snap = self.snapshot.write();
+                                snap.core_update.installing_clash_rs = false;
+                                snap.core_update.clash_rs_installing_tag = None;
+                                return true;
+                            }
+                        }
+
+                        let prev_core = self.app_cfg.core;
+                        let prev_smart = self.app_cfg.enable_smart_core;
+                        let prev_pinned = self.app_cfg.clash_rs_pinned_version.clone();
+                        self.app_cfg.core = CoreVariant::ClashRs;
+                        self.app_cfg.enable_smart_core = false;
+                        self.app_cfg.clash_rs_pinned_version = pinned_tag.clone();
+                        if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
+                            self.app_cfg.core = prev_core;
+                            self.app_cfg.enable_smart_core = prev_smart;
+                            self.app_cfg.clash_rs_pinned_version = prev_pinned;
+                            let msg = format!("{err:#}");
+                            {
+                                let mut snap = self.snapshot.write();
+                                snap.core_update.installing_clash_rs = false;
+                                snap.core_update.clash_rs_installing_tag = None;
+                                snap.core_update.clash_rs_pinned_version =
+                                    self.app_cfg.clash_rs_pinned_version.clone();
+                                snap.core_update.status_channel = Some(CoreVariant::ClashRs);
+                                snap.core_update.last_error = Some(msg.clone());
+                                snap.core_update.status_message = None;
+                            }
+                            (self.repaint_notify)();
+                            self.toast(ToastLevel::Error, format!("保存 Clash RS 配置失败: {msg}"));
+                            return true;
+                        }
+                        self.sync_configs_to_snapshot();
+                        self.sync_active_core_path_to_snapshot();
+
+                        match self.apply_compiled_config(true).await {
+                            Ok(()) => {
+                                self.sync_active_core_path_to_snapshot();
+                                let status_text = if is_en {
+                                    format!(
+                                        "Switched to installed Clash RS {tag} ({})",
+                                        source.repo_slug()
+                                    )
+                                } else {
+                                    format!(
+                                        "已切换至本地已安装的 Clash RS {tag} ({})",
+                                        source.repo_slug()
+                                    )
+                                };
+                                {
+                                    let mut snap = self.snapshot.write();
+                                    snap.core_update.installing_clash_rs = false;
+                                    snap.core_update.clash_rs_installing_tag = None;
+                                    snap.core_update.clash_rs_installed = true;
+                                    snap.core_update.clash_rs_pinned_version =
+                                        self.app_cfg.clash_rs_pinned_version.clone();
+                                    snap.core_update.last_error = None;
+                                    snap.core_update.status_channel = Some(CoreVariant::ClashRs);
+                                    snap.core_update.status_message = Some(status_text.clone());
+                                }
+                                (self.repaint_notify)();
+                                self.warn_clash_rs_runtime_compat();
+                                self.toast(ToastLevel::Success, status_text);
+                                #[cfg(target_os = "macos")]
+                                if let Some(note) = clash_rs_auth_note {
+                                    self.toast(ToastLevel::Warning, note);
+                                }
+                                #[cfg(windows)]
+                                if self.mihomo_cfg.tun.enable
+                                    && !self.process_mgr.is_attached_external()
+                                    && !platform::is_core_tun_authorized(
+                                        &self.data_dir,
+                                        CoreVariant::ClashRs,
+                                    )
+                                {
+                                    self.toast(
+                                        ToastLevel::Warning,
+                                        "Clash RS 当前缺少管理员权限，已暂以纯代理模式启动（TUN 未启动）；请点击顶栏「待授权」或「以管理员身份重启」",
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                let shutdown_hit = self.is_shutdown_requested();
+                                let mut notes = vec![format!("{err:#}")];
+                                self.app_cfg.core = prev_core;
+                                self.app_cfg.enable_smart_core = prev_smart;
+                                self.app_cfg.clash_rs_pinned_version = prev_pinned;
+                                if let Err(save_err) =
+                                    dirs::save_app_config(&self.data_dir, &self.app_cfg)
+                                {
+                                    notes.push(format!("配置回滚保存失败: {save_err:#}"));
+                                }
+                                self.sync_configs_to_snapshot();
+                                self.sync_active_core_path_to_snapshot();
+                                if shutdown_hit {
+                                    let mut snap = self.snapshot.write();
+                                    snap.core_update.installing_clash_rs = false;
+                                    snap.core_update.clash_rs_installing_tag = None;
+                                    return true;
+                                }
+                                let restart_ok = self.apply_compiled_config(true).await.is_ok();
+                                let msg = notes.join("；");
+                                {
+                                    let mut snap = self.snapshot.write();
+                                    snap.core_update.installing_clash_rs = false;
+                                    snap.core_update.clash_rs_installing_tag = None;
+                                    snap.core_update.clash_rs_pinned_version =
+                                        self.app_cfg.clash_rs_pinned_version.clone();
+                                    snap.core_update.status_channel = Some(CoreVariant::ClashRs);
+                                    snap.core_update.status_message = None;
+                                    if !restart_ok {
+                                        snap.core_running = false;
+                                    }
+                                    snap.core_update.last_error = Some(format!(
+                                        "Clash RS {tag} 启动失败，已回滚至 {}: {msg}",
+                                        prev_core.executable_stem()
+                                    ));
+                                }
+                                (self.repaint_notify)();
+                                self.toast(
+                                    ToastLevel::Error,
+                                    format!("Clash RS 启动失败，已自动回滚: {msg}"),
+                                );
+                            }
+                        }
+                        return true;
+                    }
+
+                    if self.app_cfg.clash_rs_pinned_version != pinned_tag {
+                        let prev_pinned = self.app_cfg.clash_rs_pinned_version.clone();
+                        self.app_cfg.clash_rs_pinned_version = pinned_tag.clone();
+                        if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
+                            self.app_cfg.clash_rs_pinned_version = prev_pinned;
+                            tracing::warn!(
+                                error = %err,
+                                "failed to persist updated clashRsPinnedVersion"
+                            );
+                        } else {
+                            self.sync_configs_to_snapshot();
+                        }
+                    }
+
                     let active_is_clash_rs = self.app_cfg.core.is_clash_rs();
-                    let status_text = if active_is_clash_rs {
+                    let status_text = if pinned_tag.is_some() {
+                        if is_en {
+                            format!(
+                                "Already running Clash RS {version} ({})",
+                                source.repo_slug()
+                            )
+                        } else {
+                            format!("当前已是 Clash RS {version} ({})", source.repo_slug())
+                        }
+                    } else if active_is_clash_rs {
                         if is_en {
                             format!(
                                 "Clash RS core is already up to date ({version} · {})",
@@ -4531,8 +4891,12 @@ impl ControllerState {
                     {
                         let mut snap = self.snapshot.write();
                         snap.core_update.installing_clash_rs = false;
+                        snap.core_update.clash_rs_installing_tag = None;
                         snap.core_update.clash_rs_installed = true;
-                        if snap.app_config.clash_rs_source == source
+                        snap.core_update.clash_rs_pinned_version =
+                            self.app_cfg.clash_rs_pinned_version.clone();
+                        if pinned_tag.is_none()
+                            && snap.app_config.clash_rs_source == source
                             && self.clash_rs_source_gen.load(Ordering::Acquire) == source_gen
                         {
                             snap.core_update.latest_clash_rs = if tag.eq_ignore_ascii_case("latest")
@@ -4543,6 +4907,7 @@ impl ControllerState {
                             };
                         }
                         snap.core_update.last_error = None;
+                        snap.core_update.status_channel = Some(CoreVariant::ClashRs);
                         snap.core_update.status_message = Some(status_text.clone());
                     }
                     (self.repaint_notify)();
@@ -4551,7 +4916,9 @@ impl ControllerState {
                 Ok(updater::ClashRsStageOutcome::Staged(staged)) => {
                     if self.is_shutdown_requested() {
                         let _ = std::fs::remove_file(&staged.tmp_path);
-                        self.snapshot.write().core_update.installing_clash_rs = false;
+                        let mut snap = self.snapshot.write();
+                        snap.core_update.installing_clash_rs = false;
+                        snap.core_update.clash_rs_installing_tag = None;
                         return true;
                     }
                     if self.process_mgr.is_attached_external() {
@@ -4562,6 +4929,8 @@ impl ControllerState {
                         {
                             let mut snap = self.snapshot.write();
                             snap.core_update.installing_clash_rs = false;
+                            snap.core_update.clash_rs_installing_tag = None;
+                            snap.core_update.status_channel = Some(CoreVariant::ClashRs);
                             snap.core_update.last_error = Some(msg.clone());
                             snap.core_update.status_message = None;
                         }
@@ -4572,6 +4941,7 @@ impl ControllerState {
 
                     let prev_core = self.app_cfg.core;
                     let prev_smart = self.app_cfg.enable_smart_core;
+                    let prev_pinned = self.app_cfg.clash_rs_pinned_version.clone();
                     #[cfg(target_os = "macos")]
                     let prev_was_setuid =
                         platform::is_macos_binary_setuid_root(&staged.target_path);
@@ -4585,7 +4955,9 @@ impl ControllerState {
 
                     if self.is_shutdown_requested() {
                         let _ = std::fs::remove_file(&staged.tmp_path);
-                        self.snapshot.write().core_update.installing_clash_rs = false;
+                        let mut snap = self.snapshot.write();
+                        snap.core_update.installing_clash_rs = false;
+                        snap.core_update.clash_rs_installing_tag = None;
                         return true;
                     }
 
@@ -4597,6 +4969,8 @@ impl ControllerState {
                             {
                                 let mut snap = self.snapshot.write();
                                 snap.core_update.installing_clash_rs = false;
+                                snap.core_update.clash_rs_installing_tag = None;
+                                snap.core_update.status_channel = Some(CoreVariant::ClashRs);
                                 snap.core_update.last_error = Some(msg.clone());
                                 snap.core_update.status_message = None;
                                 if !restart_ok {
@@ -4646,13 +5020,16 @@ impl ControllerState {
                         }
                         if self.is_shutdown_requested() {
                             updater::cleanup_core_binary_backup(&staged);
-                            self.snapshot.write().core_update.installing_clash_rs = false;
+                            let mut snap = self.snapshot.write();
+                            snap.core_update.installing_clash_rs = false;
+                            snap.core_update.clash_rs_installing_tag = None;
                             return true;
                         }
                     }
 
                     self.app_cfg.core = CoreVariant::ClashRs;
                     self.app_cfg.enable_smart_core = false;
+                    self.app_cfg.clash_rs_pinned_version = pinned_tag.clone();
                     if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
                         let rollback_err = if had_backup {
                             updater::rollback_core_binary_backup(&staged).err()
@@ -4662,6 +5039,7 @@ impl ControllerState {
                         };
                         self.app_cfg.core = prev_core;
                         self.app_cfg.enable_smart_core = prev_smart;
+                        self.app_cfg.clash_rs_pinned_version = prev_pinned;
                         let restart_ok = if !self.is_shutdown_requested() {
                             self.apply_compiled_config(true).await.is_ok()
                         } else {
@@ -4674,6 +5052,10 @@ impl ControllerState {
                         {
                             let mut snap = self.snapshot.write();
                             snap.core_update.installing_clash_rs = false;
+                            snap.core_update.clash_rs_installing_tag = None;
+                            snap.core_update.clash_rs_pinned_version =
+                                self.app_cfg.clash_rs_pinned_version.clone();
+                            snap.core_update.status_channel = Some(CoreVariant::ClashRs);
                             snap.core_update.last_error = Some(msg.clone());
                             snap.core_update.status_message = None;
                             if !restart_ok {
@@ -4696,8 +5078,12 @@ impl ControllerState {
                             {
                                 let mut snap = self.snapshot.write();
                                 snap.core_update.installing_clash_rs = false;
+                                snap.core_update.clash_rs_installing_tag = None;
                                 snap.core_update.clash_rs_installed = true;
-                                if snap.app_config.clash_rs_source == source
+                                snap.core_update.clash_rs_pinned_version =
+                                    self.app_cfg.clash_rs_pinned_version.clone();
+                                if pinned_tag.is_none()
+                                    && snap.app_config.clash_rs_source == source
                                     && self.clash_rs_source_gen.load(Ordering::Acquire)
                                         == source_gen
                                 {
@@ -4721,6 +5107,7 @@ impl ControllerState {
                                     }
                                 }
                                 snap.core_update.last_error = None;
+                                snap.core_update.status_channel = Some(CoreVariant::ClashRs);
                                 let is_en = self.app_cfg.language == AppLanguage::EnUs;
                                 snap.core_update.status_message = Some(if is_en {
                                     format!(
@@ -4780,6 +5167,7 @@ impl ControllerState {
                             }
                             self.app_cfg.core = prev_core;
                             self.app_cfg.enable_smart_core = prev_smart;
+                            self.app_cfg.clash_rs_pinned_version = prev_pinned;
                             if let Err(save_err) =
                                 dirs::save_app_config(&self.data_dir, &self.app_cfg)
                             {
@@ -4788,7 +5176,9 @@ impl ControllerState {
                             self.sync_configs_to_snapshot();
                             self.sync_active_core_path_to_snapshot();
                             if shutdown_hit {
-                                self.snapshot.write().core_update.installing_clash_rs = false;
+                                let mut snap = self.snapshot.write();
+                                snap.core_update.installing_clash_rs = false;
+                                snap.core_update.clash_rs_installing_tag = None;
                                 return true;
                             }
                             let restart_ok = self.apply_compiled_config(true).await.is_ok();
@@ -4796,6 +5186,10 @@ impl ControllerState {
                             {
                                 let mut snap = self.snapshot.write();
                                 snap.core_update.installing_clash_rs = false;
+                                snap.core_update.clash_rs_installing_tag = None;
+                                snap.core_update.clash_rs_pinned_version =
+                                    self.app_cfg.clash_rs_pinned_version.clone();
+                                snap.core_update.status_channel = Some(CoreVariant::ClashRs);
                                 snap.core_update.status_message = None;
                                 if !restart_ok {
                                     snap.core_running = false;
@@ -4818,6 +5212,8 @@ impl ControllerState {
                     {
                         let mut snap = self.snapshot.write();
                         snap.core_update.installing_clash_rs = false;
+                        snap.core_update.clash_rs_installing_tag = None;
+                        snap.core_update.status_channel = Some(CoreVariant::ClashRs);
                         snap.core_update.last_error = Some(msg.clone());
                         snap.core_update.status_message = None;
                     }
@@ -4844,6 +5240,7 @@ impl ControllerState {
                         {
                             let mut snap = self.snapshot.write();
                             snap.core_update.installing_tag = None;
+                            snap.core_update.status_channel = Some(CoreVariant::Mihomo);
                             snap.core_update.last_error = Some(msg.clone());
                             snap.core_update.status_message = None;
                         }
@@ -4877,6 +5274,7 @@ impl ControllerState {
                             {
                                 let mut snap = self.snapshot.write();
                                 snap.core_update.installing_tag = None;
+                                snap.core_update.status_channel = Some(CoreVariant::Mihomo);
                                 snap.core_update.last_error = Some(msg.clone());
                                 snap.core_update.status_message = None;
                                 if !restart_ok {
@@ -4916,6 +5314,7 @@ impl ControllerState {
                         {
                             let mut snap = self.snapshot.write();
                             snap.core_update.installing_tag = None;
+                            snap.core_update.status_channel = Some(CoreVariant::Mihomo);
                             snap.core_update.last_error = Some(msg.clone());
                             snap.core_update.status_message = None;
                             if !restart_ok {
@@ -4937,6 +5336,7 @@ impl ControllerState {
                                 snap.core_update.installing_tag = None;
                                 snap.core_update.specific_version = Some(tag.clone());
                                 snap.core_update.last_error = None;
+                                snap.core_update.status_channel = Some(CoreVariant::Mihomo);
                                 snap.core_update.status_message = Some(format!(
                                     "已切换至指定版本 {tag} ({})",
                                     staged.smoke_version
@@ -4977,6 +5377,7 @@ impl ControllerState {
                             {
                                 let mut snap = self.snapshot.write();
                                 snap.core_update.installing_tag = None;
+                                snap.core_update.status_channel = Some(CoreVariant::Mihomo);
                                 snap.core_update.last_error = Some(msg.clone());
                                 snap.core_update.status_message = None;
                                 if !restart_ok {
@@ -4995,6 +5396,7 @@ impl ControllerState {
                     {
                         let mut snap = self.snapshot.write();
                         snap.core_update.installing_tag = None;
+                        snap.core_update.status_channel = Some(CoreVariant::Mihomo);
                         snap.core_update.last_error = Some(msg.clone());
                         snap.core_update.status_message = None;
                     }
@@ -5648,6 +6050,7 @@ impl ControllerState {
             if snap.core_update.upgrading
                 || snap.core_update.installing_clash_rs
                 || snap.core_update.installing_tag.is_some()
+                || snap.core_update.clash_rs_installing_tag.is_some()
             {
                 drop(snap);
                 self.toast(
@@ -5867,6 +6270,192 @@ impl ControllerState {
         }
     }
 
+    fn handle_check_core_version(&mut self, target: CoreVariant) {
+        let channel = target.ui_channel();
+        let is_en = self.app_cfg.language == AppLanguage::EnUs;
+        let clash_rs_source = self.app_cfg.clash_rs_source;
+        let channel_label = match channel {
+            CoreVariant::Mihomo | CoreVariant::MihomoSpecific => "Mihomo Stable",
+            CoreVariant::MihomoAlpha => "Mihomo Alpha",
+            CoreVariant::MihomoSmart => "Mihomo Smart",
+            CoreVariant::ClashRs => "Clash RS",
+        };
+        {
+            let mut snap = self.snapshot.write();
+            if snap.core_update.checking {
+                return;
+            }
+            snap.core_update.checking = true;
+            snap.core_update.last_error = None;
+            snap.core_update.status_channel = Some(channel);
+            snap.core_update.status_message = Some(if channel == CoreVariant::ClashRs {
+                if is_en {
+                    format!(
+                        "Checking latest Clash RS ({}) version...",
+                        clash_rs_source.repo_slug()
+                    )
+                } else {
+                    format!(
+                        "正在检查 Clash RS ({}) 最新版本...",
+                        clash_rs_source.repo_slug()
+                    )
+                }
+            } else if is_en {
+                format!("Checking latest {channel_label} version...")
+            } else {
+                format!("正在检查 {channel_label} 最新版本...")
+            });
+        }
+        (self.repaint_notify)();
+
+        let net = self.updater_network_config();
+        let source_gen = self.clash_rs_source_gen.load(Ordering::Acquire);
+        let source_gen_ref = Arc::clone(&self.clash_rs_source_gen);
+        let snap_clone = Arc::clone(&self.snapshot);
+        let notify_clone = Arc::clone(&self.repaint_notify);
+
+        tokio::spawn(async move {
+            match channel {
+                CoreVariant::ClashRs => {
+                    let repo = clash_rs_source.repo_slug();
+                    match updater::fetch_latest_clash_rs_version(&net, clash_rs_source).await {
+                        Ok(ver) => {
+                            let status_msg = if is_en {
+                                format!("Clash RS ({repo}) latest version: {ver}")
+                            } else {
+                                format!("Clash RS ({repo}) 最新版本: {ver}")
+                            };
+                            let applied = {
+                                let mut snap = snap_clone.write();
+                                snap.core_update.checking = false;
+                                let same_source_gen = snap.app_config.clash_rs_source
+                                    == clash_rs_source
+                                    && source_gen_ref.load(Ordering::Acquire) == source_gen;
+                                if same_source_gen {
+                                    snap.core_update.latest_clash_rs = Some(ver);
+                                    snap.core_update.last_error = None;
+                                    snap.core_update.status_channel = Some(CoreVariant::ClashRs);
+                                    snap.core_update.status_message = Some(status_msg.clone());
+                                }
+                                same_source_gen
+                            };
+                            if applied {
+                                push_toast_and_notify(
+                                    &snap_clone,
+                                    &notify_clone,
+                                    ToastLevel::Success,
+                                    status_msg,
+                                );
+                            } else {
+                                notify_clone();
+                            }
+                        }
+                        Err(err) => {
+                            let err_str = format!("{err:#}");
+                            let applied = {
+                                let mut snap = snap_clone.write();
+                                snap.core_update.checking = false;
+                                let same_source_gen = snap.app_config.clash_rs_source
+                                    == clash_rs_source
+                                    && source_gen_ref.load(Ordering::Acquire) == source_gen;
+                                if same_source_gen {
+                                    snap.core_update.last_error = Some(err_str.clone());
+                                    snap.core_update.status_channel = Some(CoreVariant::ClashRs);
+                                    snap.core_update.status_message = None;
+                                }
+                                same_source_gen
+                            };
+                            if applied {
+                                push_toast_and_notify(
+                                    &snap_clone,
+                                    &notify_clone,
+                                    ToastLevel::Warning,
+                                    if is_en {
+                                        format!(
+                                            "Failed to check Clash RS ({repo}) version: {err_str}"
+                                        )
+                                    } else {
+                                        format!("检查 Clash RS ({repo}) 版本失败: {err_str}")
+                                    },
+                                );
+                            } else {
+                                notify_clone();
+                            }
+                        }
+                    }
+                }
+                CoreVariant::Mihomo
+                | CoreVariant::MihomoAlpha
+                | CoreVariant::MihomoSmart
+                | CoreVariant::MihomoSpecific => {
+                    match updater::fetch_latest_mihomo_channel_version(&net, channel).await {
+                        Ok(Some(ver)) => {
+                            let status_msg = if is_en {
+                                format!("{channel_label} latest version: {ver}")
+                            } else {
+                                format!("{channel_label} 最新版本: {ver}")
+                            };
+                            {
+                                let mut snap = snap_clone.write();
+                                snap.core_update.checking = false;
+                                match channel {
+                                    CoreVariant::Mihomo | CoreVariant::MihomoSpecific => {
+                                        snap.core_update.latest_stable = Some(ver);
+                                    }
+                                    CoreVariant::MihomoAlpha => {
+                                        snap.core_update.latest_alpha = Some(ver);
+                                    }
+                                    CoreVariant::MihomoSmart => {
+                                        snap.core_update.latest_smart = Some(ver);
+                                    }
+                                    CoreVariant::ClashRs => {}
+                                }
+                                snap.core_update.last_error = None;
+                                snap.core_update.status_channel = Some(channel);
+                                snap.core_update.status_message = Some(status_msg.clone());
+                            }
+                            push_toast_and_notify(
+                                &snap_clone,
+                                &notify_clone,
+                                ToastLevel::Success,
+                                status_msg,
+                            );
+                        }
+                        Ok(None) => {
+                            {
+                                let mut snap = snap_clone.write();
+                                snap.core_update.checking = false;
+                                snap.core_update.status_channel = Some(channel);
+                                snap.core_update.status_message = None;
+                            }
+                            notify_clone();
+                        }
+                        Err(err) => {
+                            let err_str = format!("{err:#}");
+                            {
+                                let mut snap = snap_clone.write();
+                                snap.core_update.checking = false;
+                                snap.core_update.last_error = Some(err_str.clone());
+                                snap.core_update.status_channel = Some(channel);
+                                snap.core_update.status_message = None;
+                            }
+                            push_toast_and_notify(
+                                &snap_clone,
+                                &notify_clone,
+                                ToastLevel::Warning,
+                                if is_en {
+                                    format!("Failed to check {channel_label} version: {err_str}")
+                                } else {
+                                    format!("检查 {channel_label} 版本失败: {err_str}")
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     async fn handle_command(&mut self, cmd: CoreCommand) -> bool {
         match cmd {
             CoreCommand::RefreshAll => {
@@ -5913,6 +6502,7 @@ impl ControllerState {
                     if snap.core_update.upgrading
                         || snap.core_update.installing_clash_rs
                         || snap.core_update.installing_tag.is_some()
+                        || snap.core_update.clash_rs_installing_tag.is_some()
                     {
                         drop(snap);
                         self.toast(
@@ -6206,6 +6796,7 @@ impl ControllerState {
                     if snap.core_update.upgrading
                         || snap.core_update.installing_clash_rs
                         || snap.core_update.installing_tag.is_some()
+                        || snap.core_update.clash_rs_installing_tag.is_some()
                     {
                         drop(snap);
                         self.toast(
@@ -6426,6 +7017,7 @@ impl ControllerState {
                     if snap.core_update.upgrading
                         || snap.core_update.installing_clash_rs
                         || snap.core_update.installing_tag.is_some()
+                        || snap.core_update.clash_rs_installing_tag.is_some()
                     {
                         drop(snap);
                         self.toast(
@@ -6448,6 +7040,7 @@ impl ControllerState {
                         {
                             let mut snap = self.snapshot.write();
                             snap.core_update.clash_rs_installed = false;
+                            snap.core_update.status_channel = Some(CoreVariant::ClashRs);
                             snap.core_update.last_error = None;
                             snap.core_update.status_message = Some(msg.clone());
                         }
@@ -6462,11 +7055,51 @@ impl ControllerState {
                     {
                         let mut snap = self.snapshot.write();
                         snap.core_update.specific_version = None;
+                        snap.core_update.status_channel = Some(CoreVariant::Mihomo);
                         snap.core_update.last_error = None;
                         snap.core_update.status_message = Some(msg.clone());
                     }
                     self.toast(ToastLevel::Info, msg);
                     return true;
+                }
+
+                if !self.process_mgr.is_attached_external() {
+                    if let Some(reconciled) =
+                        crate::manager::reconcile_user_core_with_newer_sidecar(
+                            &self.data_dir,
+                            variant,
+                            self.app_cfg.clash_rs_source,
+                            self.app_cfg.clash_rs_pinned_version.is_some(),
+                            false,
+                        )
+                        .await
+                    {
+                        tracing::info!(
+                            variant = variant.executable_stem(),
+                            user_version = %reconciled.user_version,
+                            sidecar_version = %reconciled.sidecar_version,
+                            sidecar_path = %reconciled.sidecar_path.display(),
+                            "retired older user core binary in favor of newer bundled sidecar during variant switch"
+                        );
+                        let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                        self.toast(
+                            ToastLevel::Info,
+                            if is_en {
+                                format!(
+                                    "Detected newer bundled core ({} > {}); switched automatically",
+                                    reconciled.sidecar_version, reconciled.user_version
+                                )
+                            } else {
+                                format!(
+                                    "检测到更新的内置内核 ({} > {})，已自动切换至内置最新版",
+                                    reconciled.sidecar_version, reconciled.user_version
+                                )
+                            },
+                        );
+                    }
+                    if self.is_shutdown_requested() {
+                        return true;
+                    }
                 }
 
                 #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -6547,6 +7180,12 @@ impl ControllerState {
                     self.app_cfg.enable_smart_core = prev_smart;
                     self.toast(ToastLevel::Error, format!("保存内核版本设置失败: {err:#}"));
                     return true;
+                }
+                {
+                    let mut snap = self.snapshot.write();
+                    snap.core_update.status_channel = None;
+                    snap.core_update.status_message = None;
+                    snap.core_update.last_error = None;
                 }
                 self.sync_configs_to_snapshot();
                 self.sync_active_core_path_to_snapshot();
@@ -6634,88 +7273,11 @@ impl ControllerState {
             }
 
             CoreCommand::CheckCoreVersions => {
-                {
-                    let mut snap = self.snapshot.write();
-                    if snap.core_update.checking {
-                        return true;
-                    }
-                    snap.core_update.checking = true;
-                    snap.core_update.last_error = None;
-                    snap.core_update.status_message =
-                        Some("正在检查官方最新内核版本...".to_string());
-                }
-                (self.repaint_notify)();
+                self.handle_check_core_version(self.app_cfg.core);
+            }
 
-                let net = self.updater_network_config();
-                let clash_rs_source = self.app_cfg.clash_rs_source;
-                let source_gen = self.clash_rs_source_gen.load(Ordering::Acquire);
-                let source_gen_ref = Arc::clone(&self.clash_rs_source_gen);
-                let snap_clone = Arc::clone(&self.snapshot);
-                let notify_clone = Arc::clone(&self.repaint_notify);
-                tokio::spawn(async move {
-                    let latest = updater::check_latest_core_versions(&net, clash_rs_source).await;
-                    let any_ok = latest.stable.is_some()
-                        || latest.clash_rs.is_some()
-                        || latest.alpha.is_some()
-                        || latest.smart.is_some();
-                    let err_summary = if !latest.errors.is_empty() {
-                        Some(latest.errors.join("; "))
-                    } else {
-                        None
-                    };
-                    {
-                        let mut snap = snap_clone.write();
-                        snap.core_update.checking = false;
-                        if latest.stable.is_some() {
-                            snap.core_update.latest_stable = latest.stable.clone();
-                        }
-                        let same_source_gen = snap.app_config.clash_rs_source == clash_rs_source
-                            && source_gen_ref.load(Ordering::Acquire) == source_gen;
-                        if latest.clash_rs.is_some() && same_source_gen {
-                            snap.core_update.latest_clash_rs = latest.clash_rs.clone();
-                        }
-                        if latest.alpha.is_some() {
-                            snap.core_update.latest_alpha = latest.alpha.clone();
-                        }
-                        if latest.smart.is_some() {
-                            snap.core_update.latest_smart = latest.smart.clone();
-                        }
-                        if any_ok {
-                            snap.core_update.last_error = None;
-                            if same_source_gen {
-                                snap.core_update.status_message = Some(format!(
-                                    "Stable: {} / Clash RS: {} / Alpha: {} / Smart: {}",
-                                    snap.core_update.latest_stable.as_deref().unwrap_or("-"),
-                                    snap.core_update.latest_clash_rs.as_deref().unwrap_or("-"),
-                                    snap.core_update.latest_alpha.as_deref().unwrap_or("-"),
-                                    snap.core_update.latest_smart.as_deref().unwrap_or("-"),
-                                ));
-                            }
-                        } else if same_source_gen {
-                            snap.core_update.last_error = err_summary.clone();
-                            snap.core_update.status_message = None;
-                        }
-                    }
-
-                    if any_ok {
-                        push_toast_and_notify(
-                            &snap_clone,
-                            &notify_clone,
-                            ToastLevel::Success,
-                            "已获取最新内核版本信息",
-                        );
-                    } else {
-                        push_toast_and_notify(
-                            &snap_clone,
-                            &notify_clone,
-                            ToastLevel::Warning,
-                            format!(
-                                "检查内核版本失败: {}",
-                                err_summary.unwrap_or_else(|| "网络不可达".to_string())
-                            ),
-                        );
-                    }
-                });
+            CoreCommand::CheckCoreVersionFor(variant) => {
+                self.handle_check_core_version(variant);
             }
 
             CoreCommand::UpgradeActiveCore => {
@@ -6737,16 +7299,19 @@ impl ControllerState {
                 };
                 let is_en = self.app_cfg.language == AppLanguage::EnUs;
                 let active_variant = self.app_cfg.core;
+                let upgrade_channel = active_variant.ui_channel();
                 let cached_core_ver = {
                     let mut snap = self.snapshot.write();
                     if snap.core_update.upgrading
                         || snap.core_update.installing_clash_rs
                         || snap.core_update.installing_tag.is_some()
+                        || snap.core_update.clash_rs_installing_tag.is_some()
                     {
                         return true;
                     }
                     snap.core_update.upgrading = true;
                     snap.core_update.last_error = None;
+                    snap.core_update.status_channel = Some(upgrade_channel);
                     snap.core_update.status_message = Some(
                         if is_en {
                             "Checking whether active core is already up to date..."
@@ -6855,6 +7420,7 @@ impl ControllerState {
                     };
                     {
                         let mut snap = snap_clone.write();
+                        snap.core_update.status_channel = Some(upgrade_channel);
                         snap.core_update.status_message = Some(status_msg);
                     }
                     push_toast_and_notify(&snap_clone, &notify_clone, ToastLevel::Info, toast_msg);
@@ -6879,6 +7445,8 @@ impl ControllerState {
                     }
                     snap.core_update.tags_loading = true;
                     snap.core_update.last_error = None;
+                    snap.core_update.status_channel = Some(CoreVariant::Mihomo);
+                    snap.core_update.status_message = None;
                 }
                 (self.repaint_notify)();
 
@@ -6894,6 +7462,7 @@ impl ControllerState {
                                 snap.core_update.tags_loading = false;
                                 snap.core_update.available_tags = tags;
                                 snap.core_update.last_error = None;
+                                snap.core_update.status_channel = Some(CoreVariant::Mihomo);
                                 snap.core_update.status_message =
                                     Some(format!("已加载 {count} 个 MetaCubeX/mihomo 历史版本"));
                             }
@@ -6904,6 +7473,8 @@ impl ControllerState {
                             {
                                 let mut snap = snap_clone.write();
                                 snap.core_update.tags_loading = false;
+                                snap.core_update.status_channel = Some(CoreVariant::Mihomo);
+                                snap.core_update.status_message = None;
                                 snap.core_update.last_error = Some(msg.clone());
                             }
                             push_toast_and_notify(
@@ -6953,6 +7524,7 @@ impl ControllerState {
                         {
                             let mut snap = self.snapshot.write();
                             snap.core_update.last_error = None;
+                            snap.core_update.status_channel = Some(CoreVariant::Mihomo);
                             snap.core_update.status_message = Some(msg.clone());
                         }
                         (self.repaint_notify)();
@@ -6964,12 +7536,14 @@ impl ControllerState {
                     let mut snap = self.snapshot.write();
                     if snap.core_update.installing_tag.is_some()
                         || snap.core_update.installing_clash_rs
+                        || snap.core_update.clash_rs_installing_tag.is_some()
                         || snap.core_update.upgrading
                     {
                         return true;
                     }
                     snap.core_update.installing_tag = Some(clean_tag.clone());
                     snap.core_update.last_error = None;
+                    snap.core_update.status_channel = Some(CoreVariant::Mihomo);
                     snap.core_update.status_message =
                         Some(format!("正在下载、解压并验证 Mihomo {clean_tag}..."));
                 }
@@ -7520,6 +8094,7 @@ impl ControllerState {
                     let snap = self.snapshot.read();
                     if snap.core_update.installing_clash_rs
                         || snap.core_update.installing_tag.is_some()
+                        || snap.core_update.clash_rs_installing_tag.is_some()
                         || snap.core_update.upgrading
                     {
                         return true;
@@ -7547,9 +8122,13 @@ impl ControllerState {
                 {
                     let mut snap = self.snapshot.write();
                     snap.app_config.clash_rs_source = source;
+                    snap.core_update.clash_rs_available_tags.clear();
+                    snap.core_update.clash_rs_tags_source = None;
+                    snap.core_update.clash_rs_tags_loading = false;
                     snap.core_update.latest_clash_rs = None;
-                    snap.core_update.last_error = None;
+                    snap.core_update.status_channel = None;
                     snap.core_update.status_message = None;
+                    snap.core_update.last_error = None;
                 }
                 (self.repaint_notify)();
                 let is_en = self.app_cfg.language == AppLanguage::EnUs;
@@ -7580,6 +8159,85 @@ impl ControllerState {
                 });
             }
 
+            CoreCommand::FetchClashRsTags { source } => {
+                if source != self.app_cfg.clash_rs_source {
+                    return true;
+                }
+                {
+                    let mut snap = self.snapshot.write();
+                    if snap.core_update.clash_rs_tags_loading {
+                        return true;
+                    }
+                    snap.core_update.clash_rs_tags_loading = true;
+                    snap.core_update.last_error = None;
+                    snap.core_update.status_channel = Some(CoreVariant::ClashRs);
+                    snap.core_update.status_message = None;
+                }
+                (self.repaint_notify)();
+
+                let source_gen = self.clash_rs_source_gen.load(Ordering::Acquire);
+                let source_gen_ref = Arc::clone(&self.clash_rs_source_gen);
+                let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                let net = self.updater_network_config();
+                let snap_clone = Arc::clone(&self.snapshot);
+                let notify_clone = Arc::clone(&self.repaint_notify);
+                tokio::spawn(async move {
+                    let repo = source.repo_slug();
+                    match updater::fetch_clash_rs_tags(&net, source, false).await {
+                        Ok(tags) => {
+                            let count = tags.len();
+                            {
+                                let mut snap = snap_clone.write();
+                                if snap.app_config.clash_rs_source == source
+                                    && source_gen_ref.load(Ordering::Acquire) == source_gen
+                                {
+                                    snap.core_update.clash_rs_tags_loading = false;
+                                    snap.core_update.clash_rs_available_tags = tags;
+                                    snap.core_update.clash_rs_tags_source = Some(source);
+                                    snap.core_update.last_error = None;
+                                    snap.core_update.status_channel = Some(CoreVariant::ClashRs);
+                                    snap.core_update.status_message = Some(if is_en {
+                                        format!("Loaded {count} {repo} releases")
+                                    } else {
+                                        format!("已加载 {count} 个 {repo} 历史版本")
+                                    });
+                                }
+                            }
+                            notify_clone();
+                        }
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            let still_current = {
+                                let mut snap = snap_clone.write();
+                                let same = snap.app_config.clash_rs_source == source
+                                    && source_gen_ref.load(Ordering::Acquire) == source_gen;
+                                if same {
+                                    snap.core_update.clash_rs_tags_loading = false;
+                                    snap.core_update.status_message = None;
+                                    snap.core_update.last_error = Some(msg.clone());
+                                    snap.core_update.status_channel = Some(CoreVariant::ClashRs);
+                                }
+                                same
+                            };
+                            if still_current {
+                                push_toast_and_notify(
+                                    &snap_clone,
+                                    &notify_clone,
+                                    ToastLevel::Warning,
+                                    if is_en {
+                                        format!("Failed to fetch {repo} release tags: {msg}")
+                                    } else {
+                                        format!("拉取 {repo} 历史版本失败: {msg}")
+                                    },
+                                );
+                            } else {
+                                notify_clone();
+                            }
+                        }
+                    }
+                });
+            }
+
             CoreCommand::InstallClashRsCore => {
                 if self.process_mgr.is_attached_external() {
                     self.toast(
@@ -7595,12 +8253,14 @@ impl ControllerState {
                     let mut snap = self.snapshot.write();
                     if snap.core_update.installing_clash_rs
                         || snap.core_update.installing_tag.is_some()
+                        || snap.core_update.clash_rs_installing_tag.is_some()
                         || snap.core_update.upgrading
                     {
                         return true;
                     }
                     snap.core_update.installing_clash_rs = true;
                     snap.core_update.last_error = None;
+                    snap.core_update.status_channel = Some(CoreVariant::ClashRs);
                     snap.core_update.status_message = Some(if is_en {
                         format!(
                             "Checking latest Clash RS release from {}...",
@@ -7641,6 +8301,7 @@ impl ControllerState {
                                 {
                                     snap.core_update.latest_clash_rs = Some(remote_tag.to_string());
                                 }
+                                snap.core_update.status_channel = Some(CoreVariant::ClashRs);
                                 snap.core_update.status_message = Some(if is_en {
                                     format!(
                                         "Downloading & verifying Clash RS {remote_tag} from {}...",
@@ -7660,6 +8321,7 @@ impl ControllerState {
                     let _ = tx.send(InternalEvent::ClashRsCoreStaged {
                         source,
                         source_gen,
+                        pinned_tag: None,
                         result,
                     });
                 });
@@ -7668,6 +8330,145 @@ impl ControllerState {
                         let _ = tx_err.send(InternalEvent::ClashRsCoreStaged {
                             source,
                             source_gen,
+                            pinned_tag: None,
+                            result: Err(anyhow::anyhow!("下载任务异常退出: {join_err}")),
+                        });
+                    }
+                });
+            }
+
+            CoreCommand::InstallClashRsTag { source, tag } => {
+                let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                if self.process_mgr.is_attached_external() {
+                    self.toast(
+                        ToastLevel::Warning,
+                        if is_en {
+                            "Currently attached to an external core; stop it or restart before installing a Clash RS version"
+                        } else {
+                            "当前已附着到外部运行中的内核，请先停止外部内核或重启后再安装 Clash RS 历史版本"
+                        },
+                    );
+                    return true;
+                }
+                {
+                    let snap = self.snapshot.read();
+                    if snap.core_update.installing_clash_rs
+                        || snap.core_update.installing_tag.is_some()
+                        || snap.core_update.clash_rs_installing_tag.is_some()
+                        || snap.core_update.upgrading
+                    {
+                        return true;
+                    }
+                }
+                let clean_tag = match updater::validate_clash_rs_tag(&tag) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        self.toast(ToastLevel::Error, format!("{err:#}"));
+                        return true;
+                    }
+                };
+                if self.app_cfg.clash_rs_source != source {
+                    let prev_source = self.app_cfg.clash_rs_source;
+                    self.app_cfg.clash_rs_source = source;
+                    if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
+                        self.app_cfg.clash_rs_source = prev_source;
+                        self.toast(
+                            ToastLevel::Error,
+                            if is_en {
+                                format!("Failed to save Clash RS source: {err:#}")
+                            } else {
+                                format!("保存 Clash RS 发布源失败: {err:#}")
+                            },
+                        );
+                        return true;
+                    }
+                    self.clash_rs_source_gen.fetch_add(1, Ordering::AcqRel);
+                    {
+                        let mut snap = self.snapshot.write();
+                        snap.app_config.clash_rs_source = source;
+                        snap.core_update.latest_clash_rs = None;
+                        if snap.core_update.clash_rs_tags_source != Some(source) {
+                            snap.core_update.clash_rs_available_tags.clear();
+                            snap.core_update.clash_rs_tags_source = None;
+                            snap.core_update.clash_rs_tags_loading = false;
+                        }
+                    }
+                }
+                let source_gen = self.clash_rs_source_gen.load(Ordering::Acquire);
+                let active_clash_rs_ver = {
+                    let mut snap = self.snapshot.write();
+                    snap.core_update.installing_clash_rs = true;
+                    snap.core_update.clash_rs_installing_tag = Some(clean_tag.clone());
+                    snap.core_update.last_error = None;
+                    snap.core_update.status_channel = Some(CoreVariant::ClashRs);
+                    snap.core_update.status_message = Some(if is_en {
+                        format!(
+                            "Preparing Clash RS {clean_tag} from {}...",
+                            source.repo_slug()
+                        )
+                    } else {
+                        format!(
+                            "正在准备从 {} 下载 Clash RS {clean_tag}...",
+                            source.repo_slug()
+                        )
+                    });
+                    if self.app_cfg.core.is_clash_rs()
+                        && snap.core_running
+                        && !snap.core_version.trim().is_empty()
+                    {
+                        Some(snap.core_version.clone())
+                    } else {
+                        None
+                    }
+                };
+                (self.repaint_notify)();
+                let data_dir = self.data_dir.clone();
+                let net = self.updater_network_config();
+                let snap_for_cb = Arc::clone(&self.snapshot);
+                let notify_for_cb = Arc::clone(&self.repaint_notify);
+                let tx = self.internal_tx.clone();
+                let tx_err = tx.clone();
+                let tag_for_err = clean_tag.clone();
+                let handle = tokio::spawn(async move {
+                    let result = updater::stage_clash_rs_core_tag_checked(
+                        &data_dir,
+                        &net,
+                        source,
+                        Some(&clean_tag),
+                        active_clash_rs_ver.as_deref(),
+                        |remote_tag| {
+                            {
+                                let mut snap = snap_for_cb.write();
+                                snap.core_update.status_channel = Some(CoreVariant::ClashRs);
+                                snap.core_update.status_message = Some(if is_en {
+                                    format!(
+                                        "Downloading & verifying Clash RS {remote_tag} from {}...",
+                                        source.repo_slug()
+                                    )
+                                } else {
+                                    format!(
+                                        "正在从 {} 下载并校验 Clash RS {remote_tag}...",
+                                        source.repo_slug()
+                                    )
+                                });
+                            }
+                            (notify_for_cb)();
+                        },
+                    )
+                    .await;
+                    let _ = tx.send(InternalEvent::ClashRsCoreStaged {
+                        source,
+                        source_gen,
+                        pinned_tag: Some(clean_tag),
+                        result,
+                    });
+                });
+                tokio::spawn(async move {
+                    if let Err(join_err) = handle.await {
+                        let _ = tx_err.send(InternalEvent::ClashRsCoreStaged {
+                            source,
+                            source_gen,
+                            pinned_tag: Some(tag_for_err),
                             result: Err(anyhow::anyhow!("下载任务异常退出: {join_err}")),
                         });
                     }
@@ -9917,6 +10718,7 @@ impl ControllerState {
                     if snap.core_update.upgrading
                         || snap.core_update.installing_clash_rs
                         || snap.core_update.installing_tag.is_some()
+                        || snap.core_update.clash_rs_installing_tag.is_some()
                     {
                         drop(snap);
                         self.toast(
@@ -10627,6 +11429,12 @@ pub async fn start_core_runtime(
     };
     initial_snapshot.core_update.clash_rs_installed =
         crate::manager::has_installed_clash_rs_core(&data_dir);
+    initial_snapshot.core_update.clash_rs_pinned_version =
+        if initial_snapshot.core_update.clash_rs_installed {
+            app_cfg.clash_rs_pinned_version.clone()
+        } else {
+            None
+        };
     initial_snapshot.core_update.specific_version =
         if crate::manager::has_installed_specific_core(&data_dir) {
             app_cfg.specific_core_version.clone()

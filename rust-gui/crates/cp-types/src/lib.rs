@@ -386,6 +386,15 @@ impl CoreVariant {
     pub const fn supports_smart_features(self) -> bool {
         matches!(self, Self::MihomoSmart)
     }
+
+    /// Maps `MihomoSpecific` onto its parent `Mihomo` channel for Settings UI tab grouping
+    /// and channel-scoped update notices.
+    pub const fn ui_channel(self) -> Self {
+        match self {
+            Self::MihomoSpecific => Self::Mihomo,
+            other => other,
+        }
+    }
 }
 
 impl Serialize for CoreVariant {
@@ -1336,6 +1345,10 @@ pub struct AppConfig {
     pub spin_floating_icon: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub specific_core_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clash_rs_pinned_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_launched_app_version: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub disable_animations: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -1599,6 +1612,8 @@ impl Default for AppConfig {
             github_proxy: String::new(),
             spin_floating_icon: true,
             specific_core_version: None,
+            clash_rs_pinned_version: None,
+            last_launched_app_version: None,
             disable_animations: false,
             show_desktop_widget: false,
             desktop_widget_size: DesktopWidgetSize::Medium,
@@ -2452,6 +2467,12 @@ pub struct CoreUpdateSnapshot {
     pub available_tags: Vec<String>,
     pub installing_tag: Option<String>,
     pub specific_version: Option<String>,
+    pub clash_rs_tags_loading: bool,
+    pub clash_rs_tags_source: Option<ClashRsRepoSource>,
+    pub clash_rs_available_tags: Vec<String>,
+    pub clash_rs_installing_tag: Option<String>,
+    pub clash_rs_pinned_version: Option<String>,
+    pub status_channel: Option<CoreVariant>,
     pub status_message: Option<String>,
     pub last_error: Option<String>,
 }
@@ -2842,6 +2863,7 @@ pub enum CoreCommand {
     RequestAdminRestart,
     SwitchCoreVariant(CoreVariant),
     CheckCoreVersions,
+    CheckCoreVersionFor(CoreVariant),
     UpgradeActiveCore,
     FetchMihomoTags,
     InstallSpecificCore {
@@ -2849,6 +2871,13 @@ pub enum CoreCommand {
     },
     SetClashRsSource(ClashRsRepoSource),
     InstallClashRsCore,
+    FetchClashRsTags {
+        source: ClashRsRepoSource,
+    },
+    InstallClashRsTag {
+        source: ClashRsRepoSource,
+        tag: String,
+    },
     CheckAppUpdate {
         manual: bool,
     },
@@ -3782,5 +3811,42 @@ items:
         ));
         assert!(clash_rs_supports_win_ipv4_only_tun_udp("clash-rs-0.13.0.4"));
         assert!(clash_rs_supports_win_ipv4_only_tun_udp("clash-rs/v0.13.1"));
+
+        // CoreVariant::ui_channel groups MihomoSpecific under Mihomo Stable
+        assert_eq!(
+            CoreVariant::MihomoSpecific.ui_channel(),
+            CoreVariant::Mihomo
+        );
+        assert_eq!(CoreVariant::Mihomo.ui_channel(), CoreVariant::Mihomo);
+        assert_eq!(CoreVariant::ClashRs.ui_channel(), CoreVariant::ClashRs);
+        assert_eq!(
+            CoreVariant::MihomoAlpha.ui_channel(),
+            CoreVariant::MihomoAlpha
+        );
+        assert_eq!(
+            CoreVariant::MihomoSmart.ui_channel(),
+            CoreVariant::MihomoSmart
+        );
+
+        // New AppConfig core pin & last-launched app version fields serialize conditionally
+        assert!(!default_yaml.contains("clashRsPinnedVersion"));
+        assert!(!default_yaml.contains("lastLaunchedAppVersion"));
+        let pinned_cfg = AppConfig {
+            clash_rs_pinned_version: Some("v0.13.0.3".to_string()),
+            last_launched_app_version: Some("2.0.6.4".to_string()),
+            ..Default::default()
+        };
+        let pinned_yaml = serde_yaml_ng::to_string(&pinned_cfg).expect("serialize pinned");
+        assert!(pinned_yaml.contains("clashRsPinnedVersion"));
+        assert!(pinned_yaml.contains("lastLaunchedAppVersion"));
+        let pinned_rt: AppConfig = serde_yaml_ng::from_str(&pinned_yaml).expect("roundtrip");
+        assert_eq!(
+            pinned_rt.clash_rs_pinned_version.as_deref(),
+            Some("v0.13.0.3")
+        );
+        assert_eq!(
+            pinned_rt.last_launched_app_version.as_deref(),
+            Some("2.0.6.4")
+        );
     }
 }

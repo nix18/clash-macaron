@@ -101,11 +101,17 @@ pub struct SettingsViewState {
     // App Update Mirror Proxy
     last_ext_github_proxy: String,
     pub github_proxy_draft: String,
-    // Historical Mihomo Tag Picker & State-Driven Core Panel Selection
+    // Core Channel Panel Selection & Collapsible Historical Tag Pickers
     last_ext_core: CoreVariant,
     pub selected_core_panel: Option<CoreVariant>,
     pub selected_mihomo_tag: String,
     pub mihomo_tag_filter: String,
+    pub show_mihomo_history: bool,
+    pub show_clash_rs_history: bool,
+    pub clash_rs_tag_filter: String,
+    pub selected_clash_rs_tag: String,
+    pub last_clash_rs_source: Option<ClashRsRepoSource>,
+    pub last_core_panel_tab: Option<CoreVariant>,
     // System Proxy & PAC
     last_ext_sysproxy_sig: String,
     pub sysproxy_mode: String,
@@ -166,6 +172,12 @@ impl Default for SettingsViewState {
             selected_core_panel: None,
             selected_mihomo_tag: String::new(),
             mihomo_tag_filter: String::new(),
+            show_mihomo_history: false,
+            show_clash_rs_history: false,
+            clash_rs_tag_filter: String::new(),
+            selected_clash_rs_tag: String::new(),
+            last_clash_rs_source: None,
+            last_core_panel_tab: None,
             last_ext_sysproxy_sig: String::new(),
             sysproxy_mode: def_sys.mode,
             sysproxy_host: "127.0.0.1".to_string(),
@@ -1260,6 +1272,7 @@ impl SettingsViewState {
 
         let core_op_busy = snap.core_update.installing_clash_rs
             || snap.core_update.installing_tag.is_some()
+            || snap.core_update.clash_rs_installing_tag.is_some()
             || snap.core_update.upgrading;
         settings_section_header(
             ui,
@@ -1290,31 +1303,26 @@ impl SettingsViewState {
             .as_deref()
             .filter(|s| !s.trim().is_empty());
 
-        let displayed_core = self.selected_core_panel.unwrap_or(snap.app_config.core);
-        let show_smart_panel = displayed_core == CoreVariant::MihomoSmart;
-        let core_source = classify_core_source(snap.active_core_path.as_deref(), &snap.data_dir);
+        let active_tab = snap.app_config.core.ui_channel();
+        let displayed_tab = self
+            .selected_core_panel
+            .map(CoreVariant::ui_channel)
+            .unwrap_or(active_tab);
 
-        let specific_seg_lbl = match installed_specific {
-            Some(tag) => {
-                let short_tag = if tag.chars().count() > 14 {
-                    format!("{}...", tag.chars().take(12).collect::<String>())
-                } else {
-                    tag.to_string()
-                };
-                if i18n.is_zh() {
-                    format!("指定历史版本 ({short_tag})")
-                } else {
-                    format!("Specific ({short_tag})")
-                }
+        if self.last_clash_rs_source != Some(snap.app_config.clash_rs_source) {
+            if self.last_clash_rs_source.is_some() {
+                self.selected_clash_rs_tag.clear();
+                self.clash_rs_tag_filter.clear();
             }
-            None => {
-                if i18n.is_zh() {
-                    "指定历史版本 (Specific)".to_string()
-                } else {
-                    "Specific".to_string()
-                }
-            }
-        };
+            self.last_clash_rs_source = Some(snap.app_config.clash_rs_source);
+        }
+        if self.last_core_panel_tab != Some(displayed_tab) {
+            self.core_notice_tracker.reset();
+            self.last_core_panel_tab = Some(displayed_tab);
+        }
+
+        let show_smart_panel = displayed_tab == CoreVariant::MihomoSmart;
+        let core_source = classify_core_source(snap.active_core_path.as_deref(), &snap.data_dir);
 
         let mut smart_override = snap.app_config.enable_smart_override;
         let mut light_gbm = snap.app_config.smart_core_use_light_gbm;
@@ -1395,22 +1403,6 @@ impl SettingsViewState {
                                             };
                                             macaron_pill_badge(ui, src_lbl, src_triad);
                                         }
-                                        if let Some(tag) = installed_specific {
-                                            if displayed_core == CoreVariant::MihomoSpecific {
-                                                macaron_pill_badge(
-                                                    ui,
-                                                    &format!(
-                                                        "{}: {tag}",
-                                                        if i18n.is_zh() {
-                                                            "已装历史版"
-                                                        } else {
-                                                            "Pinned"
-                                                        }
-                                                    ),
-                                                    palette.lavender,
-                                                );
-                                            }
-                                        }
                                     });
                                 });
                             },
@@ -1433,78 +1425,81 @@ impl SettingsViewState {
                             (
                                 CoreVariant::Mihomo,
                                 if i18n.is_zh() {
-                                    "Mihomo 稳定版 (Stable)"
+                                    "Mihomo 稳定版"
                                 } else {
                                     "Mihomo Stable"
                                 },
                             ),
-                            (CoreVariant::ClashRs, "Clash RS"),
                             (CoreVariant::MihomoAlpha, "Mihomo Alpha"),
                             (CoreVariant::MihomoSmart, "Mihomo Smart"),
-                            (CoreVariant::MihomoSpecific, specific_seg_lbl.as_str()),
+                            (CoreVariant::ClashRs, "Clash RS"),
                         ];
                         let narrow_opts = [
                             (
                                 CoreVariant::Mihomo,
                                 if i18n.is_zh() { "稳定版" } else { "Stable" },
                             ),
-                            (CoreVariant::ClashRs, "Clash RS"),
                             (CoreVariant::MihomoAlpha, "Alpha"),
                             (CoreVariant::MihomoSmart, "Smart"),
-                            (
-                                CoreVariant::MihomoSpecific,
-                                if i18n.is_zh() {
-                                    "指定版本"
-                                } else {
-                                    "Specific"
-                                },
-                            ),
+                            (CoreVariant::ClashRs, "Clash RS"),
                         ];
-                        let wide_seg = measure_segmented_width(ui, displayed_core, &wide_opts)
+                        let wide_seg = measure_segmented_width(ui, displayed_tab, &wide_opts)
                             <= ui.available_width() - 2.0;
                         let variant_opts = if wide_seg { wide_opts } else { narrow_opts };
                         ui.add_enabled_ui(!core_op_busy, |ui| {
-                            if let Some(next_var) =
-                                segmented_control(ui, displayed_core, &variant_opts, palette)
+                            if let Some(next_tab) =
+                                segmented_control(ui, displayed_tab, &variant_opts, palette)
                             {
                                 self.core_notice_tracker.reset();
-                                if (next_var == CoreVariant::MihomoSpecific
-                                    && installed_specific.is_none())
-                                    || (next_var == CoreVariant::ClashRs
-                                        && !snap.core_update.clash_rs_installed)
+                                if next_tab == CoreVariant::ClashRs
+                                    && !snap.core_update.clash_rs_installed
                                 {
-                                    self.selected_core_panel = Some(next_var);
+                                    self.selected_core_panel = Some(CoreVariant::ClashRs);
+                                } else if next_tab == active_tab {
+                                    self.selected_core_panel = None;
                                 } else {
                                     self.selected_core_panel = None;
-                                    if next_var != snap.app_config.core {
-                                        let _ =
-                                            cmd_tx.send(CoreCommand::SwitchCoreVariant(next_var));
-                                    }
+                                    let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(next_tab));
                                 }
                             }
                         });
                     });
             paint_row_hairline(ui, variant_resp.response.rect, palette);
 
-            // 2. State-Driven Channel Body:
-            //    - Stable / Alpha / Smart => Version Check & Online Upgrade ONLY
-            //    - Specific => Historical Version Picker (MetaCubeX/mihomo) ONLY
-            let (core_icon, core_msg, core_triad, core_timeout) =
-                if let Some(ref err) = snap.core_update.last_error {
-                    (
-                        VectorIcon::AlertTriangle,
-                        Some(err.as_str()),
-                        palette.sakura,
-                        Some(12.0),
-                    )
+            // 2. Channel-Scoped Body (strictly isolated per tab: zero cross-tab badges or banners)
+            let notice_matches_tab = snap
+                .core_update
+                .status_channel
+                .is_none_or(|ch| ch.ui_channel() == displayed_tab);
+            let (core_icon, core_msg, core_triad, core_timeout) = if !notice_matches_tab {
+                (VectorIcon::CheckCircle, None, palette.mint, Some(6.0))
+            } else if let Some(ref err) = snap.core_update.last_error {
+                (
+                    VectorIcon::AlertTriangle,
+                    Some(err.as_str()),
+                    palette.sakura,
+                    Some(12.0),
+                )
+            } else {
+                (
+                    VectorIcon::CheckCircle,
+                    snap.core_update.status_message.as_deref(),
+                    palette.mint,
+                    Some(6.0),
+                )
+            };
+
+            let check_lbl = if snap.core_update.checking {
+                if i18n.is_zh() {
+                    "检查中..."
                 } else {
-                    (
-                        VectorIcon::CheckCircle,
-                        snap.core_update.status_message.as_deref(),
-                        palette.mint,
-                        Some(6.0),
-                    )
-                };
+                    "Checking..."
+                }
+            } else if i18n.is_zh() {
+                "检查版本"
+            } else {
+                "Check Updates"
+            };
 
             let body_resp = Frame::new()
                 .inner_margin(Margin::symmetric(16, 12))
@@ -1512,248 +1507,670 @@ impl SettingsViewState {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 8.0;
 
-                    if displayed_core == CoreVariant::ClashRs {
-                        let installed = snap.core_update.clash_rs_installed;
-                        let installing = snap.core_update.installing_clash_rs;
-                        let active_is_clash_rs = snap.app_config.core == CoreVariant::ClashRs;
-                        let remote_opt = snap.core_update.latest_clash_rs.as_deref();
-                        let source = snap.app_config.clash_rs_source;
+                    match displayed_tab {
+                        CoreVariant::ClashRs => {
+                            let installed = snap.core_update.clash_rs_installed;
+                            let installing = snap.core_update.installing_clash_rs;
+                            let active_is_clash_rs = snap.app_config.core == CoreVariant::ClashRs;
+                            let remote_opt = snap.core_update.latest_clash_rs.as_deref();
+                            let source = snap.app_config.clash_rs_source;
+                            let clash_rs_pinned = snap
+                                .core_update
+                                .clash_rs_pinned_version
+                                .as_deref()
+                                .or(if installed {
+                                    snap.app_config.clash_rs_pinned_version.as_deref()
+                                } else {
+                                    None
+                                })
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
 
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                            ui.label(
-                                RichText::new("Clash RS")
-                                    .size(FONT_BODY)
-                                    .strong()
-                                    .color(palette.text_primary),
-                            );
-                            if installed {
-                                macaron_pill_badge(
-                                    ui,
-                                    if active_is_clash_rs {
-                                        if i18n.is_zh() { "运行中" } else { "Active" }
-                                    } else if i18n.is_zh() {
-                                        "已安装"
-                                    } else {
-                                        "Installed"
-                                    },
-                                    palette.mint,
-                                );
-                            } else {
-                                macaron_pill_badge(
-                                    ui,
-                                    if i18n.is_zh() {
-                                        "未安装"
-                                    } else {
-                                        "Not Installed"
-                                    },
-                                    palette.peach,
-                                );
-                            }
-                            if let Some(remote) = remote_opt {
-                                let local_ver = snap.core_version.trim();
-                                let local_norm = normalize_core_version(local_ver);
-                                let remote_is_latest_tag = remote.eq_ignore_ascii_case("latest");
-                                if installed
-                                    && active_is_clash_rs
-                                    && !remote_is_latest_tag
-                                    && core_versions_match(local_ver, remote)
+                            let tags_for_source: &[String] =
+                                if snap.core_update.clash_rs_tags_source == Some(source) {
+                                    &snap.core_update.clash_rs_available_tags
+                                } else {
+                                    &[]
+                                };
+                            if self.selected_clash_rs_tag.trim().is_empty()
+                                && !tags_for_source.is_empty()
+                            {
+                                if let Some(pinned) = clash_rs_pinned
+                                    .filter(|p| tags_for_source.iter().any(|t| t == p))
                                 {
+                                    self.selected_clash_rs_tag = pinned.to_string();
+                                } else if let Some(first_tag) = tags_for_source.first() {
+                                    self.selected_clash_rs_tag = first_tag.clone();
+                                }
+                            }
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                ui.label(
+                                    RichText::new("Clash RS")
+                                        .size(FONT_BODY)
+                                        .strong()
+                                        .color(palette.text_primary),
+                                );
+                                if installed {
                                     macaron_pill_badge(
                                         ui,
-                                        if i18n.is_zh() {
-                                            "已是最新"
+                                        if active_is_clash_rs {
+                                            if i18n.is_zh() { "运行中" } else { "Active" }
+                                        } else if i18n.is_zh() {
+                                            "已安装"
                                         } else {
-                                            "Up to date"
+                                            "Installed"
                                         },
                                         palette.mint,
                                     );
-                                } else if installed
-                                    && active_is_clash_rs
-                                    && !remote_is_latest_tag
-                                    && !local_norm.is_empty()
-                                    && local_norm != "unknown"
-                                {
-                                    let is_newer = compare_core_version_tuple(local_ver, remote)
-                                        == Some(std::cmp::Ordering::Less);
-                                    let (prefix, badge_color) = if is_newer {
-                                        (
-                                            if i18n.is_zh() {
-                                                "可升级至"
-                                            } else {
-                                                "Upgrade to"
-                                            },
-                                            palette.peach,
-                                        )
-                                    } else {
-                                        (
-                                            if i18n.is_zh() {
-                                                "可切换至"
-                                            } else {
-                                                "Switch to"
-                                            },
-                                            palette.sky,
-                                        )
-                                    };
-                                    macaron_pill_badge(
-                                        ui,
-                                        &format!("{prefix} {remote}"),
-                                        badge_color,
-                                    );
-                                } else if remote_is_latest_tag {
+                                } else {
                                     macaron_pill_badge(
                                         ui,
                                         if i18n.is_zh() {
-                                            "最新预览版 (latest)"
+                                            "未安装"
                                         } else {
-                                            "Nightly (latest)"
+                                            "Not Installed"
                                         },
-                                        palette.sky,
-                                    );
-                                } else {
-                                    macaron_pill_badge(
-                                        ui,
-                                        &format!(
-                                            "{}: {remote}",
-                                            if i18n.is_zh() { "最新" } else { "Latest" }
-                                        ),
-                                        palette.sky,
+                                        palette.peach,
                                     );
                                 }
-                            }
-                        });
+                                if let Some(tag) = clash_rs_pinned {
+                                    macaron_pill_badge(
+                                        ui,
+                                        &if i18n.is_zh() {
+                                            format!("已锁定: {tag}")
+                                        } else {
+                                            format!("Pinned: {tag}")
+                                        },
+                                        palette.lavender,
+                                    );
+                                }
+                                if let Some(remote) = remote_opt {
+                                    let local_ver = snap.core_version.trim();
+                                    let local_norm = normalize_core_version(local_ver);
+                                    let remote_is_latest_tag =
+                                        remote.eq_ignore_ascii_case("latest");
+                                    let can_compare_active = installed
+                                        && active_is_clash_rs
+                                        && clash_rs_pinned.is_none()
+                                        && !remote_is_latest_tag;
+                                    if can_compare_active && core_versions_match(local_ver, remote)
+                                    {
+                                        macaron_pill_badge(
+                                            ui,
+                                            if i18n.is_zh() {
+                                                "已是最新"
+                                            } else {
+                                                "Up to date"
+                                            },
+                                            palette.mint,
+                                        );
+                                    } else if can_compare_active
+                                        && !local_norm.is_empty()
+                                        && local_norm != "unknown"
+                                    {
+                                        let is_newer = compare_core_version_tuple(local_ver, remote)
+                                            == Some(std::cmp::Ordering::Less);
+                                        let (prefix, badge_color) = if is_newer {
+                                            (
+                                                if i18n.is_zh() {
+                                                    "可升级至"
+                                                } else {
+                                                    "Upgrade to"
+                                                },
+                                                palette.peach,
+                                            )
+                                        } else {
+                                            (
+                                                if i18n.is_zh() {
+                                                    "可切换至"
+                                                } else {
+                                                    "Switch to"
+                                                },
+                                                palette.sky,
+                                            )
+                                        };
+                                        macaron_pill_badge(
+                                            ui,
+                                            &format!("{prefix} {remote}"),
+                                            badge_color,
+                                        );
+                                    } else if remote_is_latest_tag {
+                                        macaron_pill_badge(
+                                            ui,
+                                            if i18n.is_zh() {
+                                                "最新预览版 (latest)"
+                                            } else {
+                                                "Nightly (latest)"
+                                            },
+                                            palette.sky,
+                                        );
+                                    } else {
+                                        macaron_pill_badge(
+                                            ui,
+                                            &format!(
+                                                "{}: {remote}",
+                                                if i18n.is_zh() { "最新" } else { "Latest" }
+                                            ),
+                                            palette.sky,
+                                        );
+                                    }
+                                }
+                            });
 
-                        let source_opts = if i18n.is_zh() {
-                            [
-                                (ClashRsRepoSource::Fork, "Fork (nix18)"),
-                                (ClashRsRepoSource::Official, "官方 (oxi-proxy)"),
-                            ]
-                        } else {
-                            [
-                                (ClashRsRepoSource::Fork, "Fork (nix18)"),
-                                (ClashRsRepoSource::Official, "Official (oxi-proxy)"),
-                            ]
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                            let source_opts = if i18n.is_zh() {
+                                [
+                                    (ClashRsRepoSource::Fork, "Fork (nix18)"),
+                                    (ClashRsRepoSource::Official, "官方 (oxi-proxy)"),
+                                ]
+                            } else {
+                                [
+                                    (ClashRsRepoSource::Fork, "Fork (nix18)"),
+                                    (ClashRsRepoSource::Official, "Official (oxi-proxy)"),
+                                ]
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                ui.label(
+                                    RichText::new(if i18n.is_zh() {
+                                        "发布源"
+                                    } else {
+                                        "Source"
+                                    })
+                                    .size(FONT_CAPTION)
+                                    .color(palette.text_secondary),
+                                );
+                                ui.add_enabled_ui(!core_op_busy, |ui| {
+                                    if let Some(next_source) =
+                                        segmented_control(ui, source, &source_opts, palette)
+                                    {
+                                        if next_source != source {
+                                            self.core_notice_tracker.reset();
+                                            self.selected_clash_rs_tag.clear();
+                                            self.clash_rs_tag_filter.clear();
+                                            let _ = cmd_tx
+                                                .send(CoreCommand::SetClashRsSource(next_source));
+                                        }
+                                    }
+                                });
+                            });
+
                             ui.label(
-                                RichText::new(if i18n.is_zh() {
-                                    "发布源"
-                                } else {
-                                    "Source"
+                                RichText::new(match (source, i18n.is_zh()) {
+                                    (ClashRsRepoSource::Fork, true) => {
+                                        "默认使用 nix18/clash-rs 构建，含自定义 DoH 路径、零端口兼容与 Windows 纯 IPv4 网卡 TUN 修复，可随时切回官方源。"
+                                    }
+                                    (ClashRsRepoSource::Fork, false) => {
+                                        "Uses nix18/clash-rs builds with custom DoH paths, zero-port fixes, and Windows IPv4-only TUN UDP fixes. Switch back to official anytime."
+                                    }
+                                    (ClashRsRepoSource::Official, true) => {
+                                        "使用 oxi-proxy/clash-rs 官方构建；需要自定义路径 DoH 等补丁时可切回 Fork 源。"
+                                    }
+                                    (ClashRsRepoSource::Official, false) => {
+                                        "Uses official oxi-proxy/clash-rs builds. Switch to Fork for custom DoH path patches."
+                                    }
                                 })
                                 .size(FONT_CAPTION)
                                 .color(palette.text_secondary),
                             );
-                            ui.add_enabled_ui(!core_op_busy, |ui| {
-                                if let Some(next_source) =
-                                    segmented_control(ui, source, &source_opts, palette)
-                                {
-                                    if next_source != source {
-                                        self.core_notice_tracker.reset();
-                                        let _ = cmd_tx
-                                            .send(CoreCommand::SetClashRsSource(next_source));
+
+                            let install_lbl = if installing {
+                                let checking_now = notice_matches_tab
+                                    && snap.core_update.status_message.as_deref().is_some_and(|m| {
+                                        m.contains("检查")
+                                            || m.to_ascii_lowercase().contains("checking")
+                                    });
+                                if checking_now {
+                                    if i18n.is_zh() {
+                                        "检查中..."
+                                    } else {
+                                        "Checking..."
                                     }
-                                }
-                            });
-                        });
-
-                        ui.label(
-                            RichText::new(match (source, i18n.is_zh()) {
-                                (ClashRsRepoSource::Fork, true) => {
-                                    "默认使用 nix18/clash-rs 构建，含自定义 DoH 路径、零端口兼容与 Windows 纯 IPv4 网卡 TUN 修复，可随时切回官方源。"
-                                }
-                                (ClashRsRepoSource::Fork, false) => {
-                                    "Uses nix18/clash-rs builds with custom DoH paths, zero-port fixes, and Windows IPv4-only TUN UDP fixes. Switch back to official anytime."
-                                }
-                                (ClashRsRepoSource::Official, true) => {
-                                    "使用 oxi-proxy/clash-rs 官方构建；需要自定义路径 DoH 等补丁时可切回 Fork 源。"
-                                }
-                                (ClashRsRepoSource::Official, false) => {
-                                    "Uses official oxi-proxy/clash-rs builds. Switch to Fork for custom DoH path patches."
-                                }
-                            })
-                            .size(FONT_CAPTION)
-                            .color(palette.text_secondary),
-                        );
-
-                        let install_lbl = if installing {
-                            let checking_now =
-                                snap.core_update.status_message.as_deref().is_some_and(|m| {
-                                    m.contains("检查") || m.to_ascii_lowercase().contains("checking")
-                                });
-                            if checking_now {
-                                if i18n.is_zh() {
-                                    "检查中..."
+                                } else if i18n.is_zh() {
+                                    "下载中..."
                                 } else {
-                                    "Checking..."
+                                    "Downloading..."
+                                }
+                            } else if !installed {
+                                if i18n.is_zh() {
+                                    "下载内核"
+                                } else {
+                                    "Download Core"
+                                }
+                            } else if clash_rs_pinned.is_some() {
+                                if i18n.is_zh() {
+                                    "恢复最新版"
+                                } else {
+                                    "Switch to Latest"
                                 }
                             } else if i18n.is_zh() {
-                                "下载中..."
-                            } else {
-                                "Downloading..."
-                            }
-                        } else if installed {
-                            if i18n.is_zh() {
                                 "更新内核"
                             } else {
                                 "Update Core"
-                            }
-                        } else if i18n.is_zh() {
-                            "下载内核"
-                        } else {
-                            "Download Core"
-                        };
-                        let check_lbl = if snap.core_update.checking {
-                            if i18n.is_zh() {
-                                "检查中..."
-                            } else {
-                                "Checking..."
-                            }
-                        } else if i18n.is_zh() {
-                            "检查版本"
-                        } else {
-                            "Check Updates"
-                        };
+                            };
 
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                            ui.add_enabled_ui(!snap.core_update.checking, |ui| {
-                                if icon_secondary_button(
-                                    ui,
-                                    Some(VectorIcon::Refresh),
-                                    check_lbl,
-                                    palette,
-                                )
-                                .clicked()
-                                {
-                                    self.core_notice_tracker.reset();
-                                    let _ = cmd_tx.send(CoreCommand::CheckCoreVersions);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                ui.add_enabled_ui(!snap.core_update.checking, |ui| {
+                                    if icon_secondary_button(
+                                        ui,
+                                        Some(VectorIcon::Refresh),
+                                        check_lbl,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.core_notice_tracker.reset();
+                                        let _ = cmd_tx.send(CoreCommand::CheckCoreVersionFor(
+                                            CoreVariant::ClashRs,
+                                        ));
+                                    }
+                                });
+                                ui.add_enabled_ui(!core_op_busy, |ui| {
+                                    if icon_primary_button(
+                                        ui,
+                                        Some(VectorIcon::Download),
+                                        install_lbl,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.core_notice_tracker.reset();
+                                        let _ = cmd_tx.send(CoreCommand::InstallClashRsCore);
+                                    }
+                                });
+                                if installed && !active_is_clash_rs {
+                                    ui.add_enabled_ui(!core_op_busy, |ui| {
+                                        if icon_secondary_button(
+                                            ui,
+                                            Some(VectorIcon::Play),
+                                            if i18n.is_zh() {
+                                                "切换至 Clash RS"
+                                            } else {
+                                                "Activate Clash RS"
+                                            },
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.core_notice_tracker.reset();
+                                            self.selected_core_panel = None;
+                                            let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(
+                                                CoreVariant::ClashRs,
+                                            ));
+                                        }
+                                    });
                                 }
                             });
-                            ui.add_enabled_ui(!core_op_busy, |ui| {
-                                if icon_primary_button(
-                                    ui,
-                                    Some(VectorIcon::Download),
-                                    install_lbl,
-                                    palette,
-                                )
-                                .clicked()
-                                {
-                                    self.core_notice_tracker.reset();
-                                    let _ = cmd_tx.send(CoreCommand::InstallClashRsCore);
-                                }
+
+                            // Collapsible Historical Version Sub-panel (Fork & Official)
+                            let clash_rs_history_forced = clash_rs_pinned.is_some()
+                                || snap.core_update.clash_rs_tags_loading
+                                || snap.core_update.clash_rs_installing_tag.is_some();
+                            let clash_rs_history_open =
+                                self.show_clash_rs_history || clash_rs_history_forced;
+
+                            paint_inner_hairline(ui, palette);
+
+                            let toggle_lbl = if clash_rs_history_open {
+                                if i18n.is_zh() { "收起" } else { "Hide" }
+                            } else if i18n.is_zh() {
+                                "展开"
+                            } else {
+                                "Choose Version"
+                            };
+                            let toggle_icon = if clash_rs_history_open {
+                                VectorIcon::ChevronDown
+                            } else {
+                                VectorIcon::ChevronRight
+                            };
+                            let toggle_w = measure_compact_btn_width(ui, true, toggle_lbl) + 2.0;
+
+                            split_row(
+                                ui,
+                                "cp_settings_clash_rs_hist_hdr",
+                                24.0,
+                                toggle_w,
+                                300.0,
+                                |ui, _| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                        ui.label(
+                                            RichText::new(if i18n.is_zh() {
+                                                format!("指定历史版本 ({})", source.repo_slug())
+                                            } else {
+                                                format!(
+                                                    "Historical Versions ({})",
+                                                    source.repo_slug()
+                                                )
+                                            })
+                                            .size(FONT_CAPTION)
+                                            .strong()
+                                            .color(if clash_rs_history_open {
+                                                palette.text_primary
+                                            } else {
+                                                palette.text_secondary
+                                            }),
+                                        );
+                                        if !tags_for_source.is_empty() {
+                                            let tag_cnt = if i18n.is_zh() {
+                                                format!("{} 个可选版本", tags_for_source.len())
+                                            } else {
+                                                format!("{} tags", tags_for_source.len())
+                                            };
+                                            macaron_pill_badge(ui, &tag_cnt, palette.sky);
+                                        }
+                                    });
+                                },
+                                |ui| {
+                                    ui.add_enabled_ui(!clash_rs_history_forced, |ui| {
+                                        if compact_secondary_button(
+                                            ui,
+                                            Some(toggle_icon),
+                                            toggle_lbl,
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.show_clash_rs_history =
+                                                !self.show_clash_rs_history;
+                                        }
+                                    });
                                 },
                             );
-                            if installed && !active_is_clash_rs {
-                                ui.add_enabled_ui(!core_op_busy, |ui| {
+
+                            if clash_rs_history_open {
+                                ui.label(
+                                    RichText::new(if i18n.is_zh() {
+                                        "从当前发布源拉取历史版本标签，经 SHA-256 与冒烟校验后切换并锁定；点击「恢复最新版」即可回到最新通道"
+                                    } else {
+                                        "Fetch release tags from the selected source, verify SHA-256 & smoke-test, then pin; click Switch to Latest anytime"
+                                    })
+                                    .size(FONT_CAPTION)
+                                    .color(palette.text_muted),
+                                );
+
+                                let fetch_lbl = if snap.core_update.clash_rs_tags_loading {
+                                    if i18n.is_zh() {
+                                        "获取中..."
+                                    } else {
+                                        "Fetching..."
+                                    }
+                                } else if i18n.is_zh() {
+                                    "获取版本列表"
+                                } else {
+                                    "Fetch Tags"
+                                };
+
+                                let install_tag_lbl =
+                                    match snap.core_update.clash_rs_installing_tag.as_deref() {
+                                        Some(t) => {
+                                            if i18n.is_zh() {
+                                                format!("正在安装 {t}...")
+                                            } else {
+                                                format!("Installing {t}...")
+                                            }
+                                        }
+                                        None => {
+                                            if i18n.is_zh() {
+                                                "下载并切换".to_string()
+                                            } else {
+                                                "Install Selected".to_string()
+                                            }
+                                        }
+                                    };
+
+                                let format_clash_rs_tag = |tag: &str| -> String {
+                                    if tag.eq_ignore_ascii_case("latest") {
+                                        if i18n.is_zh() {
+                                            "latest (预览版)".to_string()
+                                        } else {
+                                            "latest (Nightly)".to_string()
+                                        }
+                                    } else {
+                                        tag.to_string()
+                                    }
+                                };
+
+                                let filter_lower =
+                                    self.clash_rs_tag_filter.trim().to_ascii_lowercase();
+                                let filtered_tags: Vec<&String> = tags_for_source
+                                    .iter()
+                                    .filter(|t| {
+                                        filter_lower.is_empty()
+                                            || t.to_ascii_lowercase().contains(&filter_lower)
+                                    })
+                                    .collect();
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+
+                                    ui.add_enabled_ui(!snap.core_update.clash_rs_tags_loading, |ui| {
+                                        if icon_secondary_button(
+                                            ui,
+                                            Some(VectorIcon::Refresh),
+                                            fetch_lbl,
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.core_notice_tracker.reset();
+                                            let _ = cmd_tx
+                                                .send(CoreCommand::FetchClashRsTags { source });
+                                        }
+                                    });
+
+                                    if !tags_for_source.is_empty() {
+                                        text_input_box(
+                                            ui,
+                                            &mut self.clash_rs_tag_filter,
+                                            if i18n.is_zh() {
+                                                "筛选标签 (如 v0.13)"
+                                            } else {
+                                                "Filter tags (v0.13)"
+                                            },
+                                            136.0,
+                                            palette,
+                                        );
+                                    }
+
+                                    let combo_selected =
+                                        if self.selected_clash_rs_tag.trim().is_empty() {
+                                            if i18n.is_zh() {
+                                                "选择历史版本...".to_string()
+                                            } else {
+                                                "Select version tag...".to_string()
+                                            }
+                                        } else {
+                                            format_clash_rs_tag(self.selected_clash_rs_tag.trim())
+                                        };
+
+                                    ComboBox::from_id_salt("cp_settings_clash_rs_tag_combo")
+                                        .width(168.0)
+                                        .truncate()
+                                        .selected_text(combo_selected)
+                                        .show_ui(ui, |ui| {
+                                            if filtered_tags.is_empty() {
+                                                ui.label(
+                                                    RichText::new(if tags_for_source.is_empty() {
+                                                        if i18n.is_zh() {
+                                                            "请先点击「获取版本列表」"
+                                                        } else {
+                                                            "Click Fetch Tags first"
+                                                        }
+                                                    } else if i18n.is_zh() {
+                                                        "无匹配的标签"
+                                                    } else {
+                                                        "No matching tags"
+                                                    })
+                                                    .size(FONT_CAPTION)
+                                                    .color(palette.text_muted),
+                                                );
+                                            } else {
+                                                for tag in &filtered_tags {
+                                                    let display =
+                                                        format_clash_rs_tag(tag.as_str());
+                                                    ui.selectable_value(
+                                                        &mut self.selected_clash_rs_tag,
+                                                        (*tag).clone(),
+                                                        display,
+                                                    );
+                                                }
+                                            }
+                                        });
+
+                                    let selected_clean =
+                                        self.selected_clash_rs_tag.trim().to_string();
+                                    let can_install = !core_op_busy && !selected_clean.is_empty();
+                                    ui.add_enabled_ui(can_install, |ui| {
+                                        if icon_primary_button(
+                                            ui,
+                                            Some(VectorIcon::Download),
+                                            &install_tag_lbl,
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.core_notice_tracker.reset();
+                                            let _ = cmd_tx.send(CoreCommand::InstallClashRsTag {
+                                                source,
+                                                tag: selected_clean,
+                                            });
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                        CoreVariant::Mihomo | CoreVariant::MihomoSpecific => {
+                            let active_is_stable = snap.app_config.core == CoreVariant::Mihomo;
+                            let active_is_specific =
+                                snap.app_config.core == CoreVariant::MihomoSpecific;
+                            let remote_opt = snap.core_update.latest_stable.as_deref();
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                ui.label(
+                                    RichText::new(if i18n.is_zh() {
+                                        "Mihomo 稳定版"
+                                    } else {
+                                        "Mihomo Stable"
+                                    })
+                                    .size(FONT_BODY)
+                                    .strong()
+                                    .color(palette.text_primary),
+                                );
+                                if active_is_stable || active_is_specific {
+                                    macaron_pill_badge(
+                                        ui,
+                                        if i18n.is_zh() { "运行中" } else { "Active" },
+                                        palette.mint,
+                                    );
+                                }
+                                if active_is_specific {
+                                    if let Some(tag) = installed_specific {
+                                        macaron_pill_badge(
+                                            ui,
+                                            &if i18n.is_zh() {
+                                                format!("已锁定: {tag}")
+                                            } else {
+                                                format!("Pinned: {tag}")
+                                            },
+                                            palette.lavender,
+                                        );
+                                    }
+                                }
+                                if let Some(remote) = remote_opt {
+                                    render_mihomo_remote_badge(
+                                        ui,
+                                        remote,
+                                        &snap.core_version,
+                                        active_is_stable,
+                                        palette,
+                                        i18n,
+                                    );
+                                }
+                            });
+
+                            let upgrade_lbl = if snap.core_update.upgrading {
+                                let checking_now = notice_matches_tab
+                                    && snap.core_update.status_message.as_deref().is_some_and(|m| {
+                                        m.contains("检查")
+                                            || m.to_ascii_lowercase().contains("checking")
+                                    });
+                                if checking_now {
+                                    if i18n.is_zh() {
+                                        "检查中..."
+                                    } else {
+                                        "Checking..."
+                                    }
+                                } else if i18n.is_zh() {
+                                    "升级中..."
+                                } else {
+                                    "Upgrading..."
+                                }
+                            } else if i18n.is_zh() {
+                                "在线升级内核"
+                            } else {
+                                "Upgrade Core"
+                            };
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                ui.add_enabled_ui(!snap.core_update.checking, |ui| {
                                     if icon_secondary_button(
+                                        ui,
+                                        Some(VectorIcon::Refresh),
+                                        check_lbl,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.core_notice_tracker.reset();
+                                        let _ = cmd_tx.send(CoreCommand::CheckCoreVersionFor(
+                                            CoreVariant::Mihomo,
+                                        ));
+                                    }
+                                });
+                                ui.add_enabled_ui(!core_op_busy, |ui| {
+                                    if active_is_specific {
+                                        if icon_primary_button(
+                                            ui,
+                                            Some(VectorIcon::Refresh),
+                                            if i18n.is_zh() {
+                                                "恢复最新稳定版"
+                                            } else {
+                                                "Restore Stable"
+                                            },
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.core_notice_tracker.reset();
+                                            self.selected_core_panel = None;
+                                            let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(
+                                                CoreVariant::Mihomo,
+                                            ));
+                                        }
+                                    } else if active_is_stable {
+                                        if icon_primary_button(
+                                            ui,
+                                            Some(VectorIcon::Download),
+                                            upgrade_lbl,
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.core_notice_tracker.reset();
+                                            let _ = cmd_tx.send(CoreCommand::UpgradeActiveCore);
+                                        }
+                                    } else if icon_primary_button(
                                         ui,
                                         Some(VectorIcon::Play),
                                         if i18n.is_zh() {
-                                            "切换至 Clash RS"
+                                            "切换启用"
                                         } else {
-                                            "Activate Clash RS"
+                                            "Activate"
                                         },
                                         palette,
                                     )
@@ -1762,375 +2179,387 @@ impl SettingsViewState {
                                         self.core_notice_tracker.reset();
                                         self.selected_core_panel = None;
                                         let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(
-                                            CoreVariant::ClashRs,
+                                            CoreVariant::Mihomo,
                                         ));
                                     }
                                 });
-                            }
-                        });
-                    } else if displayed_core != CoreVariant::MihomoSpecific {
-                        let active_channel_remote = match displayed_core {
-                            CoreVariant::Mihomo => snap.core_update.latest_stable.as_deref(),
-                            CoreVariant::MihomoAlpha => snap.core_update.latest_alpha.as_deref(),
-                            CoreVariant::MihomoSmart => snap.core_update.latest_smart.as_deref(),
-                            CoreVariant::ClashRs | CoreVariant::MihomoSpecific => None,
-                        };
+                            });
 
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                            ui.label(
-                                RichText::new(if i18n.is_zh() {
-                                    "版本检查与在线升级"
-                                } else {
-                                    "Version Check & Online Upgrade"
-                                })
-                                .size(FONT_BODY)
-                                .strong()
-                                .color(palette.text_primary),
-                            );
-                            if let Some(remote) = active_channel_remote {
-                                let active_ver = snap.core_version.trim();
-                                let active_known = !active_ver.is_empty()
-                                    && !active_ver.eq_ignore_ascii_case("unknown");
-                                if !active_known {
-                                    let latest_badge = if i18n.is_zh() {
-                                        format!("最新: {remote}")
-                                    } else {
-                                        format!("Latest: {remote}")
-                                    };
-                                    macaron_pill_badge(ui, &latest_badge, palette.lavender);
-                                } else if is_core_version_up_to_date(active_ver, remote, true) {
-                                    macaron_pill_badge(
-                                        ui,
-                                        if i18n.is_zh() {
-                                            "已是最新"
-                                        } else {
-                                            "Up to date"
-                                        },
-                                        palette.mint,
-                                    );
-                                } else {
-                                    let upg_badge = if i18n.is_zh() {
-                                        format!("可升级至 {remote}")
-                                    } else {
-                                        format!("Upgrade to {remote}")
-                                    };
-                                    macaron_pill_badge(ui, &upg_badge, palette.sky);
-                                }
-                            }
-                        });
+                            // Collapsible Historical Version Sub-panel (MetaCubeX/mihomo)
+                            let mihomo_history_forced = active_is_specific
+                                || snap.core_update.tags_loading
+                                || snap.core_update.installing_tag.is_some();
+                            let mihomo_history_open =
+                                self.show_mihomo_history || mihomo_history_forced;
 
-                        let check_lbl = if snap.core_update.checking {
-                            if i18n.is_zh() {
-                                "检查中..."
-                            } else {
-                                "Checking..."
-                            }
-                        } else if i18n.is_zh() {
-                            "检查内核版本"
-                        } else {
-                            "Check Versions"
-                        };
-                        let upgrade_lbl = if snap.core_update.upgrading {
-                            let checking_now =
-                                snap.core_update.status_message.as_deref().is_some_and(|m| {
-                                    m.contains("检查") || m.to_ascii_lowercase().contains("checking")
-                                });
-                            if checking_now {
-                                if i18n.is_zh() {
-                                    "检查中..."
-                                } else {
-                                    "Checking..."
-                                }
+                            paint_inner_hairline(ui, palette);
+
+                            let toggle_lbl = if mihomo_history_open {
+                                if i18n.is_zh() { "收起" } else { "Hide" }
                             } else if i18n.is_zh() {
-                                "升级中..."
+                                "展开"
                             } else {
-                                "Upgrading..."
-                            }
-                        } else if i18n.is_zh() {
-                            "在线升级当前内核"
-                        } else {
-                            "Upgrade Active Core"
-                        };
+                                "Choose Version"
+                            };
+                            let toggle_icon = if mihomo_history_open {
+                                VectorIcon::ChevronDown
+                            } else {
+                                VectorIcon::ChevronRight
+                            };
+                            let toggle_w = measure_compact_btn_width(ui, true, toggle_lbl) + 2.0;
 
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                            ui.add_enabled_ui(!snap.core_update.checking, |ui| {
-                                if icon_secondary_button(
-                                    ui,
-                                    Some(VectorIcon::Refresh),
-                                    check_lbl,
-                                    palette,
-                                )
-                                .clicked()
-                                {
-                                    self.core_notice_tracker.reset();
-                                    let _ = cmd_tx.send(CoreCommand::CheckCoreVersions);
-                                }
-                            });
-                            ui.add_enabled_ui(!core_op_busy, |ui| {
-                                if icon_primary_button(
-                                    ui,
-                                    Some(VectorIcon::Download),
-                                    upgrade_lbl,
-                                    palette,
-                                )
-                                .clicked()
-                                {
-                                    self.core_notice_tracker.reset();
-                                    let _ = cmd_tx.send(CoreCommand::UpgradeActiveCore);
-                                }
-                            });
-                        });
-
-                        let has_any_latest = snap.core_update.latest_stable.is_some()
-                            || snap.core_update.latest_clash_rs.is_some()
-                            || snap.core_update.latest_alpha.is_some()
-                            || snap.core_update.latest_smart.is_some();
-                        if has_any_latest {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                                if let Some(ref v) = snap.core_update.latest_stable {
-                                    macaron_pill_badge(ui, &format!("Stable: {v}"), palette.mint);
-                                }
-                                if let Some(ref v) = snap.core_update.latest_clash_rs {
-                                    macaron_pill_badge(ui, &format!("Clash RS: {v}"), palette.peach);
-                                }
-                                if let Some(ref v) = snap.core_update.latest_alpha {
-                                    macaron_pill_badge(ui, &format!("Alpha: {v}"), palette.sky);
-                                }
-                                if let Some(ref v) = snap.core_update.latest_smart {
-                                    macaron_pill_badge(
-                                        ui,
-                                        &format!("Smart: {v}"),
-                                        palette.lavender,
-                                    );
-                                }
-                            });
-                        }
-                    } else {
-                        // Historical Version Picker (MetaCubeX/mihomo)
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                            ui.label(
-                                RichText::new(if i18n.is_zh() {
-                                    "历史版本选择 (MetaCubeX/mihomo)"
-                                } else {
-                                    "Historical Version Picker (MetaCubeX/mihomo)"
-                                })
-                                .size(FONT_BODY)
-                                .strong()
-                                .color(palette.text_primary),
-                            );
-                            if !snap.core_update.available_tags.is_empty() {
-                                let tag_cnt = if i18n.is_zh() {
-                                    format!("{} 个可选版本", snap.core_update.available_tags.len())
-                                } else {
-                                    format!("{} tags", snap.core_update.available_tags.len())
-                                };
-                                macaron_pill_badge(ui, &tag_cnt, palette.sky);
-                            }
-                        });
-
-                        if installed_specific.is_none() {
-                            Frame::new()
-                                .fill(palette.lavender.wash)
-                                .stroke(Stroke::new(1.0_f32, palette.lavender.border))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::symmetric(12, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
+                            split_row(
+                                ui,
+                                "cp_settings_mihomo_hist_hdr",
+                                24.0,
+                                toggle_w,
+                                300.0,
+                                |ui, _| {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                                        ui_icon(ui, VectorIcon::Info, 14.0, palette.lavender.ink);
                                         ui.label(
                                             RichText::new(if i18n.is_zh() {
-                                                "请选择并下载历史版本，校验完成后自动切换启用"
+                                                "指定历史版本 (MetaCubeX/mihomo)"
                                             } else {
-                                                "Select and download a historical version; it activates automatically after verification"
+                                                "Historical Versions (MetaCubeX/mihomo)"
                                             })
                                             .size(FONT_CAPTION)
-                                            .color(palette.lavender.ink),
+                                            .strong()
+                                            .color(if mihomo_history_open {
+                                                palette.text_primary
+                                            } else {
+                                                palette.text_secondary
+                                            }),
                                         );
-                                    });
-                                });
-                        } else {
-                            ui.label(
-                                RichText::new(if i18n.is_zh() {
-                                    "按需拉取官方历史发行标签，下载校验后自动切换为指定内核版本"
-                                } else {
-                                    "Fetch MetaCubeX/mihomo release tags to download and switch to any specific version"
-                                })
-                                .size(FONT_CAPTION)
-                                .color(palette.text_muted),
-                            );
-                        }
-
-                        let fetch_lbl = if snap.core_update.tags_loading {
-                            if i18n.is_zh() {
-                                "获取中..."
-                            } else {
-                                "Fetching..."
-                            }
-                        } else if i18n.is_zh() {
-                            "获取版本列表"
-                        } else {
-                            "Fetch Tags"
-                        };
-
-                        let install_lbl = match snap.core_update.installing_tag.as_deref() {
-                            Some(t) => {
-                                if i18n.is_zh() {
-                                    format!("正在安装 {t}...")
-                                } else {
-                                    format!("Installing {t}...")
-                                }
-                            }
-                            None => {
-                                if i18n.is_zh() {
-                                    "下载并切换内核".to_string()
-                                } else {
-                                    "Install Selected".to_string()
-                                }
-                            }
-                        };
-
-                        let filter_lower = self.mihomo_tag_filter.trim().to_ascii_lowercase();
-                        let filtered_tags: Vec<&String> = snap
-                            .core_update
-                            .available_tags
-                            .iter()
-                            .filter(|t| {
-                                filter_lower.is_empty()
-                                    || t.to_ascii_lowercase().contains(&filter_lower)
-                            })
-                            .collect();
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-
-                            ui.add_enabled_ui(!snap.core_update.tags_loading, |ui| {
-                                if icon_secondary_button(
-                                    ui,
-                                    Some(VectorIcon::Refresh),
-                                    fetch_lbl,
-                                    palette,
-                                )
-                                .clicked()
-                                {
-                                    self.core_notice_tracker.reset();
-                                    let _ = cmd_tx.send(CoreCommand::FetchMihomoTags);
-                                }
-                            });
-
-                            if !snap.core_update.available_tags.is_empty() {
-                                text_input_box(
-                                    ui,
-                                    &mut self.mihomo_tag_filter,
-                                    if i18n.is_zh() {
-                                        "筛选标签 (如 v1.19)"
-                                    } else {
-                                        "Filter tags (v1.19)"
-                                    },
-                                    136.0,
-                                    palette,
-                                );
-                            }
-
-                            let combo_selected = if self.selected_mihomo_tag.trim().is_empty() {
-                                if i18n.is_zh() {
-                                    "选择历史版本..."
-                                } else {
-                                    "Select version tag..."
-                                }
-                            } else {
-                                self.selected_mihomo_tag.as_str()
-                            };
-
-                            ComboBox::from_id_salt("cp_settings_mihomo_tag_combo")
-                                .width(168.0)
-                                .truncate()
-                                .selected_text(combo_selected)
-                                .show_ui(ui, |ui| {
-                                    if filtered_tags.is_empty() {
-                                        ui.label(
-                                            RichText::new(
-                                                if snap.core_update.available_tags.is_empty() {
-                                                    if i18n.is_zh() {
-                                                        "请先点击「获取版本列表」"
-                                                    } else {
-                                                        "Click Fetch Tags first"
-                                                    }
-                                                } else if i18n.is_zh() {
-                                                    "无匹配的标签"
-                                                } else {
-                                                    "No matching tags"
-                                                },
-                                            )
-                                            .size(FONT_CAPTION)
-                                            .color(palette.text_muted),
-                                        );
-                                    } else {
-                                        for tag in &filtered_tags {
-                                            ui.selectable_value(
-                                                &mut self.selected_mihomo_tag,
-                                                (*tag).clone(),
-                                                (*tag).as_str(),
-                                            );
+                                        if !snap.core_update.available_tags.is_empty() {
+                                            let tag_cnt = if i18n.is_zh() {
+                                                format!(
+                                                    "{} 个可选版本",
+                                                    snap.core_update.available_tags.len()
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{} tags",
+                                                    snap.core_update.available_tags.len()
+                                                )
+                                            };
+                                            macaron_pill_badge(ui, &tag_cnt, palette.sky);
                                         }
-                                    }
-                                });
-
-                            let selected_clean = self.selected_mihomo_tag.trim().to_string();
-                            let can_install = !core_op_busy && !selected_clean.is_empty();
-                            ui.add_enabled_ui(can_install, |ui| {
-                                if icon_primary_button(
-                                    ui,
-                                    Some(VectorIcon::Download),
-                                    &install_lbl,
-                                    palette,
-                                )
-                                .clicked()
-                                {
-                                    self.core_notice_tracker.reset();
-                                    let _ = cmd_tx.send(CoreCommand::InstallSpecificCore {
-                                        tag: selected_clean,
                                     });
-                                }
-                            });
-
-                            if let Some(installed_tag) = installed_specific {
-                                if snap.app_config.core != CoreVariant::MihomoSpecific {
-                                    let use_lbl = if i18n.is_zh() {
-                                        "启用已安装历史版"
-                                    } else {
-                                        "Use Installed Version"
-                                    };
-                                    ui.add_enabled_ui(!core_op_busy, |ui| {
-                                        if icon_secondary_button(
+                                },
+                                |ui| {
+                                    ui.add_enabled_ui(!mihomo_history_forced, |ui| {
+                                        if compact_secondary_button(
                                             ui,
-                                            Some(VectorIcon::Play),
-                                            use_lbl,
+                                            Some(toggle_icon),
+                                            toggle_lbl,
                                             palette,
                                         )
-                                        .on_hover_text(installed_tag)
+                                        .clicked()
+                                        {
+                                            self.show_mihomo_history = !self.show_mihomo_history;
+                                        }
+                                    });
+                                },
+                            );
+
+                            if mihomo_history_open {
+                                ui.label(
+                                    RichText::new(if i18n.is_zh() {
+                                        "按需拉取 MetaCubeX/mihomo 历史发行标签，下载校验后自动切换并锁定；点击「恢复最新稳定版」即可切回"
+                                    } else {
+                                        "Fetch MetaCubeX/mihomo release tags to download, verify, and pin any specific version; click Restore Stable anytime"
+                                    })
+                                    .size(FONT_CAPTION)
+                                    .color(palette.text_muted),
+                                );
+
+                                let fetch_lbl = if snap.core_update.tags_loading {
+                                    if i18n.is_zh() {
+                                        "获取中..."
+                                    } else {
+                                        "Fetching..."
+                                    }
+                                } else if i18n.is_zh() {
+                                    "获取版本列表"
+                                } else {
+                                    "Fetch Tags"
+                                };
+
+                                let install_tag_lbl =
+                                    match snap.core_update.installing_tag.as_deref() {
+                                        Some(t) => {
+                                            if i18n.is_zh() {
+                                                format!("正在安装 {t}...")
+                                            } else {
+                                                format!("Installing {t}...")
+                                            }
+                                        }
+                                        None => {
+                                            if i18n.is_zh() {
+                                                "下载并切换".to_string()
+                                            } else {
+                                                "Install Selected".to_string()
+                                            }
+                                        }
+                                    };
+
+                                let filter_lower =
+                                    self.mihomo_tag_filter.trim().to_ascii_lowercase();
+                                let filtered_tags: Vec<&String> = snap
+                                    .core_update
+                                    .available_tags
+                                    .iter()
+                                    .filter(|t| {
+                                        filter_lower.is_empty()
+                                            || t.to_ascii_lowercase().contains(&filter_lower)
+                                    })
+                                    .collect();
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+
+                                    ui.add_enabled_ui(!snap.core_update.tags_loading, |ui| {
+                                        if icon_secondary_button(
+                                            ui,
+                                            Some(VectorIcon::Refresh),
+                                            fetch_lbl,
+                                            palette,
+                                        )
                                         .clicked()
                                         {
                                             self.core_notice_tracker.reset();
-                                            self.selected_core_panel = None;
-                                            let _ = cmd_tx.send(CoreCommand::SwitchCoreVariant(
-                                                CoreVariant::MihomoSpecific,
-                                            ));
+                                            let _ = cmd_tx.send(CoreCommand::FetchMihomoTags);
                                         }
                                     });
-                                }
+
+                                    if !snap.core_update.available_tags.is_empty() {
+                                        text_input_box(
+                                            ui,
+                                            &mut self.mihomo_tag_filter,
+                                            if i18n.is_zh() {
+                                                "筛选标签 (如 v1.19)"
+                                            } else {
+                                                "Filter tags (v1.19)"
+                                            },
+                                            136.0,
+                                            palette,
+                                        );
+                                    }
+
+                                    let combo_selected =
+                                        if self.selected_mihomo_tag.trim().is_empty() {
+                                            if i18n.is_zh() {
+                                                "选择历史版本..."
+                                            } else {
+                                                "Select version tag..."
+                                            }
+                                        } else {
+                                            self.selected_mihomo_tag.as_str()
+                                        };
+
+                                    ComboBox::from_id_salt("cp_settings_mihomo_tag_combo")
+                                        .width(168.0)
+                                        .truncate()
+                                        .selected_text(combo_selected)
+                                        .show_ui(ui, |ui| {
+                                            if filtered_tags.is_empty() {
+                                                ui.label(
+                                                    RichText::new(
+                                                        if snap.core_update.available_tags.is_empty()
+                                                        {
+                                                            if i18n.is_zh() {
+                                                                "请先点击「获取版本列表」"
+                                                            } else {
+                                                                "Click Fetch Tags first"
+                                                            }
+                                                        } else if i18n.is_zh() {
+                                                            "无匹配的标签"
+                                                        } else {
+                                                            "No matching tags"
+                                                        },
+                                                    )
+                                                    .size(FONT_CAPTION)
+                                                    .color(palette.text_muted),
+                                                );
+                                            } else {
+                                                for tag in &filtered_tags {
+                                                    ui.selectable_value(
+                                                        &mut self.selected_mihomo_tag,
+                                                        (*tag).clone(),
+                                                        (*tag).as_str(),
+                                                    );
+                                                }
+                                            }
+                                        });
+
+                                    let selected_clean =
+                                        self.selected_mihomo_tag.trim().to_string();
+                                    let can_install = !core_op_busy && !selected_clean.is_empty();
+                                    ui.add_enabled_ui(can_install, |ui| {
+                                        if icon_primary_button(
+                                            ui,
+                                            Some(VectorIcon::Download),
+                                            &install_tag_lbl,
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.core_notice_tracker.reset();
+                                            let _ = cmd_tx.send(CoreCommand::InstallSpecificCore {
+                                                tag: selected_clean,
+                                            });
+                                        }
+                                    });
+
+                                    if let Some(installed_tag) = installed_specific {
+                                        if !active_is_specific {
+                                            let use_lbl = if i18n.is_zh() {
+                                                "启用已装历史版"
+                                            } else {
+                                                "Use Installed Version"
+                                            };
+                                            ui.add_enabled_ui(!core_op_busy, |ui| {
+                                                if icon_secondary_button(
+                                                    ui,
+                                                    Some(VectorIcon::Play),
+                                                    use_lbl,
+                                                    palette,
+                                                )
+                                                .on_hover_text(installed_tag)
+                                                .clicked()
+                                                {
+                                                    self.core_notice_tracker.reset();
+                                                    self.selected_core_panel = None;
+                                                    let _ = cmd_tx.send(
+                                                        CoreCommand::SwitchCoreVariant(
+                                                            CoreVariant::MihomoSpecific,
+                                                        ),
+                                                    );
+                                                }
+                                            });
+                                        }
+                                    }
+                                });
                             }
-                        });
+                        }
+                        CoreVariant::MihomoAlpha | CoreVariant::MihomoSmart => {
+                            let is_active = snap.app_config.core == displayed_tab;
+                            let channel_title = match displayed_tab {
+                                CoreVariant::MihomoAlpha => "Mihomo Alpha",
+                                _ => "Mihomo Smart",
+                            };
+                            let remote_opt = match displayed_tab {
+                                CoreVariant::MihomoAlpha => {
+                                    snap.core_update.latest_alpha.as_deref()
+                                }
+                                _ => snap.core_update.latest_smart.as_deref(),
+                            };
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                ui.label(
+                                    RichText::new(channel_title)
+                                        .size(FONT_BODY)
+                                        .strong()
+                                        .color(palette.text_primary),
+                                );
+                                if is_active {
+                                    macaron_pill_badge(
+                                        ui,
+                                        if i18n.is_zh() { "运行中" } else { "Active" },
+                                        palette.mint,
+                                    );
+                                }
+                                if let Some(remote) = remote_opt {
+                                    render_mihomo_remote_badge(
+                                        ui,
+                                        remote,
+                                        &snap.core_version,
+                                        is_active,
+                                        palette,
+                                        i18n,
+                                    );
+                                }
+                            });
+
+                            let upgrade_lbl = if snap.core_update.upgrading {
+                                let checking_now = notice_matches_tab
+                                    && snap.core_update.status_message.as_deref().is_some_and(|m| {
+                                        m.contains("检查")
+                                            || m.to_ascii_lowercase().contains("checking")
+                                    });
+                                if checking_now {
+                                    if i18n.is_zh() {
+                                        "检查中..."
+                                    } else {
+                                        "Checking..."
+                                    }
+                                } else if i18n.is_zh() {
+                                    "升级中..."
+                                } else {
+                                    "Upgrading..."
+                                }
+                            } else if i18n.is_zh() {
+                                "在线升级内核"
+                            } else {
+                                "Upgrade Core"
+                            };
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                ui.add_enabled_ui(!snap.core_update.checking, |ui| {
+                                    if icon_secondary_button(
+                                        ui,
+                                        Some(VectorIcon::Refresh),
+                                        check_lbl,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.core_notice_tracker.reset();
+                                        let _ = cmd_tx
+                                            .send(CoreCommand::CheckCoreVersionFor(displayed_tab));
+                                    }
+                                });
+                                ui.add_enabled_ui(!core_op_busy, |ui| {
+                                    if is_active {
+                                        if icon_primary_button(
+                                            ui,
+                                            Some(VectorIcon::Download),
+                                            upgrade_lbl,
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.core_notice_tracker.reset();
+                                            let _ = cmd_tx.send(CoreCommand::UpgradeActiveCore);
+                                        }
+                                    } else if icon_primary_button(
+                                        ui,
+                                        Some(VectorIcon::Play),
+                                        if i18n.is_zh() {
+                                            "切换启用"
+                                        } else {
+                                            "Activate"
+                                        },
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.core_notice_tracker.reset();
+                                        self.selected_core_panel = None;
+                                        let _ = cmd_tx
+                                            .send(CoreCommand::SwitchCoreVariant(displayed_tab));
+                                    }
+                                });
+                            });
+                        }
                     }
 
                     dismissible_notice_banner(
                         ui,
-                        "cp_settings_core_notice",
+                        format!("cp_settings_core_notice_{}", displayed_tab.executable_stem()),
                         &mut self.core_notice_tracker,
                         core_icon,
                         core_msg,
@@ -4942,6 +5371,57 @@ fn paint_row_hairline(ui: &mut Ui, row_rect: egui::Rect, palette: &ThemePalette)
     );
 }
 
+fn paint_inner_hairline(ui: &mut Ui, palette: &ThemePalette) {
+    let width = ui.available_width().max(16.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 5.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let y = rect.center().y;
+        ui.painter().line_segment(
+            [pos2(rect.left(), y), pos2(rect.right(), y)],
+            Stroke::new(1.0_f32, palette.border_subtle),
+        );
+    }
+}
+
+fn render_mihomo_remote_badge(
+    ui: &mut Ui,
+    remote: &str,
+    active_version: &str,
+    can_compare_active: bool,
+    palette: &ThemePalette,
+    i18n: I18n,
+) {
+    let active_ver = active_version.trim();
+    let active_known = !active_ver.is_empty() && !active_ver.eq_ignore_ascii_case("unknown");
+    if can_compare_active && active_known {
+        if is_core_version_up_to_date(active_ver, remote, true) {
+            macaron_pill_badge(
+                ui,
+                if i18n.is_zh() {
+                    "已是最新"
+                } else {
+                    "Up to date"
+                },
+                palette.mint,
+            );
+        } else {
+            let upg_badge = if i18n.is_zh() {
+                format!("可升级至 {remote}")
+            } else {
+                format!("Upgrade to {remote}")
+            };
+            macaron_pill_badge(ui, &upg_badge, palette.peach);
+        }
+    } else {
+        let latest_badge = if i18n.is_zh() {
+            format!("最新: {remote}")
+        } else {
+            format!("Latest: {remote}")
+        };
+        macaron_pill_badge(ui, &latest_badge, palette.sky);
+    }
+}
+
 fn measure_btn_width(ui: &Ui, has_icon: bool, label: &str, strong: bool) -> f32 {
     let rt = if strong {
         RichText::new(label).size(FONT_CAPTION).strong()
@@ -5340,10 +5820,41 @@ mod tests {
         })
     }
 
+    fn click_text_in_settings_frame(
+        ctx: &egui::Context,
+        view: &mut SettingsViewState,
+        snap: &UiSnapshot,
+        snap_lock: &Arc<RwLock<UiSnapshot>>,
+        cmd_tx: &UnboundedSender<CoreCommand>,
+        out: &egui::FullOutput,
+        exact: &str,
+    ) {
+        let rect = find_text_rect(out, exact).unwrap_or_else(|| panic!("expected label '{exact}'"));
+        let click_pos = rect.center();
+        for pressed in [true, false] {
+            let _ = run_settings_frame(
+                ctx,
+                view,
+                snap,
+                snap_lock,
+                cmd_tx,
+                vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
     #[test]
     fn stable_mode_hides_historical_picker_and_smart_controls_and_shows_source_and_dir() {
         let ctx = egui::Context::default();
-        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut snap = UiSnapshot {
             core_running: true,
             core_version: "v1.19.10".to_string(),
@@ -5353,32 +5864,52 @@ mod tests {
         };
         snap.app_config.core = CoreVariant::Mihomo;
         snap.core_update.latest_stable = Some("v1.19.10".to_string());
+        snap.core_update.latest_clash_rs = Some("0.13.0.4".to_string());
+        snap.core_update.latest_alpha = Some("alpha-20261201".to_string());
+        snap.core_update.latest_smart = Some("smart-v1.19.10".to_string());
 
         let snap_lock = Arc::new(RwLock::new(snap.clone()));
         let mut view = SettingsViewState::default();
         let out = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
         let texts = collect_rendered_texts(&out);
 
+        // 4-channel segmented bar (no 5th Specific tab)
+        assert!(texts.iter().any(|t| t == "Mihomo 稳定版"));
+        assert!(texts.iter().any(|t| t == "Mihomo Alpha"));
+        assert!(texts.iter().any(|t| t == "Mihomo Smart"));
+        assert!(texts.iter().any(|t| t == "Clash RS"));
+        assert!(
+            !texts.iter().any(|t| t.contains("指定历史版本 (Specific)")),
+            "5th Specific top tab must not be rendered"
+        );
+
         assert!(texts.iter().any(|t| t == "启动与窗口行为"));
         assert!(texts.iter().any(|t| t == "外观与桌面悬浮窗"));
         assert!(texts.iter().any(|t| t == "代理与测速偏好"));
         assert!(texts.iter().any(|t| t == "燕麦奶霜"));
         assert!(texts.iter().any(|t| t == "午夜可可"));
-        assert!(texts.iter().any(|t| t == "版本检查与在线升级"));
+        assert!(texts.iter().any(|t| t == "运行中"));
         assert!(texts.iter().any(|t| t == "已是最新"));
+        assert!(texts.iter().any(|t| t == "在线升级内核"));
+        assert!(texts.iter().any(|t| t == "检查版本"));
         assert!(texts.iter().any(|t| t == "内置 sidecar"));
         assert!(texts.iter().any(|t| t.contains("resources/sidecar")));
         assert!(texts.iter().any(|t| t.contains("route-exclude-address")));
         assert!(texts.iter().any(|t| t == "填入常见私网段"));
         assert!(texts.iter().any(|t| t.contains("nameserver-policy")));
 
-        assert!(
-            !texts.iter().any(|t| t.contains("历史版本选择")),
-            "Stable mode must hide historical version picker"
-        );
+        // Zero cross-tab version pill bar leakage
+        assert!(!texts.iter().any(|t| t.starts_with("Stable:")));
+        assert!(!texts.iter().any(|t| t.starts_with("Clash RS:")));
+        assert!(!texts.iter().any(|t| t.starts_with("Alpha:")));
+        assert!(!texts.iter().any(|t| t.starts_with("Smart:")));
+
+        // Mihomo historical version sub-panel is collapsed by default
+        assert!(texts.iter().any(|t| t == "指定历史版本 (MetaCubeX/mihomo)"));
+        assert!(texts.iter().any(|t| t == "展开"));
         assert!(
             !texts.iter().any(|t| t == "获取版本列表"),
-            "Stable mode must hide historical tag fetch button"
+            "Stable mode must collapse historical tag fetch button by default"
         );
         assert!(
             !texts.iter().any(|t| t == "Smart 智能选路参数"),
@@ -5390,6 +5921,21 @@ mod tests {
                 .any(|t| t == I18n::new(AppLanguage::ZhCn).tr(TextKey::FlushSmartCache)),
             "Stable mode must hide Flush Smart Cache button"
         );
+
+        // Channel-scoped version check button dispatches CheckCoreVersionFor(Mihomo)
+        click_text_in_settings_frame(
+            &ctx,
+            &mut view,
+            &snap,
+            &snap_lock,
+            &cmd_tx,
+            &out,
+            "检查版本",
+        );
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(CoreCommand::CheckCoreVersionFor(CoreVariant::Mihomo))
+        ));
 
         // Upgrade available + user cores path classification
         snap.core_update.latest_stable = Some("v1.19.11".to_string());
@@ -5413,65 +5959,91 @@ mod tests {
         snap.app_config.core = CoreVariant::Mihomo;
         snap.core_update.specific_version = None;
         snap.app_config.specific_core_version = None;
+        snap.core_update.latest_stable = Some("v1.19.10".to_string());
 
         let snap_lock = Arc::new(RwLock::new(snap.clone()));
         let mut view = SettingsViewState::default();
 
+        // Collapsed by default under Mihomo Stable; clicking "展开" expands inline without blind switch
         let out1 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
-        let spec_rect = find_text_rect(&out1, "指定历史版本 (Specific)")
-            .expect("Specific segment label must be rendered");
-        let click_pos = spec_rect.center();
+        let texts1 = collect_rendered_texts(&out1);
+        assert!(!texts1.iter().any(|t| t == "获取版本列表"));
+        assert!(!texts1.iter().any(|t| t.contains("指定历史版本 (Specific)")));
 
-        for pressed in [true, false] {
-            let _ = run_settings_frame(
-                &ctx,
-                &mut view,
-                &snap,
-                &snap_lock,
-                &cmd_tx,
-                vec![
-                    egui::Event::PointerMoved(click_pos),
-                    egui::Event::PointerButton {
-                        pos: click_pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-            );
-        }
-
-        assert_eq!(
-            view.selected_core_panel,
-            Some(CoreVariant::MihomoSpecific),
-            "clicking Specific when uninstalled must expand panel locally"
+        click_text_in_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, &out1, "展开");
+        assert!(
+            view.show_mihomo_history,
+            "clicking expand must toggle show_mihomo_history locally"
         );
         assert!(
             cmd_rx.try_recv().is_err(),
-            "clicking Specific when uninstalled must NOT blindly dispatch SwitchCoreVariant"
+            "expanding Mihomo historical picker must NOT blindly dispatch SwitchCoreVariant"
         );
 
         let out2 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
         let texts2 = collect_rendered_texts(&out2);
-        assert!(texts2.iter().any(|t| t.contains("历史版本选择")));
         assert!(texts2
             .iter()
-            .any(|t| t.contains("请选择并下载历史版本，校验完成后自动切换启用")));
+            .any(|t| t == "指定历史版本 (MetaCubeX/mihomo)"));
         assert!(texts2.iter().any(|t| t == "获取版本列表"));
-        assert!(!texts2.iter().any(|t| t == "版本检查与在线升级"));
+        assert!(texts2.iter().any(|t| t == "下载并切换"));
+        assert!(texts2.iter().any(|t| t == "收起"));
         assert!(!texts2.iter().any(|t| t == "Smart 智能选路参数"));
+
+        click_text_in_settings_frame(
+            &ctx,
+            &mut view,
+            &snap,
+            &snap_lock,
+            &cmd_tx,
+            &out2,
+            "获取版本列表",
+        );
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(CoreCommand::FetchMihomoTags)
+        ));
 
         // When an installed historical version exists while active core is still Stable, offer quick activate button
         snap.core_update.specific_version = Some("v1.19.9".to_string());
         let out3 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
         let texts3 = collect_rendered_texts(&out3);
-        assert!(texts3.iter().any(|t| t == "启用已安装历史版"));
+        assert!(texts3.iter().any(|t| t == "启用已装历史版"));
+
+        // When MihomoSpecific is active, historical picker auto-expands even when show_mihomo_history=false,
+        // shows pinned badge + Restore Stable CTA, and displays neutral latest badge instead of comparing
+        view.show_mihomo_history = false;
+        snap.app_config.core = CoreVariant::MihomoSpecific;
+        snap.core_version = "v1.19.9".to_string();
+        let out4 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts4 = collect_rendered_texts(&out4);
+        assert!(texts4.iter().any(|t| t == "已锁定: v1.19.9"));
+        assert!(texts4.iter().any(|t| t == "恢复最新稳定版"));
+        assert!(texts4.iter().any(|t| t == "获取版本列表"));
+        assert!(texts4.iter().any(|t| t == "最新: v1.19.10"));
+        assert!(!texts4.iter().any(|t| t == "已是最新"));
+        assert!(!texts4.iter().any(|t| t == "可升级至 v1.19.10"));
+        assert!(!texts4.iter().any(|t| t == "启用已装历史版"));
+
+        click_text_in_settings_frame(
+            &ctx,
+            &mut view,
+            &snap,
+            &snap_lock,
+            &cmd_tx,
+            &out4,
+            "恢复最新稳定版",
+        );
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(CoreCommand::SwitchCoreVariant(CoreVariant::Mihomo))
+        ));
     }
 
     #[test]
     fn smart_mode_expands_smart_parameters_and_flush_cache() {
         let ctx = egui::Context::default();
-        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut snap = UiSnapshot {
             core_running: true,
             core_version: "smart-v1.19.10".to_string(),
@@ -5479,14 +6051,18 @@ mod tests {
         };
         snap.app_config.core = CoreVariant::MihomoSmart;
         snap.core_update.latest_smart = Some("v1.19.10".to_string());
+        snap.core_update.latest_stable = Some("v1.19.10".to_string());
+        snap.core_update.latest_clash_rs = Some("0.13.0.4".to_string());
 
         let snap_lock = Arc::new(RwLock::new(snap.clone()));
         let mut view = SettingsViewState::default();
         let out = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
         let texts = collect_rendered_texts(&out);
 
-        assert!(texts.iter().any(|t| t == "版本检查与在线升级"));
+        assert!(texts.iter().any(|t| t == "Mihomo Smart"));
+        assert!(texts.iter().any(|t| t == "运行中"));
         assert!(texts.iter().any(|t| t == "已是最新"));
+        assert!(texts.iter().any(|t| t == "在线升级内核"));
         assert!(texts.iter().any(|t| t == "Smart 智能选路参数"));
         assert!(texts
             .iter()
@@ -5494,7 +6070,24 @@ mod tests {
         assert!(texts
             .iter()
             .any(|t| t == I18n::new(AppLanguage::ZhCn).tr(TextKey::SmartOverrideLabel)));
-        assert!(!texts.iter().any(|t| t.contains("历史版本选择")));
+        assert!(!texts.iter().any(|t| t.contains("MetaCubeX/mihomo")));
+        assert!(!texts.iter().any(|t| t == "获取版本列表"));
+        assert!(!texts.iter().any(|t| t.starts_with("Stable:")));
+        assert!(!texts.iter().any(|t| t.starts_with("Clash RS:")));
+
+        click_text_in_settings_frame(
+            &ctx,
+            &mut view,
+            &snap,
+            &snap_lock,
+            &cmd_tx,
+            &out,
+            "检查版本",
+        );
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(CoreCommand::CheckCoreVersionFor(CoreVariant::MihomoSmart))
+        ));
     }
 
     #[test]
@@ -5929,5 +6522,225 @@ mod tests {
         let out5 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
         let texts5 = collect_rendered_texts(&out5);
         assert!(texts5.iter().any(|t| t == "可升级至 0.13.0.1"));
+        assert!(texts5.iter().any(|t| t == "指定历史版本 (nix18/clash-rs)"));
+        assert!(!texts5.iter().any(|t| t == "获取版本列表"));
+
+        // Clicking "检查版本" dispatches CheckCoreVersionFor(ClashRs)
+        click_text_in_settings_frame(
+            &ctx,
+            &mut view,
+            &snap,
+            &snap_lock,
+            &cmd_tx,
+            &out5,
+            "检查版本",
+        );
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(CoreCommand::CheckCoreVersionFor(CoreVariant::ClashRs))
+        ));
+
+        // Expand Clash RS historical version sub-panel under Fork & fetch tags
+        click_text_in_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, &out5, "展开");
+        assert!(view.show_clash_rs_history);
+        let out6 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts6 = collect_rendered_texts(&out6);
+        assert!(texts6.iter().any(|t| t == "获取版本列表"));
+        assert!(texts6.iter().any(|t| t == "下载并切换"));
+
+        click_text_in_settings_frame(
+            &ctx,
+            &mut view,
+            &snap,
+            &snap_lock,
+            &cmd_tx,
+            &out6,
+            "获取版本列表",
+        );
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(CoreCommand::FetchClashRsTags {
+                source: ClashRsRepoSource::Fork
+            })
+        ));
+
+        // Switching clash_rs_source to Official clears tag draft/filter and targets oxi-proxy/clash-rs
+        view.selected_clash_rs_tag = "v0.13.0.1".to_string();
+        view.clash_rs_tag_filter = "0.13".to_string();
+        snap.app_config.clash_rs_source = ClashRsRepoSource::Official;
+        let out7 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts7 = collect_rendered_texts(&out7);
+        assert!(view.selected_clash_rs_tag.is_empty());
+        assert!(view.clash_rs_tag_filter.is_empty());
+        assert!(texts7
+            .iter()
+            .any(|t| t == "指定历史版本 (oxi-proxy/clash-rs)"));
+
+        click_text_in_settings_frame(
+            &ctx,
+            &mut view,
+            &snap,
+            &snap_lock,
+            &cmd_tx,
+            &out7,
+            "获取版本列表",
+        );
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(CoreCommand::FetchClashRsTags {
+                source: ClashRsRepoSource::Official
+            })
+        ));
+
+        // When clash_rs_pinned_version is set, sub-panel auto-expands, primary CTA becomes "恢复最新版",
+        // and remote version displays neutrally instead of comparing active version
+        view.show_clash_rs_history = false;
+        snap.core_update.clash_rs_pinned_version = Some("v0.13.0".to_string());
+        snap.core_update.latest_clash_rs = Some("0.13.0.1".to_string());
+        // Stale Fork tags must be hidden when clash_rs_source == Official
+        snap.core_update.clash_rs_tags_source = Some(ClashRsRepoSource::Fork);
+        snap.core_update.clash_rs_available_tags = vec!["v0.13.0.4".to_string()];
+        let out8 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts8 = collect_rendered_texts(&out8);
+        assert!(texts8.iter().any(|t| t == "已锁定: v0.13.0"));
+        assert!(texts8.iter().any(|t| t == "恢复最新版"));
+        assert!(texts8.iter().any(|t| t == "获取版本列表"));
+        assert!(texts8.iter().any(|t| t == "最新: 0.13.0.1"));
+        assert!(!texts8.iter().any(|t| t == "可升级至 0.13.0.1"));
+        assert!(!texts8.iter().any(|t| t == "已是最新"));
+        assert!(
+            !texts8.iter().any(|t| t == "1 个可选版本"),
+            "stale Fork tag list must not be displayed when Official source is selected"
+        );
+
+        // Clicking "恢复最新版" dispatches InstallClashRsCore (which unpins and tracks latest)
+        click_text_in_settings_frame(
+            &ctx,
+            &mut view,
+            &snap,
+            &snap_lock,
+            &cmd_tx,
+            &out8,
+            "恢复最新版",
+        );
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(CoreCommand::InstallClashRsCore)
+        ));
+
+        // When tags match the active source, auto-selected tag + "下载并切换" dispatches InstallClashRsTag
+        snap.core_update.clash_rs_tags_source = Some(ClashRsRepoSource::Official);
+        snap.core_update.clash_rs_available_tags = vec![
+            "latest".to_string(),
+            "v0.13.0".to_string(),
+            "v0.12.2".to_string(),
+        ];
+        view.selected_clash_rs_tag = "v0.12.2".to_string();
+        let out9 = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts9 = collect_rendered_texts(&out9);
+        assert!(texts9.iter().any(|t| t == "3 个可选版本"));
+        click_text_in_settings_frame(
+            &ctx,
+            &mut view,
+            &snap,
+            &snap_lock,
+            &cmd_tx,
+            &out9,
+            "下载并切换",
+        );
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(CoreCommand::InstallClashRsTag {
+                source: ClashRsRepoSource::Official,
+                ref tag,
+            }) if tag == "v0.12.2"
+        ));
+    }
+
+    #[test]
+    fn core_tabs_isolate_status_banners_and_remote_version_comparison() {
+        let ctx = egui::Context::default();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut snap = UiSnapshot {
+            core_running: true,
+            core_version: "clash-rs 0.13.0.4".to_string(),
+            ..Default::default()
+        };
+        snap.app_config.core = CoreVariant::ClashRs;
+        snap.core_update.clash_rs_installed = true;
+        snap.core_update.latest_clash_rs = Some("0.13.0.4".to_string());
+        snap.core_update.latest_stable = Some("v1.19.10".to_string());
+        snap.core_update.status_channel = Some(CoreVariant::ClashRs);
+        snap.core_update.status_message = Some("Clash RS 0.13.0.4 检查完成".to_string());
+
+        let snap_lock = Arc::new(RwLock::new(snap.clone()));
+        let mut view = SettingsViewState::default();
+
+        // On Clash RS tab: Clash RS status banner and up-to-date badge display normally
+        let out_clash = run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts_clash = collect_rendered_texts(&out_clash);
+        assert!(texts_clash
+            .iter()
+            .any(|t| t == "Clash RS 0.13.0.4 检查完成"));
+        assert!(texts_clash.iter().any(|t| t == "已是最新"));
+        assert!(!texts_clash.iter().any(|t| t.contains("v1.19.10")));
+
+        // Viewing Mihomo Stable while Clash RS is active:
+        // - Clash RS status banner MUST NOT leak onto Mihomo tab
+        // - Clash RS version pill MUST NOT leak onto Mihomo tab
+        // - Clash RS core_version MUST NOT be compared against Mihomo latest_stable
+        view.selected_core_panel = Some(CoreVariant::Mihomo);
+        let out_mihomo =
+            run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts_mihomo = collect_rendered_texts(&out_mihomo);
+        assert!(
+            !texts_mihomo
+                .iter()
+                .any(|t| t == "Clash RS 0.13.0.4 检查完成"),
+            "Clash RS status banner must not leak onto Mihomo Stable tab"
+        );
+        assert!(
+            !texts_mihomo.iter().any(|t| t.starts_with("Clash RS:")),
+            "Clash RS remote version pill must not leak onto Mihomo Stable tab"
+        );
+        assert!(
+            texts_mihomo.iter().any(|t| t == "最新: v1.19.10"),
+            "inactive Mihomo Stable tab must render neutral Latest pill"
+        );
+        assert!(
+            !texts_mihomo.iter().any(|t| t == "已是最新"),
+            "inactive Mihomo Stable tab must not compare Clash RS version as up-to-date"
+        );
+        assert!(
+            !texts_mihomo.iter().any(|t| t == "可升级至 v1.19.10"),
+            "inactive Mihomo Stable tab must not compare Clash RS version as upgradeable"
+        );
+
+        // Clash RS errors must also stay isolated to the Clash RS tab
+        snap.core_update.last_error = Some("Clash RS 下载超时".to_string());
+        let out_mihomo_err =
+            run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts_mihomo_err = collect_rendered_texts(&out_mihomo_err);
+        assert!(!texts_mihomo_err.iter().any(|t| t == "Clash RS 下载超时"));
+
+        // MihomoSpecific notices map via ui_channel() onto the Mihomo Stable tab
+        snap.core_update.last_error = None;
+        snap.core_update.status_channel = Some(CoreVariant::MihomoSpecific);
+        snap.core_update.status_message = Some("Mihomo v1.19.9 校验通过".to_string());
+        let out_mihomo_spec =
+            run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts_mihomo_spec = collect_rendered_texts(&out_mihomo_spec);
+        assert!(texts_mihomo_spec
+            .iter()
+            .any(|t| t == "Mihomo v1.19.9 校验通过"));
+
+        // And MihomoSpecific notices MUST NOT leak onto Clash RS tab
+        view.selected_core_panel = None;
+        let out_clash_clean =
+            run_settings_frame(&ctx, &mut view, &snap, &snap_lock, &cmd_tx, Vec::new());
+        let texts_clash_clean = collect_rendered_texts(&out_clash_clean);
+        assert!(!texts_clash_clean
+            .iter()
+            .any(|t| t == "Mihomo v1.19.9 校验通过"));
     }
 }

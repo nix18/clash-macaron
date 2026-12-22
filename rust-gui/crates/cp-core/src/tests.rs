@@ -7030,3 +7030,157 @@ rules:
     let mut done_rx = handle.shutdown_done_rx.clone();
     let _ = tokio::time::timeout(Duration::from_secs(3), done_rx.wait_for(|d| *d)).await;
 }
+
+#[tokio::test]
+async fn controller_scoped_version_check_and_clash_rs_source_clears_tags_and_status() {
+    use cp_types::{ClashRsRepoSource, CoreCommand};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let tmp = TempTestDir::new("ctrl-scoped-check-clash-rs-src");
+    let data_dir = tmp.path();
+    dirs::ensure_data_subdirs(data_dir).expect("ensure subdirs");
+
+    let clash_rs_bin = dirs::cores_dir(data_dir).join(if cfg!(windows) {
+        "clash-rs.exe"
+    } else {
+        "clash-rs"
+    });
+    fs::write(&clash_rs_bin, b"dummy-clash-rs").unwrap();
+
+    let seed_app = AppConfig {
+        core: CoreVariant::Mihomo,
+        clash_rs_source: ClashRsRepoSource::Fork,
+        clash_rs_pinned_version: Some("v0.13.0.3".to_string()),
+        last_launched_app_version: None,
+        ..Default::default()
+    };
+    dirs::save_app_config(data_dir, &seed_app).expect("save seed app config");
+
+    let handle = crate::start_core_runtime(
+        crate::CoreInitOptions {
+            display_version: "2.0.6.4".to_string(),
+            upstream_version: "2.0.6".to_string(),
+            release_repo: "nix18/clash-macaron".to_string(),
+            force_portable: false,
+            startup_instant: std::time::Instant::now(),
+            data_dir_override: Some(data_dir.to_path_buf()),
+            allow_external_attach: false,
+            ui_hibernating: Arc::new(AtomicBool::new(false)),
+        },
+        Arc::new(|| {}),
+    )
+    .await
+    .expect("start core runtime");
+
+    // 1. Initial snapshot exposes persisted `clash_rs_pinned_version` when Clash RS is installed,
+    //    and startup persists `last_launched_app_version`.
+    {
+        let snap = handle.snapshot.read();
+        assert!(snap.core_update.clash_rs_installed);
+        assert_eq!(
+            snap.core_update.clash_rs_pinned_version.as_deref(),
+            Some("v0.13.0.3")
+        );
+    }
+    for _ in 0..100 {
+        if handle
+            .snapshot
+            .read()
+            .app_config
+            .last_launched_app_version
+            .as_deref()
+            == Some("2.0.6.4")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        handle
+            .snapshot
+            .read()
+            .app_config
+            .last_launched_app_version
+            .as_deref(),
+        Some("2.0.6.4")
+    );
+    assert_eq!(
+        dirs::load_or_init_app_config(data_dir)
+            .expect("reload app config")
+            .last_launched_app_version
+            .as_deref(),
+        Some("2.0.6.4")
+    );
+
+    // 2. Switching Clash RS source must clear cached tags, tags_source, loading flag, and status_channel
+    {
+        let mut snap = handle.snapshot.write();
+        snap.core_update.clash_rs_available_tags =
+            vec!["v0.13.0.4".to_string(), "v0.13.0.3".to_string()];
+        snap.core_update.clash_rs_tags_source = Some(ClashRsRepoSource::Fork);
+        snap.core_update.clash_rs_tags_loading = true;
+        snap.core_update.latest_clash_rs = Some("v0.13.0.4".to_string());
+        snap.core_update.status_channel = Some(CoreVariant::ClashRs);
+        snap.core_update.status_message = Some("stale clash-rs status".to_string());
+        snap.core_update.last_error = Some("stale clash-rs error".to_string());
+    }
+    handle
+        .cmd_tx
+        .send(CoreCommand::SetClashRsSource(ClashRsRepoSource::Official))
+        .unwrap();
+    for _ in 0..200 {
+        if handle.snapshot.read().app_config.clash_rs_source == ClashRsRepoSource::Official {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let snap = handle.snapshot.read();
+        assert_eq!(snap.app_config.clash_rs_source, ClashRsRepoSource::Official);
+        assert!(snap.core_update.clash_rs_available_tags.is_empty());
+        assert_eq!(snap.core_update.clash_rs_tags_source, None);
+        assert!(!snap.core_update.clash_rs_tags_loading);
+        assert_eq!(snap.core_update.status_channel, None);
+        assert_eq!(snap.core_update.status_message, None);
+        assert_eq!(snap.core_update.last_error, None);
+    }
+
+    // 2b. Mismatched `FetchClashRsTags { source: Fork }` while Official is active must be ignored
+    //     without wedging `clash_rs_tags_loading = true`.
+    handle
+        .cmd_tx
+        .send(CoreCommand::FetchClashRsTags {
+            source: ClashRsRepoSource::Fork,
+        })
+        .unwrap();
+    // 3. `CheckCoreVersionFor(MihomoSpecific)` scopes `status_channel` to `CoreVariant::Mihomo`
+    handle
+        .cmd_tx
+        .send(CoreCommand::CheckCoreVersionFor(
+            CoreVariant::MihomoSpecific,
+        ))
+        .unwrap();
+    for _ in 0..150 {
+        if handle.snapshot.read().core_update.status_channel == Some(CoreVariant::Mihomo) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let snap = handle.snapshot.read();
+        assert!(!snap.core_update.clash_rs_tags_loading);
+        assert_eq!(snap.core_update.status_channel, Some(CoreVariant::Mihomo));
+        if let Some(msg) = snap.core_update.status_message.as_deref() {
+            assert!(
+                msg.contains("Mihomo Stable"),
+                "expected channel-scoped Mihomo Stable status message, got: {msg}"
+            );
+        }
+    }
+
+    let _ = handle.cmd_tx.send(CoreCommand::Shutdown);
+    let mut done_rx = handle.shutdown_done_rx.clone();
+    let _ = tokio::time::timeout(Duration::from_secs(3), done_rx.wait_for(|d| *d)).await;
+}

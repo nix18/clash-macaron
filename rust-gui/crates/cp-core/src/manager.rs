@@ -196,6 +196,288 @@ pub(crate) fn locate_core_binary_app_dirs_only(
     locate_core_binary_in_dirs(variant, &candidate_dirs)
 }
 
+/// Searches ONLY bundled sidecar directories adjacent to the executable (excluding
+/// `<data_dir>/cores`) for the exact primary binary of `variant` with NO fallback to `mihomo`.
+/// Returns `None` for `CoreVariant::MihomoSpecific`.
+pub(crate) fn locate_bundled_sidecar_binary(
+    data_dir: &Path,
+    variant: CoreVariant,
+) -> Option<PathBuf> {
+    if variant == CoreVariant::MihomoSpecific {
+        return None;
+    }
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(Path::parent);
+    let cores_dir = dirs::cores_dir(data_dir);
+    let primary_name = binary_filename(variant.executable_stem());
+    for dir in collect_privileged_sidecar_candidate_dirs(exe_dir, data_dir) {
+        if dir == cores_dir {
+            continue;
+        }
+        let candidate = dir.join(&primary_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Decides whether a bundled sidecar binary of the same `variant` is strictly newer than a
+/// user-installed binary in `<data_dir>/cores`, honoring explicit historical pins and Clash RS
+/// repo source selection.
+pub(crate) fn should_prefer_bundled_sidecar_over_user_core(
+    variant: CoreVariant,
+    clash_rs_source: cp_types::ClashRsRepoSource,
+    clash_rs_pinned: bool,
+    user_ver: &str,
+    sidecar_ver: &str,
+    app_upgraded: bool,
+    sidecar_newer_mtime: bool,
+) -> bool {
+    match variant {
+        CoreVariant::MihomoSpecific => false,
+        CoreVariant::ClashRs => {
+            if clash_rs_pinned || clash_rs_source != cp_types::ClashRsRepoSource::Fork {
+                return false;
+            }
+            cp_types::compare_core_version_tuple(user_ver, sidecar_ver)
+                == Some(std::cmp::Ordering::Less)
+        }
+        CoreVariant::Mihomo => {
+            cp_types::compare_core_version_tuple(user_ver, sidecar_ver)
+                == Some(std::cmp::Ordering::Less)
+        }
+        CoreVariant::MihomoAlpha | CoreVariant::MihomoSmart => {
+            if let Some(ord) = cp_types::compare_core_version_tuple(user_ver, sidecar_ver) {
+                return ord == std::cmp::Ordering::Less;
+            }
+            let user_norm = cp_types::normalize_core_version(user_ver);
+            let sidecar_norm = cp_types::normalize_core_version(sidecar_ver);
+            if user_norm.is_empty()
+                || user_norm == "unknown"
+                || sidecar_norm.is_empty()
+                || sidecar_norm == "unknown"
+            {
+                return false;
+            }
+            app_upgraded
+                && !cp_types::core_versions_match(user_ver, sidecar_ver)
+                && sidecar_newer_mtime
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SidecarReconcileOutcome {
+    pub user_version: String,
+    pub sidecar_version: String,
+    pub sidecar_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingSidecarReconcile {
+    pub user_path: PathBuf,
+    pub sidecar_path: PathBuf,
+    pub user_version: String,
+    pub sidecar_version: String,
+}
+
+/// Best-effort cleanup of orphaned `<stem>.stale.<pid>` files left behind in `<data_dir>/cores`
+/// when retiring a previously running Windows executable. Never follows symlinks.
+pub fn cleanup_stale_user_cores(data_dir: &Path) {
+    let cores_dir = dirs::cores_dir(data_dir);
+    let Ok(entries) = fs::read_dir(&cores_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains(".stale.") {
+            continue;
+        }
+        let path = entry.path();
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+pub(crate) async fn probe_newer_bundled_sidecar_paths(
+    user_path: &Path,
+    sidecar_path: &Path,
+    variant: CoreVariant,
+    clash_rs_source: cp_types::ClashRsRepoSource,
+    clash_rs_pinned: bool,
+    app_upgraded: bool,
+) -> Option<PendingSidecarReconcile> {
+    if variant == CoreVariant::MihomoSpecific {
+        return None;
+    }
+    if variant == CoreVariant::ClashRs
+        && (clash_rs_pinned || clash_rs_source != cp_types::ClashRsRepoSource::Fork)
+    {
+        return None;
+    }
+    if !user_path.is_file() || !sidecar_path.is_file() {
+        return None;
+    }
+    let same_path = match (fs::canonicalize(user_path), fs::canonicalize(sidecar_path)) {
+        (Ok(u), Ok(s)) => u == s,
+        _ => user_path == sidecar_path,
+    };
+    if same_path {
+        return None;
+    }
+
+    let (user_probe, sidecar_probe) = tokio::join!(
+        crate::updater::smoke_test_core_binary(user_path),
+        crate::updater::smoke_test_core_binary(sidecar_path),
+    );
+    let (Ok(user_ver), Ok(sidecar_ver)) = (user_probe, sidecar_probe) else {
+        return None;
+    };
+
+    let sidecar_newer_mtime = match (
+        fs::metadata(sidecar_path).and_then(|m| m.modified()),
+        fs::metadata(user_path).and_then(|m| m.modified()),
+    ) {
+        (Ok(s_mtime), Ok(u_mtime)) => s_mtime > u_mtime,
+        _ => false,
+    };
+
+    if !should_prefer_bundled_sidecar_over_user_core(
+        variant,
+        clash_rs_source,
+        clash_rs_pinned,
+        &user_ver,
+        &sidecar_ver,
+        app_upgraded,
+        sidecar_newer_mtime,
+    ) {
+        return None;
+    }
+
+    Some(PendingSidecarReconcile {
+        user_path: user_path.to_path_buf(),
+        sidecar_path: sidecar_path.to_path_buf(),
+        user_version: cp_types::normalize_core_version(&user_ver),
+        sidecar_version: cp_types::normalize_core_version(&sidecar_ver),
+    })
+}
+
+pub(crate) fn commit_sidecar_reconcile(
+    pending: PendingSidecarReconcile,
+) -> Option<SidecarReconcileOutcome> {
+    let user_path = &pending.user_path;
+    if let Err(remove_err) = fs::remove_file(user_path) {
+        let mut stale_os = user_path.as_os_str().to_os_string();
+        stale_os.push(format!(".stale.{}", std::process::id()));
+        let stale_path = PathBuf::from(stale_os);
+        let _ = fs::remove_file(&stale_path);
+        match fs::rename(user_path, &stale_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&stale_path);
+            }
+            Err(rename_err) => {
+                tracing::warn!(
+                    user_path = %user_path.display(),
+                    remove_error = %remove_err,
+                    rename_error = %rename_err,
+                    "failed to retire older user core binary in favor of bundled sidecar"
+                );
+                return None;
+            }
+        }
+    }
+
+    if !user_path.exists() {
+        Some(SidecarReconcileOutcome {
+            user_version: pending.user_version,
+            sidecar_version: pending.sidecar_version,
+            sidecar_path: pending.sidecar_path,
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn reconcile_user_core_with_sidecar_paths(
+    user_path: &Path,
+    sidecar_path: &Path,
+    variant: CoreVariant,
+    clash_rs_source: cp_types::ClashRsRepoSource,
+    clash_rs_pinned: bool,
+    app_upgraded: bool,
+) -> Option<SidecarReconcileOutcome> {
+    let pending = probe_newer_bundled_sidecar_paths(
+        user_path,
+        sidecar_path,
+        variant,
+        clash_rs_source,
+        clash_rs_pinned,
+        app_upgraded,
+    )
+    .await?;
+    commit_sidecar_reconcile(pending)
+}
+
+/// Probes whether the bundled sidecar for `variant` is strictly newer than `<data_dir>/cores/<stem>`
+/// without modifying disk yet.
+pub(crate) async fn probe_newer_bundled_sidecar(
+    data_dir: &Path,
+    variant: CoreVariant,
+    clash_rs_source: cp_types::ClashRsRepoSource,
+    clash_rs_pinned: bool,
+    app_upgraded: bool,
+) -> Option<PendingSidecarReconcile> {
+    if variant == CoreVariant::MihomoSpecific {
+        return None;
+    }
+    if variant == CoreVariant::ClashRs
+        && (clash_rs_pinned || clash_rs_source != cp_types::ClashRsRepoSource::Fork)
+    {
+        return None;
+    }
+    let user_path = dirs::cores_dir(data_dir).join(binary_filename(variant.executable_stem()));
+    if !user_path.is_file() {
+        return None;
+    }
+    let sidecar_path = locate_bundled_sidecar_binary(data_dir, variant)?;
+    probe_newer_bundled_sidecar_paths(
+        &user_path,
+        &sidecar_path,
+        variant,
+        clash_rs_source,
+        clash_rs_pinned,
+        app_upgraded,
+    )
+    .await
+}
+
+/// Compares a user-installed core binary in `<data_dir>/cores` against the bundled sidecar of the
+/// same `variant`; if the bundled sidecar is strictly newer (and not overridden by a user pin or
+/// non-Fork Clash RS source), retires the stale user binary so the bundled sidecar is launched.
+pub async fn reconcile_user_core_with_newer_sidecar(
+    data_dir: &Path,
+    variant: CoreVariant,
+    clash_rs_source: cp_types::ClashRsRepoSource,
+    clash_rs_pinned: bool,
+    app_upgraded: bool,
+) -> Option<SidecarReconcileOutcome> {
+    let pending = probe_newer_bundled_sidecar(
+        data_dir,
+        variant,
+        clash_rs_source,
+        clash_rs_pinned,
+        app_upgraded,
+    )
+    .await?;
+    commit_sidecar_reconcile(pending)
+}
+
 fn parent_dir_or_cores(data_dir: &Path, bin: Option<PathBuf>) -> PathBuf {
     bin.and_then(|p| {
         p.parent()
@@ -1120,6 +1402,18 @@ impl CoreProcessManager {
         }
     }
 
+    /// Reclaims and immediately stops a previously detached own core so a newer bundled sidecar
+    /// can cleanly replace a locked `<data_dir>/cores/<stem>` binary and launch fresh.
+    pub(crate) async fn stop_detached_core_if_alive(&mut self, data_dir: &Path) -> bool {
+        if let Some((client, _version, marker)) = try_reclaim_detached_core(data_dir).await {
+            self.adopt_reclaimed_detached(client, marker);
+            self.stop_managed().await;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Connects to a previously detached own core (`<data_dir>/work/detached-core.json`), attaches
     /// to an existing external Mihomo instance if `allow_attach` is true, or spawns a managed process.
     pub async fn connect_or_start(
@@ -1671,5 +1965,293 @@ mod tests {
                 ..base
             }
         ));
+    }
+
+    #[test]
+    fn should_prefer_bundled_sidecar_decision_matrix() {
+        use cp_types::ClashRsRepoSource;
+
+        // 1. Mihomo Stable: strictly newer numeric tuple wins regardless of `app_upgraded`
+        assert!(should_prefer_bundled_sidecar_over_user_core(
+            CoreVariant::Mihomo,
+            ClashRsRepoSource::Fork,
+            false,
+            "Mihomo Meta v1.19.1",
+            "Mihomo Meta v1.19.3",
+            false,
+            false
+        ));
+        // Equal or older sidecar never overrides user binary
+        assert!(!should_prefer_bundled_sidecar_over_user_core(
+            CoreVariant::Mihomo,
+            ClashRsRepoSource::Fork,
+            false,
+            "Mihomo Meta v1.19.3",
+            "Mihomo Meta v1.19.3",
+            true,
+            true
+        ));
+        assert!(!should_prefer_bundled_sidecar_over_user_core(
+            CoreVariant::Mihomo,
+            ClashRsRepoSource::Fork,
+            false,
+            "Mihomo Meta v1.19.5",
+            "Mihomo Meta v1.19.3",
+            true,
+            true
+        ));
+
+        // 2. MihomoSpecific: never overridden
+        assert!(!should_prefer_bundled_sidecar_over_user_core(
+            CoreVariant::MihomoSpecific,
+            ClashRsRepoSource::Fork,
+            false,
+            "v1.18.0",
+            "v1.19.9",
+            true,
+            true
+        ));
+
+        // 3. ClashRs: only Fork + unpinned + strictly newer numeric tuple
+        assert!(should_prefer_bundled_sidecar_over_user_core(
+            CoreVariant::ClashRs,
+            ClashRsRepoSource::Fork,
+            false,
+            "clash-rs 0.13.0.3",
+            "clash-rs 0.13.0.4",
+            false,
+            false
+        ));
+        assert!(!should_prefer_bundled_sidecar_over_user_core(
+            CoreVariant::ClashRs,
+            ClashRsRepoSource::Fork,
+            false,
+            "clash-rs 0.13.0.4",
+            "clash-rs 0.13.0.4",
+            true,
+            true
+        ));
+        assert!(!should_prefer_bundled_sidecar_over_user_core(
+            CoreVariant::ClashRs,
+            ClashRsRepoSource::Fork,
+            false,
+            "clash-rs 0.13.0.5",
+            "clash-rs 0.13.0.4",
+            true,
+            true
+        ));
+        // Pinned Clash RS must NEVER be overridden
+        assert!(!should_prefer_bundled_sidecar_over_user_core(
+            CoreVariant::ClashRs,
+            ClashRsRepoSource::Fork,
+            true,
+            "clash-rs 0.13.0.1",
+            "clash-rs 0.13.0.4",
+            true,
+            true
+        ));
+        // Official Clash RS source must NEVER be overridden by bundled Fork sidecar
+        assert!(!should_prefer_bundled_sidecar_over_user_core(
+            CoreVariant::ClashRs,
+            ClashRsRepoSource::Official,
+            false,
+            "clash-rs 0.12.2",
+            "clash-rs 0.13.0.4",
+            true,
+            true
+        ));
+
+        // 4. MihomoAlpha / MihomoSmart: numeric tuple if parseable, else `app_upgraded && diff && newer_mtime`
+        for variant in [CoreVariant::MihomoAlpha, CoreVariant::MihomoSmart] {
+            assert!(should_prefer_bundled_sidecar_over_user_core(
+                variant,
+                ClashRsRepoSource::Fork,
+                false,
+                "Mihomo Meta v1.19.1",
+                "Mihomo Meta v1.19.2",
+                false,
+                false
+            ));
+            assert!(should_prefer_bundled_sidecar_over_user_core(
+                variant,
+                ClashRsRepoSource::Fork,
+                false,
+                "Mihomo Meta alpha-d46a8e8",
+                "Mihomo Meta alpha-f9012bc",
+                true,
+                true
+            ));
+            assert!(!should_prefer_bundled_sidecar_over_user_core(
+                variant,
+                ClashRsRepoSource::Fork,
+                false,
+                "Mihomo Meta alpha-d46a8e8",
+                "Mihomo Meta alpha-f9012bc",
+                false,
+                true
+            ));
+            assert!(!should_prefer_bundled_sidecar_over_user_core(
+                variant,
+                ClashRsRepoSource::Fork,
+                false,
+                "Mihomo Meta alpha-d46a8e8",
+                "Mihomo Meta alpha-f9012bc",
+                true,
+                false
+            ));
+            assert!(!should_prefer_bundled_sidecar_over_user_core(
+                variant,
+                ClashRsRepoSource::Fork,
+                false,
+                "Mihomo Meta alpha-d46a8e8",
+                "Mihomo Meta alpha-d46a8e8",
+                true,
+                true
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_user_core_with_sidecar_paths_retires_stale_and_respects_guards() {
+        use cp_types::ClashRsRepoSource;
+
+        let seq = MGR_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("cp_mgr_reconcile_{}_{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cores_dir = root.join("cores");
+        let sidecar_dir = root.join("sidecar");
+        fs::create_dir_all(&cores_dir).unwrap();
+        fs::create_dir_all(&sidecar_dir).unwrap();
+
+        let write_fake_bin = |path: &Path, version_line: &str| {
+            #[cfg(windows)]
+            {
+                fs::write(path, format!("@echo off\r\necho {version_line}\r\n")).unwrap();
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::write(path, format!("#!/bin/sh\necho \"{version_line}\"\n")).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+
+        let script_ext = if cfg!(windows) { ".cmd" } else { "" };
+
+        // 1. Older user Mihomo is retired when bundled sidecar is strictly newer
+        let user_mihomo = cores_dir.join(format!("mihomo{script_ext}"));
+        let sidecar_mihomo = sidecar_dir.join(format!("mihomo{script_ext}"));
+        write_fake_bin(&user_mihomo, "Mihomo Meta v1.19.1");
+        write_fake_bin(&sidecar_mihomo, "Mihomo Meta v1.19.3");
+
+        let outcome = reconcile_user_core_with_sidecar_paths(
+            &user_mihomo,
+            &sidecar_mihomo,
+            CoreVariant::Mihomo,
+            ClashRsRepoSource::Fork,
+            false,
+            false,
+        )
+        .await
+        .expect("expected older user binary to be retired");
+        assert_eq!(outcome.user_version, "1.19.1");
+        assert_eq!(outcome.sidecar_version, "1.19.3");
+        assert_eq!(outcome.sidecar_path, sidecar_mihomo);
+        assert!(
+            !user_mihomo.exists(),
+            "stale user binary must be removed after reconciliation"
+        );
+        assert!(
+            sidecar_mihomo.exists(),
+            "bundled sidecar must remain intact"
+        );
+
+        // 2. Newer user binary must NOT be removed
+        let user_newer = cores_dir.join(format!("mihomo-newer{script_ext}"));
+        write_fake_bin(&user_newer, "Mihomo Meta v1.19.9");
+        assert!(reconcile_user_core_with_sidecar_paths(
+            &user_newer,
+            &sidecar_mihomo,
+            CoreVariant::Mihomo,
+            ClashRsRepoSource::Fork,
+            false,
+            true,
+        )
+        .await
+        .is_none());
+        assert!(user_newer.exists(), "newer user binary must be preserved");
+
+        // 3. Pinned or Official Clash RS must NOT be removed even when sidecar is newer
+        let user_crs = cores_dir.join(format!("clash-rs{script_ext}"));
+        let sidecar_crs = sidecar_dir.join(format!("clash-rs{script_ext}"));
+        write_fake_bin(&user_crs, "clash-rs 0.13.0.2");
+        write_fake_bin(&sidecar_crs, "clash-rs 0.13.0.4");
+
+        assert!(reconcile_user_core_with_sidecar_paths(
+            &user_crs,
+            &sidecar_crs,
+            CoreVariant::ClashRs,
+            ClashRsRepoSource::Fork,
+            true,
+            true,
+        )
+        .await
+        .is_none());
+        assert!(user_crs.exists(), "pinned Clash RS must be preserved");
+
+        assert!(reconcile_user_core_with_sidecar_paths(
+            &user_crs,
+            &sidecar_crs,
+            CoreVariant::ClashRs,
+            ClashRsRepoSource::Official,
+            false,
+            true,
+        )
+        .await
+        .is_none());
+        assert!(
+            user_crs.exists(),
+            "Official source Clash RS must be preserved"
+        );
+
+        // 4. Unpinned Fork Clash RS older than sidecar IS retired
+        let crs_outcome = reconcile_user_core_with_sidecar_paths(
+            &user_crs,
+            &sidecar_crs,
+            CoreVariant::ClashRs,
+            ClashRsRepoSource::Fork,
+            false,
+            true,
+        )
+        .await
+        .expect("unpinned Fork Clash RS older than sidecar should retire");
+        assert_eq!(crs_outcome.user_version, "0.13.0.2");
+        assert_eq!(crs_outcome.sidecar_version, "0.13.0.4");
+        assert!(!user_crs.exists());
+
+        // 5. Same canonical path must be ignored
+        assert!(reconcile_user_core_with_sidecar_paths(
+            &sidecar_crs,
+            &sidecar_crs,
+            CoreVariant::ClashRs,
+            ClashRsRepoSource::Fork,
+            false,
+            true,
+        )
+        .await
+        .is_none());
+        assert!(sidecar_crs.exists());
+
+        // 6. cleanup_stale_user_cores removes `.stale.` files while keeping real cores intact
+        let stale_file = cores_dir.join("clash-rs.exe.stale.99999");
+        fs::write(&stale_file, b"stale").unwrap();
+        let active_file = cores_dir.join("mihomo.exe");
+        fs::write(&active_file, b"active").unwrap();
+        cleanup_stale_user_cores(&root);
+        assert!(!stale_file.exists(), "stale core file must be cleaned up");
+        assert!(active_file.exists(), "normal core file must remain intact");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

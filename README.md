@@ -86,7 +86,7 @@ Clash Macaron 是 [mihomo-party-org/clash-party](https://github.com/mihomo-party
 
 ### 更新、托盘与内存占用
 
-- **内核版本管理**：支持检查 Stable / Clash RS / Alpha / Smart 更新、Mihomo 在线升级，或拉取 `MetaCubeX/mihomo` 历史版本进行 `-v` 校验后原子切换；Clash RS 支持在 `nix18/clash-rs`（默认，含自定义路径 DoH、零端口兼容与 Windows 纯 IPv4 网卡 TUN 修复）与官方 `oxi-proxy/clash-rs` 发布源间切换，通过直连 GitHub 校验 `SHA256SUMS` 更新/重装，所有内核切换与更新失败均自动回滚。
+- **内核版本管理**：采用 4 通道统一视图（`Mihomo 稳定版` / `Mihomo Alpha` / `Mihomo Smart` / `Clash RS`），支持按当前通道独立检查版本（零跨 tab 状态残留）、应用升级后首次启动自动选用更新的内置 `sidecar` 内核（保持所选内核类型不变，不覆盖已锁定历史版本）；支持 Mihomo 在线升级与 `MetaCubeX/mihomo` 历史版本安装，以及 Clash RS 在 `nix18/clash-rs`（默认，含自定义路径 DoH、零端口兼容与 Windows 纯 IPv4 网卡 TUN 修复）与官方 `oxi-proxy/clash-rs` 双源间切换并拉取安装任意历史版本（优先直连校验 `SHA256SUMS` 与 GitHub API 资产摘要 + `-v` 冒烟校验），所有内核切换与更新失败均自动回滚。
 - **应用自更新**：从 `nix18/clash-macaron` 拉取 `latest-rust.yml`，支持启动检查与定时检查（默认每小时一次，可切换 6 小时 / 每天 / 每周 / 永不检查）、侧栏 Logo 旁纯矢量检查更新按钮与更新日志弹窗（严格自适应窗口宽度并支持分离为独立可调整大小窗口，提供立即更新 / 跳过 / 忽略该版本）；下载支持本地代理与镜像回退，执行本地哈希、清单与 `.sha256` 三方校验，Windows 安装版支持 NSIS 静默升级重启。
 - **托盘与后台休眠**：Windows 使用按需创建/销毁的原生 Win32 `HMENU` 托盘菜单；macOS 提供适配深浅菜单栏的 `iconTemplate.png` 并支持点击 Dock 图标唤醒主窗口；支持跨平台开机自启（Windows 任务计划程序 / 注册表、macOS `LaunchAgents`、Linux XDG `autostart`）。关闭主窗口至托盘后暂停重型采集并裁剪工作集，后台驻留内存约 `4–6 MB`。
 

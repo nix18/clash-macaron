@@ -4,6 +4,7 @@ use cp_types::{ClashRsRepoSource, CoreVariant, FourPartVersion};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -32,6 +33,20 @@ pub fn clash_rs_latest_api_url(source: ClashRsRepoSource) -> String {
     )
 }
 
+pub fn clash_rs_releases_api_url(source: ClashRsRepoSource) -> String {
+    format!(
+        "https://api.github.com/repos/{}/releases?per_page=30",
+        source.repo_slug()
+    )
+}
+
+pub fn clash_rs_release_by_tag_api_url(source: ClashRsRepoSource, encoded_tag: &str) -> String {
+    format!(
+        "https://api.github.com/repos/{}/releases/tags/{encoded_tag}",
+        source.repo_slug()
+    )
+}
+
 pub fn clash_rs_version_url(source: ClashRsRepoSource) -> String {
     format!(
         "https://github.com/{}/releases/latest/download/version.txt",
@@ -55,6 +70,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 type TagsCacheSlot = Mutex<Option<(Instant, Vec<String>)>>;
 static MIHOMO_TAGS_CACHE: OnceLock<TagsCacheSlot> = OnceLock::new();
+type ClashRsTagsCacheSlot = Mutex<HashMap<&'static str, (Instant, Vec<String>)>>;
+static CLASH_RS_TAGS_CACHE: OnceLock<ClashRsTagsCacheSlot> = OnceLock::new();
 
 #[derive(Debug, Clone, Default)]
 pub struct UpdaterNetworkConfig {
@@ -135,6 +152,24 @@ struct GitHubReleaseMeta {
 struct GitHubTagItem {
     #[serde(default)]
     name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseAssetItem {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseListItem {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAssetItem>,
 }
 
 fn normalize_proxy_prefix(raw: &str) -> Option<String> {
@@ -307,12 +342,19 @@ async fn fetch_text_with_fallback(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("无法连接到 {raw_url}")))
 }
 
-async fn download_bytes_with_fallback(
+async fn download_bytes_with_options(
     raw_url: &str,
     net: &UpdaterNetworkConfig,
+    use_github_mirrors: bool,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    let attempts = build_request_attempts(raw_url, net, true, Duration::from_secs(10), timeout)?;
+    let attempts = build_request_attempts(
+        raw_url,
+        net,
+        use_github_mirrors,
+        Duration::from_secs(10),
+        timeout,
+    )?;
     let mut last_err = None;
 
     for (client, url) in attempts {
@@ -371,6 +413,14 @@ async fn download_bytes_with_fallback(
     }
 
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("无法下载 {raw_url}")))
+}
+
+async fn download_bytes_with_fallback(
+    raw_url: &str,
+    net: &UpdaterNetworkConfig,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    download_bytes_with_options(raw_url, net, true, timeout).await
 }
 
 async fn download_file_streaming_with_fallback<F>(
@@ -779,16 +829,162 @@ pub fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Result<S
     found.with_context(|| format!("未在 SHA256SUMS 中找到 {target} 的校验摘要"))
 }
 
-/// Checks whether the installed Clash RS binary already matches the latest release from `source`,
-/// returning `ClashRsStageOutcome::AlreadyLatest` without downloading when up to date. Otherwise
-/// invokes `on_download_start(&safe_tag)`, downloads the release binary, verifies its SHA-256 in
-/// memory against `SHA256SUMS` pinned to `{safe_tag}` fetched directly from GitHub (no third-party
-/// mirror trust for checksum metadata), writes to a unique non-symlink temp file, sets `0o755` on
-/// Unix, and smoke-tests `-v`.
-pub async fn stage_clash_rs_core_checked<F>(
+/// Parses a GitHub Release asset digest string of the form `"sha256:<64-hex>"`
+/// (trimmed, case-insensitive) into a lowercase 64-character hex string.
+pub fn parse_github_asset_sha256_digest(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let prefix = trimmed.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("sha256:") {
+        return None;
+    }
+    let hex = trimmed.get(7..)?;
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Parses a GitHub Releases API JSON array into validated, deduplicated Clash RS release tags
+/// in release order, skipping drafts and releases whose asset list lacks `expected_asset_name`.
+pub(crate) fn parse_clash_rs_release_tags_json(
+    raw_json: &str,
+    expected_asset_name: &str,
+) -> Result<Vec<String>> {
+    let releases: Vec<GitHubReleaseListItem> =
+        serde_json::from_str(raw_json).context("解析 GitHub Releases API JSON 响应失败")?;
+    let mut tags = Vec::new();
+    for rel in releases {
+        if rel.draft {
+            continue;
+        }
+        if !rel.assets.iter().any(|a| a.name == expected_asset_name) {
+            continue;
+        }
+        if let Ok(clean_tag) = validate_clash_rs_tag(&rel.tag_name) {
+            if !tags.contains(&clean_tag) {
+                tags.push(clean_tag);
+            }
+        }
+    }
+    Ok(tags)
+}
+
+pub(crate) fn parse_clash_rs_release_asset_sha256_json(
+    raw_json: &str,
+    expected_asset_name: &str,
+) -> Option<String> {
+    let rel: GitHubReleaseListItem = serde_json::from_str(raw_json).ok()?;
+    rel.assets
+        .iter()
+        .find(|a| a.name == expected_asset_name)
+        .and_then(|a| a.digest.as_deref())
+        .and_then(parse_github_asset_sha256_digest)
+}
+
+/// Fetches published Clash RS release tags for `source` matching the current platform asset,
+/// with a 5-minute in-memory cache per source.
+pub async fn fetch_clash_rs_tags(
+    net: &UpdaterNetworkConfig,
+    source: ClashRsRepoSource,
+    force_refresh: bool,
+) -> Result<Vec<String>> {
+    let cache = CLASH_RS_TAGS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if !force_refresh {
+        let guard = cache.lock();
+        if let Some((fetched_at, tags)) = guard.get(source.as_str()) {
+            if fetched_at.elapsed() < TAGS_CACHE_TTL && !tags.is_empty() {
+                return Ok(tags.clone());
+            }
+        }
+    }
+
+    let asset_name = clash_rs_release_asset_name(std::env::consts::OS, std::env::consts::ARCH)?;
+    let api_url = clash_rs_releases_api_url(source);
+    let raw_json = fetch_text_with_fallback(
+        &api_url,
+        net,
+        false,
+        Some("application/vnd.github+json"),
+        Duration::from_secs(20),
+    )
+    .await
+    .with_context(|| format!("获取 {} 历史版本标签失败", source.repo_slug()))?;
+
+    let tags = parse_clash_rs_release_tags_json(&raw_json, asset_name)?;
+    if tags.is_empty() {
+        anyhow::bail!(
+            "未在 {} 仓库中发现适用于当前平台的可用版本标签",
+            source.repo_slug()
+        );
+    }
+
+    cache
+        .lock()
+        .insert(source.as_str(), (Instant::now(), tags.clone()));
+    Ok(tags)
+}
+
+async fn resolve_clash_rs_tag_sha256(
+    net: &UpdaterNetworkConfig,
+    source: ClashRsRepoSource,
+    safe_tag: &str,
+    asset_name: &str,
+    require_checksum: bool,
+) -> Result<Option<String>> {
+    let encoded_tag = encode_clash_rs_tag_path_segment(safe_tag);
+    let download_base = clash_rs_download_base_url(source);
+    let pinned_sums_url = format!("{download_base}/{encoded_tag}/SHA256SUMS");
+
+    match fetch_text_with_fallback(&pinned_sums_url, net, false, None, Duration::from_secs(15))
+        .await
+    {
+        Ok(sums_text) => {
+            let digest = parse_sha256sums_for_asset(&sums_text, asset_name)?;
+            Ok(Some(digest))
+        }
+        Err(sums_err) => {
+            if require_checksum {
+                return Err(sums_err).with_context(|| {
+                    format!(
+                        "直连 GitHub 拉取 {} 固定版本 SHA256SUMS 失败",
+                        source.repo_slug()
+                    )
+                });
+            }
+            let tag_api_url = clash_rs_release_by_tag_api_url(source, &encoded_tag);
+            if let Ok(json_text) = fetch_text_with_fallback(
+                &tag_api_url,
+                net,
+                false,
+                Some("application/vnd.github+json"),
+                Duration::from_secs(15),
+            )
+            .await
+            {
+                if let Some(digest) =
+                    parse_clash_rs_release_asset_sha256_json(&json_text, asset_name)
+                {
+                    return Ok(Some(digest));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Checks whether the installed Clash RS binary already matches `explicit_tag` (or the latest
+/// release when `explicit_tag` is `None`) from `source`, returning
+/// `ClashRsStageOutcome::AlreadyLatest` without downloading when up to date. Otherwise invokes
+/// `on_download_start(&safe_tag)`, downloads the release binary, verifies its SHA-256 in memory
+/// against `SHA256SUMS` (or GitHub API asset `digest` for historical tags lacking `SHA256SUMS`,
+/// falling back to direct-from-GitHub-only download without third-party mirrors when no digest is
+/// published), writes to a unique non-symlink temp file, sets `0o755` on Unix, and smoke-tests `-v`.
+pub async fn stage_clash_rs_core_tag_checked<F>(
     data_dir: &Path,
     net: &UpdaterNetworkConfig,
     source: ClashRsRepoSource,
+    explicit_tag: Option<&str>,
     active_clash_rs_version: Option<&str>,
     on_download_start: F,
 ) -> Result<ClashRsStageOutcome>
@@ -797,93 +993,137 @@ where
 {
     let asset_name = clash_rs_release_asset_name(std::env::consts::OS, std::env::consts::ARCH)?;
     // Resolve the authoritative release tag directly from GitHub (local proxy allowed, third-party
-    // mirrors skipped) and pin SHA256SUMS + binary download to that exact tag so `latest` nightly
+    // mirrors skipped) and pin checksum + binary download to that exact tag so `latest` nightly
     // releases and version tags cannot skew across releases.
-    let safe_tag = resolve_clash_rs_latest_tag(net, source).await?;
+    let (safe_tag, expected_sha_opt) = match explicit_tag {
+        Some(raw) => {
+            let tag = validate_clash_rs_tag(raw)?;
+            let sha = resolve_clash_rs_tag_sha256(net, source, &tag, asset_name, false).await?;
+            (tag, sha)
+        }
+        None => {
+            let tag = resolve_clash_rs_latest_tag(net, source).await?;
+            let sha = resolve_clash_rs_tag_sha256(net, source, &tag, asset_name, true).await?;
+            (tag, sha)
+        }
+    };
     let encoded_tag = encode_clash_rs_tag_path_segment(&safe_tag);
     let download_base = clash_rs_download_base_url(source);
-    let pinned_sums_url = format!("{download_base}/{encoded_tag}/SHA256SUMS");
-    let sums_text =
-        fetch_text_with_fallback(&pinned_sums_url, net, false, None, Duration::from_secs(15))
+
+    if let Some(ref expected_sha256) = expected_sha_opt {
+        if let Some(existing_bin) =
+            crate::manager::locate_core_binary_app_dirs_only(data_dir, CoreVariant::ClashRs)
+        {
+            let existing_for_hash = existing_bin.clone();
+            let local_sha256 = tokio::task::spawn_blocking(move || {
+                compute_file_sha256_hex(&existing_for_hash).ok()
+            })
             .await
-            .with_context(|| {
-                format!(
-                    "直连 GitHub 拉取 {} 固定版本 SHA256SUMS 失败",
-                    source.repo_slug()
-                )
-            })?;
-    let expected_sha256 = parse_sha256sums_for_asset(&sums_text, asset_name)?;
+            .ok()
+            .flatten();
 
-    if let Some(existing_bin) =
-        crate::manager::locate_core_binary_app_dirs_only(data_dir, CoreVariant::ClashRs)
-    {
-        let existing_for_hash = existing_bin.clone();
-        let local_sha256 =
-            tokio::task::spawn_blocking(move || compute_file_sha256_hex(&existing_for_hash).ok())
-                .await
-                .ok()
-                .flatten();
+            let active_ver = active_clash_rs_version
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("unknown"))
+                .map(str::to_string);
+            // Only permit macOS version-string fallback for the ad-hoc codesigned bundled Fork
+            // sidecar (or an identical copy). Never bypass SHA-256 comparison for Official source
+            // so Fork <-> Official switches on matching version tags (e.g. `v0.13.0`) always install
+            // the target repository's binary.
+            let allow_ver_fallback = if cfg!(target_os = "macos")
+                && source == ClashRsRepoSource::Fork
+            {
+                crate::manager::locate_bundled_sidecar_binary(data_dir, CoreVariant::ClashRs)
+                    .is_some_and(|bundled| {
+                        let same_path =
+                            match (fs::canonicalize(&existing_bin), fs::canonicalize(&bundled)) {
+                                (Ok(a), Ok(b)) => a == b,
+                                _ => existing_bin == bundled,
+                            };
+                        if same_path {
+                            true
+                        } else if let Some(ref lsha) = local_sha256 {
+                            compute_file_sha256_hex(&bundled)
+                                .is_ok_and(|bsha| bsha.eq_ignore_ascii_case(lsha))
+                        } else {
+                            false
+                        }
+                    })
+            } else {
+                false
+            };
 
-        let active_ver = active_clash_rs_version
-            .map(str::trim)
-            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("unknown"))
-            .map(str::to_string);
-        let allow_ver_fallback = cfg!(target_os = "macos");
+            let sha_matches = local_sha256
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(expected_sha256));
 
-        let sha_matches = local_sha256
-            .as_deref()
-            .is_some_and(|h| h.eq_ignore_ascii_case(&expected_sha256));
-
-        let local_ver = if sha_matches {
-            if active_ver.is_some() {
-                active_ver
-            } else if safe_tag.eq_ignore_ascii_case("latest") {
+            let local_ver = if sha_matches {
+                if active_ver.is_some() {
+                    active_ver
+                } else if safe_tag.eq_ignore_ascii_case("latest") {
+                    smoke_test_core_binary(&existing_bin).await.ok()
+                } else {
+                    Some(safe_tag.clone())
+                }
+            } else if allow_ver_fallback
+                && !safe_tag.eq_ignore_ascii_case("latest")
+                && active_ver.is_none()
+            {
                 smoke_test_core_binary(&existing_bin).await.ok()
             } else {
-                Some(safe_tag.clone())
-            }
-        } else if allow_ver_fallback
-            && !safe_tag.eq_ignore_ascii_case("latest")
-            && active_ver.is_none()
-        {
-            smoke_test_core_binary(&existing_bin).await.ok()
-        } else {
-            active_ver
-        };
+                active_ver
+            };
 
-        if is_installed_clash_rs_already_latest(
-            local_sha256.as_deref(),
-            &expected_sha256,
-            local_ver.as_deref(),
-            &safe_tag,
-            allow_ver_fallback,
-        ) {
-            let version = format_clash_rs_already_latest_version(local_ver.as_deref(), &safe_tag);
-            return Ok(ClashRsStageOutcome::AlreadyLatest {
-                tag: safe_tag,
-                version,
-            });
+            if is_installed_clash_rs_already_latest(
+                local_sha256.as_deref(),
+                expected_sha256,
+                local_ver.as_deref(),
+                &safe_tag,
+                allow_ver_fallback,
+            ) {
+                let version =
+                    format_clash_rs_already_latest_version(local_ver.as_deref(), &safe_tag);
+                return Ok(ClashRsStageOutcome::AlreadyLatest {
+                    tag: safe_tag,
+                    version,
+                });
+            }
         }
     }
 
     on_download_start(&safe_tag);
     let download_url = format!("{download_base}/{encoded_tag}/{asset_name}");
 
-    let bin_bytes =
-        download_bytes_with_fallback(&download_url, net, Duration::from_secs(180)).await?;
-    if bin_bytes.is_empty() {
-        anyhow::bail!("下载的 Clash RS 二进制为空");
-    }
-
-    // Verify digest directly in memory before creating or chmod'ing any file on disk.
-    let computed_sha256 = {
-        let mut hasher = Sha256::new();
-        hasher.update(&bin_bytes);
-        format!("{:x}", hasher.finalize())
+    let bin_bytes = if let Some(ref expected_sha256) = expected_sha_opt {
+        let bytes =
+            download_bytes_with_fallback(&download_url, net, Duration::from_secs(180)).await?;
+        if bytes.is_empty() {
+            anyhow::bail!("下载的 Clash RS 二进制为空");
+        }
+        // Verify digest directly in memory before creating or chmod'ing any file on disk.
+        let computed_sha256 = {
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            format!("{:x}", hasher.finalize())
+        };
+        if !computed_sha256.eq_ignore_ascii_case(expected_sha256) {
+            anyhow::bail!(
+                "Clash RS SHA-256 校验失败: 期望 {expected_sha256}，实际 {computed_sha256}"
+            );
+        }
+        bytes
+    } else {
+        // Historical release without `SHA256SUMS` or GitHub API digest: download directly from
+        // GitHub only (never third-party mirrors), enforcing `MAX_CORE_ARCHIVE_BYTES`, followed by
+        // mandatory `-v` smoke test before committing.
+        let bytes =
+            download_bytes_with_options(&download_url, net, false, Duration::from_secs(180))
+                .await?;
+        if bytes.is_empty() {
+            anyhow::bail!("下载的 Clash RS 二进制为空");
+        }
+        bytes
     };
-    if !computed_sha256.eq_ignore_ascii_case(&expected_sha256) {
-        anyhow::bail!("Clash RS SHA-256 校验失败: 期望 {expected_sha256}，实际 {computed_sha256}");
-    }
 
     let cores_dir = dirs::cores_dir(data_dir);
     fs::create_dir_all(&cores_dir)
@@ -958,6 +1198,33 @@ where
         backup_path,
         smoke_version,
     }))
+}
+
+/// Checks whether the installed Clash RS binary already matches the latest release from `source`,
+/// returning `ClashRsStageOutcome::AlreadyLatest` without downloading when up to date. Otherwise
+/// invokes `on_download_start(&safe_tag)`, downloads the release binary, verifies its SHA-256 in
+/// memory against `SHA256SUMS` pinned to `{safe_tag}` fetched directly from GitHub (no third-party
+/// mirror trust for checksum metadata), writes to a unique non-symlink temp file, sets `0o755` on
+/// Unix, and smoke-tests `-v`.
+pub async fn stage_clash_rs_core_checked<F>(
+    data_dir: &Path,
+    net: &UpdaterNetworkConfig,
+    source: ClashRsRepoSource,
+    active_clash_rs_version: Option<&str>,
+    on_download_start: F,
+) -> Result<ClashRsStageOutcome>
+where
+    F: FnOnce(&str) + Send,
+{
+    stage_clash_rs_core_tag_checked(
+        data_dir,
+        net,
+        source,
+        None,
+        active_clash_rs_version,
+        on_download_start,
+    )
+    .await
 }
 
 /// Convenience wrapper running [`stage_clash_rs_core_checked`] with default no-op progress callback.
@@ -1149,22 +1416,47 @@ fn extract_core_archive_to_file(archive_bytes: &[u8], is_zip: bool, tmp_path: &P
     }
 }
 
-async fn smoke_test_core_binary(bin_path: &Path) -> Result<String> {
-    let mut cmd = Command::new(bin_path);
-    #[cfg(windows)]
+fn is_transient_etxtbsy(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        err.raw_os_error() == Some(libc::ETXTBSY)
     }
-    cmd.kill_on_drop(true)
-        .arg("-v")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
 
-    let output = tokio::time::timeout(Duration::from_secs(8), cmd.output())
-        .await
-        .context("执行内核 -v 冒烟校验超时")?
-        .with_context(|| format!("执行内核冒烟校验失败: {}", bin_path.display()))?;
+pub(crate) async fn smoke_test_core_binary(bin_path: &Path) -> Result<String> {
+    let mut attempt = 0u8;
+    let output = loop {
+        let mut cmd = Command::new(bin_path);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.kill_on_drop(true)
+            .arg("-v")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        match tokio::time::timeout(Duration::from_secs(8), cmd.output())
+            .await
+            .context("执行内核 -v 冒烟校验超时")?
+        {
+            Ok(out) => break out,
+            Err(err) if is_transient_etxtbsy(&err) && attempt < 3 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(20 * u64::from(attempt))).await;
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("执行内核冒烟校验失败: {}", bin_path.display()));
+            }
+        }
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -2679,5 +2971,108 @@ files:
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clash_rs_release_tags_parser_digest_and_api_urls() {
+        assert_eq!(
+            clash_rs_releases_api_url(ClashRsRepoSource::Fork),
+            "https://api.github.com/repos/nix18/clash-rs/releases?per_page=30"
+        );
+        assert_eq!(
+            clash_rs_releases_api_url(ClashRsRepoSource::Official),
+            "https://api.github.com/repos/oxi-proxy/clash-rs/releases?per_page=30"
+        );
+        assert_eq!(
+            clash_rs_release_by_tag_api_url(ClashRsRepoSource::Fork, "v0.13.0.4"),
+            "https://api.github.com/repos/nix18/clash-rs/releases/tags/v0.13.0.4"
+        );
+
+        let valid_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            parse_github_asset_sha256_digest(&format!("  SHA256:{}  ", valid_hex.to_uppercase()))
+                .as_deref(),
+            Some(valid_hex)
+        );
+        assert_eq!(
+            parse_github_asset_sha256_digest(&format!("sha256:{valid_hex}")).as_deref(),
+            Some(valid_hex)
+        );
+        assert!(parse_github_asset_sha256_digest("sha512:0123456789abcdef").is_none());
+        assert!(parse_github_asset_sha256_digest("sha256:deadbeef").is_none());
+        assert!(
+            parse_github_asset_sha256_digest(&format!("sha256:{}g", &valid_hex[..63])).is_none()
+        );
+        assert!(parse_github_asset_sha256_digest(valid_hex).is_none());
+        assert!(parse_github_asset_sha256_digest("中文前缀:1234").is_none());
+
+        let releases_json = r#"[
+            {
+                "tag_name": "v0.13.0.5",
+                "draft": true,
+                "assets": [{"name": "clash-rs-x86_64-pc-windows-msvc.exe"}]
+            },
+            {
+                "tag_name": "latest",
+                "draft": false,
+                "assets": [{"name": "clash-rs-x86_64-pc-windows-msvc.exe", "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]
+            },
+            {
+                "tag_name": "v0.13.0.4",
+                "draft": false,
+                "assets": [
+                    {"name": "clash-rs-x86_64-pc-windows-msvc.exe"},
+                    {"name": "clash-rs-aarch64-apple-darwin"}
+                ]
+            },
+            {
+                "tag_name": "v0.13.0.4",
+                "draft": false,
+                "assets": [{"name": "clash-rs-x86_64-pc-windows-msvc.exe"}]
+            },
+            {
+                "tag_name": "v0.13.0.3",
+                "draft": false,
+                "assets": [{"name": "clash-rs-aarch64-apple-darwin"}]
+            },
+            {
+                "tag_name": "invalid-tag",
+                "draft": false,
+                "assets": [{"name": "clash-rs-x86_64-pc-windows-msvc.exe"}]
+            },
+            {
+                "tag_name": "v0.12.2",
+                "draft": false,
+                "assets": []
+            }
+        ]"#;
+        let tags =
+            parse_clash_rs_release_tags_json(releases_json, "clash-rs-x86_64-pc-windows-msvc.exe")
+                .expect("parse releases json");
+        assert_eq!(tags, vec!["latest", "v0.13.0.4"]);
+        assert!(parse_clash_rs_release_tags_json("not-json", "clash-rs").is_err());
+
+        let single_release_json = format!(
+            r#"{{
+                "tag_name": "v0.12.2",
+                "draft": false,
+                "assets": [
+                    {{"name": "clash-rs-aarch64-apple-darwin", "digest": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}},
+                    {{"name": "clash-rs-x86_64-pc-windows-msvc.exe", "digest": "sha256:{valid_hex}"}}
+                ]
+            }}"#
+        );
+        assert_eq!(
+            parse_clash_rs_release_asset_sha256_json(
+                &single_release_json,
+                "clash-rs-x86_64-pc-windows-msvc.exe"
+            )
+            .as_deref(),
+            Some(valid_hex)
+        );
+        assert!(
+            parse_clash_rs_release_asset_sha256_json(&single_release_json, "missing-asset")
+                .is_none()
+        );
     }
 }
