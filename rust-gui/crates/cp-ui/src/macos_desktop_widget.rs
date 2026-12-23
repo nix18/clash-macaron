@@ -599,7 +599,7 @@ fn draw_dual_console(
     let tun_rect = FRect::from_xywh(sys_rect.x1 + chip_gap, right_col.y0, chip_w, 24.0);
 
     let sys_on = snap.app_config.sys_proxy.enable;
-    let tun_on = snap.mihomo_config.tun.enable;
+    let tun_on = snap.effective_tun_active();
     draw_chip_button(
         c,
         sys_rect,

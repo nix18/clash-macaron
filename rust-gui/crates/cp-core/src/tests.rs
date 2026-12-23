@@ -7415,3 +7415,237 @@ fn work_config_proxy_context_detects_external_proxy_providers_and_fails_safe() {
     assert_eq!(groups, vec!["MESL".to_string()]);
     assert!(has_provs);
 }
+
+#[test]
+fn darwin_primary_default_route_parser_handles_v4_v6_scoped_and_split_routes() {
+    const RTM_VERSION: u8 = 5;
+    const RTM_GET: u8 = 4;
+    const RTF_UP: i32 = 0x1;
+    const RTF_GATEWAY: i32 = 0x2;
+    const RTF_HOST: i32 = 0x4;
+    const RTF_REJECT: i32 = 0x8;
+    const RTF_BLACKHOLE: i32 = 0x1000;
+    const RTF_IFSCOPE: i32 = 0x100_0000;
+    const RTF_CONDEMNED: i32 = 0x200_0000;
+    const RTF_DEAD: i32 = 0x2000_0000;
+
+    fn make_rt_msg(index: u16, flags: i32, dst: &[u8], mask: &[u8]) -> Vec<u8> {
+        let mut msg = vec![0u8; 92];
+        msg[2] = RTM_VERSION;
+        msg[3] = RTM_GET;
+        msg[4..6].copy_from_slice(&index.to_ne_bytes());
+        msg[8..12].copy_from_slice(&flags.to_ne_bytes());
+        msg[12..16].copy_from_slice(&0x7i32.to_ne_bytes()); // DST | GATEWAY | NETMASK
+        msg.extend_from_slice(dst);
+        msg.resize(msg.len().next_multiple_of(4), 0);
+        // Gateway sockaddr (192.168.1.1)
+        let gw: [u8; 16] = [16, 2, 0, 0, 192, 168, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        msg.extend_from_slice(&gw);
+        msg.extend_from_slice(mask);
+        msg.resize(msg.len().next_multiple_of(4), 0);
+        let len = msg.len() as u16;
+        msg[..2].copy_from_slice(&len.to_ne_bytes());
+        msg
+    }
+
+    let default_v4: [u8; 16] = [16, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let shortened_v4: [u8; 4] = [4, 2, 0, 0];
+    let host_v4: [u8; 16] = [16, 2, 0, 0, 192, 168, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let shortened_v6: [u8; 8] = [8, 30, 0, 0, 0, 0, 0, 0]; // Darwin shortened AF_INET6
+    let zero_mask: [u8; 4] = [0, 0, 0, 0];
+    let half_v4_mask: [u8; 8] = [5, 2, 0, 0, 0x80, 0, 0, 0]; // 0.0.0.0/1 installed by utun
+
+    let mut dump = Vec::new();
+    // 1. Scoped, non-up, reject, blackhole, condemned, dead, split /1, and host routes -> ignored
+    dump.extend_from_slice(&make_rt_msg(
+        4,
+        RTF_UP | RTF_GATEWAY | RTF_IFSCOPE,
+        &default_v4,
+        &zero_mask,
+    ));
+    dump.extend_from_slice(&make_rt_msg(5, RTF_GATEWAY, &default_v4, &zero_mask));
+    dump.extend_from_slice(&make_rt_msg(
+        11,
+        RTF_UP | RTF_REJECT,
+        &default_v4,
+        &zero_mask,
+    ));
+    dump.extend_from_slice(&make_rt_msg(
+        12,
+        RTF_UP | RTF_BLACKHOLE,
+        &default_v4,
+        &zero_mask,
+    ));
+    dump.extend_from_slice(&make_rt_msg(
+        13,
+        RTF_UP | RTF_CONDEMNED,
+        &default_v4,
+        &zero_mask,
+    ));
+    dump.extend_from_slice(&make_rt_msg(14, RTF_UP | RTF_DEAD, &default_v4, &zero_mask));
+    dump.extend_from_slice(&make_rt_msg(
+        9,
+        RTF_UP | RTF_GATEWAY,
+        &default_v4,
+        &half_v4_mask,
+    ));
+    dump.extend_from_slice(&make_rt_msg(6, RTF_UP | RTF_HOST, &host_v4, &zero_mask));
+    // 2. Truncated sockaddr (`sa_len = 16` with only 2 bytes left) -> must be rejected
+    let mut truncated_dst = vec![0u8; 92];
+    truncated_dst[2] = RTM_VERSION;
+    truncated_dst[3] = RTM_GET;
+    truncated_dst[4..6].copy_from_slice(&15u16.to_ne_bytes());
+    truncated_dst[8..12].copy_from_slice(&(RTF_UP | RTF_GATEWAY).to_ne_bytes());
+    truncated_dst[12..16].copy_from_slice(&0x5i32.to_ne_bytes()); // DST | NETMASK
+    truncated_dst.extend_from_slice(&[16, 2]);
+    let tlen = truncated_dst.len() as u16;
+    truncated_dst[..2].copy_from_slice(&tlen.to_ne_bytes());
+    dump.extend_from_slice(&truncated_dst);
+    // 3. Truncated `RTA_NETMASK` (`sa_len = 8` with only 2 bytes left) -> must be rejected
+    let mut truncated_mask = vec![0u8; 92];
+    truncated_mask[2] = RTM_VERSION;
+    truncated_mask[3] = RTM_GET;
+    truncated_mask[4..6].copy_from_slice(&16u16.to_ne_bytes());
+    truncated_mask[8..12].copy_from_slice(&(RTF_UP | RTF_GATEWAY).to_ne_bytes());
+    truncated_mask[12..16].copy_from_slice(&0x5i32.to_ne_bytes()); // DST | NETMASK
+    truncated_mask.extend_from_slice(&shortened_v4);
+    truncated_mask.extend_from_slice(&[8, 2]);
+    let mlen = truncated_mask.len() as u16;
+    truncated_mask[..2].copy_from_slice(&mlen.to_ne_bytes());
+    dump.extend_from_slice(&truncated_mask);
+    // 4. Active unscoped IPv4 default route (shortened dst) on en0 (index 4) -> accepted
+    dump.extend_from_slice(&make_rt_msg(
+        4,
+        RTF_UP | RTF_GATEWAY,
+        &shortened_v4,
+        &zero_mask,
+    ));
+    // 5. Active unscoped IPv6 default route (shortened dst) on en7 (index 7) -> accepted
+    dump.extend_from_slice(&make_rt_msg(
+        7,
+        RTF_UP | RTF_GATEWAY,
+        &shortened_v6,
+        &zero_mask,
+    ));
+
+    let indices = platform::darwin_primary_default_route_indices(&dump);
+    assert_eq!(indices, vec![4, 7]);
+
+    assert!(platform::is_macos_physical_interface_name("en0"));
+    assert!(platform::is_macos_physical_interface_name("en7"));
+    assert!(!platform::is_macos_physical_interface_name("utun1989"));
+    assert!(!platform::is_macos_physical_interface_name("lo0"));
+    assert!(!platform::is_macos_physical_interface_name(""));
+}
+
+#[tokio::test]
+async fn macos_boot_route_wait_handles_immediate_delayed_timeout_fail_open_and_shutdown() {
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    // 1. Immediate ready -> returns true on first probe without sleeping
+    let (tx, mut rx) = watch::channel(false);
+    let mut calls = 0usize;
+    let ready = controller::ControllerState::wait_for_macos_boot_default_route_with(
+        || {
+            calls += 1;
+            Some(true)
+        },
+        Duration::from_millis(50),
+        Duration::from_millis(200),
+        Duration::from_millis(50),
+        &mut rx,
+    )
+    .await;
+    assert!(ready);
+    assert_eq!(calls, 1);
+    drop(tx);
+
+    // 2. Fail-open (`None` from sysctl error) -> returns true immediately
+    let (_tx, mut rx) = watch::channel(false);
+    let mut calls = 0usize;
+    let ready = controller::ControllerState::wait_for_macos_boot_default_route_with(
+        || {
+            calls += 1;
+            None
+        },
+        Duration::from_millis(50),
+        Duration::from_millis(200),
+        Duration::from_millis(50),
+        &mut rx,
+    )
+    .await;
+    assert!(ready);
+    assert_eq!(calls, 1);
+
+    // 3. Delayed appearance -> waits until `Some(true)` then settles and returns true
+    let (_tx, mut rx) = watch::channel(false);
+    let mut calls = 0usize;
+    let ready = controller::ControllerState::wait_for_macos_boot_default_route_with(
+        || {
+            calls += 1;
+            Some(calls >= 3)
+        },
+        Duration::from_millis(10),
+        Duration::from_millis(200),
+        Duration::from_millis(10),
+        &mut rx,
+    )
+    .await;
+    assert!(ready);
+    assert_eq!(calls, 3);
+
+    // 4. Stays offline past max_wait -> returns false (caller starts core + arms recovery)
+    let (_tx, mut rx) = watch::channel(false);
+    let ready = controller::ControllerState::wait_for_macos_boot_default_route_with(
+        || Some(false),
+        Duration::from_millis(10),
+        Duration::from_millis(35),
+        Duration::from_millis(10),
+        &mut rx,
+    )
+    .await;
+    assert!(!ready);
+
+    // 5. Cancelled by shutdown while waiting -> returns false immediately
+    let (tx, mut rx) = watch::channel(false);
+    let cancel_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        tx.send_replace(true);
+    });
+    let ready = controller::ControllerState::wait_for_macos_boot_default_route_with(
+        || Some(false),
+        Duration::from_millis(100),
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        &mut rx,
+    )
+    .await;
+    assert!(!ready);
+    cancel_task.await.unwrap();
+}
+
+#[test]
+fn widget_snapshot_masks_tun_enabled_when_pending_authorization() {
+    let mut snap = UiSnapshot {
+        core_running: true,
+        ..UiSnapshot::default()
+    };
+    snap.app_config.sys_proxy.enable = false;
+    snap.mihomo_config.tun.enable = true;
+    snap.metrics.is_elevated = false;
+    snap.metrics.attached_external = false;
+
+    let unauth_payload = crate::widget_bridge::build_widget_snapshot(&snap, 1_734_440_000_000);
+    if cfg!(any(target_os = "macos", windows)) {
+        assert!(!snap.effective_tun_active());
+        assert!(!unauth_payload.tun_enabled);
+        assert!(!unauth_payload.proxy_active);
+    }
+
+    snap.metrics.is_elevated = true;
+    let auth_payload = crate::widget_bridge::build_widget_snapshot(&snap, 1_734_440_000_000);
+    assert!(snap.effective_tun_active());
+    assert!(auth_payload.tun_enabled);
+    assert!(auth_payload.proxy_active);
+}

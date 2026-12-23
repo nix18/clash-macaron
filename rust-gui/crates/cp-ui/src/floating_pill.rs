@@ -340,7 +340,7 @@ impl CapsuleSnapView {
         Self {
             core_running: snap.core_running,
             sys_proxy: snap.app_config.sys_proxy.enable,
-            tun: snap.mihomo_config.tun.enable,
+            tun: snap.effective_tun_active(),
             mode: snap.mihomo_config.mode,
             language: snap.app_config.language,
             spin_floating_icon: snap.app_config.spin_floating_icon,
@@ -772,7 +772,7 @@ fn render_pill_contents(
     let badge = resolve_pill_status_badge(
         snap.core_running,
         snap.app_config.sys_proxy.enable,
-        snap.mihomo_config.tun.enable,
+        snap.effective_tun_active(),
         snap.mihomo_config.mode,
         zh,
         &colors,
@@ -828,7 +828,7 @@ fn render_pill_contents(
     // Compact right-click context menu matching native Win32 popup actions
     let mode = snap.mihomo_config.mode;
     let sys_on = snap.app_config.sys_proxy.enable;
-    let tun_on = snap.mihomo_config.tun.enable;
+    let tun_on = snap.effective_tun_active();
     resp.context_menu(|ui| {
         if ui
             .button(if zh {
@@ -2320,7 +2320,7 @@ mod win32_capsule {
             (
                 I18n::new(s.app_config.language).is_zh(),
                 s.app_config.sys_proxy.enable,
-                s.mihomo_config.tun.enable,
+                s.effective_tun_active(),
                 s.mihomo_config.mode,
                 ctx.win_ctrl.is_visible(),
                 s.app_config.release_window_on_close,
@@ -2647,7 +2647,7 @@ mod win32_capsule {
                 visible,
                 is_dark,
                 sys_proxy: s.app_config.sys_proxy.enable,
-                tun: s.mihomo_config.tun.enable,
+                tun: s.effective_tun_active(),
                 core_running: s.core_running,
                 mode: s.mihomo_config.mode,
                 language: s.app_config.language,
@@ -2885,7 +2885,7 @@ mod macos_capsule {
             Self {
                 core_running: snap.core_running,
                 sys_proxy: snap.app_config.sys_proxy.enable,
-                tun: snap.mihomo_config.tun.enable,
+                tun: snap.effective_tun_active(),
                 mode: snap.mihomo_config.mode,
                 language: snap.app_config.language,
                 up_bps: snap.traffic_current.up,
@@ -3623,7 +3623,7 @@ mod macos_capsule {
                         s.app_config.language == AppLanguage::ZhCn,
                         s.mihomo_config.mode,
                         s.app_config.sys_proxy.enable,
-                        s.mihomo_config.tun.enable,
+                        s.effective_tun_active(),
                     )
                 };
                 let (target, retained_view) =
@@ -3815,7 +3815,7 @@ mod macos_capsule {
                     let _ = cmd_tx.send(CoreCommand::ToggleSystemProxy(next));
                 }
                 MENU_CMD_TUN_MODE => {
-                    let next = !snap.read().mihomo_config.tun.enable;
+                    let next = !snap.read().effective_tun_active();
                     let _ = cmd_tx.send(CoreCommand::ToggleTun(next));
                 }
                 MENU_CMD_HIDE_PILL => {
@@ -4265,6 +4265,14 @@ mod tests {
         );
 
         snap.mihomo_config.tun.enable = true;
+        if cfg!(any(target_os = "macos", windows)) {
+            let k_tun_unauth = CapsuleRenderKey::from_state(&snap, false, 0.0);
+            assert_eq!(
+                k_sys, k_tun_unauth,
+                "unauthorized TUN must remain visually inactive until core is elevated"
+            );
+        }
+        snap.metrics.is_elevated = true;
         let k_tun = CapsuleRenderKey::from_state(&snap, false, 0.0);
         assert_ne!(k_sys, k_tun, "TUN state change must invalidate render key");
 

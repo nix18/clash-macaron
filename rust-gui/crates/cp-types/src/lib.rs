@@ -3117,6 +3117,11 @@ impl UiSnapshot {
     pub const fn tun_pending_auth(&self) -> bool {
         self.tun_pending_auth_for_os(cfg!(any(target_os = "macos", windows)))
     }
+
+    /// Returns `true` when TUN is both configured as enabled and authorized to run.
+    pub const fn effective_tun_active(&self) -> bool {
+        self.mihomo_config.tun.enable && !self.tun_pending_auth()
+    }
 }
 
 impl Default for UiSnapshot {

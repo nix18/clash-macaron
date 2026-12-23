@@ -373,6 +373,7 @@ enum InternalEvent {
         proxy: String,
     },
     DelayedInitialRefresh,
+    MacosBootNetworkReady(u64),
 }
 
 /// Pure Rust IPv4/IPv6 CIDR containment test (`"192.168.0.0/16"`, `"1.1.1.1/32,no-resolve"`, `"2001:db8::/32"`).
@@ -2223,6 +2224,8 @@ pub(crate) struct ControllerState {
     exit_cleanup: EmergencyExitCleanup,
     profile_updaters: HashMap<String, (String, tokio::task::JoinHandle<()>)>,
     app_update_scheduler: Option<(UpdateCheckInterval, tokio::task::JoinHandle<()>)>,
+    macos_boot_route_watcher: Option<(u64, tokio::task::JoinHandle<()>)>,
+    macos_boot_route_watcher_gen: u64,
     inflight_scheduled_updates: Arc<Mutex<HashSet<String>>>,
     route_preview_seq: Arc<AtomicU64>,
     exit_ip_probe_seq: Arc<AtomicU64>,
@@ -2617,8 +2620,137 @@ impl ControllerState {
         if self.process_mgr.is_attached_external() {
             self.live_tun_enabled.unwrap_or(self.mihomo_cfg.tun.enable)
         } else {
-            self.mihomo_cfg.tun.enable
+            let pending_auth = cfg!(any(target_os = "macos", windows))
+                && self.mihomo_cfg.tun.enable
+                && !self.effective_is_elevated();
+            self.mihomo_cfg.tun.enable && !pending_auth
         }
+    }
+
+    fn cancel_macos_boot_route_watcher(&mut self) {
+        self.macos_boot_route_watcher_gen = self.macos_boot_route_watcher_gen.wrapping_add(1);
+        if let Some((_, handle)) = self.macos_boot_route_watcher.take() {
+            handle.abort();
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) async fn wait_for_macos_boot_default_route_with<F>(
+        mut probe: F,
+        poll_interval: Duration,
+        max_wait: Duration,
+        settle_delay: Duration,
+        shutdown_req_rx: &mut watch::Receiver<bool>,
+    ) -> bool
+    where
+        F: FnMut() -> Option<bool>,
+    {
+        if *shutdown_req_rx.borrow() {
+            return false;
+        }
+        match probe() {
+            Some(true) | None => return true,
+            Some(false) => {}
+        }
+
+        tracing::info!(
+            max_wait_ms = max_wait.as_millis() as u64,
+            "macOS physical default route not ready at startup; waiting briefly before starting TUN core"
+        );
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                tracing::warn!(
+                    "macOS physical default route still unavailable after startup wait; starting core and arming one-shot recovery"
+                );
+                return false;
+            }
+            let wait = (deadline - now).min(poll_interval);
+            let _ = abort_on_shutdown!(shutdown_req_rx, async {
+                tokio::time::sleep(wait).await;
+                Ok::<(), anyhow::Error>(())
+            });
+            if *shutdown_req_rx.borrow() {
+                return false;
+            }
+            match probe() {
+                Some(true) => {
+                    tracing::info!(
+                        "macOS physical default route became ready; settling briefly before starting TUN core"
+                    );
+                    if !settle_delay.is_zero() {
+                        let _ = abort_on_shutdown!(shutdown_req_rx, async {
+                            tokio::time::sleep(settle_delay).await;
+                            Ok::<(), anyhow::Error>(())
+                        });
+                    }
+                    return !*shutdown_req_rx.borrow();
+                }
+                None => return true,
+                Some(false) => {}
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn arm_macos_boot_route_recovery(&mut self) {
+        self.cancel_macos_boot_route_watcher();
+        if self.is_shutdown_requested() {
+            return;
+        }
+        let gen_id = self.macos_boot_route_watcher_gen;
+        let tx = self.internal_tx.clone();
+        let mut shutdown_rx = self.shutdown_req_rx.clone();
+        let handle = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+            let mut interval = Duration::from_secs(2);
+            let max_interval = Duration::from_secs(5);
+            loop {
+                let now = tokio::time::Instant::now();
+                if now >= deadline || *shutdown_rx.borrow() {
+                    return;
+                }
+                let sleep_dur = (deadline - now).min(interval);
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                }
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                let probe_res =
+                    tokio::task::spawn_blocking(platform::probe_macos_physical_default_route)
+                        .await
+                        .ok()
+                        .flatten();
+                match probe_res {
+                    Some(true) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    return;
+                                }
+                            }
+                        }
+                        if !*shutdown_rx.borrow() {
+                            let _ = tx.send(InternalEvent::MacosBootNetworkReady(gen_id));
+                        }
+                        return;
+                    }
+                    None => return,
+                    Some(false) => {
+                        interval = (interval + Duration::from_secs(1)).min(max_interval);
+                    }
+                }
+            }
+        });
+        self.macos_boot_route_watcher = Some((gen_id, handle));
     }
 
     fn is_shutdown_requested(&self) -> bool {
@@ -3248,6 +3380,7 @@ impl ControllerState {
     }
 
     async fn initial_connect_or_start(&mut self) {
+        self.cancel_macos_boot_route_watcher();
         if self.is_shutdown_requested() {
             return;
         }
@@ -3377,6 +3510,26 @@ impl ControllerState {
             }
             self.sync_configs_to_snapshot();
         }
+        if self.is_shutdown_requested() {
+            return;
+        }
+        let macos_boot_route_ready = if cfg!(target_os = "macos")
+            && !has_external_core
+            && !has_detached_marker
+            && self.mihomo_cfg.tun.enable
+            && self.effective_is_elevated()
+        {
+            Self::wait_for_macos_boot_default_route_with(
+                platform::probe_macos_physical_default_route,
+                Duration::from_millis(400),
+                Duration::from_secs(12),
+                Duration::from_millis(500),
+                &mut self.shutdown_req_rx,
+            )
+            .await
+        } else {
+            true
+        };
         if self.is_shutdown_requested() {
             return;
         }
@@ -3522,6 +3675,14 @@ impl ControllerState {
                         self.warn_clash_rs_runtime_compat();
                     }
                     let _ = self.reconcile_enabled_system_proxy(None, true).await;
+                    if cfg!(target_os = "macos")
+                        && !macos_boot_route_ready
+                        && self.mihomo_cfg.tun.enable
+                        && is_elevated
+                        && !self.is_shutdown_requested()
+                    {
+                        self.arm_macos_boot_route_recovery();
+                    }
                 }
 
                 let mode_note = if was_attached {
@@ -3594,6 +3755,9 @@ impl ControllerState {
                 && self.mihomo_cfg.tun.enable
                 && self.clash_rs_tun_suppressed
                 && !compiled_suppressed);
+        if effective_force_restart {
+            self.cancel_macos_boot_route_watcher();
+        }
         let reload_res = abort_on_shutdown!(
             self.shutdown_req_rx,
             self.process_mgr.reload_or_restart(
@@ -5819,6 +5983,47 @@ impl ControllerState {
                     }
                 }
             }
+
+            InternalEvent::MacosBootNetworkReady(gen_id) => {
+                if !matches!(self.macos_boot_route_watcher, Some((active, _)) if active == gen_id) {
+                    return true;
+                }
+                self.macos_boot_route_watcher = None;
+                let core_op_busy = {
+                    let snap = self.snapshot.read();
+                    snap.core_update.upgrading
+                        || snap.core_update.installing_clash_rs
+                        || snap.core_update.installing_tag.is_some()
+                        || snap.core_update.clash_rs_installing_tag.is_some()
+                };
+                if !self.is_shutdown_requested()
+                    && !core_op_busy
+                    && !self.process_mgr.is_attached_external()
+                    && self.mihomo_cfg.tun.enable
+                    && self.effective_is_elevated()
+                    && self.process_mgr.client().is_some()
+                {
+                    tracing::info!(
+                        "macOS physical default route is now available; reloading managed TUN core once"
+                    );
+                    if let Err(err) = self.apply_compiled_config(true).await {
+                        tracing::warn!(
+                            error = ?err,
+                            "one-shot macOS boot TUN core recovery reload failed"
+                        );
+                    } else if !self.is_shutdown_requested() {
+                        let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                        self.toast(
+                            ToastLevel::Info,
+                            if is_en {
+                                "System network ready after startup; reloaded core to restore TUN"
+                            } else {
+                                "检测到系统网络已就绪，已自动重载内核恢复 TUN 连接"
+                            },
+                        );
+                    }
+                }
+            }
         }
         true
     }
@@ -6140,6 +6345,9 @@ impl ControllerState {
 
         let prev = self.mihomo_cfg.tun.enable;
         let prev_live_tun = self.live_tun_enabled;
+        if !enable {
+            self.cancel_macos_boot_route_watcher();
+        }
         self.mihomo_cfg.tun.enable = enable;
         if let Err(err) = dirs::save_mihomo_config(&self.data_dir, &self.mihomo_cfg) {
             self.mihomo_cfg.tun.enable = prev;
@@ -10878,6 +11086,9 @@ impl ControllerState {
                 if self.process_mgr.is_attached_external() {
                     self.live_tun_enabled = Some(enable);
                 }
+                if !enable {
+                    self.cancel_macos_boot_route_watcher();
+                }
                 self.sync_configs_to_snapshot();
 
                 #[cfg(target_os = "macos")]
@@ -11290,6 +11501,7 @@ impl ControllerState {
     }
 
     async fn execute_shutdown(&mut self) {
+        self.cancel_macos_boot_route_watcher();
         if let Some((_, handle)) = self.app_update_scheduler.take() {
             handle.abort();
         }
@@ -11632,6 +11844,8 @@ pub async fn start_core_runtime(
             exit_cleanup: emergency_cleanup.clone(),
             profile_updaters: HashMap::new(),
             app_update_scheduler: None,
+            macos_boot_route_watcher: None,
+            macos_boot_route_watcher_gen: 0,
             inflight_scheduled_updates: Arc::new(Mutex::new(HashSet::new())),
             route_preview_seq: Arc::new(AtomicU64::new(0)),
             exit_ip_probe_seq: Arc::new(AtomicU64::new(0)),

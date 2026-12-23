@@ -576,7 +576,7 @@ impl WidgetRenderKey {
             hide_unavailable: snap.app_config.hide_unavailable_proxies,
             core_running: snap.core_running,
             sys_proxy: snap.app_config.sys_proxy.enable,
-            tun: snap.mihomo_config.tun.enable,
+            tun: snap.effective_tun_active(),
             mode: snap.mihomo_config.mode,
             up_bps: snap.traffic_current.up,
             down_bps: snap.traffic_current.down,
@@ -2036,7 +2036,7 @@ mod win32_widget {
             hovered: bool,
         ) {
             let protected = is_proxy_protected(snap);
-            let active_accent = if snap.mihomo_config.tun.enable {
+            let active_accent = if snap.effective_tun_active() {
                 tokens.matcha_solid
             } else {
                 tokens.lavender_solid
@@ -2683,7 +2683,7 @@ mod win32_widget {
             self.draw_quick_toggle_chip(
                 tun_rect,
                 "TUN",
-                snap.mihomo_config.tun.enable,
+                snap.effective_tun_active(),
                 matches!(hovered_action, Some(HitAction::ToggleTun)),
                 palette.mint,
                 palette,
@@ -3984,7 +3984,7 @@ mod win32_widget {
                 s.app_config.desktop_widget_locked,
                 s.mihomo_config.mode,
                 s.app_config.sys_proxy.enable,
-                s.mihomo_config.tun.enable,
+                s.effective_tun_active(),
             )
         };
 
@@ -4426,7 +4426,7 @@ mod win32_widget {
                 hide_unavailable: s.app_config.hide_unavailable_proxies,
                 core_running: s.core_running,
                 sys_proxy: s.app_config.sys_proxy.enable,
-                tun: s.mihomo_config.tun.enable,
+                tun: s.effective_tun_active(),
                 mode: s.mihomo_config.mode,
                 up_bps: s.traffic_current.up,
                 down_bps: s.traffic_current.down,

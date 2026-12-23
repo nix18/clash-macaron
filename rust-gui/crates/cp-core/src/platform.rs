@@ -1416,6 +1416,221 @@ pub fn is_core_tun_authorized(data_dir: &Path, variant: cp_types::CoreVariant) -
     }
 }
 
+/// Returns `true` when a macOS interface name can carry physical outbound traffic
+/// (excluding empty names, loopback `lo*`, and `utun*` virtual tunnel interfaces).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn is_macos_physical_interface_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with("utun") && !name.starts_with("lo")
+}
+
+/// Extracts interface indices of active (`RTF_UP`), usable, unscoped (non-`RTF_IFSCOPE`)
+/// IPv4/IPv6 default routes from a Darwin `NET_RT_DUMP` (`rt_msghdr`) buffer.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn darwin_primary_default_route_indices(dump: &[u8]) -> Vec<u32> {
+    const RTM_VERSION: u8 = 5;
+    const HEADER_LEN: usize = 92;
+    const RTA_DST: i32 = 0x1;
+    const RTA_NETMASK: i32 = 0x4;
+    const RTF_UP: i32 = 0x1;
+    const RTF_HOST: i32 = 0x4;
+    const RTF_REJECT: i32 = 0x8;
+    const RTF_BLACKHOLE: i32 = 0x1000;
+    const RTF_IFSCOPE: i32 = 0x100_0000;
+    const RTF_CONDEMNED: i32 = 0x200_0000;
+    const RTF_DEAD: i32 = 0x2000_0000;
+    const UNUSABLE_FLAGS: i32 =
+        RTF_HOST | RTF_REJECT | RTF_BLACKHOLE | RTF_IFSCOPE | RTF_CONDEMNED | RTF_DEAD;
+    const DARWIN_AF_INET: u8 = 2;
+    const DARWIN_AF_INET6: u8 = 30;
+
+    #[cfg(target_os = "macos")]
+    const _: () = assert!(std::mem::size_of::<libc::rt_msghdr>() == HEADER_LEN);
+
+    fn sockaddr_at(msg: &[u8], addrs: i32, target_bit: i32) -> Option<&[u8]> {
+        let mut at = HEADER_LEN;
+        for shift in 0..8 {
+            let bit = 1 << shift;
+            if addrs & bit == 0 {
+                continue;
+            }
+            let sa_len = *msg.get(at)? as usize;
+            let padded = if sa_len == 0 { 4 } else { (sa_len + 3) & !3 };
+            let end = at.checked_add(sa_len)?;
+            if end > msg.len() {
+                return None;
+            }
+            if bit == target_bit {
+                return msg.get(at..end);
+            }
+            at = at.checked_add(padded)?;
+        }
+        None
+    }
+
+    fn is_unspecified(sa: &[u8]) -> bool {
+        let (Some(&len), Some(&family)) = (sa.first(), sa.get(1)) else {
+            return false;
+        };
+        if (len as usize) < 2 || (len as usize) > sa.len() {
+            return false;
+        }
+        let (offset, size) = match family {
+            DARWIN_AF_INET => (4usize, 4usize),
+            DARWIN_AF_INET6 => (8usize, 16usize),
+            _ => return false,
+        };
+        sa[..len as usize]
+            .iter()
+            .skip(offset)
+            .take(size)
+            .all(|&b| b == 0)
+    }
+
+    let mut out = Vec::new();
+    let mut rest = dump;
+    while rest.len() >= 4 {
+        let msg_len = u16::from_ne_bytes([rest[0], rest[1]]) as usize;
+        if msg_len < 4 || msg_len > rest.len() {
+            break;
+        }
+        let (msg, next) = rest.split_at(msg_len);
+        rest = next;
+
+        if msg.len() < HEADER_LEN || msg[2] != RTM_VERSION {
+            continue;
+        }
+        let flags = i32::from_ne_bytes([msg[8], msg[9], msg[10], msg[11]]);
+        if (flags & RTF_UP) == 0 || (flags & UNUSABLE_FLAGS) != 0 {
+            continue;
+        }
+        let addrs = i32::from_ne_bytes([msg[12], msg[13], msg[14], msg[15]]);
+        if (addrs & RTA_NETMASK) == 0 {
+            continue;
+        }
+        if !sockaddr_at(msg, addrs, RTA_DST).is_some_and(is_unspecified) {
+            continue;
+        }
+        // Require `RTA_NETMASK` to parse cleanly and contain no nonzero prefix bits
+        // (rejecting truncated entries as well as `/1` TUN split routes).
+        let Some(mask) = sockaddr_at(msg, addrs, RTA_NETMASK) else {
+            continue;
+        };
+        if mask.iter().skip(2).any(|&b| b != 0) {
+            continue;
+        }
+        let index = u16::from_ne_bytes([msg[4], msg[5]]) as u32;
+        if index > 0 && !out.contains(&index) {
+            out.push(index);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn dump_macos_route_table(family: libc::c_int) -> std::io::Result<Vec<u8>> {
+    let mut mib = [
+        libc::CTL_NET,
+        libc::PF_ROUTE,
+        0,
+        family,
+        libc::NET_RT_DUMP,
+        0,
+    ];
+    for _ in 0..3 {
+        let mut len: libc::size_t = 0;
+        // SAFETY: Query-only `sysctl` call; writes only the required byte length into `len`.
+        let ret = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0u8; len + len / 4 + 256];
+        let mut out_len = buf.len();
+        // SAFETY: `buf` provides `out_len` writable bytes for `NET_RT_DUMP`.
+        let ret = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut out_len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ret == 0 {
+            buf.truncate(out_len);
+            return Ok(buf);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOMEM) {
+            return Err(err);
+        }
+    }
+    Err(std::io::Error::other("macOS routing table kept growing"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_interface_name(index: u32) -> Option<String> {
+    let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: `buf` holds `IF_NAMESIZE` bytes as required by POSIX `if_indextoname`.
+    let ptr = unsafe { libc::if_indextoname(index, buf.as_mut_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: On non-null return, `buf` contains a NUL-terminated ASCII interface name.
+    let bytes = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_bytes();
+    std::str::from_utf8(bytes).ok().map(str::to_string)
+}
+
+/// Probes whether macOS currently has an active, unscoped physical (non-`utun`, non-`lo`)
+/// IPv4 or IPv6 default route.
+///
+/// - Returns `Some(true)` when a physical default route exists (or on non-macOS platforms).
+/// - Returns `Some(false)` when the routing table dump succeeded and no physical default route
+///   is installed yet (e.g. immediately after macOS boot before Wi-Fi/DHCP completes).
+/// - Returns `None` if querying `sysctl(NET_RT_DUMP)` failed so callers fail open without stalling.
+pub fn probe_macos_physical_default_route() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut any_dump_ok = false;
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            let Ok(dump) = dump_macos_route_table(family) else {
+                continue;
+            };
+            any_dump_ok = true;
+            for index in darwin_primary_default_route_indices(&dump) {
+                if macos_interface_name(index)
+                    .as_deref()
+                    .is_some_and(is_macos_physical_interface_name)
+                {
+                    return Some(true);
+                }
+            }
+        }
+        if any_dump_ok {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(true)
+    }
+}
+
 /// Builds the `osascript` command that grants persistent `setuid root` (`04755 root:admin`) to
 /// app-controlled core binaries using fd-based `/usr/bin/perl` (`O_RDONLY | O_NOFOLLOW`, hardlink
 /// `st_nlink == 1`, streaming SHA-256 verification on the open descriptor, and `fchown`/`fchmod`

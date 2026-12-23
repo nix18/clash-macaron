@@ -1089,7 +1089,7 @@ pub(crate) fn resolve_active_node_summary(
 }
 
 pub(crate) fn is_proxy_protected(snap: &UiSnapshot) -> bool {
-    snap.core_running && (snap.app_config.sys_proxy.enable || snap.mihomo_config.tun.enable)
+    snap.core_running && (snap.app_config.sys_proxy.enable || snap.effective_tun_active())
 }
 
 pub(crate) fn resolve_small_status_badge(
@@ -1098,19 +1098,20 @@ pub(crate) fn resolve_small_status_badge(
     i18n: I18n,
 ) -> (&'static str, MacaronTriad, Color32) {
     let zh = i18n.is_zh();
+    let tun_active = snap.effective_tun_active();
     if !snap.core_running {
         (
             if zh { "内核停止" } else { "Stopped" },
             palette.sakura,
             palette.sakura.ink,
         )
-    } else if snap.mihomo_config.tun.enable && snap.app_config.sys_proxy.enable {
+    } else if tun_active && snap.app_config.sys_proxy.enable {
         (
             if zh { "双开" } else { "DUAL" },
             palette.lavender,
             palette.lavender.ink,
         )
-    } else if snap.mihomo_config.tun.enable {
+    } else if tun_active {
         ("TUN", palette.mint, palette.mint.ink)
     } else if snap.app_config.sys_proxy.enable {
         (
@@ -1535,7 +1536,7 @@ fn render_dual_console_block(
         "cp_widget_chip_tun",
         tun_rect,
         "TUN",
-        snap.mihomo_config.tun.enable,
+        snap.effective_tun_active(),
         palette.mint,
         palette,
     ) {
@@ -2270,7 +2271,7 @@ fn render_widget_context_menu(
     let cur_locked = snap.app_config.desktop_widget_locked;
     let cur_mode = snap.mihomo_config.mode;
     let sys_on = snap.app_config.sys_proxy.enable;
-    let tun_on = snap.mihomo_config.tun.enable;
+    let tun_on = snap.effective_tun_active();
 
     // Row 1: Size presets (S | M | L)
     let size_items = [
@@ -2456,7 +2457,7 @@ fn render_tactile_power_button(
         ui.ctx().animate_bool_responsive(id, protected)
     };
 
-    let active_accent = if snap.mihomo_config.tun.enable {
+    let active_accent = if snap.effective_tun_active() {
         tokens.matcha_solid
     } else {
         tokens.lavender_solid

@@ -174,7 +174,7 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
     let mut entries = Vec::new();
     let mode = snap.mihomo_config.mode;
     let sys_on = snap.app_config.sys_proxy.enable;
-    let tun_on = snap.mihomo_config.tun.enable;
+    let tun_on = snap.effective_tun_active();
     let auto_launch_on = snap.auto_launch_enabled;
     let silent_start_on = snap.app_config.silent_start;
     let pill_on = snap.app_config.show_floating_window;

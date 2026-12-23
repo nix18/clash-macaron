@@ -178,7 +178,7 @@ fn build_quick_nodes(
 /// Builds a compact, WidgetKit-compatible [`WidgetSnapshotPayload`] from the live [`UiSnapshot`].
 pub fn build_widget_snapshot(snap: &UiSnapshot, updated_at_ms: i64) -> WidgetSnapshotPayload {
     let sys_proxy_enabled = snap.app_config.sys_proxy.enable;
-    let tun_enabled = snap.mihomo_config.tun.enable;
+    let tun_enabled = snap.effective_tun_active();
     let proxy_active = sys_proxy_enabled || tun_enabled;
     let mode = snap.mihomo_config.mode.as_api_str().to_string();
 
