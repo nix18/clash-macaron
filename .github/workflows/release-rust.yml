@@ -240,9 +240,9 @@ jobs:
   build-macos:
     name: Build macOS arm64 & x64 (Clash Macaron)
     needs: [prepare-metadata]
-    # Use Apple Silicon `macos-15` pool (reliable availability; Universal Xcode SDK
-    # compiles and ad-hoc signs both aarch64-apple-darwin & x86_64-apple-darwin).
-    runs-on: macos-15
+    # Use Apple Silicon `macos-26` flagship pool (Universal Xcode SDK compiles and
+    # ad-hoc signs both aarch64-apple-darwin & x86_64-apple-darwin).
+    runs-on: macos-26
     env:
       CARGO_TERM_COLOR: always
       MACOSX_DEPLOYMENT_TARGET: '11.0'
@@ -265,7 +265,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-gui
-          key: macos-universal-targets-macos-15
+          key: macos-universal-targets-macos-26
 
       - name: Build & Package signed macOS arm64 & x64 .dmg + .app.tar.gz
         env:
