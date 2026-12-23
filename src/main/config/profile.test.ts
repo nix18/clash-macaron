@@ -400,6 +400,41 @@ rules: ["MATCH,Imported"]
     }
   )
 
+  it('activates the local profile after importing a source when no profile is current', async () => {
+    await updateProfileConfig((config) => {
+      config.current = undefined
+      return config
+    })
+    const nodeSource = {
+      localProfileId: 'default',
+      name: 'Provider',
+      mode: 'http' as const,
+      prefix: ''
+    }
+    const configureLocalSource = vi.fn(async (profileId: string) => {
+      await updateProfileConfig((config) => {
+        const target = config.items.find((item) => item.id === profileId)
+        if (target) target.nodeSource = nodeSource
+        return config
+      })
+    })
+    vi.doMock('../local/service', () => ({ configureLocalSource }))
+    try {
+      const saved = await addProfileItem(
+        { type: 'remote', name: 'Provider', url: 'https://example.test/source.yaml' },
+        { mode: 'group' }
+      )
+
+      expect(configureLocalSource).toHaveBeenCalledWith(saved.id, { mode: 'group' }, undefined)
+      expect(saved.nodeSource).toEqual(nodeSource)
+      expect((await getProfileConfig()).current).toBe('default')
+      expect((await getProfileConfig()).current).not.toBe(saved.id)
+      expect(mocks.restartCore).toHaveBeenCalledOnce()
+    } finally {
+      vi.doUnmock('../local/service')
+    }
+  })
+
   it('does not hijack an unbound legacy subscription whose URL also appears in a local profile', async () => {
     const localYaml = [
       'proxies: []',
@@ -493,6 +528,58 @@ describe('custom profile homepage', () => {
   )
 })
 
+describe('subscription refresh and settings saved meanwhile (#2365)', () => {
+  const remote = async () => {
+    const item = await getProfileItem('remote')
+    if (!item) throw new Error('Missing remote profile')
+    return item
+  }
+
+  it('refreshes with the saved settings when given an older copy of the profile', async () => {
+    const stale = { ...(await remote()), url: 'https://example.test/sub' }
+    await updateProfileItem(stale)
+    await updateProfileItem({ ...stale, ageSecretKey: 'AGE-SECRET-KEY-1NEW' })
+
+    // e.g. the startup updater, which reads every profile once and then refreshes them in turn
+    await addProfileItem(stale)
+
+    expect(mocks.axiosGet.mock.calls[0][0]).toBe('https://example.test/sub')
+    expect(await remote()).toMatchObject({ ageSecretKey: 'AGE-SECRET-KEY-1NEW' })
+  })
+
+  it('keeps settings saved while the download was running', async () => {
+    const item = { ...(await remote()), url: 'https://example.test/sub', name: 'Remote' }
+    await updateProfileItem(item)
+    let finishDownload!: () => void
+    mocks.axiosGet.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishDownload = () =>
+            resolve({
+              status: 200,
+              data: newProfile,
+              headers: {
+                'content-type': 'text/yaml',
+                'subscription-userinfo': 'upload=1; download=2; total=3; expire=0'
+              }
+            })
+        })
+    )
+
+    const refreshing = addProfileItem(item)
+    await vi.waitFor(() => expect(mocks.axiosGet).toHaveBeenCalled())
+    await updateProfileItem({ ...item, name: 'Renamed', ageSecretKey: 'AGE-SECRET-KEY-1NEW' })
+    finishDownload()
+    await refreshing
+
+    expect(await remote()).toMatchObject({
+      name: 'Renamed',
+      ageSecretKey: 'AGE-SECRET-KEY-1NEW',
+      extra: { upload: 1, download: 2, total: 3, expire: 0 }
+    })
+  })
+})
+
 describe('subscription TLS', () => {
   it.each([false, true])(
     'offers hybrid and classic groups for metadata and downloads (proxy: %s)',
@@ -567,6 +654,106 @@ describe('remote profile import metadata', () => {
       name: 'my-profile',
       home: 'https://example.test/home'
     })
+  })
+
+  it('merges GET metadata when HEAD only has subscription-userinfo', async () => {
+    mocks.axiosHead.mockResolvedValueOnce({
+      status: 200,
+      headers: {
+        'profile-web-page-url': 'https://example.test/head-home',
+        'subscription-userinfo': 'upload=1; download=2; total=3; expire=4'
+      }
+    })
+    const destroy = vi.fn()
+    mocks.axiosGet.mockResolvedValueOnce({
+      status: 200,
+      data: { destroy },
+      headers: {
+        'content-disposition': 'attachment; filename="merged-profile.yaml"',
+        'profile-update-interval': '6'
+      }
+    })
+
+    await expect(
+      getProfileImportInfo({
+        url: 'https://example.test/sub',
+        useProxy: false,
+        substore: false,
+        allowFixedInterval: false
+      })
+    ).resolves.toMatchObject({
+      name: 'merged-profile.yaml',
+      home: 'https://example.test/head-home',
+      interval: 360,
+      extra: { upload: 1, download: 2, total: 3, expire: 4 }
+    })
+    expect(mocks.axiosGet).toHaveBeenCalledOnce()
+    expect(destroy).toHaveBeenCalledOnce()
+  })
+
+  it.each([403, 500])('keeps HEAD metadata when the GET fallback returns %s', async (status) => {
+    mocks.axiosHead.mockResolvedValueOnce({
+      status: 200,
+      headers: {
+        'profile-web-page-url': 'https://example.test/head-home',
+        'subscription-userinfo': 'upload=1; download=2; total=3; expire=4'
+      }
+    })
+    const destroy = vi.fn()
+    mocks.axiosGet.mockResolvedValueOnce({
+      status,
+      data: { destroy },
+      headers: {
+        'content-disposition': 'attachment; filename="error.yaml"',
+        'profile-web-page-url': 'https://example.test/error',
+        'profile-update-interval': '1',
+        'subscription-userinfo': 'upload=9; download=9; total=9; expire=9'
+      }
+    })
+
+    const info = await getProfileImportInfo({
+      url: 'https://example.test/sub',
+      useProxy: false,
+      substore: false,
+      allowFixedInterval: false
+    })
+
+    expect(info).toMatchObject({
+      name: 'sub',
+      home: 'https://example.test/head-home',
+      extra: { upload: 1, download: 2, total: 3, expire: 4 }
+    })
+    expect(info.interval).toBeUndefined()
+    expect(destroy).toHaveBeenCalledOnce()
+  })
+
+  it('uses the content-disposition filename when creating a profile without a name', async () => {
+    mocks.axiosGet.mockResolvedValueOnce({
+      status: 200,
+      data: newProfile,
+      headers: {
+        'content-type': 'text/yaml',
+        'content-disposition': 'attachment; filename="header-name.yaml"'
+      }
+    })
+
+    const created = await createProfile({
+      id: 'named-by-header',
+      type: 'remote',
+      url: 'https://example.test/url-name.yaml'
+    })
+
+    expect(created.name).toBe('header-name.yaml')
+  })
+
+  it('falls back to the URL filename when creating a profile without a name or content-disposition', async () => {
+    const created = await createProfile({
+      id: 'named-by-url',
+      type: 'remote',
+      url: 'https://example.test/my-profile.yaml'
+    })
+
+    expect(created.name).toBe('my-profile')
   })
 })
 
