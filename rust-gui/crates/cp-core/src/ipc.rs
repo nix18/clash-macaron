@@ -459,63 +459,99 @@ impl MihomoClient {
         if mode == OutboundMode::Direct {
             return Ok(Vec::new());
         }
+        self.get_proxies_and_providers_with_context(mode, ordered_group_names, true)
+            .await
+            .0
+    }
 
-        let bytes = self
-            .request_bytes(Method::GET, "/proxies", None, Duration::from_secs(8))
-            .await?;
-        let parsed: RawProxiesEnvelope =
-            serde_json::from_slice(&bytes).context("解析 /proxies JSON 失败")?;
+    /// Fetches proxy groups (and optionally external proxy providers) with at most one
+    /// `GET /providers/proxies` request. When `fetch_providers` is `false` (for example,
+    /// when the managed runtime config defines no external `proxy-providers`), the
+    /// potentially multi-megabyte `/providers/proxies` endpoint is skipped completely.
+    pub async fn get_proxies_and_providers_with_context(
+        &self,
+        mode: OutboundMode,
+        ordered_group_names: &[String],
+        fetch_providers: bool,
+    ) -> (Result<Vec<ProxyGroupView>>, Result<Vec<ProxyProviderView>>) {
+        if !fetch_providers {
+            let groups = if mode == OutboundMode::Direct {
+                Ok(Vec::new())
+            } else {
+                match self
+                    .request_bytes(Method::GET, "/proxies", None, Duration::from_secs(8))
+                    .await
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<RawProxiesEnvelope>(&bytes)
+                            .context("解析 /proxies JSON 失败")
+                    }) {
+                    Ok(parsed) => {
+                        parse_proxy_groups_from_map(
+                            &parsed.proxies,
+                            mode,
+                            ordered_group_names,
+                            Some(self),
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+            return (groups, Ok(Vec::new()));
+        }
 
-        let mut all_entries = parsed.proxies;
+        if mode == OutboundMode::Direct {
+            let provs = self.get_proxy_providers().await;
+            return (Ok(Vec::new()), provs);
+        }
 
-        // Enrich provider membership (`provider_name`) and backfill any provider nodes absent from `/proxies`
-        if let Ok(prov_bytes) = self
-            .request_bytes(
+        let (proxies_bytes_res, prov_bytes_res) = tokio::join!(
+            self.request_bytes(Method::GET, "/proxies", None, Duration::from_secs(8)),
+            self.request_bytes(
                 Method::GET,
                 "/providers/proxies",
                 None,
-                Duration::from_secs(5),
+                Duration::from_secs(8),
             )
-            .await
-        {
-            if let Ok(prov_env) = serde_json::from_slice::<RawProvidersEnvelope>(&prov_bytes) {
-                for (prov_key, provider) in prov_env.providers {
-                    let prov_name = if provider.name.trim().is_empty() {
-                        prov_key
-                    } else {
-                        provider.name.clone()
-                    };
-                    let is_external_provider = !prov_name.eq_ignore_ascii_case("default")
-                        && !provider.vehicle_type.eq_ignore_ascii_case("Compatible");
+        );
 
-                    for mut node in provider.proxies {
-                        if node.name.is_empty() {
-                            continue;
-                        }
-                        if is_external_provider
-                            && normalize_provider_tag(node.provider_name.as_deref()).is_none()
-                        {
-                            node.provider_name = Some(prov_name.clone());
-                        }
-                        match all_entries.get_mut(&node.name) {
-                            Some(existing) => {
-                                if is_external_provider
-                                    && normalize_provider_tag(existing.provider_name.as_deref())
-                                        .is_none()
-                                {
-                                    existing.provider_name = Some(prov_name.clone());
-                                }
-                            }
-                            None => {
-                                all_entries.insert(node.name.clone(), node);
-                            }
-                        }
+        let (prov_views_res, prov_map_for_enrich) = match prov_bytes_res {
+            Ok(bytes) => match serde_json::from_slice::<RawProvidersEnvelope>(&bytes) {
+                Ok(prov_env) => {
+                    let views = extract_proxy_provider_views(&prov_env.providers);
+                    (Ok(views), Some(prov_env.providers))
+                }
+                Err(full_err) => {
+                    // Fall back to lightweight summary parsing on the same bytes so a malformed
+                    // proxy entry inside one provider never breaks the Providers overview.
+                    match parse_proxy_providers_bytes(&bytes) {
+                        Ok(views) => (Ok(views), None),
+                        Err(_) => (
+                            Err(anyhow::Error::from(full_err)
+                                .context("解析 /providers/proxies JSON 失败")),
+                            None,
+                        ),
                     }
                 }
-            }
-        }
+            },
+            Err(err) => (Err(err), None),
+        };
 
-        parse_proxy_groups_from_map(&all_entries, mode, ordered_group_names, Some(self)).await
+        let groups_res = match proxies_bytes_res.and_then(|bytes| {
+            serde_json::from_slice::<RawProxiesEnvelope>(&bytes).context("解析 /proxies JSON 失败")
+        }) {
+            Ok(parsed) => {
+                let mut all_entries = parsed.proxies;
+                if let Some(providers) = prov_map_for_enrich {
+                    enrich_entries_from_providers(&mut all_entries, providers);
+                }
+                parse_proxy_groups_from_map(&all_entries, mode, ordered_group_names, Some(self))
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+
+        (groups_res, prov_views_res)
     }
 
     pub async fn get_smart_group_weights(&self, group: &str) -> Result<HashMap<String, f64>> {
@@ -876,21 +912,25 @@ fn normalize_provider_tag(raw: Option<&str>) -> Option<&str> {
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawProxyEntry {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_string")]
     name: String,
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_lossy_string"
+    )]
     proxy_type: String,
-    #[serde(default = "default_alive")]
+    #[serde(default = "default_alive", deserialize_with = "deserialize_null_alive")]
     alive: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     udp: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_string")]
     now: String,
     #[serde(default)]
     all: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     hidden: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     history: Vec<RawHistoryEntry>,
     #[serde(rename = "provider-name", alias = "providerName", default)]
     provider_name: Option<String>,
@@ -920,20 +960,308 @@ struct RawProxiesEnvelope {
     proxies: HashMap<String, RawProxyEntry>,
 }
 
-#[derive(Debug, Deserialize)]
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_null_alive<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
+fn deserialize_lossy_string<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(value_as_string(val.as_ref()))
+}
+
+/// Counts elements in a JSON sequence without allocating a `Vec`, returning `0` on `null` or
+/// non-sequence values (matching Go/Mihomo nil slices and legacy `Value::as_array` fallback).
+fn deserialize_lossy_seq_len<'de, D>(deserializer: D) -> std::result::Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct SeqLenVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for SeqLenVisitor {
+        type Value = usize;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a sequence or null")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<usize, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut count = 0usize;
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                count += 1;
+            }
+            Ok(count)
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<usize, E> {
+            Ok(0)
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<usize, E> {
+            Ok(0)
+        }
+
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<usize, E> {
+            Ok(0)
+        }
+
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<usize, E> {
+            Ok(0)
+        }
+
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<usize, E> {
+            Ok(0)
+        }
+
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<usize, E> {
+            Ok(0)
+        }
+
+        fn visit_str<E>(self, _: &str) -> std::result::Result<usize, E> {
+            Ok(0)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<usize, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(0)
+        }
+    }
+
+    deserializer.deserialize_any(SeqLenVisitor)
+}
+
+/// Deserializes a JSON map tolerating `null` or non-object container values as an empty map
+/// (matching legacy `Value::as_object` fallback on nil Go maps).
+fn deserialize_lossy_map<'de, D, V>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, V>, D::Error>
+where
+    V: Deserialize<'de> + Default,
+    D: serde::Deserializer<'de>,
+{
+    struct LossyMapVisitor<V>(std::marker::PhantomData<V>);
+
+    impl<'de, V> serde::de::Visitor<'de> for LossyMapVisitor<V>
+    where
+        V: Deserialize<'de> + Default,
+    {
+        type Value = HashMap<String, V>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map or null")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0));
+            while let Some((k, v)) = map.next_entry::<String, Option<V>>()? {
+                out.insert(k, v.unwrap_or_default());
+            }
+            Ok(out)
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(HashMap::new())
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(HashMap::new())
+        }
+
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(HashMap::new())
+        }
+
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok(HashMap::new())
+        }
+
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok(HashMap::new())
+        }
+
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(HashMap::new())
+        }
+
+        fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+            Ok(HashMap::new())
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(HashMap::new())
+        }
+    }
+
+    deserializer.deserialize_any(LossyMapVisitor(std::marker::PhantomData))
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct RawProviderItem {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_string")]
     name: String,
-    #[serde(rename = "vehicleType", default)]
+    #[serde(
+        rename = "vehicleType",
+        default,
+        deserialize_with = "deserialize_lossy_string"
+    )]
     vehicle_type: String,
-    #[serde(default)]
+    #[serde(
+        rename = "updatedAt",
+        default,
+        deserialize_with = "deserialize_lossy_string"
+    )]
+    updated_at: String,
+    #[serde(rename = "subscriptionInfo", default)]
+    subscription_info: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     proxies: Vec<RawProxyEntry>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct RawProvidersEnvelope {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
     providers: HashMap<String, RawProviderItem>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawProviderSummaryItem {
+    #[serde(default, deserialize_with = "deserialize_lossy_string")]
+    name: String,
+    #[serde(
+        rename = "vehicleType",
+        default,
+        deserialize_with = "deserialize_lossy_string"
+    )]
+    vehicle_type: String,
+    #[serde(
+        rename = "updatedAt",
+        default,
+        deserialize_with = "deserialize_lossy_string"
+    )]
+    updated_at: String,
+    #[serde(rename = "subscriptionInfo", default)]
+    subscription_info: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_lossy_seq_len")]
+    proxies: usize,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawProvidersSummaryEnvelope {
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
+    providers: HashMap<String, RawProviderSummaryItem>,
+}
+
+fn build_proxy_provider_view(
+    key: &str,
+    raw_name: &str,
+    vehicle_type: &str,
+    node_count: usize,
+    updated_at: &str,
+    subscription_info: Option<&Value>,
+) -> Option<ProxyProviderView> {
+    let name = if raw_name.trim().is_empty() {
+        key.to_string()
+    } else {
+        raw_name.to_string()
+    };
+    if name.eq_ignore_ascii_case("default") || vehicle_type.eq_ignore_ascii_case("Compatible") {
+        return None;
+    }
+    Some(ProxyProviderView {
+        name,
+        vehicle_type: vehicle_type.to_string(),
+        node_count,
+        updated_at: updated_at.to_string(),
+        sub_info: subscription_info.and_then(parse_mihomo_sub_info_value),
+        updating: false,
+    })
+}
+
+fn extract_proxy_provider_views(
+    providers: &HashMap<String, RawProviderItem>,
+) -> Vec<ProxyProviderView> {
+    let mut out = Vec::with_capacity(providers.len());
+    for (key, item) in providers {
+        if let Some(view) = build_proxy_provider_view(
+            key,
+            &item.name,
+            &item.vehicle_type,
+            item.proxies.len(),
+            &item.updated_at,
+            item.subscription_info.as_ref(),
+        ) {
+            out.push(view);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn enrich_entries_from_providers(
+    all_entries: &mut HashMap<String, RawProxyEntry>,
+    providers: HashMap<String, RawProviderItem>,
+) {
+    for (prov_key, provider) in providers {
+        let prov_name = if provider.name.trim().is_empty() {
+            prov_key
+        } else {
+            provider.name
+        };
+        let is_external_provider = !prov_name.eq_ignore_ascii_case("default")
+            && !provider.vehicle_type.eq_ignore_ascii_case("Compatible");
+
+        for mut node in provider.proxies {
+            if node.name.is_empty() {
+                continue;
+            }
+            if is_external_provider
+                && normalize_provider_tag(node.provider_name.as_deref()).is_none()
+            {
+                node.provider_name = Some(prov_name.clone());
+            }
+            match all_entries.get_mut(&node.name) {
+                Some(existing) => {
+                    if is_external_provider
+                        && normalize_provider_tag(existing.provider_name.as_deref()).is_none()
+                    {
+                        existing.provider_name = Some(prov_name.clone());
+                    }
+                }
+                None => {
+                    all_entries.insert(node.name.clone(), node);
+                }
+            }
+        }
+    }
 }
 
 fn json_u64_lossy(v: Option<&Value>) -> Option<u64> {
@@ -1040,42 +1368,25 @@ pub fn parse_dns_query_bytes(bytes: &[u8]) -> Result<Vec<MihomoDnsAnswer>> {
 }
 
 /// Parses Mihomo `GET /providers/proxies` JSON, excluding virtual `"default"` and `"Compatible"` entries.
+/// Uses typed streaming deserialization (discarding individual proxy payloads) to avoid allocating
+/// a multi-megabyte untyped JSON DOM tree on subscriptions with many proxy groups.
 pub fn parse_proxy_providers_bytes(bytes: &[u8]) -> Result<Vec<ProxyProviderView>> {
-    let root: Value = serde_json::from_slice(bytes).context("解析 /providers/proxies JSON 失败")?;
-    let Some(Value::Object(providers_map)) = root.get("providers") else {
-        return Ok(Vec::new());
-    };
-
-    let mut out = Vec::with_capacity(providers_map.len());
-    for (key, item) in providers_map {
-        let raw_name = value_as_string(item.get("name"));
-        let name = if raw_name.trim().is_empty() {
-            key.clone()
-        } else {
-            raw_name
-        };
-        let vehicle_type = value_as_string(item.get("vehicleType"));
-        if name.eq_ignore_ascii_case("default") || vehicle_type.eq_ignore_ascii_case("Compatible") {
-            continue;
+    let parsed: RawProvidersSummaryEnvelope =
+        serde_json::from_slice::<Option<RawProvidersSummaryEnvelope>>(bytes)
+            .context("解析 /providers/proxies JSON 失败")?
+            .unwrap_or_default();
+    let mut out = Vec::with_capacity(parsed.providers.len());
+    for (key, item) in &parsed.providers {
+        if let Some(view) = build_proxy_provider_view(
+            key,
+            &item.name,
+            &item.vehicle_type,
+            item.proxies,
+            &item.updated_at,
+            item.subscription_info.as_ref(),
+        ) {
+            out.push(view);
         }
-        let node_count = item
-            .get("proxies")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            .unwrap_or(0);
-        let updated_at = value_as_string(item.get("updatedAt"));
-        let sub_info = item
-            .get("subscriptionInfo")
-            .and_then(parse_mihomo_sub_info_value);
-
-        out.push(ProxyProviderView {
-            name,
-            vehicle_type,
-            node_count,
-            updated_at,
-            sub_info,
-            updating: false,
-        });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)

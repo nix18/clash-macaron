@@ -2150,16 +2150,20 @@ fn push_toast_and_notify(
     repaint_notify();
 }
 
-fn configured_group_order_from_work_config(data_dir: &Path) -> Vec<String> {
+pub(crate) fn configured_work_config_proxy_context(data_dir: &Path) -> (Vec<String>, bool) {
     let path = dirs::work_config_path(data_dir);
     let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
+        // Fail-safe: when compiled work config cannot be inspected, still query `/providers/proxies` once.
+        return (Vec::new(), true);
     };
     let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw) else {
-        return Vec::new();
+        return (Vec::new(), true);
     };
-    doc.as_mapping()
-        .and_then(|m| m.get("proxy-groups"))
+    let Some(root) = doc.as_mapping() else {
+        return (Vec::new(), true);
+    };
+    let group_order = root
+        .get("proxy-groups")
         .and_then(serde_yaml_ng::Value::as_sequence)
         .map(|seq| {
             seq.iter()
@@ -2171,7 +2175,16 @@ fn configured_group_order_from_work_config(data_dir: &Path) -> Vec<String> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let has_external_proxy_providers = root
+        .get("proxy-providers")
+        .and_then(serde_yaml_ng::Value::as_mapping)
+        .is_some_and(|m| !m.is_empty());
+    (group_order, has_external_proxy_providers)
+}
+
+fn configured_group_order_from_work_config(data_dir: &Path) -> Vec<String> {
+    configured_work_config_proxy_context(data_dir).0
 }
 
 pub(crate) struct ControllerState {
@@ -3192,7 +3205,10 @@ impl ControllerState {
         retry_wait: Duration,
         shutdown_req_rx: &mut tokio::sync::watch::Receiver<bool>,
     ) -> (Vec<ProxyGroupView>, bool) {
-        let group_order = configured_group_order_from_work_config(data_dir);
+        let (group_order, has_external_proxy_providers) =
+            configured_work_config_proxy_context(data_dir);
+        let fetch_providers =
+            mode != OutboundMode::Direct && (was_attached || has_external_proxy_providers);
         let _ = abort_on_shutdown!(shutdown_req_rx, async {
             tokio::time::sleep(retry_wait).await;
             Ok::<(), anyhow::Error>(())
@@ -3201,7 +3217,11 @@ impl ControllerState {
             return (Vec::new(), false);
         }
 
-        if let Ok(groups) = client.get_proxies_with_context(mode, &group_order).await {
+        if let Ok(groups) = client
+            .get_proxies_and_providers_with_context(mode, &group_order, fetch_providers)
+            .await
+            .0
+        {
             if !groups.is_empty() {
                 return (groups, false);
             }
@@ -3213,7 +3233,11 @@ impl ControllerState {
             );
             let _ = abort_on_shutdown!(shutdown_req_rx, client.reload_configs(true, compiled_path));
             if !*shutdown_req_rx.borrow() {
-                if let Ok(groups) = client.get_proxies_with_context(mode, &group_order).await {
+                if let Ok(groups) = client
+                    .get_proxies_and_providers_with_context(mode, &group_order, fetch_providers)
+                    .await
+                    .0
+                {
                     return (groups, true);
                 }
             }
@@ -3756,7 +3780,10 @@ impl ControllerState {
         if self.is_shutdown_requested() {
             return;
         }
-        let group_order = configured_group_order_from_work_config(&self.data_dir);
+        let (group_order, has_external_proxy_providers) =
+            configured_work_config_proxy_context(&self.data_dir);
+        let fetch_providers =
+            self.process_mgr.is_attached_external() || has_external_proxy_providers;
         let fallback_mode = self
             .live_outbound_mode
             .filter(|_| self.process_mgr.is_attached_external())
@@ -3764,19 +3791,19 @@ impl ControllerState {
 
         // Resolve live `/configs` BEFORE requesting mode-dependent proxy groups so attaching to a
         // core running `rule`/`global` while local `mihomo.yaml` says `direct` never filters out groups.
+        // Share at most one `/providers/proxies` call across proxy groups and proxy providers (and skip it
+        // entirely when the managed runtime config defines no external `proxy-providers`).
         let Ok((
             ver_res,
             rules_res,
             conns_res,
-            proxy_provs_res,
             rule_provs_res,
-            (cfg_res, proxies_res),
+            (cfg_res, proxies_res, proxy_provs_res),
         )) = abort_on_shutdown!(self.shutdown_req_rx, async {
             Ok::<_, anyhow::Error>(tokio::join!(
                 client.get_version(),
                 client.get_rules(),
                 client.get_connections(),
-                client.get_proxy_providers(),
                 client.get_rule_providers(),
                 async {
                     let cfg_res = client.get_configs().await;
@@ -3785,10 +3812,14 @@ impl ControllerState {
                         .ok()
                         .and_then(parse_live_outbound_mode)
                         .unwrap_or(fallback_mode);
-                    let proxies_res = client
-                        .get_proxies_with_context(effective_mode, &group_order)
+                    let (proxies_res, proxy_provs_res) = client
+                        .get_proxies_and_providers_with_context(
+                            effective_mode,
+                            &group_order,
+                            fetch_providers,
+                        )
                         .await;
-                    (cfg_res, proxies_res)
+                    (cfg_res, proxies_res, proxy_provs_res)
                 },
             ))
         })
@@ -6645,8 +6676,11 @@ impl ControllerState {
                 let timeout_ms = self.app_cfg.delay_test_timeout;
                 let concurrency = self.app_cfg.delay_test_concurrency;
                 let auto_close = self.app_cfg.auto_close_connection;
-                let group_order = configured_group_order_from_work_config(&self.data_dir);
+                let (group_order, has_external_proxy_providers) =
+                    configured_work_config_proxy_context(&self.data_dir);
                 let mode = self.snapshot.read().mihomo_config.mode;
+                let fetch_providers = mode != OutboundMode::Direct
+                    && (self.process_mgr.is_attached_external() || has_external_proxy_providers);
                 let snap_clone = Arc::clone(&self.snapshot);
                 let notify_clone = Arc::clone(&self.repaint_notify);
                 let widget_pub = self.widget_publisher.clone();
@@ -6686,8 +6720,14 @@ impl ControllerState {
                                     if auto_close {
                                         let _ = client.close_all_connections().await;
                                     }
-                                    if let Ok(fresh_groups) =
-                                        client.get_proxies_with_context(mode, &group_order).await
+                                    if let Ok(fresh_groups) = client
+                                        .get_proxies_and_providers_with_context(
+                                            mode,
+                                            &group_order,
+                                            fetch_providers,
+                                        )
+                                        .await
+                                        .0
                                     {
                                         let mut snap = snap_clone.write();
                                         apply_refreshed_groups(&mut snap, fresh_groups, false);
@@ -10190,10 +10230,9 @@ impl ControllerState {
 
                 tokio::spawn(async move {
                     let upd_res = client.update_proxy_provider(&name).await;
-                    let (provs_res, groups_res) = tokio::join!(
-                        client.get_proxy_providers(),
-                        client.get_proxies_with_context(mode, &group_order)
-                    );
+                    let (groups_res, provs_res) = client
+                        .get_proxies_and_providers_with_context(mode, &group_order, true)
+                        .await;
                     {
                         let mut snap = snap_clone.write();
                         if let Ok(provs) = provs_res {
@@ -10272,10 +10311,9 @@ impl ControllerState {
                             err_cnt += 1;
                         }
                     }
-                    let (provs_res, groups_res) = tokio::join!(
-                        client.get_proxy_providers(),
-                        client.get_proxies_with_context(mode, &group_order)
-                    );
+                    let (groups_res, provs_res) = client
+                        .get_proxies_and_providers_with_context(mode, &group_order, true)
+                        .await;
                     {
                         let mut snap = snap_clone.write();
                         if let Ok(provs) = provs_res {

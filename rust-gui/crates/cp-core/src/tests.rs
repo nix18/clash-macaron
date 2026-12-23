@@ -1,6 +1,6 @@
 use crate::{
-    check_and_compile_runtime_config, dirs, factory, ipc, load_window_state, manager, platform,
-    profile, save_window_state,
+    check_and_compile_runtime_config, controller, dirs, factory, ipc, load_window_state, manager,
+    platform, profile, save_window_state,
 };
 use cp_types::{
     AppConfig, ControledMihomoConfig, CoreVariant, LogEntry, LogLevel, OutboundMode,
@@ -7183,4 +7183,235 @@ async fn controller_scoped_version_check_and_clash_rs_source_clears_tags_and_sta
     let _ = handle.cmd_tx.send(CoreCommand::Shutdown);
     let mut done_rx = handle.shutdown_done_rx.clone();
     let _ = tokio::time::timeout(Duration::from_secs(3), done_rx.wait_for(|d| *d)).await;
+}
+
+#[tokio::test]
+async fn unified_proxy_and_provider_fetch_skips_or_deduplicates_providers_endpoint() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    let proxies_hits = Arc::new(AtomicUsize::new(0));
+    let providers_hits = Arc::new(AtomicUsize::new(0));
+    let p_hits = Arc::clone(&proxies_hits);
+    let prov_hits = Arc::clone(&providers_hits);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let p_hits = Arc::clone(&p_hits);
+            let prov_hits = Arc::clone(&prov_hits);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.starts_with("GET /providers/proxies ") {
+                    prov_hits.fetch_add(1, Ordering::SeqCst);
+                    r#"{"providers":{
+                        "default":{"name":"default","vehicleType":"Compatible","proxies":[{"name":"HK-1","type":"AnyTLS","alive":true,"udp":true}]},
+                        "Proxy":{"name":"Proxy","vehicleType":"Compatible","proxies":[{"name":"HK-1","type":"AnyTLS","alive":true,"udp":true}]},
+                        "AirportA":{"name":"AirportA","vehicleType":"HTTP","updatedAt":"2026-12-23T08:00:00Z","subscriptionInfo":{"Upload":10,"Download":20,"Total":100,"Expire":1900000000},"proxies":[{"name":"HK-1","type":"AnyTLS","alive":true,"udp":true},{"name":"SG-Backfill","type":"AnyTLS","alive":true,"udp":true}]}
+                    }}"#
+                } else if first.starts_with("GET /proxies ") {
+                    p_hits.fetch_add(1, Ordering::SeqCst);
+                    r#"{"proxies":{
+                        "Proxy":{"name":"Proxy","type":"Selector","now":"HK-1","all":["HK-1","SG-Backfill"],"alive":true},
+                        "HK-1":{"name":"HK-1","type":"AnyTLS","alive":true,"udp":true,"history":[{"delay":48}]}
+                    }}"#
+                } else {
+                    "{}"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let client = ipc::MihomoClient::new(ipc::IpcEndpoint::Http {
+        base_url: format!("http://{addr}"),
+        secret: None,
+    });
+
+    // 1. `fetch_providers = false` must NOT touch `/providers/proxies` at all
+    let (groups_res, provs_res) = client
+        .get_proxies_and_providers_with_context(OutboundMode::Rule, &["Proxy".to_string()], false)
+        .await;
+    let groups = groups_res.unwrap();
+    let provs = provs_res.unwrap();
+    assert_eq!(proxies_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(providers_hits.load(Ordering::SeqCst), 0);
+    assert!(provs.is_empty());
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].all[0].name, "HK-1");
+    assert_eq!(groups[0].all[0].delay_ms, Some(48));
+
+    // 2. `fetch_providers = true` hits `/providers/proxies` ONCE and hydrates both groups and providers
+    let (groups_res, provs_res) = client
+        .get_proxies_and_providers_with_context(OutboundMode::Rule, &["Proxy".to_string()], true)
+        .await;
+    let groups = groups_res.unwrap();
+    let provs = provs_res.unwrap();
+    assert_eq!(proxies_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(providers_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(provs.len(), 1);
+    assert_eq!(provs[0].name, "AirportA");
+    assert_eq!(provs[0].node_count, 2);
+    assert_eq!(provs[0].sub_info.as_ref().unwrap().total, 100);
+    assert_eq!(groups[0].all[0].provider_name.as_deref(), Some("AirportA"));
+    assert_eq!(groups[0].all[1].name, "SG-Backfill");
+    assert_eq!(groups[0].all[1].provider_name.as_deref(), Some("AirportA"));
+
+    // 3. Direct mode + `fetch_providers = true` fetches `/providers/proxies` once and skips `/proxies`
+    let (groups_res, provs_res) = client
+        .get_proxies_and_providers_with_context(OutboundMode::Direct, &["Proxy".to_string()], true)
+        .await;
+    assert!(groups_res.unwrap().is_empty());
+    assert_eq!(provs_res.unwrap().len(), 1);
+    assert_eq!(proxies_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(providers_hits.load(Ordering::SeqCst), 2);
+
+    // 4. `get_proxies_with_context` in Direct mode short-circuits with zero network calls
+    let direct_groups = client
+        .get_proxies_with_context(OutboundMode::Direct, &["Proxy".to_string()])
+        .await
+        .unwrap();
+    assert!(direct_groups.is_empty());
+    assert_eq!(proxies_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(providers_hits.load(Ordering::SeqCst), 2);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn proxy_providers_parser_and_unified_fetch_tolerate_nulls_and_provider_errors() {
+    // 1. Go/Mihomo nil slices & maps (`null`) and lossy primitive types
+    assert!(ipc::parse_proxy_providers_bytes(b"null")
+        .unwrap()
+        .is_empty());
+    assert!(ipc::parse_proxy_providers_bytes(br#"{"providers":null}"#)
+        .unwrap()
+        .is_empty());
+    assert!(ipc::parse_proxy_providers_bytes(br#"{"providers":[]}"#)
+        .unwrap()
+        .is_empty());
+
+    let quirky = br#"{"providers":{
+        "default":{"name":"default","vehicleType":"Compatible","proxies":null},
+        "EmptyNull":null,
+        "AirportNull":{"name":42,"vehicleType":"HTTP","updatedAt":12345,"proxies":null,"subscriptionInfo":"not-an-object"}
+    }}"#;
+    let parsed = ipc::parse_proxy_providers_bytes(quirky).unwrap();
+    assert_eq!(parsed.len(), 2);
+    let airport = parsed.iter().find(|p| p.name == "42").unwrap();
+    assert_eq!(airport.node_count, 0);
+    assert_eq!(airport.updated_at, "12345");
+    assert!(airport.sub_info.is_none());
+
+    // 2. `/providers/proxies` HTTP 500 still allows `/proxies` groups to hydrate
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let resp = if first.starts_with("GET /providers/proxies ") {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                        .to_string()
+                } else {
+                    let body = r#"{"proxies":{"Proxy":{"name":"Proxy","type":"Selector","now":"HK-1","all":["HK-1"],"alive":true},"HK-1":{"name":"HK-1","type":"AnyTLS","alive":true,"udp":true,"history":null}}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let client = ipc::MihomoClient::new(ipc::IpcEndpoint::Http {
+        base_url: format!("http://{addr}"),
+        secret: None,
+    });
+    let (groups_res, provs_res) = client
+        .get_proxies_and_providers_with_context(OutboundMode::Rule, &["Proxy".to_string()], true)
+        .await;
+    assert!(provs_res.is_err());
+    let groups = groups_res.unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].all[0].name, "HK-1");
+    srv.abort();
+}
+
+#[test]
+fn work_config_proxy_context_detects_external_proxy_providers_and_fails_safe() {
+    let tmp = TempTestDir::new("work_cfg_proxy_ctx");
+    dirs::ensure_data_subdirs(tmp.path()).unwrap();
+
+    // Missing file fails safe to `has_external_proxy_providers = true`
+    let (groups, has_provs) = controller::configured_work_config_proxy_context(tmp.path());
+    assert!(groups.is_empty());
+    assert!(has_provs);
+
+    let work_cfg = dirs::work_config_path(tmp.path());
+
+    // Corrupt YAML fails safe to `true`
+    fs::write(&work_cfg, "proxy-groups: [unclosed").unwrap();
+    assert!(controller::configured_work_config_proxy_context(tmp.path()).1);
+
+    // Non-mapping root (empty or sequence) fails safe to `true`
+    fs::write(&work_cfg, "- not-a-mapping\n").unwrap();
+    assert!(controller::configured_work_config_proxy_context(tmp.path()).1);
+
+    // No `proxy-providers` section -> `false`
+    fs::write(
+        &work_cfg,
+        "proxy-groups:\n  - name: MESL\n    type: select\n    proxies: [DIRECT]\n",
+    )
+    .unwrap();
+    let (groups, has_provs) = controller::configured_work_config_proxy_context(tmp.path());
+    assert_eq!(groups, vec!["MESL".to_string()]);
+    assert!(!has_provs);
+
+    // `proxy-providers: null` -> `false`
+    fs::write(
+        &work_cfg,
+        "proxy-providers: null\nproxy-groups:\n  - name: MESL\n    type: select\n    proxies: [DIRECT]\n",
+    )
+    .unwrap();
+    assert!(!controller::configured_work_config_proxy_context(tmp.path()).1);
+
+    // Empty `proxy-providers: {}` -> `false`
+    fs::write(
+        &work_cfg,
+        "proxy-providers: {}\nproxy-groups:\n  - name: MESL\n    type: select\n    proxies: [DIRECT]\n",
+    )
+    .unwrap();
+    let (_, has_provs) = controller::configured_work_config_proxy_context(tmp.path());
+    assert!(!has_provs);
+
+    // Non-empty `proxy-providers` -> `true`
+    fs::write(
+        &work_cfg,
+        "proxy-providers:\n  AirportA:\n    type: http\n    url: https://example.com/sub\nproxy-groups:\n  - name: MESL\n    type: select\n    proxies: [DIRECT]\n",
+    )
+    .unwrap();
+    let (groups, has_provs) = controller::configured_work_config_proxy_context(tmp.path());
+    assert_eq!(groups, vec!["MESL".to_string()]);
+    assert!(has_provs);
 }
