@@ -47,6 +47,10 @@ const fn has_active_secondary_viewport(
     !cfg!(any(windows, target_os = "macos")) && (show_desktop_widget || show_floating_window)
 }
 
+fn is_update_modal_screen_usable(screen: Rect) -> bool {
+    screen.width() >= 320.0 && screen.height() >= 240.0
+}
+
 #[cfg(any(target_os = "linux", test))]
 pub fn is_wayland_env(
     wayland_display: Option<&str>,
@@ -1876,12 +1880,17 @@ impl ClashPartyNativeApp {
         let palette = self.palette;
         let mut actions = UpdateDialogActions::default();
 
-        let esc_pressed = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let screen = ctx.available_rect();
+        if !is_update_modal_screen_usable(screen) {
+            return;
+        }
+        let esc_pressed = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         // Account for outer card padding (20 * 2) + 1px border on each side.
         let modal_w = (screen.width() - 32.0 - 42.0).clamp(260.0, 520.0);
         let max_notes_cap = (screen.height() - 280.0).clamp(90.0, 320.0);
         let max_card_h = (screen.height() - 56.0).max(160.0);
+        let card_outer_w = modal_w + 42.0;
+        let card_outer_h = max_card_h + 42.0;
 
         // Translucent backdrop scrim
         let scrim_resp = egui::Area::new(Id::new("cp_update_modal_scrim"))
@@ -1912,39 +1921,52 @@ impl ClashPartyNativeApp {
             .constrain_to(screen)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(palette.bg_panel)
-                    .stroke(Stroke::new(1.0_f32, palette.border_strong))
-                    .corner_radius(CornerRadius::same(16))
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 10],
-                        blur: 28,
-                        spread: 0,
-                        color: Color32::from_black_alpha(if palette.is_dark { 110 } else { 32 }),
-                    })
-                    .inner_margin(Margin::same(20))
-                    .show(ui, |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("cp_update_modal_outer_scroll")
-                            .max_width(modal_w)
-                            .max_height(max_card_h)
-                            .auto_shrink([false, true])
+                // The Area's own available width is capped by its previous frame size. Allocate the
+                // intended card width explicitly so a tiny frame (e.g. macOS 64x64 hibernation
+                // shrink) can never trap the card at a collapsed width on later frames.
+                ui.allocate_ui_with_layout(
+                    vec2(card_outer_w, card_outer_h),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        Frame::new()
+                            .fill(palette.bg_panel)
+                            .stroke(Stroke::new(1.0_f32, palette.border_strong))
+                            .corner_radius(CornerRadius::same(16))
+                            .shadow(egui::epaint::Shadow {
+                                offset: [0, 10],
+                                blur: 28,
+                                spread: 0,
+                                color: Color32::from_black_alpha(if palette.is_dark {
+                                    110
+                                } else {
+                                    32
+                                }),
+                            })
+                            .inner_margin(Margin::same(20))
                             .show(ui, |ui| {
-                                let inner_w = ui.available_width().min(modal_w).max(120.0);
-                                let out = render_update_dialog_body(
-                                    ui,
-                                    snap,
-                                    &palette,
-                                    i18n,
-                                    inner_w,
-                                    Some(max_notes_cap),
-                                    false,
-                                    false,
-                                    true,
-                                );
-                                actions.merge(out);
+                                ScrollArea::vertical()
+                                    .id_salt("cp_update_modal_outer_scroll")
+                                    .max_width(modal_w)
+                                    .max_height(max_card_h)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        let inner_w = ui.available_width().min(modal_w).max(120.0);
+                                        let out = render_update_dialog_body(
+                                            ui,
+                                            snap,
+                                            &palette,
+                                            i18n,
+                                            inner_w,
+                                            Some(max_notes_cap),
+                                            false,
+                                            false,
+                                            true,
+                                        );
+                                        actions.merge(out);
+                                    });
                             });
-                    });
+                    },
+                );
             });
 
         let _ = self.apply_update_dialog_actions(ctx, snap, is_minimized, actions);
@@ -2689,11 +2711,16 @@ fn render_detached_update_viewport_frame(
 
     if is_embedded {
         let screen = vp_ctx.available_rect();
+        if !is_update_modal_screen_usable(screen) {
+            return;
+        }
         let modal_w = (screen.width() - 74.0)
             .min(520.0)
             .max(200.0_f32.min((screen.width() - 42.0).max(120.0)));
         let max_notes_cap = (screen.height() - 280.0).clamp(90.0, 320.0);
         let max_card_h = (screen.height() - 56.0).max(160.0);
+        let card_outer_w = modal_w + 42.0;
+        let card_outer_h = max_card_h + 42.0;
         let esc_pressed = vp_ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let scrim_resp = egui::Area::new(Id::new("cp_update_modal_scrim"))
             .order(Order::Foreground)
@@ -2721,33 +2748,39 @@ fn render_detached_update_viewport_frame(
             .constrain_to(screen)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(vp_ctx, |ui| {
-                Frame::new()
-                    .fill(palette.bg_panel)
-                    .stroke(Stroke::new(1.0_f32, palette.border_strong))
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::same(20))
-                    .show(ui, |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("cp_update_embedded_outer_scroll")
-                            .max_width(modal_w)
-                            .max_height(max_card_h)
-                            .auto_shrink([false, true])
+                ui.allocate_ui_with_layout(
+                    vec2(card_outer_w, card_outer_h),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        Frame::new()
+                            .fill(palette.bg_panel)
+                            .stroke(Stroke::new(1.0_f32, palette.border_strong))
+                            .corner_radius(CornerRadius::same(16))
+                            .inner_margin(Margin::same(20))
                             .show(ui, |ui| {
-                                let inner_w = ui.available_width().min(modal_w).max(120.0);
-                                let out = render_update_dialog_body(
-                                    ui,
-                                    &snap_now,
-                                    &palette,
-                                    i18n,
-                                    inner_w,
-                                    Some(max_notes_cap),
-                                    false,
-                                    false,
-                                    false,
-                                );
-                                actions.merge(out);
+                                ScrollArea::vertical()
+                                    .id_salt("cp_update_embedded_outer_scroll")
+                                    .max_width(modal_w)
+                                    .max_height(max_card_h)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        let inner_w = ui.available_width().min(modal_w).max(120.0);
+                                        let out = render_update_dialog_body(
+                                            ui,
+                                            &snap_now,
+                                            &palette,
+                                            i18n,
+                                            inner_w,
+                                            Some(max_notes_cap),
+                                            false,
+                                            false,
+                                            false,
+                                        );
+                                        actions.merge(out);
+                                    });
                             });
-                    });
+                    },
+                );
             });
     } else if vp_ctx.input(|i| i.viewport().close_requested())
         || vp_ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
@@ -6888,6 +6921,121 @@ items:
         );
         assert!(!app.has_native_detached_update_window());
         assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn update_modal_skips_tiny_restore_frames_and_recovers_width_from_compact_layout() {
+        let ctx = egui::Context::default();
+        let mut snap = build_rich_test_snapshot();
+        snap.display_version = "2.0.6.7".to_string();
+        snap.app_update.status = AppUpdateStatus::Available;
+        snap.app_update.latest_version = Some("2.0.6.8".to_string());
+        snap.app_update.release_notes =
+            Some("### 更新内容\n\n- **修复**：更新弹窗在 macOS 唤醒瞬间被压窄\n".to_string());
+        let snapshot = Arc::new(RwLock::new(snap.clone()));
+        let ctrl = Arc::new(HeadlessWinCtrl::new(true));
+        let mut app = headless_test_app(snapshot, Arc::new(AtomicBool::new(false)), ctrl, false);
+        app.update_modal_open = true;
+
+        let render_with_root_panels =
+            |ctx: &egui::Context, app: &mut ClashPartyNativeApp, snap: &UiSnapshot| {
+                let i18n = I18n::new(AppLanguage::ZhCn);
+                app.render_sidebar(ctx, snap, i18n, false);
+                let _ = app.render_top_header(ctx, snap, i18n, false);
+                app.render_update_modal(ctx, snap, i18n, false);
+            };
+        let tiny_input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(64.0, 64.0))),
+            ..Default::default()
+        };
+
+        // 1. macOS wake-restore frame: sidebar/header consume the 64x64 rect, so available_rect
+        //    collapses; the modal must not lay out into that transient frame.
+        app.macos_pending_show_after_resize = true;
+        let _ = ctx.run(tiny_input(), |ctx| {
+            render_with_root_panels(ctx, &mut app, &snap);
+        });
+        assert!(
+            ctx.memory(|mem| mem.area_rect(Id::new("cp_update_modal_card")))
+                .is_none(),
+            "modal must not lay out into the transient 64x64 macOS shrink window"
+        );
+
+        // 2. Even after the 250ms restore timeout clears the pending flag, a still-64x64 window
+        //    must not create a clipped/invisible modal area; it waits for a usable window frame.
+        app.macos_pending_show_after_resize = false;
+        let _ = ctx.run(tiny_input(), |ctx| {
+            render_with_root_panels(ctx, &mut app, &snap);
+        });
+        assert!(
+            ctx.memory(|mem| mem.area_rect(Id::new("cp_update_modal_card")))
+                .is_none(),
+            "modal must not lay out into a tiny window after restore timeout"
+        );
+
+        // 3. Restoring to a full-size window renders the modal at full width inside the window.
+        let full_screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 680.0));
+        let full_input = || egui::RawInput {
+            screen_rect: Some(full_screen),
+            ..Default::default()
+        };
+        let _ = ctx.run(full_input(), |ctx| {
+            render_with_root_panels(ctx, &mut app, &snap);
+        });
+        let restored_rect = ctx
+            .memory(|mem| mem.area_rect(Id::new("cp_update_modal_card")))
+            .expect("update modal card rect after restore");
+        assert!(
+            restored_rect.width() >= 520.0,
+            "update modal card must render at full width after restoring: {restored_rect:?}"
+        );
+        assert!(
+            restored_rect.left() >= full_screen.left() - 1.0
+                && restored_rect.right() <= full_screen.right() + 1.0,
+            "update modal card must stay inside the restored window: {restored_rect:?}"
+        );
+
+        // 4. A compact usable frame renders the intended minimum card width, and the following
+        //    full-size frame must re-expand the card instead of inheriting the compact Area size.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 300.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                app.render_update_modal(ctx, &snap, I18n::new(AppLanguage::ZhCn), false);
+            },
+        );
+        let compact_rect = ctx
+            .memory(|mem| mem.area_rect(Id::new("cp_update_modal_card")))
+            .expect("update modal card rect in compact frame");
+        assert!(
+            compact_rect.width() >= 300.0,
+            "modal card must keep its intended minimum width in a compact frame: {compact_rect:?}"
+        );
+        let _ = ctx.run(full_input(), |ctx| {
+            render_with_root_panels(ctx, &mut app, &snap);
+        });
+        let reexpanded_rect = ctx
+            .memory(|mem| mem.area_rect(Id::new("cp_update_modal_card")))
+            .expect("update modal card rect after compact frame");
+        assert!(
+            reexpanded_rect.width() >= 520.0,
+            "update modal card must re-expand to full width after restoring from a compact frame: {reexpanded_rect:?}"
+        );
+        // Area anchoring uses the previous frame size for one frame, then settles to the new size.
+        let _ = ctx.run(full_input(), |ctx| {
+            render_with_root_panels(ctx, &mut app, &snap);
+        });
+        let settled_rect = ctx
+            .memory(|mem| mem.area_rect(Id::new("cp_update_modal_card")))
+            .expect("update modal card rect after anchor settle");
+        assert!(
+            settled_rect.width() >= 520.0
+                && settled_rect.left() >= full_screen.left() - 1.0
+                && settled_rect.right() <= full_screen.right() + 1.0,
+            "update modal card must settle inside the restored window: {settled_rect:?}"
+        );
     }
 
     #[test]
