@@ -70,6 +70,7 @@ Clash Macaron 与上游 Electron 版 Clash Party 共用 `mihomo-party` 数据目
 - **后台工作集裁剪（`releaseWindowOnClose`）**：主窗口隐藏至托盘后暂停重型采集，并在 `+450ms` / `+2000ms` 执行延迟工作集裁剪，托盘常驻约 `4–6 MB`。Windows 下启用该开关时，最小化主窗口同样进入完整休眠（卸载 CJK 字体图集（16–64 MiB）与视图缓存、`HeapCompact` 合并 NT 堆空闲页并裁剪工作集，恢复后自动重挂系统字体）；最小化实测私有工作集约 `73.8 MB → 9.2 MB`、工作集约 `101.2 MB → 13.6 MB`、提交内存约 `107.2 MB → 94.1 MB`。
 - **实时流重绘合并（`v2.0.6.7`）**：`cp-core` 新增 `NotifyCoalescer`，对 `/logs`、`/connections`、`/traffic`、`/memory` 触发的重绘通知限制为最多 `5 Hz`（`200ms`）并保证尾部补发最终状态，避免核心 INFO 日志密集时每帧重复布局与堆分配。
 - **macOS 更新弹窗尺寸修复（`v2.0.6.8`）**：修复 macOS 从托盘/后台休眠唤醒首帧仍处于 64×64 收缩窗口时，更新弹窗卡片宽度被 `egui::Area` 上一帧尺寸锁死、内部组件挤压的问题；可用区域不足 320×240（含恢复超时后的过小窗口）时暂缓弹窗排版并等待窗口恢复事件，同时弹窗卡片与嵌入式兜底路径每帧显式按目标宽度分配布局，并新增「根面板 64×64 跳过 + 紧凑帧后自动回弹」的回归测试。
+- **上游同步（`v2.0.6.9`）**：合并上游 `origin/smart_core` 至 `3bb71524`（10 个提交，涵盖 Electron 主进程/渲染层、helper 与语言包：SELinux `bin_t` 标签、Linux 通配 UDP 进程归属、PAC `DIRECT` 回退、单协议代理端口、pt-BR 语言、traffic DB/用量修复等），`rust-version.json` 的 `lastSyncedUpstreamCommit` 同步更新，与 macOS 更新弹窗修复一并发布。
 - **定时检查更新与更新日志弹窗（`v2.0.5.15`）**：支持启动检查与后台定时检查（默认 1 小时，可选 6 小时 / 1 天 / 1 周 / 永不），主窗口弹出 GitHub Release 更新日志（支持立即更新、跳过本周期与持久化忽略该版本），并在侧栏 Logo 右侧提供低打扰纯矢量检查更新按钮。
 - **Clash RS 内核与特权加固（`v2.0.5.16`–`v2.0.5.22`）**：
   - 自 `v2.0.5.17` 起发行包内置最新 Clash RS（经 `SHA256SUMS` 校验后随 `sidecar/` 打包并签名），自 `v2.0.5.20` 起默认指向衍生仓库 [`nix18/clash-rs`](https://github.com/nix18/clash-rs)（默认分支 `clash-macaron`，四段版本号 `v0.13.0.1`+，合并上游 PR #1908 / #1909 / #1910 / #1911），同时在设置页提供 `Fork (nix18)` / `官方 (oxi-proxy)` 发布源切换（持久化至 `config.yaml` 的 `clashRsSource`），并优化 Clash RS 界面与置灰提示文案。
