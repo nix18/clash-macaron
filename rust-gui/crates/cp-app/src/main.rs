@@ -361,28 +361,41 @@ fn now_unix_ms() -> u64 {
 fn should_execute_delayed_trim(
     trim_generation: &AtomicU64,
     main_window_hidden: &AtomicBool,
+    hwnd_raw: &AtomicIsize,
     expected_gen: u64,
 ) -> bool {
-    trim_generation.load(Ordering::Acquire) == expected_gen
-        && main_window_hidden.load(Ordering::Acquire)
+    let suppressed = main_window_hidden.load(Ordering::Acquire)
+        || is_hwnd_iconic(hwnd_raw.load(Ordering::Acquire));
+    trim_generation.load(Ordering::Acquire) == expected_gen && suppressed
 }
 
 async fn run_delayed_trim_sequence<F: FnMut() + Send>(
     trim_generation: Arc<AtomicU64>,
     main_window_hidden: Arc<AtomicBool>,
+    hwnd_raw: Arc<AtomicIsize>,
     expected_gen: u64,
     first_delay: Duration,
     second_delay: Duration,
     mut trim_fn: F,
 ) {
     tokio::time::sleep(first_delay).await;
-    if !should_execute_delayed_trim(&trim_generation, &main_window_hidden, expected_gen) {
+    if !should_execute_delayed_trim(
+        &trim_generation,
+        &main_window_hidden,
+        &hwnd_raw,
+        expected_gen,
+    ) {
         return;
     }
     trim_fn();
 
     tokio::time::sleep(second_delay).await;
-    if !should_execute_delayed_trim(&trim_generation, &main_window_hidden, expected_gen) {
+    if !should_execute_delayed_trim(
+        &trim_generation,
+        &main_window_hidden,
+        &hwnd_raw,
+        expected_gen,
+    ) {
         return;
     }
     trim_fn();
@@ -399,6 +412,11 @@ fn is_hwnd_iconic(hwnd_raw: isize) -> bool {
             hwnd_raw as windows_sys::Win32::Foundation::HWND,
         ) != 0
     }
+}
+
+#[cfg(not(windows))]
+fn is_hwnd_iconic(_hwnd_raw: isize) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -2480,10 +2498,12 @@ impl NativeWindowWaker {
 
         let trim_gen = Arc::clone(&self.trim_generation);
         let main_hidden = Arc::clone(&self.main_window_hidden);
+        let trim_hwnd = Arc::clone(&self.hwnd_raw);
         if let Some(handle) = rt {
             handle.spawn(run_delayed_trim_sequence(
                 trim_gen,
                 main_hidden,
+                trim_hwnd,
                 expected_gen,
                 Duration::from_millis(DELAYED_TRIM_FIRST_MS),
                 Duration::from_millis(DELAYED_TRIM_SECOND_DELTA_MS),
@@ -2494,13 +2514,23 @@ impl NativeWindowWaker {
                 .name("cp-ws-trim".to_string())
                 .spawn(move || {
                     std::thread::sleep(Duration::from_millis(DELAYED_TRIM_FIRST_MS));
-                    if !should_execute_delayed_trim(&trim_gen, &main_hidden, expected_gen) {
+                    if !should_execute_delayed_trim(
+                        &trim_gen,
+                        &main_hidden,
+                        &trim_hwnd,
+                        expected_gen,
+                    ) {
                         return;
                     }
                     cp_core::platform::trim_current_process_working_set();
 
                     std::thread::sleep(Duration::from_millis(DELAYED_TRIM_SECOND_DELTA_MS));
-                    if !should_execute_delayed_trim(&trim_gen, &main_hidden, expected_gen) {
+                    if !should_execute_delayed_trim(
+                        &trim_gen,
+                        &main_hidden,
+                        &trim_hwnd,
+                        expected_gen,
+                    ) {
                         return;
                     }
                     cp_core::platform::trim_current_process_working_set();
@@ -3092,7 +3122,8 @@ impl WindowController for NativeWindowWaker {
         self.collapse_pending_root_repaint_on_suppress();
         // Always schedule the 2 Windows hidden settle/flush `WM_PAINT` pulses (restoring
         // `ControlFlow::Wait` and flushing purged fonts), and run delayed working-set trims
-        // when `release_window_on_close` is enabled.
+        // when `release_window_on_close` is enabled. A minimized (`IsIconic`) Windows root has
+        // no `main_window_hidden` flag set, so the delayed trim gates on HWND iconic state too.
         self.schedule_hidden_settle_and_trim(trim_gen, release_window_on_close, true);
     }
 
@@ -4144,6 +4175,7 @@ mod tests {
         assert!(should_execute_delayed_trim(
             &waker.trim_generation,
             &waker.main_window_hidden,
+            &waker.hwnd_raw,
             gen1
         ));
 
@@ -4153,10 +4185,12 @@ mod tests {
             let passes = Arc::clone(&executed_passes);
             let trim_gen = Arc::clone(&waker.trim_generation);
             let hidden_ref = Arc::clone(&waker.main_window_hidden);
+            let hwnd_ref = Arc::clone(&waker.hwnd_raw);
             async move {
                 run_delayed_trim_sequence(
                     trim_gen,
                     hidden_ref,
+                    hwnd_ref,
                     gen1,
                     Duration::from_millis(10),
                     Duration::from_millis(20),
@@ -4183,10 +4217,12 @@ mod tests {
             let waker_ref = Arc::clone(&waker);
             let trim_gen = Arc::clone(&waker.trim_generation);
             let hidden_ref = Arc::clone(&waker.main_window_hidden);
+            let hwnd_ref = Arc::clone(&waker.hwnd_raw);
             async move {
                 let handle = tokio::spawn(run_delayed_trim_sequence(
                     trim_gen,
                     hidden_ref,
+                    hwnd_ref,
                     gen2,
                     Duration::from_millis(120),
                     Duration::from_millis(20),
@@ -4209,6 +4245,7 @@ mod tests {
         assert!(!should_execute_delayed_trim(
             &waker.trim_generation,
             &waker.main_window_hidden,
+            &waker.hwnd_raw,
             gen2
         ));
 
@@ -4221,10 +4258,12 @@ mod tests {
             let waker_ref = Arc::clone(&waker);
             let trim_gen = Arc::clone(&waker.trim_generation);
             let hidden_ref = Arc::clone(&waker.main_window_hidden);
+            let hwnd_ref = Arc::clone(&waker.hwnd_raw);
             async move {
                 run_delayed_trim_sequence(
                     trim_gen,
                     hidden_ref,
+                    hwnd_ref,
                     gen_between,
                     Duration::from_millis(10),
                     Duration::from_millis(20),
@@ -4250,11 +4289,13 @@ mod tests {
         assert!(!should_execute_delayed_trim(
             &waker.trim_generation,
             &waker.main_window_hidden,
+            &waker.hwnd_raw,
             gen1
         ));
         assert!(should_execute_delayed_trim(
             &waker.trim_generation,
             &waker.main_window_hidden,
+            &waker.hwnd_raw,
             gen_rehide
         ));
 
@@ -4263,6 +4304,7 @@ mod tests {
         assert!(!should_execute_delayed_trim(
             &waker.trim_generation,
             &waker.main_window_hidden,
+            &waker.hwnd_raw,
             gen_rehide
         ));
     }
@@ -4593,6 +4635,7 @@ mod tests {
         assert!(should_execute_delayed_trim(
             &waker.trim_generation,
             &waker.main_window_hidden,
+            &waker.hwnd_raw,
             gen_with_widget
         ));
 
@@ -4608,10 +4651,12 @@ mod tests {
             let passes = Arc::clone(&trim_passes);
             let trim_gen = Arc::clone(&waker.trim_generation);
             let hidden_ref = Arc::clone(&waker.main_window_hidden);
+            let hwnd_ref = Arc::clone(&waker.hwnd_raw);
             async move {
                 run_delayed_trim_sequence(
                     trim_gen,
                     hidden_ref,
+                    hwnd_ref,
                     gen_with_widget,
                     Duration::from_millis(10),
                     Duration::from_millis(15),
@@ -4638,6 +4683,7 @@ mod tests {
         assert!(should_execute_delayed_trim(
             &waker.trim_generation,
             &waker.main_window_hidden,
+            &waker.hwnd_raw,
             gen_after_widget
         ));
 
@@ -4646,6 +4692,7 @@ mod tests {
         assert!(!should_execute_delayed_trim(
             &waker.trim_generation,
             &waker.main_window_hidden,
+            &waker.hwnd_raw,
             gen_after_widget
         ));
     }
@@ -4658,9 +4705,10 @@ mod tests {
         use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IsWindowVisible,
-            PeekMessageW, RegisterClassExW, TranslateMessage, MSG, PM_REMOVE, WM_PAINT,
-            WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IsIconic,
+            IsWindowVisible, PeekMessageW, RegisterClassExW, ShowWindow, TranslateMessage, MSG,
+            PM_REMOVE, SW_HIDE, SW_RESTORE, SW_SHOWMINIMIZED, WM_PAINT, WNDCLASSEXW,
+            WS_EX_TOOLWINDOW, WS_POPUP,
         };
 
         struct HwndGuard(HWND);
@@ -4867,6 +4915,63 @@ mod tests {
             0,
             "waking main window before first flush delay must cancel both hidden WM_PAINT pulses"
         );
+
+        // 3. Minimized (`IsIconic`) root with `main_window_hidden == false` must satisfy the
+        //    delayed working-set trim gate and execute both trim passes.
+        waker.main_window_hidden.store(false, Ordering::Release);
+        let gen_min = waker.trim_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        unsafe {
+            ShowWindow(main_hwnd.0, SW_SHOWMINIMIZED);
+            pump_messages(main_hwnd.0);
+            assert!(IsIconic(main_hwnd.0) != 0);
+        }
+        assert!(should_execute_delayed_trim(
+            &waker.trim_generation,
+            &waker.main_window_hidden,
+            &waker.hwnd_raw,
+            gen_min
+        ));
+        let minimized_passes = Arc::new(AtomicUsize::new(0));
+        rt.block_on({
+            let passes = Arc::clone(&minimized_passes);
+            let trim_gen = Arc::clone(&waker.trim_generation);
+            let hidden_ref = Arc::clone(&waker.main_window_hidden);
+            let hwnd_ref = Arc::clone(&waker.hwnd_raw);
+            async move {
+                run_delayed_trim_sequence(
+                    trim_gen,
+                    hidden_ref,
+                    hwnd_ref,
+                    gen_min,
+                    Duration::from_millis(10),
+                    Duration::from_millis(15),
+                    move || {
+                        passes.fetch_add(1, Ordering::AcqRel);
+                    },
+                )
+                .await;
+            }
+        });
+        assert_eq!(
+            minimized_passes.load(Ordering::Acquire),
+            2,
+            "delayed trim must execute both passes while the main HWND is iconic"
+        );
+
+        // Restoring the window clears the iconic state and cancels further trim gating.
+        unsafe {
+            ShowWindow(main_hwnd.0, SW_RESTORE);
+            pump_messages(main_hwnd.0);
+            ShowWindow(main_hwnd.0, SW_HIDE);
+            pump_messages(main_hwnd.0);
+            assert!(IsIconic(main_hwnd.0) == 0);
+        }
+        assert!(!should_execute_delayed_trim(
+            &waker.trim_generation,
+            &waker.main_window_hidden,
+            &waker.hwnd_raw,
+            gen_min
+        ));
     }
 
     #[test]

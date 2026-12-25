@@ -979,16 +979,16 @@ pub fn process_private_bytes(pid: u32) -> Option<u64> {
 pub fn trim_current_process_working_set() {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+        use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn K32EmptyWorkingSet(h_process: HANDLE) -> i32;
-        }
-
-        // SAFETY: `K32EmptyWorkingSet` moves idle pages of the current process to the OS standby list.
+        // SAFETY: Both calls operate on the current process only. `HeapCompact` merges adjacent
+        // free blocks in the process heap (briefly holding the heap lock, so allocator calls may
+        // contend with it) so free pages become eligible for `K32EmptyWorkingSet`, which then
+        // moves remaining idle pages to the standby list.
         unsafe {
+            let _ = HeapCompact(GetProcessHeap(), 0);
             let _ = K32EmptyWorkingSet(GetCurrentProcess());
         }
     }

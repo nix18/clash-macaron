@@ -6446,6 +6446,110 @@ async fn realtime_memory_ws_yields_when_os_mem_active() {
     server.abort();
 }
 
+#[tokio::test]
+async fn realtime_logs_burst_is_coalesced_and_keeps_latest_entry() {
+    use crate::ipc::{IpcEndpoint, MihomoClient};
+    use futures_util::SinkExt;
+    use parking_lot::RwLock;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let logs_sent = Arc::new(AtomicUsize::new(0));
+    let logs_sent_srv = Arc::clone(&logs_sent);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sent = Arc::clone(&logs_sent_srv);
+            tokio::spawn(async move {
+                let mut is_logs = false;
+                let callback =
+                    |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        is_logs = req.uri().path().starts_with("/logs");
+                        Ok(resp)
+                    };
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
+                    return;
+                };
+                if is_logs {
+                    for i in 0..20 {
+                        let frame = format!(r#"{{"type":"info","payload":"burst-log-{i}"}}"#);
+                        if ws.send(Message::Text(frame.into())).await.is_err() {
+                            break;
+                        }
+                        sent.fetch_add(1, Ordering::Release);
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+
+    let endpoint = IpcEndpoint::Http {
+        base_url: format!("http://{addr}"),
+        secret: None,
+    };
+    let client = MihomoClient::new(endpoint);
+    let snap = Arc::new(RwLock::new(UiSnapshot::default()));
+    let repaints = Arc::new(AtomicUsize::new(0));
+    let repaints_cb = Arc::clone(&repaints);
+    let guard = ipc::spawn_realtime_streams(
+        client,
+        "info".to_string(),
+        Arc::clone(&snap),
+        Arc::new(move || {
+            repaints_cb.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+
+    for _ in 0..150 {
+        if logs_sent.load(Ordering::Acquire) >= 20
+            && snap
+                .read()
+                .logs
+                .back()
+                .is_some_and(|entry| entry.payload == "burst-log-19")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        logs_sent.load(Ordering::Acquire),
+        20,
+        "mock /logs burst must deliver all 20 frames"
+    );
+    assert_eq!(
+        snap.read().logs.back().map(|entry| entry.payload.as_str()),
+        Some("burst-log-19"),
+        "snapshot must retain the latest log entry after the burst"
+    );
+
+    // Let the coalesced trailing notification (200ms interval) fire.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let repaint_count = repaints.load(Ordering::Relaxed);
+    assert!(
+        repaint_count >= 1,
+        "log bursts must trigger at least one repaint notification"
+    );
+    assert!(
+        repaint_count < 10,
+        "20 rapid /logs updates must be coalesced, got {repaint_count} repaints"
+    );
+
+    guard.stop();
+    server.abort();
+}
+
 #[test]
 fn additive_intranet_dns_bypass_and_policy_merge_when_control_dns_false() {
     let tmp = TempTestDir::new("additive-dns-merge");

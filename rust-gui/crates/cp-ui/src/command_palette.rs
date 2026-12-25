@@ -378,13 +378,15 @@ pub fn build_palette_entries(snap: &UiSnapshot, raw_query: &str, i18n: I18n) -> 
         RawCommandSpec::new(
             if i18n.is_zh() {
                 format!(
-                    "{}关闭窗口时释放后台内存",
-                    if light_close_on { "关闭" } else { "开启" }
+                    "{}关闭窗口{}时释放后台内存",
+                    if light_close_on { "关闭" } else { "开启" },
+                    if cfg!(windows) { "/最小化" } else { "" }
                 )
             } else {
                 format!(
-                    "{} Trim Memory on Close to Tray",
-                    if light_close_on { "Disable" } else { "Enable" }
+                    "{} Trim Memory on Close{} to Tray",
+                    if light_close_on { "Disable" } else { "Enable" },
+                    if cfg!(windows) { "/Minimize" } else { "" }
                 )
             },
             "Trim Working Set on Close-to-Tray".to_string(),

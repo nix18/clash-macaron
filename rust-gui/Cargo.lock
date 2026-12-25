@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "cp-app"
-version = "2.0.6+6"
+version = "2.0.6+7"
 dependencies = [
  "anyhow",
  "cp-core",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "cp-core"
-version = "2.0.6+6"
+version = "2.0.6+7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "cp-types"
-version = "2.0.6+6"
+version = "2.0.6+7"
 dependencies = [
  "serde",
  "serde_yaml_ng",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "cp-ui"
-version = "2.0.6+6"
+version = "2.0.6+7"
 dependencies = [
  "anyhow",
  "chrono",

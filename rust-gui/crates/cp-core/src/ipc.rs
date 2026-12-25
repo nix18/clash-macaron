@@ -1988,6 +1988,65 @@ pub(crate) const fn should_pause_traffic_stream(
     ui_hibernating && !show_floating_window && !show_desktop_widget
 }
 
+/// Coalesces bursts of realtime-stream updates into at most one UI repaint notification per
+/// `min_interval`, plus one trailing notification so the final snapshot state is always drawn.
+/// A trigger when idle notifies immediately; subsequent triggers inside the interval schedule a
+/// single trailing notify. A burst on any stream can delay another stream's notification by at
+/// most `min_interval`.
+pub(crate) struct NotifyCoalescer {
+    min_interval: Duration,
+    notify: Arc<dyn Fn() + Send + Sync>,
+    state: Mutex<NotifyCoalesceState>,
+}
+
+#[derive(Default)]
+struct NotifyCoalesceState {
+    last_emit: Option<tokio::time::Instant>,
+    trailing_scheduled: bool,
+}
+
+impl NotifyCoalescer {
+    pub(crate) fn new(min_interval: Duration, notify: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            min_interval,
+            notify,
+            state: Mutex::new(NotifyCoalesceState::default()),
+        }
+    }
+
+    pub(crate) fn trigger(self: &Arc<Self>) {
+        let now = tokio::time::Instant::now();
+        let mut deferred_wait = None;
+        {
+            let mut st = self.state.lock();
+            match st.last_emit {
+                Some(last) if now.saturating_duration_since(last) < self.min_interval => {
+                    if st.trailing_scheduled {
+                        return;
+                    }
+                    st.trailing_scheduled = true;
+                    deferred_wait = Some(self.min_interval - now.saturating_duration_since(last));
+                }
+                _ => st.last_emit = Some(now),
+            }
+        }
+        if let Some(wait) = deferred_wait {
+            let this = Arc::clone(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                {
+                    let mut st = this.state.lock();
+                    st.trailing_scheduled = false;
+                    st.last_emit = Some(tokio::time::Instant::now());
+                }
+                (this.notify)();
+            });
+            return;
+        }
+        (self.notify)();
+    }
+}
+
 /// Spawns live Mihomo streams (`/traffic`, `/memory`, `/connections`, `/logs`) that pause when
 /// `ui_hibernating` is raised (`/traffic` stays active while the main window, floating capsule,
 /// or desktop widget is visible; `/memory`, `/connections`, and `/logs` pause while hibernating).
@@ -2024,13 +2083,21 @@ pub fn spawn_realtime_streams_with_hibernation_and_os_mem(
     repaint_notify: Arc<dyn Fn() + Send + Sync>,
 ) -> RealtimeStreamsGuard {
     let (stop_tx, stop_rx) = watch::channel(false);
+    // Real-time log/connection bursts can update the snapshot dozens of times per second; share
+    // one coalescer to cap root-window repaints at ~5 Hz (one immediate notification when idle,
+    // plus one trailing notification at the interval's end). A burst on any stream can delay
+    // another stream's notification by at most 200 ms.
+    let coalesced_notify = Arc::new(NotifyCoalescer::new(
+        Duration::from_millis(200),
+        Arc::clone(&repaint_notify),
+    ));
 
     // 1. `/traffic` stream (active when main window, floating capsule, or desktop widget is enabled)
     {
         let endpoint = client.endpoint().clone();
         let snap = Arc::clone(&snapshot);
         let hibernating = Arc::clone(&ui_hibernating);
-        let notify = Arc::clone(&repaint_notify);
+        let notify = Arc::clone(&coalesced_notify);
         let mut rx = stop_rx.clone();
         tokio::spawn(async move {
             let mut backoff_ms = 1_000u64;
@@ -2060,7 +2127,7 @@ pub fn spawn_realtime_streams_with_hibernation_and_os_mem(
                             let mut guard = snap.write();
                             push_traffic_sample_bounded(&mut guard, sample);
                         }
-                        notify();
+                        notify.trigger();
                     }
                 })
                 .await;
@@ -2090,7 +2157,7 @@ pub fn spawn_realtime_streams_with_hibernation_and_os_mem(
         let snap = Arc::clone(&snapshot);
         let hibernating = Arc::clone(&ui_hibernating);
         let os_mem_active = Arc::clone(&core_os_mem_active);
-        let notify = Arc::clone(&repaint_notify);
+        let notify = Arc::clone(&coalesced_notify);
         let mut rx = stop_rx.clone();
         tokio::spawn(async move {
             let mut backoff_ms = 1_000u64;
@@ -2114,7 +2181,7 @@ pub fn spawn_realtime_streams_with_hibernation_and_os_mem(
                                 let mut guard = snap.write();
                                 guard.metrics.core_inuse_bytes = sample.inuse;
                             }
-                            notify();
+                            notify.trigger();
                         }
                     }
                 })
@@ -2144,7 +2211,7 @@ pub fn spawn_realtime_streams_with_hibernation_and_os_mem(
         let snap = Arc::clone(&snapshot);
         let tracker = Arc::clone(&conn_tracker);
         let hibernating = Arc::clone(&ui_hibernating);
-        let notify = Arc::clone(&repaint_notify);
+        let notify = Arc::clone(&coalesced_notify);
         let mut rx = stop_rx.clone();
         tokio::spawn(async move {
             let endpoint = cli.endpoint().clone();
@@ -2169,7 +2236,7 @@ pub fn spawn_realtime_streams_with_hibernation_and_os_mem(
                                 Instant::now(),
                             );
                         }
-                        notify();
+                        notify.trigger();
                     }
                 }
 
@@ -2185,7 +2252,7 @@ pub fn spawn_realtime_streams_with_hibernation_and_os_mem(
                                     Instant::now(),
                                 );
                             }
-                            notify();
+                            notify.trigger();
                         }
                     })
                     .await;
@@ -2209,7 +2276,7 @@ pub fn spawn_realtime_streams_with_hibernation_and_os_mem(
                                 Instant::now(),
                             );
                         }
-                        notify();
+                        notify.trigger();
                     }
                 }
 
@@ -2225,7 +2292,7 @@ pub fn spawn_realtime_streams_with_hibernation_and_os_mem(
         let endpoint = client.endpoint().clone();
         let snap = Arc::clone(&snapshot);
         let hibernating = Arc::clone(&ui_hibernating);
-        let notify = Arc::clone(&repaint_notify);
+        let notify = Arc::clone(&coalesced_notify);
         let mut rx = stop_rx;
         let normalized_level = match log_level.trim().to_ascii_lowercase().as_str() {
             "debug" => "debug",
@@ -2263,7 +2330,7 @@ pub fn spawn_realtime_streams_with_hibernation_and_os_mem(
                             let mut guard = snap.write();
                             push_log_entry_bounded(&mut guard, entry);
                         }
-                        notify();
+                        notify.trigger();
                     }
                 })
                 .await;
@@ -2485,5 +2552,71 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn notify_coalescer_rate_limits_bursts_with_trailing_notify() {
+        use std::sync::atomic::AtomicUsize;
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        let coalescer = Arc::new(NotifyCoalescer::new(
+            Duration::from_millis(30),
+            Arc::new(move || {
+                count_cb.fetch_add(1, Ordering::AcqRel);
+            }),
+        ));
+
+        coalescer.trigger();
+        assert_eq!(
+            count.load(Ordering::Acquire),
+            1,
+            "first trigger must notify immediately"
+        );
+        for _ in 0..8 {
+            coalescer.trigger();
+        }
+        assert_eq!(
+            count.load(Ordering::Acquire),
+            1,
+            "burst triggers inside the interval must be coalesced"
+        );
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(150)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            count.load(Ordering::Acquire),
+            2,
+            "exactly one trailing notification must fire after the interval"
+        );
+        tokio::time::advance(Duration::from_millis(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            count.load(Ordering::Acquire),
+            2,
+            "a single burst must not keep scheduling trailing notifications"
+        );
+
+        coalescer.trigger();
+        assert_eq!(
+            count.load(Ordering::Acquire),
+            3,
+            "trigger after the interval must notify immediately again"
+        );
+        coalescer.trigger();
+        coalescer.trigger();
+        assert_eq!(
+            count.load(Ordering::Acquire),
+            3,
+            "triggers after an immediate notify must be deferred once"
+        );
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(30)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            count.load(Ordering::Acquire),
+            4,
+            "a fresh burst after the previous trailing notify must schedule one new trailing notify"
+        );
     }
 }

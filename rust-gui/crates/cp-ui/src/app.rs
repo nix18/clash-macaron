@@ -59,6 +59,14 @@ pub fn is_wayland_env(
     has_wayland && !forced_x11
 }
 
+/// Windows iconic (`IsIconic`) root windows receive the same hidden `WM_PAINT` flush pulses and
+/// offer no interactive surface, so with `releaseWindowOnClose` enabled a minimized main window
+/// enters the same full hibernation (CJK atlas purge, view cache release, delayed working-set
+/// trims) as close-to-tray instead of holding the full visible resident set while minimized.
+fn should_minimized_full_hibernate(minimized: bool, release_window_on_close: bool) -> bool {
+    cfg!(windows) && minimized && release_window_on_close
+}
+
 /// Returns `true` on Linux when running under a Wayland session (matching `winit 0.30`'s
 /// `WAYLAND_DISPLAY` / `WAYLAND_SOCKET` / `WINIT_UNIX_BACKEND=x11` selection), cached once.
 #[cfg(target_os = "linux")]
@@ -429,22 +437,59 @@ impl ClashPartyNativeApp {
         &mut self,
         ctx: &egui::Context,
         woke_this_frame: bool,
+        is_minimized: bool,
         show_desktop_widget_enabled: bool,
         show_floating_window: bool,
     ) {
         let active_secondary_now =
             has_active_secondary_viewport(show_desktop_widget_enabled, show_floating_window)
                 || self.has_native_detached_update_window();
-        if woke_this_frame || !self.hidden_to_tray || active_secondary_now {
+        let suppressed = self.hidden_to_tray || is_minimized;
+        if woke_this_frame || !suppressed || active_secondary_now {
             self.ensure_fonts_loaded(ctx);
         }
-        if woke_this_frame || !self.hidden_to_tray {
+        if woke_this_frame || !suppressed {
             self.hibernation_purge_level = HibernationPurgeLevel::None;
         } else if self.hibernation_purge_level == HibernationPurgeLevel::FullHibernation {
             self.hibernation_purge_level = HibernationPurgeLevel::MainWindowHiddenOnly;
         }
         self.hibernation_purge_flush_frames = 0;
         self.ui_hibernating.store(false, Ordering::Release);
+    }
+
+    fn advance_full_hibernation(
+        &mut self,
+        ctx: &egui::Context,
+        release_window_on_close: bool,
+        effective_minimized: bool,
+        step_flush: bool,
+    ) {
+        let minimized_full_hibernation = should_minimized_full_hibernate(
+            effective_minimized && !self.hidden_to_tray,
+            release_window_on_close,
+        );
+        let entering_full_hibernation =
+            self.hibernation_purge_level != HibernationPurgeLevel::FullHibernation;
+        let full_hibernate = self.hidden_to_tray || minimized_full_hibernation;
+        if full_hibernate {
+            self.purge_resources_for_hibernation(ctx, release_window_on_close);
+        }
+        if step_flush {
+            self.step_hibernation_flush_frame(ctx);
+        }
+        let was_hibernating = self.ui_hibernating.swap(true, Ordering::AcqRel);
+        if full_hibernate && entering_full_hibernation {
+            // Entering full hibernation (first minimized frame with `releaseWindowOnClose`, or
+            // upgrading from a main-window-only purge after the last secondary viewport closes):
+            // fonts/caches were just purged above; run the same settled hidden-paint flushes and
+            // delayed working-set trims used by close-to-tray hibernation.
+            self.win_ctrl
+                .schedule_hibernation_trim(release_window_on_close);
+        } else if cfg!(windows) && effective_minimized && !self.hidden_to_tray && !was_hibernating {
+            // Collapse any pre-minimize `WaitUntil` repaint timer (e.g. 1000ms telemetry/toast
+            // tick) before returning so `eframe` never spins in `ControlFlow::Poll` while iconic.
+            self.win_ctrl.schedule_hibernation_trim(false);
+        }
     }
 
     fn finish_hidden_or_minimized_frame(
@@ -458,14 +503,18 @@ impl ClashPartyNativeApp {
         if woke_this_frame || !(self.hidden_to_tray || effective_minimized) {
             return false;
         }
+        let minimized_requested = effective_minimized && !self.hidden_to_tray;
+        let release_window_on_close = snap.app_config.release_window_on_close;
+        let minimized_wants_full =
+            should_minimized_full_hibernate(minimized_requested, release_window_on_close);
 
         if has_active_secondary_viewport(
             snap.app_config.show_desktop_widget,
             snap.app_config.show_floating_window,
         ) || self.has_native_detached_update_window()
         {
-            if self.hidden_to_tray {
-                self.purge_main_window_resources(ctx, snap.app_config.release_window_on_close);
+            if self.hidden_to_tray || minimized_wants_full {
+                self.purge_main_window_resources(ctx, release_window_on_close);
             }
             // Desktop widget and detached update window run as independent
             // `ViewportClass::Deferred` viewports with their own repaint timers, so root stays at
@@ -478,20 +527,7 @@ impl ClashPartyNativeApp {
                 ctx.request_repaint_after(Duration::from_millis(1000));
             }
         } else {
-            let entering_full_hibernation =
-                self.hibernation_purge_level != HibernationPurgeLevel::FullHibernation;
-            if self.hidden_to_tray {
-                self.purge_resources_for_hibernation(ctx, snap.app_config.release_window_on_close);
-            }
-            let was_hibernating = self.ui_hibernating.swap(true, Ordering::AcqRel);
-            if self.hidden_to_tray && entering_full_hibernation {
-                self.win_ctrl
-                    .schedule_hibernation_trim(snap.app_config.release_window_on_close);
-            } else if cfg!(windows) && effective_minimized && !was_hibernating {
-                // Drain `ROOT.outstanding` from secondary-viewport `Close` commands on a
-                // minimized (`IsIconic`) Windows root without trimming working set.
-                self.win_ctrl.schedule_hibernation_trim(false);
-            }
+            self.advance_full_hibernation(ctx, release_window_on_close, effective_minimized, false);
         }
         true
     }
@@ -585,6 +621,27 @@ impl ClashPartyNativeApp {
             && !self
                 .last_wake_at
                 .is_some_and(|t| t.elapsed() < WAKE_MINIMIZE_GRACE)
+    }
+
+    fn minimized_grace_repaint_delay(
+        &self,
+        is_minimized: bool,
+        effective_minimized: bool,
+        has_secondary_viewport: bool,
+        release_window_on_close: bool,
+    ) -> Option<Duration> {
+        if !is_minimized
+            || effective_minimized
+            || self.hidden_to_tray
+            || has_secondary_viewport
+            || !should_minimized_full_hibernate(true, release_window_on_close)
+        {
+            return None;
+        }
+        let elapsed = self.last_wake_at?.elapsed();
+        WAKE_MINIMIZE_GRACE
+            .checked_sub(elapsed)
+            .filter(|remaining| !remaining.is_zero())
     }
 
     fn apply_desktop_widget_actions(
@@ -2050,26 +2107,29 @@ impl eframe::App for ClashPartyNativeApp {
             has_active_secondary_viewport(show_desktop_widget_enabled, show_floating_window)
                 || self.desktop_widget.is_open()
                 || self.has_native_detached_update_window();
+        if let Some(remaining) = self.minimized_grace_repaint_delay(
+            is_minimized,
+            effective_minimized,
+            needs_secondary_viewport,
+            release_window_on_close,
+        ) {
+            // A system-titlebar minimize shortly after waking lands inside the wake grace window;
+            // hidden flush pulses may finish before the grace expires, so request one frame at
+            // grace expiry to enter full hibernation even on pages without periodic heartbeats.
+            ctx.request_repaint_after(remaining);
+        }
         if !woke_this_frame
             && (self.hidden_to_tray || effective_minimized)
             && !needs_secondary_viewport
             && !quit_req
         {
-            if self.hidden_to_tray {
-                self.purge_resources_for_hibernation(ctx, release_window_on_close);
-            }
-            self.step_hibernation_flush_frame(ctx);
-            let was_hibernating = self.ui_hibernating.swap(true, Ordering::AcqRel);
-            if cfg!(windows) && effective_minimized && !self.hidden_to_tray && !was_hibernating {
-                // Collapse any pre-minimize `WaitUntil` repaint timer (e.g. 1000ms telemetry/toast
-                // tick) before returning so `eframe` never spins in `ControlFlow::Poll` while iconic.
-                self.win_ctrl.schedule_hibernation_trim(false);
-            }
+            self.advance_full_hibernation(ctx, release_window_on_close, effective_minimized, true);
             return;
         }
         self.prepare_active_frame_resources(
             ctx,
             woke_this_frame,
+            effective_minimized,
             show_desktop_widget_enabled,
             show_floating_window,
         );
@@ -4830,6 +4890,53 @@ items:
         snap
     }
 
+    fn headless_test_app(
+        snapshot: Arc<RwLock<UiSnapshot>>,
+        ui_hibernating: Arc<AtomicBool>,
+        win_ctrl: Arc<dyn WindowController>,
+        hidden_to_tray: bool,
+    ) -> ClashPartyNativeApp {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        ClashPartyNativeApp {
+            snapshot,
+            cmd_tx,
+            data_dir: PathBuf::from("."),
+            current_page: NavPage::Proxies,
+            palette: ThemePalette::studio_cream_light(),
+            applied_theme_key: Some((ThemeMode::Light, false)),
+            last_use_window_frame: None,
+            floating_pill_was_visible: false,
+            floating_pill_layer_sync_frames: 0,
+            fonts_purged_for_hibernation: false,
+            hibernation_purge_level: HibernationPurgeLevel::None,
+            hibernation_purge_flush_frames: 0,
+            macos_pre_hibernate_size: None,
+            macos_pending_show_after_resize: false,
+            tray_available: true,
+            hidden_to_tray,
+            last_wake_at: None,
+            ui_hibernating,
+            win_ctrl,
+            shutdown_dispatched: false,
+            desktop_widget: DesktopWidgetState::default(),
+            command_palette: CommandPaletteState::default(),
+            proxies_view: ProxiesViewState::default(),
+            profiles_view: ProfilesViewState::default(),
+            overrides_view: OverridesViewState::default(),
+            connections_view: ConnectionsViewState::default(),
+            rules_view: RulesViewState::default(),
+            network_view: NetworkViewState::default(),
+            traffic_logs_view: TrafficLogsViewState::default(),
+            settings_view: SettingsViewState::default(),
+            dismissed_toast_ids: HashSet::new(),
+            local_toast: None,
+            update_modal_open: false,
+            update_modal_detached: false,
+            seen_update_popup_seq: 0,
+            detached_update: DetachedUpdateState::default(),
+        }
+    }
+
     #[test]
     fn headless_all_pages_render_at_min_and_desktop_resolutions_and_handle_tray_toggle() {
         let ctx = egui::Context::default();
@@ -5192,6 +5299,404 @@ items:
             ui_hibernating.load(Ordering::Acquire),
             cfg!(any(windows, target_os = "macos"))
         );
+    }
+
+    #[test]
+    fn minimized_release_window_on_close_enters_full_hibernation_and_restores_fonts() {
+        assert!(!should_minimized_full_hibernate(true, false));
+        assert!(!should_minimized_full_hibernate(false, true));
+        assert_eq!(should_minimized_full_hibernate(true, true), cfg!(windows));
+
+        let ctx = egui::Context::default();
+        let mut snap = build_rich_test_snapshot();
+        snap.app_config.release_window_on_close = true;
+        snap.app_config.show_desktop_widget = false;
+        snap.app_config.show_floating_window = false;
+        let snapshot = Arc::new(RwLock::new(snap));
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ui_hibernating = Arc::new(AtomicBool::new(false));
+        let ctrl_concrete = Arc::new(HeadlessWinCtrl::new(true));
+        let win_ctrl: Arc<dyn WindowController> = ctrl_concrete.clone();
+
+        let mut app = ClashPartyNativeApp {
+            snapshot: Arc::clone(&snapshot),
+            cmd_tx,
+            data_dir: PathBuf::from("."),
+            current_page: NavPage::Proxies,
+            palette: ThemePalette::studio_cream_light(),
+            applied_theme_key: Some((ThemeMode::Light, false)),
+            last_use_window_frame: None,
+            floating_pill_was_visible: false,
+            floating_pill_layer_sync_frames: 0,
+            fonts_purged_for_hibernation: false,
+            hibernation_purge_level: HibernationPurgeLevel::None,
+            hibernation_purge_flush_frames: 0,
+            macos_pre_hibernate_size: None,
+            macos_pending_show_after_resize: false,
+            tray_available: true,
+            hidden_to_tray: false,
+            last_wake_at: None,
+            ui_hibernating: Arc::clone(&ui_hibernating),
+            win_ctrl,
+            shutdown_dispatched: false,
+            desktop_widget: DesktopWidgetState::default(),
+            command_palette: CommandPaletteState::default(),
+            proxies_view: ProxiesViewState::default(),
+            profiles_view: ProfilesViewState::default(),
+            overrides_view: OverridesViewState::default(),
+            connections_view: ConnectionsViewState::default(),
+            rules_view: RulesViewState::default(),
+            network_view: NetworkViewState::default(),
+            traffic_logs_view: TrafficLogsViewState::default(),
+            settings_view: SettingsViewState::default(),
+            dismissed_toast_ids: HashSet::new(),
+            local_toast: None,
+            update_modal_open: false,
+            update_modal_detached: false,
+            seen_update_popup_seq: 0,
+            detached_update: DetachedUpdateState::default(),
+        };
+
+        let snap_copy = app.snapshot.read().clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            assert!(app.finish_hidden_or_minimized_frame(ctx, &snap_copy, true, false));
+        });
+        if cfg!(windows) {
+            assert_eq!(
+                app.hibernation_purge_level,
+                HibernationPurgeLevel::FullHibernation
+            );
+            assert!(app.fonts_purged_for_hibernation);
+            assert!(ui_hibernating.load(Ordering::Acquire));
+            assert_eq!(
+                ctrl_concrete
+                    .hibernation_trim_schedule_count
+                    .load(Ordering::Acquire),
+                1
+            );
+            assert!(
+                ctrl_concrete
+                    .last_hibernation_trim_release
+                    .load(Ordering::Acquire),
+                "minimized hibernation must schedule delayed working-set trims when release is on"
+            );
+
+            // Repeated minimized frames stay idempotent (no duplicate trim scheduling).
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                assert!(app.finish_hidden_or_minimized_frame(ctx, &snap_copy, true, false));
+            });
+            assert_eq!(
+                ctrl_concrete
+                    .hibernation_trim_schedule_count
+                    .load(Ordering::Acquire),
+                1
+            );
+
+            // Restoring the main window reloads system fonts and clears hibernation flags.
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                app.prepare_active_frame_resources(ctx, false, false, false, false);
+            });
+            assert!(!app.fonts_purged_for_hibernation);
+            assert_eq!(app.hibernation_purge_level, HibernationPurgeLevel::None);
+            assert!(!ui_hibernating.load(Ordering::Acquire));
+        } else {
+            assert_eq!(app.hibernation_purge_level, HibernationPurgeLevel::None);
+            assert!(!app.fonts_purged_for_hibernation);
+            assert!(ui_hibernating.load(Ordering::Acquire));
+            assert_eq!(
+                ctrl_concrete
+                    .hibernation_trim_schedule_count
+                    .load(Ordering::Acquire),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn minimized_release_toggle_reschedules_full_hibernation_trim() {
+        let ctx = egui::Context::default();
+        let mut snap = build_rich_test_snapshot();
+        snap.app_config.release_window_on_close = false;
+        snap.app_config.show_desktop_widget = false;
+        snap.app_config.show_floating_window = false;
+        let snapshot = Arc::new(RwLock::new(snap));
+        let ui_hibernating = Arc::new(AtomicBool::new(false));
+        let ctrl_concrete = Arc::new(HeadlessWinCtrl::new(true));
+        let win_ctrl: Arc<dyn WindowController> = ctrl_concrete.clone();
+        let mut app = headless_test_app(
+            Arc::clone(&snapshot),
+            Arc::clone(&ui_hibernating),
+            win_ctrl,
+            false,
+        );
+        let snap_off = app.snapshot.read().clone();
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            assert!(app.finish_hidden_or_minimized_frame(ctx, &snap_off, true, false));
+        });
+        if cfg!(windows) {
+            assert_eq!(app.hibernation_purge_level, HibernationPurgeLevel::None);
+            assert!(!app.fonts_purged_for_hibernation);
+            assert_eq!(
+                ctrl_concrete
+                    .hibernation_trim_schedule_count
+                    .load(Ordering::Acquire),
+                1,
+                "minimized without release must still schedule flush-only trim once"
+            );
+            assert!(!ctrl_concrete
+                .last_hibernation_trim_release
+                .load(Ordering::Acquire));
+        } else {
+            assert_eq!(app.hibernation_purge_level, HibernationPurgeLevel::None);
+            assert!(!app.fonts_purged_for_hibernation);
+            assert_eq!(
+                ctrl_concrete
+                    .hibernation_trim_schedule_count
+                    .load(Ordering::Acquire),
+                0
+            );
+        }
+        assert!(ui_hibernating.load(Ordering::Acquire));
+
+        // Enabling `releaseWindowOnClose` while already minimized must upgrade purge state and
+        // schedule the release working-set trims even though `ui_hibernating` was already true.
+        app.snapshot.write().app_config.release_window_on_close = true;
+        let snap_on = app.snapshot.read().clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            assert!(app.finish_hidden_or_minimized_frame(ctx, &snap_on, true, false));
+        });
+        if cfg!(windows) {
+            assert_eq!(
+                app.hibernation_purge_level,
+                HibernationPurgeLevel::FullHibernation
+            );
+            assert!(app.fonts_purged_for_hibernation);
+            assert_eq!(
+                ctrl_concrete
+                    .hibernation_trim_schedule_count
+                    .load(Ordering::Acquire),
+                2,
+                "enabling release while minimized must schedule release trims"
+            );
+            assert!(ctrl_concrete
+                .last_hibernation_trim_release
+                .load(Ordering::Acquire));
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                app.prepare_active_frame_resources(ctx, false, false, false, false);
+            });
+            assert_eq!(app.hibernation_purge_level, HibernationPurgeLevel::None);
+            assert!(!app.fonts_purged_for_hibernation);
+            assert_eq!(app.hibernation_purge_flush_frames, 0);
+            assert!(!ui_hibernating.load(Ordering::Acquire));
+        } else {
+            assert_eq!(app.hibernation_purge_level, HibernationPurgeLevel::None);
+            assert!(!app.fonts_purged_for_hibernation);
+            assert_eq!(
+                ctrl_concrete
+                    .hibernation_trim_schedule_count
+                    .load(Ordering::Acquire),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn minimized_with_detached_update_window_purges_main_once_and_keeps_fonts() {
+        let ctx = egui::Context::default();
+        let mut snap = build_rich_test_snapshot();
+        snap.app_config.release_window_on_close = true;
+        snap.app_config.show_desktop_widget = false;
+        snap.app_config.show_floating_window = false;
+        let snapshot = Arc::new(RwLock::new(snap));
+        let ui_hibernating = Arc::new(AtomicBool::new(false));
+        let ctrl_concrete = Arc::new(HeadlessWinCtrl::new(true));
+        let win_ctrl: Arc<dyn WindowController> = ctrl_concrete.clone();
+        let mut app = headless_test_app(
+            Arc::clone(&snapshot),
+            Arc::clone(&ui_hibernating),
+            win_ctrl,
+            false,
+        );
+        app.update_modal_open = true;
+        app.update_modal_detached = true;
+        app.detached_update
+            .is_embedded
+            .store(false, Ordering::Release);
+        let snap_cur = app.snapshot.read().clone();
+
+        // Repeated minimized root frames with a detached update window must keep the purge level
+        // off `None` (so `purge_main_window_resources` stays idempotent), keep CJK fonts loaded
+        // for the update window, and trim memory only once.
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                app.prepare_active_frame_resources(ctx, false, true, false, false);
+                assert!(app.finish_hidden_or_minimized_frame(ctx, &snap_cur, true, false));
+            });
+        }
+        if cfg!(windows) {
+            assert_eq!(
+                app.hibernation_purge_level,
+                HibernationPurgeLevel::MainWindowHiddenOnly
+            );
+            assert!(!app.fonts_purged_for_hibernation);
+            assert_eq!(
+                ctrl_concrete.trim_memory_count.load(Ordering::Acquire),
+                1,
+                "minimized + detached update window must trim memory once, not every frame"
+            );
+            assert_eq!(
+                ctrl_concrete
+                    .hibernation_trim_schedule_count
+                    .load(Ordering::Acquire),
+                0
+            );
+        } else {
+            assert_eq!(app.hibernation_purge_level, HibernationPurgeLevel::None);
+            assert!(!app.fonts_purged_for_hibernation);
+            assert_eq!(ctrl_concrete.trim_memory_count.load(Ordering::Acquire), 0);
+        }
+        assert!(!ui_hibernating.load(Ordering::Acquire));
+
+        // Restoring the main window clears the purge level and flush counters.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.prepare_active_frame_resources(ctx, false, false, false, false);
+        });
+        assert_eq!(app.hibernation_purge_level, HibernationPurgeLevel::None);
+        assert!(!app.fonts_purged_for_hibernation);
+        assert_eq!(app.hibernation_purge_flush_frames, 0);
+    }
+
+    #[test]
+    fn update_early_return_minimized_frame_enters_and_restores_hibernation() {
+        let ctx = egui::Context::default();
+        let mut snap = build_rich_test_snapshot();
+        snap.app_config.release_window_on_close = true;
+        snap.app_config.show_desktop_widget = false;
+        snap.app_config.show_floating_window = false;
+        let snapshot = Arc::new(RwLock::new(snap));
+        let ui_hibernating = Arc::new(AtomicBool::new(false));
+        let ctrl_concrete = Arc::new(HeadlessWinCtrl::new(true));
+        let win_ctrl: Arc<dyn WindowController> = ctrl_concrete.clone();
+        let mut app = headless_test_app(
+            Arc::clone(&snapshot),
+            Arc::clone(&ui_hibernating),
+            win_ctrl,
+            false,
+        );
+        let mut frame = eframe::Frame::_new_kittest();
+        let minimized_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
+            viewports: [(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    minimized: Some(true),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let _ = ctx.run(minimized_input, |ctx| {
+            eframe::App::update(&mut app, ctx, &mut frame);
+        });
+        if cfg!(windows) {
+            assert_eq!(
+                app.hibernation_purge_level,
+                HibernationPurgeLevel::FullHibernation
+            );
+            assert!(app.fonts_purged_for_hibernation);
+            assert!(ui_hibernating.load(Ordering::Acquire));
+            assert_eq!(
+                ctrl_concrete
+                    .hibernation_trim_schedule_count
+                    .load(Ordering::Acquire),
+                1
+            );
+            assert!(ctrl_concrete
+                .last_hibernation_trim_release
+                .load(Ordering::Acquire));
+        } else {
+            assert_eq!(app.hibernation_purge_level, HibernationPurgeLevel::None);
+            assert!(!app.fonts_purged_for_hibernation);
+            assert!(ui_hibernating.load(Ordering::Acquire));
+            assert_eq!(
+                ctrl_concrete
+                    .hibernation_trim_schedule_count
+                    .load(Ordering::Acquire),
+                0
+            );
+        }
+
+        let restored_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(restored_input, |ctx| {
+            eframe::App::update(&mut app, ctx, &mut frame);
+        });
+        assert_eq!(app.hibernation_purge_level, HibernationPurgeLevel::None);
+        assert!(!app.fonts_purged_for_hibernation);
+        assert_eq!(app.hibernation_purge_flush_frames, 0);
+        assert!(!ui_hibernating.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn minimized_during_wake_grace_requests_repaint_at_grace_expiry() {
+        let mut snap = build_rich_test_snapshot();
+        snap.app_config.release_window_on_close = true;
+        snap.app_config.show_desktop_widget = false;
+        snap.app_config.show_floating_window = false;
+        let snapshot = Arc::new(RwLock::new(snap));
+        let ui_hibernating = Arc::new(AtomicBool::new(false));
+        let ctrl_concrete = Arc::new(HeadlessWinCtrl::new(true));
+        let win_ctrl: Arc<dyn WindowController> = ctrl_concrete.clone();
+        let mut app = headless_test_app(
+            Arc::clone(&snapshot),
+            Arc::clone(&ui_hibernating),
+            win_ctrl,
+            false,
+        );
+
+        app.last_wake_at = None;
+        assert_eq!(
+            app.minimized_grace_repaint_delay(true, false, false, true),
+            None
+        );
+        app.last_wake_at = Some(Instant::now());
+        if cfg!(windows) {
+            let remaining = app
+                .minimized_grace_repaint_delay(true, false, false, true)
+                .expect("minimized frame inside wake grace must schedule one repaint");
+            assert!(remaining > Duration::ZERO && remaining <= WAKE_MINIMIZE_GRACE);
+            assert_eq!(
+                app.minimized_grace_repaint_delay(true, true, false, true),
+                None
+            );
+            assert_eq!(
+                app.minimized_grace_repaint_delay(true, false, true, true),
+                None
+            );
+            assert_eq!(
+                app.minimized_grace_repaint_delay(true, false, false, false),
+                None
+            );
+            assert_eq!(
+                app.minimized_grace_repaint_delay(false, false, false, true),
+                None
+            );
+            app.hidden_to_tray = true;
+            assert_eq!(
+                app.minimized_grace_repaint_delay(true, false, false, true),
+                None
+            );
+        } else {
+            assert_eq!(
+                app.minimized_grace_repaint_delay(true, false, false, true),
+                None
+            );
+        }
     }
 
     #[test]
@@ -5922,7 +6427,7 @@ items:
         //    fonts and downgrades purge level back to MainWindowHiddenOnly.
         app.snapshot.write().app_config.show_desktop_widget = true;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            app.prepare_active_frame_resources(ctx, false, true, false);
+            app.prepare_active_frame_resources(ctx, false, false, true, false);
         });
         assert!(
             !app.fonts_purged_for_hibernation,

@@ -791,7 +791,13 @@ impl SettingsViewState {
                     "Release render resources when hidden"
                 },
                 Some(if i18n.is_zh() {
-                    "关闭主窗口时最小化至托盘并回收后台渲染内存"
+                    if cfg!(windows) {
+                        "关闭主窗口时最小化至托盘；最小化或关闭时回收后台渲染内存"
+                    } else {
+                        "关闭主窗口时最小化至托盘并回收后台渲染内存"
+                    }
+                } else if cfg!(windows) {
+                    "Minimize to tray on close; release background rendering memory on minimize or close"
                 } else {
                     "Minimize to tray on close and trim background memory pages"
                 }),
