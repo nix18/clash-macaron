@@ -1,7 +1,7 @@
 use crate::paths::{
-    cleanup_blessed_state, cleanup_runtime_dir, lookup_user_account, open_nofollow,
-    stage_verified_core_binary, stage_verified_elf_file, verify_trusted_binary, TempPathGuard,
-    UserAccount, BLESSED_HELPER_NAME, BLESSED_STATE_DIR,
+    cleanup_blessed_state, cleanup_runtime_dir, ensure_selinux_bin_type_fd, lookup_user_account,
+    open_nofollow, stage_verified_core_binary, stage_verified_elf_file, verify_trusted_binary,
+    TempPathGuard, UserAccount, BLESSED_HELPER_NAME, BLESSED_STATE_DIR,
 };
 use crate::protocol::is_allowed_helper_core;
 use std::fs::{self, File};
@@ -253,6 +253,9 @@ fn write_and_activate_units(account: &UserAccount, verified_exe: &Path) -> Resul
     let _ = Command::new("systemctl")
         .args(["stop", SERVICE_UNIT_NAME])
         .status();
+    let _ = Command::new("systemctl")
+        .args(["reset-failed", SOCKET_UNIT_NAME, SERVICE_UNIT_NAME])
+        .status();
     run_systemctl_checked(&["restart", SOCKET_UNIT_NAME])?;
     Ok(())
 }
@@ -296,7 +299,14 @@ pub fn run_install(args: &[String]) -> Result<(), String> {
 
     let real_exe_str = resolve_current_executable()?;
     let target_helper_exe = match verify_trusted_binary(&real_exe_str, "/", 0) {
-        Ok(verified) => verified,
+        Ok(verified) => {
+            if verified == Path::new(BLESSED_STATE_DIR).join(BLESSED_HELPER_NAME) {
+                let fd = open_nofollow(&verified, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+                    .map_err(|e| format!("open staged helper {:?}: {e}", verified))?;
+                ensure_selinux_bin_type_fd(fd.as_raw_fd())?;
+            }
+            verified
+        }
         Err(_) => {
             let exe_file = File::open("/proc/self/exe")
                 .map_err(|e| format!("open /proc/self/exe for staging: {e}"))?;
