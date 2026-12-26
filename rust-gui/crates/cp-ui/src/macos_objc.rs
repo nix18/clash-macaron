@@ -1153,15 +1153,28 @@ impl CgCanvas {
     }
 
     pub(crate) fn fill_circle(&self, cx: f32, cy: f32, radius: f32, rgb: (u8, u8, u8), alpha: u8) {
-        if radius <= 0.0 || alpha == 0 {
+        self.fill_ellipse(cx, cy, radius, radius, rgb, alpha);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fill_ellipse(
+        &self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        rgb: (u8, u8, u8),
+        alpha: u8,
+    ) {
+        if rx <= 0.0 || ry <= 0.0 || alpha == 0 {
             return;
         }
-        let r = f64::from(radius);
+        let (rx, ry) = (f64::from(rx), f64::from(ry));
         self.set_fill(rgb, alpha);
         unsafe {
             CGContextFillEllipseInRect(
                 self.ctx,
-                NSRect::new(f64::from(cx) - r, f64::from(cy) - r, r * 2.0, r * 2.0),
+                NSRect::new(f64::from(cx) - rx, f64::from(cy) - ry, rx * 2.0, ry * 2.0),
             );
         }
     }

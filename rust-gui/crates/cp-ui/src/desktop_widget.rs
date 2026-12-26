@@ -1092,6 +1092,24 @@ pub(crate) fn is_proxy_protected(snap: &UiSnapshot) -> bool {
     snap.core_running && (snap.app_config.sys_proxy.enable || snap.effective_tun_active())
 }
 
+/// Compact snapshot for the native macOS widget renderer. Keeps the fields that affect
+/// `effective_tun_active()` and exit-IP rendering so its state matches the full snapshot.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn compact_widget_render_snapshot(snap: &UiSnapshot) -> UiSnapshot {
+    let mut compact = UiSnapshot {
+        core_running: snap.core_running,
+        app_config: snap.app_config.clone(),
+        mihomo_config: snap.mihomo_config.clone(),
+        metrics: snap.metrics.clone(),
+        traffic_current: snap.traffic_current,
+        traffic_history: snap.traffic_history.clone(),
+        groups: Arc::clone(&snap.groups),
+        ..UiSnapshot::default()
+    };
+    compact.network_probe.ip_info = snap.network_probe.ip_info.clone();
+    compact
+}
+
 pub(crate) fn resolve_small_status_badge(
     snap: &UiSnapshot,
     palette: &ThemePalette,
@@ -4244,6 +4262,30 @@ mod tests {
         assert_eq!(loaded.y, Some(96));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_widget_snapshot_preserves_tun_auth_metrics() {
+        let snap = UiSnapshot {
+            core_running: true,
+            mihomo_config: cp_types::ControledMihomoConfig {
+                tun: cp_types::TunConfig {
+                    enable: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            metrics: cp_types::ResourceMetrics {
+                is_elevated: true,
+                attached_external: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let compact = compact_widget_render_snapshot(&snap);
+        assert!(compact.metrics.is_elevated);
+        assert!(compact.metrics.attached_external);
+        assert_eq!(compact.effective_tun_active(), snap.effective_tun_active());
     }
 
     #[test]
