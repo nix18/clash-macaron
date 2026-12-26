@@ -6128,6 +6128,30 @@ fn selected_nodes_store_roundtrip_and_work_cache_readability() {
     fs::write(&cache_path, b"non-empty-cache-db").unwrap();
     assert!(!manager::is_work_cache_unreadable_or_missing(data_dir));
 
+    // Clash RS compatibility mode uses a separate cache filename from Mihomo.
+    let clash_rs_cache = manager::profile_cache_path(data_dir, cp_types::CoreVariant::ClashRs);
+    assert_eq!(
+        clash_rs_cache,
+        dirs::work_dir(data_dir).join("clash-rs-cache.db")
+    );
+    assert_eq!(
+        manager::profile_cache_path(data_dir, cp_types::CoreVariant::Mihomo),
+        cache_path
+    );
+    assert!(manager::is_profile_cache_unreadable_or_missing(
+        data_dir,
+        cp_types::CoreVariant::ClashRs
+    ));
+    assert!(!manager::is_profile_cache_unreadable_or_missing(
+        data_dir,
+        cp_types::CoreVariant::Mihomo
+    ));
+    fs::write(&clash_rs_cache, b"selected: {}\n").unwrap();
+    assert!(!manager::is_profile_cache_unreadable_or_missing(
+        data_dir,
+        cp_types::CoreVariant::ClashRs
+    ));
+
     // GUI-owned `selected-nodes.json` persists per-profile selections cleanly
     let mut store = dirs::SelectedNodesStore::new();
     let mut prof_map = BTreeMap::new();

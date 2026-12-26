@@ -873,22 +873,44 @@ pub fn is_work_cache_unreadable_by_current_user(data_dir: &Path) -> bool {
     }
 }
 
-/// Returns `true` when `<data_dir>/work/cache.db` is missing, empty (0 bytes), or unreadable by
-/// the current user — meaning the core cannot restore prior selections from `cache.db` on its own.
-pub fn is_work_cache_unreadable_or_missing(data_dir: &Path) -> bool {
-    let cache_path = dirs::work_dir(data_dir).join("cache.db");
-    match fs::symlink_metadata(&cache_path) {
+/// Path of the profile cache used by the managed core. Clash RS runs with
+/// compatibility mode enabled and stores its cache as `clash-rs-cache.db`;
+/// Mihomo variants use `cache.db`.
+pub fn profile_cache_path(data_dir: &Path, variant: CoreVariant) -> PathBuf {
+    let name = if variant.is_clash_rs() {
+        "clash-rs-cache.db"
+    } else {
+        "cache.db"
+    };
+    dirs::work_dir(data_dir).join(name)
+}
+
+fn cache_file_unreadable_or_missing(cache_path: &Path) -> bool {
+    match fs::symlink_metadata(cache_path) {
         Ok(meta) => {
             if !meta.file_type().is_file() || meta.len() == 0 {
                 return true;
             }
             matches!(
-                fs::OpenOptions::new().read(true).write(true).open(&cache_path),
+                fs::OpenOptions::new().read(true).write(true).open(cache_path),
                 Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied
             )
         }
         Err(_) => true,
     }
+}
+
+/// Returns `true` when the selected core's profile cache is missing, empty
+/// (0 bytes), or unreadable by the current user — meaning the core cannot
+/// restore prior selections on its own.
+pub fn is_profile_cache_unreadable_or_missing(data_dir: &Path, variant: CoreVariant) -> bool {
+    cache_file_unreadable_or_missing(&profile_cache_path(data_dir, variant))
+}
+
+/// Returns `true` when `<data_dir>/work/cache.db` is missing, empty (0 bytes), or unreadable by
+/// the current user — meaning Mihomo cannot restore prior selections from `cache.db` on its own.
+pub fn is_work_cache_unreadable_or_missing(data_dir: &Path) -> bool {
+    cache_file_unreadable_or_missing(&dirs::work_dir(data_dir).join("cache.db"))
 }
 
 #[cfg(unix)]

@@ -4128,12 +4128,13 @@ impl ControllerState {
 
         let core_is_privileged =
             platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core);
+        let cache_path = crate::manager::profile_cache_path(&self.data_dir, self.app_cfg.core);
         let cache_exists_nonempty =
-            fs::symlink_metadata(dirs::work_dir(&self.data_dir).join("cache.db"))
-                .is_ok_and(|m| m.file_type().is_file() && m.len() > 0);
-        let core_can_read_cache =
-            !crate::manager::is_work_cache_unreadable_or_missing(&self.data_dir)
-                || (core_is_privileged && cache_exists_nonempty);
+            fs::symlink_metadata(&cache_path).is_ok_and(|m| m.file_type().is_file() && m.len() > 0);
+        let core_can_read_cache = !crate::manager::is_profile_cache_unreadable_or_missing(
+            &self.data_dir,
+            self.app_cfg.core,
+        ) || (core_is_privileged && cache_exists_nonempty);
         let need_replay = force_replay || !core_can_read_cache;
 
         if need_replay {

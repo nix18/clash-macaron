@@ -2262,6 +2262,53 @@ mod macos_native {
     }
 }
 
+/// Maps the Windows `AppsUseLightTheme` DWORD (0 = dark, 1 = light) to egui's theme.
+#[cfg(any(windows, test))]
+fn theme_from_apps_use_light(value: u32) -> egui::Theme {
+    if value == 0 {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    }
+}
+
+#[cfg(windows)]
+fn query_os_system_theme() -> Option<egui::Theme> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+    const KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    let subkey: Vec<u16> = KEY.encode_utf16().chain(std::iter::once(0)).collect();
+    let value: Vec<u16> = "AppsUseLightTheme"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    (status == 0).then(|| theme_from_apps_use_light(data))
+}
+
+#[cfg(not(windows))]
+fn query_os_system_theme() -> Option<egui::Theme> {
+    None
+}
+
+/// `CreationContext::egui_ctx` has no system theme until the first frame; on
+/// Windows fall back to the registry so hidden startup paints the right theme.
+fn startup_system_theme(ctx: &egui::Context) -> Option<egui::Theme> {
+    ctx.system_theme().or_else(query_os_system_theme)
+}
+
 /// Thread-safe native OS window & clipboard bridge solving Win32 hidden-window `WM_PAINT`
 /// wake deadlocks, close-from-tray hangs, working-set hibernation, and cross-thread clipboard copy.
 struct NativeWindowWaker {
@@ -2377,7 +2424,7 @@ impl NativeWindowWaker {
     }
 
     fn set_egui_ctx(&self, ctx: egui::Context) {
-        self.cache_system_theme(ctx.system_theme());
+        self.cache_system_theme(startup_system_theme(&ctx));
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         self.tray_sync_pending.store(false, Ordering::Release);
         #[cfg(target_os = "macos")]
@@ -2396,10 +2443,12 @@ impl NativeWindowWaker {
     }
 
     fn cache_system_theme(&self, theme: Option<egui::Theme>) {
+        let Some(theme) = theme else {
+            return;
+        };
         let encoded = match theme {
-            Some(egui::Theme::Light) => 1,
-            Some(egui::Theme::Dark) => 2,
-            None => 0,
+            egui::Theme::Light => 1,
+            egui::Theme::Dark => 2,
         };
         self.cached_system_theme.store(encoded, Ordering::Release);
     }
@@ -2411,13 +2460,19 @@ impl NativeWindowWaker {
                 .lock()
                 .ok()
                 .and_then(|g| g.as_ref().and_then(egui::Context::system_theme));
-            self.cache_system_theme(live);
-            return live;
+            if live.is_some() {
+                self.cache_system_theme(live);
+                return live;
+            }
         }
         match self.cached_system_theme.load(Ordering::Acquire) {
             1 => Some(egui::Theme::Light),
             2 => Some(egui::Theme::Dark),
-            _ => None,
+            _ => {
+                let fallback = query_os_system_theme();
+                self.cache_system_theme(fallback);
+                fallback
+            }
         }
     }
 
@@ -3288,6 +3343,7 @@ impl eframe::App for ClashPartyAppShell {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(windows)]
         self.win_waker.clear_hidden_paint_queued();
+        self.win_waker.cache_system_theme(ctx.system_theme());
         eframe::App::update(&mut self.inner, ctx, frame);
 
         let is_hibernating = self.ui_hibernating.load(Ordering::Acquire);
@@ -3332,7 +3388,7 @@ impl eframe::App for ClashPartyAppShell {
             )
         };
 
-        let is_dark = cp_ui::theme::resolve_is_dark(theme_mode, ctx.system_theme());
+        let is_dark = cp_ui::theme::resolve_is_dark(theme_mode, startup_system_theme(ctx));
         self.floating_capsule.sync(show_floating, is_dark);
         self.desktop_widget.sync(show_desktop_widget, is_dark);
 
@@ -3914,7 +3970,8 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                     s.app_config.release_window_on_close,
                 )
             };
-            let init_dark = cp_ui::theme::resolve_is_dark(init_theme, cc.egui_ctx.system_theme());
+            let init_dark =
+                cp_ui::theme::resolve_is_dark(init_theme, startup_system_theme(&cc.egui_ctx));
             capsule_for_creator.sync(init_floating, init_dark);
             widget_for_creator.sync(init_desktop_widget, init_dark);
 
@@ -5237,5 +5294,19 @@ mod tests {
             ),
             Win32HiddenMsgDecision::PostCoalescedPaintAndPassThrough
         );
+    }
+
+    #[test]
+    fn system_theme_cache_ignores_unknown_and_maps_windows_light_value() {
+        assert_eq!(theme_from_apps_use_light(0), egui::Theme::Dark);
+        assert_eq!(theme_from_apps_use_light(1), egui::Theme::Light);
+        assert_eq!(theme_from_apps_use_light(2), egui::Theme::Light);
+
+        let snap = cp_ui::tray::SharedUiSnapshot::default();
+        let hib = Arc::new(AtomicBool::new(true));
+        let waker = NativeWindowWaker::new(false, hib, snap, None);
+        waker.cache_system_theme(Some(egui::Theme::Light));
+        waker.cache_system_theme(None);
+        assert_eq!(waker.current_system_theme(), Some(egui::Theme::Light));
     }
 }
