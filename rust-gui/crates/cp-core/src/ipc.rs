@@ -1988,6 +1988,15 @@ pub(crate) const fn should_pause_traffic_stream(
     ui_hibernating && !show_floating_window && !show_desktop_widget
 }
 
+/// `/connections` must stay live while the desktop widget is visible because the widget
+/// displays the active connection count; otherwise it pauses with the hibernating UI.
+pub(crate) const fn should_pause_connections_stream(
+    ui_hibernating: bool,
+    show_desktop_widget: bool,
+) -> bool {
+    ui_hibernating && !show_desktop_widget
+}
+
 /// Coalesces bursts of realtime-stream updates into at most one UI repaint notification per
 /// `min_interval`, plus one trailing notification so the final snapshot state is always drawn.
 /// A trigger when idle notifies immediately; subsequent triggers inside the interval schedule a
@@ -2049,7 +2058,8 @@ impl NotifyCoalescer {
 
 /// Spawns live Mihomo streams (`/traffic`, `/memory`, `/connections`, `/logs`) that pause when
 /// `ui_hibernating` is raised (`/traffic` stays active while the main window, floating capsule,
-/// or desktop widget is visible; `/memory`, `/connections`, and `/logs` pause while hibernating).
+/// or desktop widget is visible; `/connections` stays active while the desktop widget is
+/// visible; `/memory` and `/logs` pause while hibernating).
 pub fn spawn_realtime_streams_with_hibernation(
     client: MihomoClient,
     log_level: String,
@@ -2215,7 +2225,13 @@ pub fn spawn_realtime_streams_with_hibernation_and_os_mem(
         let mut rx = stop_rx.clone();
         tokio::spawn(async move {
             let endpoint = cli.endpoint().clone();
-            let should_pause = || hibernating.load(Ordering::Relaxed);
+            let should_pause = || {
+                let s = snap.read();
+                should_pause_connections_stream(
+                    hibernating.load(Ordering::Relaxed),
+                    s.app_config.show_desktop_widget,
+                )
+            };
             while !*rx.borrow() {
                 if should_pause() {
                     while should_pause() && !*rx.borrow() {

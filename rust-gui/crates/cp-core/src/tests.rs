@@ -2116,6 +2116,14 @@ fn traffic_stream_stays_active_during_hibernation_when_desktop_widget_or_floatin
     assert!(!ipc::should_pause_traffic_stream(true, true, true));
 }
 
+#[test]
+fn connections_stream_stays_active_during_hibernation_when_desktop_widget_is_open() {
+    assert!(!ipc::should_pause_connections_stream(false, false));
+    assert!(!ipc::should_pause_connections_stream(false, true));
+    assert!(ipc::should_pause_connections_stream(true, false));
+    assert!(!ipc::should_pause_connections_stream(true, true));
+}
+
 #[tokio::test]
 async fn save_profile_raw_yaml_preserves_revision_on_rejection_and_advances_on_success() {
     use crate::{controller, CoreInitOptions};
