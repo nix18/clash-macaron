@@ -1093,7 +1093,8 @@ pub(crate) fn is_proxy_protected(snap: &UiSnapshot) -> bool {
 }
 
 /// Compact snapshot for the native macOS widget renderer. Keeps the fields that affect
-/// `effective_tun_active()` and exit-IP rendering so its state matches the full snapshot.
+/// `effective_tun_active()`, connection count, and exit-IP rendering so its state matches the
+/// full snapshot.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn compact_widget_render_snapshot(snap: &UiSnapshot) -> UiSnapshot {
     let mut compact = UiSnapshot {
@@ -1101,6 +1102,7 @@ pub(crate) fn compact_widget_render_snapshot(snap: &UiSnapshot) -> UiSnapshot {
         app_config: snap.app_config.clone(),
         mihomo_config: snap.mihomo_config.clone(),
         metrics: snap.metrics.clone(),
+        connections: Arc::clone(&snap.connections),
         traffic_current: snap.traffic_current,
         traffic_history: snap.traffic_history.clone(),
         groups: Arc::clone(&snap.groups),
@@ -4280,11 +4282,19 @@ mod tests {
                 attached_external: true,
                 ..Default::default()
             },
+            connections: Arc::new(cp_types::ConnectionSnapshot {
+                connections: vec![cp_types::ConnectionItem {
+                    id: "conn-1".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let compact = compact_widget_render_snapshot(&snap);
         assert!(compact.metrics.is_elevated);
         assert!(compact.metrics.attached_external);
+        assert_eq!(compact.connections.connections.len(), 1);
         assert_eq!(compact.effective_tun_active(), snap.effective_tun_active());
     }
 
