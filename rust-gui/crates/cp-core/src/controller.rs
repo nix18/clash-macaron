@@ -5157,7 +5157,7 @@ impl ControllerState {
                         return true;
                     }
 
-                    let had_backup = match updater::commit_staged_core_binary(&staged) {
+                    let had_backup = match updater::commit_staged_core_binary(&staged).await {
                         Ok(had_bak) => had_bak,
                         Err(err) => {
                             let msg = format!("{err:#}");
@@ -5228,9 +5228,9 @@ impl ControllerState {
                     self.app_cfg.clash_rs_pinned_version = pinned_tag.clone();
                     if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
                         let rollback_err = if had_backup {
-                            updater::rollback_core_binary_backup(&staged).err()
+                            updater::rollback_core_binary_backup(&staged).await.err()
                         } else {
-                            let _ = std::fs::remove_file(&staged.target_path);
+                            let _ = updater::remove_file_with_retry(&staged.target_path).await;
                             None
                         };
                         self.app_cfg.core = prev_core;
@@ -5355,11 +5355,13 @@ impl ControllerState {
                             let shutdown_hit = self.is_shutdown_requested();
                             let mut notes = vec![format!("{err:#}")];
                             if had_backup {
-                                if let Err(rb_err) = updater::rollback_core_binary_backup(&staged) {
+                                if let Err(rb_err) =
+                                    updater::rollback_core_binary_backup(&staged).await
+                                {
                                     notes.push(format!("二进制回滚失败: {rb_err:#}"));
                                 }
                             } else {
-                                let _ = std::fs::remove_file(&staged.target_path);
+                                let _ = updater::remove_file_with_retry(&staged.target_path).await;
                             }
                             self.app_cfg.core = prev_core;
                             self.app_cfg.enable_smart_core = prev_smart;
@@ -5462,7 +5464,7 @@ impl ControllerState {
                         return true;
                     }
 
-                    let had_backup = match updater::commit_staged_core_binary(&staged) {
+                    let had_backup = match updater::commit_staged_core_binary(&staged).await {
                         Ok(had_bak) => had_bak,
                         Err(err) => {
                             let msg = format!("{err:#}");
@@ -5490,9 +5492,9 @@ impl ControllerState {
                     self.app_cfg.enable_smart_core = false;
                     if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
                         let rollback_err = if had_backup {
-                            updater::rollback_core_binary_backup(&staged).err()
+                            updater::rollback_core_binary_backup(&staged).await.err()
                         } else {
-                            let _ = std::fs::remove_file(&staged.target_path);
+                            let _ = updater::remove_file_with_retry(&staged.target_path).await;
                             None
                         };
                         self.app_cfg.core = prev_core;
@@ -5547,11 +5549,13 @@ impl ControllerState {
                             let shutdown_hit = self.is_shutdown_requested();
                             let mut notes = vec![format!("{err:#}")];
                             if had_backup {
-                                if let Err(rb_err) = updater::rollback_core_binary_backup(&staged) {
+                                if let Err(rb_err) =
+                                    updater::rollback_core_binary_backup(&staged).await
+                                {
                                     notes.push(format!("二进制回滚失败: {rb_err:#}"));
                                 }
                             } else {
-                                let _ = std::fs::remove_file(&staged.target_path);
+                                let _ = updater::remove_file_with_retry(&staged.target_path).await;
                             }
                             self.app_cfg.core = prev_core;
                             self.app_cfg.enable_smart_core = prev_smart;

@@ -283,7 +283,10 @@ pub(crate) struct PendingSidecarReconcile {
 }
 
 /// Best-effort cleanup of orphaned `<stem>.stale.<pid>` files left behind in `<data_dir>/cores`
-/// when retiring a previously running Windows executable. Never follows symlinks.
+/// when retiring a previously running Windows executable, plus orphaned `*.tmp` / `*.tmp.exe`
+/// staging files left by an interrupted or failed core update (e.g. `clash-rs.<pid>.<nonce>.tmp.exe`
+/// or `mihomo-specific.tmp.exe`). Called once at startup before any new staging begins. Never
+/// follows symlinks.
 pub fn cleanup_stale_user_cores(data_dir: &Path) {
     let cores_dir = dirs::cores_dir(data_dir);
     let Ok(entries) = fs::read_dir(&cores_dir) else {
@@ -294,7 +297,9 @@ pub fn cleanup_stale_user_cores(data_dir: &Path) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.contains(".stale.") {
+        let is_stale = name_str.contains(".stale.");
+        let is_orphan_tmp = name_str.ends_with(".tmp") || name_str.ends_with(".tmp.exe");
+        if !is_stale && !is_orphan_tmp {
             continue;
         }
         let path = entry.path();
@@ -1805,8 +1810,19 @@ impl CoreProcessManager {
 
             #[cfg(not(unix))]
             {
+                let pid = child.id();
                 let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+                if tokio::time::timeout(Duration::from_secs(3), child.wait())
+                    .await
+                    .is_err()
+                {
+                    // The caller may immediately replace the core binary; surface the still-held
+                    // image lock instead of silently swallowing it (renames also retry briefly).
+                    tracing::warn!(
+                        pid = pid.unwrap_or_default(),
+                        "managed core did not exit within 3s after kill; continuing"
+                    );
+                }
             }
         }
         if let Some(pid) = self.reclaimed_pid.take() {
@@ -2265,14 +2281,39 @@ mod tests {
         .is_none());
         assert!(sidecar_crs.exists());
 
-        // 6. cleanup_stale_user_cores removes `.stale.` files while keeping real cores intact
+        // 6. cleanup_stale_user_cores removes `.stale.` and orphaned `*.tmp(.exe)` staging files
+        // while keeping real cores intact
         let stale_file = cores_dir.join("clash-rs.exe.stale.99999");
         fs::write(&stale_file, b"stale").unwrap();
+        let orphan_clash_rs_tmp = cores_dir.join("clash-rs.17652.1798549951532004300.tmp.exe");
+        fs::write(&orphan_clash_rs_tmp, b"orphan-tmp").unwrap();
+        let orphan_specific_tmp = cores_dir.join("mihomo-specific.tmp.exe");
+        fs::write(&orphan_specific_tmp, b"orphan-specific-tmp").unwrap();
+        let orphan_unix_tmp = cores_dir.join("clash-rs.17652.1798549951532004301.tmp");
+        fs::write(&orphan_unix_tmp, b"orphan-unix-tmp").unwrap();
         let active_file = cores_dir.join("mihomo.exe");
         fs::write(&active_file, b"active").unwrap();
+        let backup_file = cores_dir.join("mihomo-specific.exe.bak");
+        fs::write(&backup_file, b"rollback-backup").unwrap();
         cleanup_stale_user_cores(&root);
         assert!(!stale_file.exists(), "stale core file must be cleaned up");
+        assert!(
+            !orphan_clash_rs_tmp.exists(),
+            "orphaned clash-rs staging temp file must be cleaned up"
+        );
+        assert!(
+            !orphan_specific_tmp.exists(),
+            "orphaned mihomo-specific staging temp file must be cleaned up"
+        );
+        assert!(
+            !orphan_unix_tmp.exists(),
+            "orphaned unix staging temp file must be cleaned up"
+        );
         assert!(active_file.exists(), "normal core file must remain intact");
+        assert!(
+            backup_file.exists(),
+            "rollback .bak file must remain intact"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

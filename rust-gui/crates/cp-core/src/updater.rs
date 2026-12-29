@@ -1540,14 +1540,87 @@ pub async fn stage_specific_core(
     })
 }
 
-/// Atomically installs a staged `mihomo-specific` binary, backing up any existing file to `.bak`
+/// Maximum number of retries when a Windows rename/unlink hits a transient sharing violation.
+#[cfg(windows)]
+const MAX_TRANSIENT_FS_RETRIES: u32 = 20;
+
+/// Returns `true` for Windows error codes that a freshly written/executed executable commonly
+/// reports while antivirus real-time scanning or kernel image teardown still holds the file.
+#[cfg(any(windows, test))]
+pub(crate) fn is_transient_sharing_violation_code(code: i32) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    matches!(
+        code,
+        ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION
+    )
+}
+
+#[cfg(windows)]
+fn is_transient_sharing_violation(err: &std::io::Error) -> bool {
+    err.raw_os_error()
+        .is_some_and(is_transient_sharing_violation_code)
+}
+
+/// Exponential backoff (25ms → 50ms → 100ms → 200ms → 250ms cap) for transient FS retries.
+#[cfg(any(windows, test))]
+fn transient_fs_retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(4);
+    Duration::from_millis((25u64 << shift).min(250))
+}
+
+/// Runs `op`, retrying transient Windows sharing violations (antivirus scan / image teardown)
+/// with bounded exponential backoff instead of failing on the first lock.
+#[cfg(windows)]
+async fn retry_transient_fs<F>(mut op: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let mut attempt: u32 = 0;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if is_transient_sharing_violation(&err) && attempt < MAX_TRANSIENT_FS_RETRIES =>
+            {
+                tokio::time::sleep(transient_fs_retry_delay(attempt)).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+async fn retry_transient_fs<F>(mut op: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    op()
+}
+
+pub(crate) async fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_transient_fs(|| fs::rename(from, to)).await
+}
+
+pub(crate) async fn remove_file_with_retry(path: &Path) -> std::io::Result<()> {
+    retry_transient_fs(|| fs::remove_file(path)).await
+}
+
+/// Atomically installs a staged core binary, backing up any existing file to `.bak`
 /// and automatically rolling back from `.bak` if replacement fails.
-pub fn commit_staged_core_binary(staged: &StagedSpecificCore) -> Result<bool> {
+///
+/// On Windows the staged binary was just executed for the `-v` smoke test and the previous core
+/// was just terminated, so either file can be briefly held (antivirus real-time scan, image
+/// teardown, slow process exit). All renames/unlinks retry transient sharing violations with
+/// backoff so those short locks do not fail the update or leave orphaned `.tmp` files behind.
+pub async fn commit_staged_core_binary(staged: &StagedSpecificCore) -> Result<bool> {
     let mut had_backup = false;
     if fs::symlink_metadata(&staged.target_path).is_ok() {
-        let _ = fs::remove_file(&staged.backup_path);
-        if let Err(err) = fs::rename(&staged.target_path, &staged.backup_path) {
-            let _ = fs::remove_file(&staged.tmp_path);
+        let _ = remove_file_with_retry(&staged.backup_path).await;
+        if let Err(err) = rename_with_retry(&staged.target_path, &staged.backup_path).await {
+            let _ = remove_file_with_retry(&staged.tmp_path).await;
             return Err(err).with_context(|| {
                 format!(
                     "备份旧内核 {} 至 {} 失败",
@@ -1559,14 +1632,22 @@ pub fn commit_staged_core_binary(staged: &StagedSpecificCore) -> Result<bool> {
         had_backup = true;
     }
 
-    if let Err(err) = fs::rename(&staged.tmp_path, &staged.target_path) {
-        let _ = fs::remove_file(&staged.tmp_path);
-        if had_backup && fs::symlink_metadata(&staged.backup_path).is_ok() {
-            let _ = fs::rename(&staged.backup_path, &staged.target_path);
+    if let Err(err) = rename_with_retry(&staged.tmp_path, &staged.target_path).await {
+        let _ = remove_file_with_retry(&staged.tmp_path).await;
+        if had_backup {
+            if fs::symlink_metadata(&staged.backup_path).is_ok() {
+                let _ = rename_with_retry(&staged.backup_path, &staged.target_path).await;
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "替换内核文件 {} 失败（已回滚旧版本）",
+                    staged.target_path.display()
+                )
+            });
         }
         return Err(err).with_context(|| {
             format!(
-                "替换内核文件 {} 失败（已回滚旧版本）",
+                "写入新内核 {} 失败（现有内核未改动）",
                 staged.target_path.display()
             )
         });
@@ -1576,24 +1657,29 @@ pub fn commit_staged_core_binary(staged: &StagedSpecificCore) -> Result<bool> {
 }
 
 /// Rolls back the previous core binary from `.bak` if starting the newly installed core fails.
-/// Uses direct atomic `rename` on Unix to avoid leaving a missing-target gap.
-pub fn rollback_core_binary_backup(staged: &StagedSpecificCore) -> Result<()> {
+/// Uses direct atomic `rename` on Unix to avoid leaving a missing-target gap; on Windows the
+/// just-terminated new core may still be releasing its image lock, so retries apply.
+pub async fn rollback_core_binary_backup(staged: &StagedSpecificCore) -> Result<()> {
     if fs::symlink_metadata(&staged.backup_path).is_err() {
         anyhow::bail!("回滚备份文件不存在: {}", staged.backup_path.display());
     }
     #[cfg(windows)]
     if fs::symlink_metadata(&staged.target_path).is_ok() {
-        fs::remove_file(&staged.target_path).with_context(|| {
-            format!("移除失败的新内核文件 {} 失败", staged.target_path.display())
-        })?;
+        remove_file_with_retry(&staged.target_path)
+            .await
+            .with_context(|| {
+                format!("移除失败的新内核文件 {} 失败", staged.target_path.display())
+            })?;
     }
-    fs::rename(&staged.backup_path, &staged.target_path).with_context(|| {
-        format!(
-            "回滚内核 {} 至 {} 失败",
-            staged.backup_path.display(),
-            staged.target_path.display()
-        )
-    })
+    rename_with_retry(&staged.backup_path, &staged.target_path)
+        .await
+        .with_context(|| {
+            format!(
+                "回滚内核 {} 至 {} 失败",
+                staged.backup_path.display(),
+                staged.target_path.display()
+            )
+        })
 }
 
 /// Removes the `.bak` file after the newly installed specific core boots cleanly.
@@ -1608,7 +1694,7 @@ pub async fn install_specific_core(
     net: &UpdaterNetworkConfig,
 ) -> Result<StagedSpecificCore> {
     let staged = stage_specific_core(tag, data_dir, net).await?;
-    commit_staged_core_binary(&staged)?;
+    commit_staged_core_binary(&staged).await?;
     cleanup_core_binary_backup(&staged);
     Ok(staged)
 }
@@ -2440,8 +2526,8 @@ files:
         );
     }
 
-    #[test]
-    fn mihomo_asset_name_and_staged_core_backup_rollback() {
+    #[tokio::test]
+    async fn mihomo_asset_name_and_staged_core_backup_rollback() {
         assert_eq!(
             mihomo_release_asset_name("v1.19.5", "windows", "x86_64").unwrap(),
             "mihomo-windows-amd64-compatible-v1.19.5.zip"
@@ -2470,20 +2556,78 @@ files:
             backup_path: bak.clone(),
             smoke_version: "Mihomo v1.19.5".to_string(),
         };
-        assert!(commit_staged_core_binary(&broken_stage).is_err());
+        let err = commit_staged_core_binary(&broken_stage).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("已回滚旧版本"),
+            "with a backup the error must report the rollback: {err:#}"
+        );
         assert_eq!(fs::read(&target).unwrap(), b"old-working-core");
         assert!(!bak.exists());
 
         // Valid tmp replaces target cleanly and allows rollback if boot fails
         fs::write(&tmp, b"new-specific-core").unwrap();
-        assert!(commit_staged_core_binary(&broken_stage).unwrap());
+        assert!(commit_staged_core_binary(&broken_stage).await.unwrap());
         assert_eq!(fs::read(&target).unwrap(), b"new-specific-core");
         assert_eq!(fs::read(&bak).unwrap(), b"old-working-core");
 
-        rollback_core_binary_backup(&broken_stage).unwrap();
+        rollback_core_binary_backup(&broken_stage).await.unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"old-working-core");
 
+        // Fresh install (no existing target) failing must NOT claim a rollback happened
+        fs::remove_file(&target).unwrap();
+        let fresh_err = commit_staged_core_binary(&broken_stage).await.unwrap_err();
+        let fresh_msg = format!("{fresh_err:#}");
+        assert!(
+            fresh_msg.contains("现有内核未改动") && !fresh_msg.contains("已回滚旧版本"),
+            "fresh-install failure must not claim a rollback: {fresh_msg}"
+        );
+        assert!(!target.exists());
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_sharing_violation_codes_and_backoff_are_bounded() {
+        assert!(is_transient_sharing_violation_code(5));
+        assert!(is_transient_sharing_violation_code(32));
+        assert!(is_transient_sharing_violation_code(33));
+        assert!(!is_transient_sharing_violation_code(2));
+        assert!(!is_transient_sharing_violation_code(3));
+        assert!(!is_transient_sharing_violation_code(123));
+
+        assert_eq!(transient_fs_retry_delay(0), Duration::from_millis(25));
+        assert_eq!(transient_fs_retry_delay(1), Duration::from_millis(50));
+        assert_eq!(transient_fs_retry_delay(2), Duration::from_millis(100));
+        assert_eq!(transient_fs_retry_delay(3), Duration::from_millis(200));
+        assert_eq!(transient_fs_retry_delay(4), Duration::from_millis(250));
+        assert_eq!(transient_fs_retry_delay(64), Duration::from_millis(250));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn retry_transient_fs_retries_sharing_violations_only() {
+        let mut transient_attempts = 0u32;
+        retry_transient_fs(|| {
+            transient_attempts += 1;
+            if transient_attempts < 3 {
+                Err(std::io::Error::from_raw_os_error(32))
+            } else {
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(transient_attempts, 3);
+
+        let mut hard_attempts = 0u32;
+        let err = retry_transient_fs(|| {
+            hard_attempts += 1;
+            Err(std::io::Error::from_raw_os_error(2))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(hard_attempts, 1);
+        assert_eq!(err.raw_os_error(), Some(2));
     }
 
     #[test]
