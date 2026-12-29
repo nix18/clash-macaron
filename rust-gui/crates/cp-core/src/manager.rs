@@ -2320,13 +2320,17 @@ mod tests {
         // restored.
         let stale_file = cores_dir.join("clash-rs.exe.stale.99999");
         fs::write(&stale_file, b"stale").unwrap();
-        let orphan_clash_rs_tmp = cores_dir.join("clash-rs.17652.1798549951532004300.tmp.exe");
+        let own_pid = std::process::id();
+        let foreign_pid = own_pid.wrapping_add(1);
+        let orphan_clash_rs_tmp = cores_dir.join(format!(
+            "clash-rs.{foreign_pid}.1798549951532004300.tmp.exe"
+        ));
         fs::write(&orphan_clash_rs_tmp, b"orphan-tmp").unwrap();
         let orphan_specific_tmp = cores_dir.join("mihomo-specific.tmp.exe");
         fs::write(&orphan_specific_tmp, b"orphan-specific-tmp").unwrap();
-        let orphan_unix_tmp = cores_dir.join("clash-rs.17652.1798549951532004301.tmp");
+        let orphan_unix_tmp =
+            cores_dir.join(format!("clash-rs.{foreign_pid}.1798549951532004301.tmp"));
         fs::write(&orphan_unix_tmp, b"orphan-unix-tmp").unwrap();
-        let own_pid = std::process::id();
         let own_inflight_tmp =
             cores_dir.join(format!("clash-rs.{own_pid}.1798549951532004302.tmp.exe"));
         fs::write(&own_inflight_tmp, b"in-flight-tmp").unwrap();
