@@ -3384,7 +3384,6 @@ impl ControllerState {
         if self.is_shutdown_requested() {
             return;
         }
-        crate::manager::cleanup_stale_user_cores(&self.data_dir);
 
         let prev_app_ver = self
             .app_cfg
@@ -11861,6 +11860,10 @@ pub async fn start_core_runtime(
         };
 
         tokio::spawn(async move {
+            // One-shot startup housekeeping only: `initial_connect_or_start` is also re-run on
+            // refresh / admin-restart paths, where deleting staging temp files could race with an
+            // in-flight core update.
+            crate::manager::cleanup_stale_user_cores(&state.data_dir);
             state.initial_connect_or_start().await;
             state.reconcile_profile_auto_updaters(true);
             state.reconcile_app_update_scheduler(true);

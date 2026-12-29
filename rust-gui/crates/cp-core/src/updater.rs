@@ -1547,7 +1547,7 @@ const MAX_TRANSIENT_FS_RETRIES: u32 = 20;
 /// Returns `true` for Windows error codes that a freshly written/executed executable commonly
 /// reports while antivirus real-time scanning or kernel image teardown still holds the file.
 #[cfg(any(windows, test))]
-pub(crate) fn is_transient_sharing_violation_code(code: i32) -> bool {
+fn is_transient_sharing_violation_code(code: i32) -> bool {
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
     const ERROR_LOCK_VIOLATION: i32 = 33;
@@ -1563,11 +1563,12 @@ fn is_transient_sharing_violation(err: &std::io::Error) -> bool {
         .is_some_and(is_transient_sharing_violation_code)
 }
 
-/// Exponential backoff (25ms → 50ms → 100ms → 200ms → 250ms cap) for transient FS retries.
+/// Exponential backoff (25ms → 50ms → 100ms → 200ms → 400ms → 500ms cap) for transient FS
+/// retries; 20 retries add up to roughly 8.3s of total wait.
 #[cfg(any(windows, test))]
 fn transient_fs_retry_delay(attempt: u32) -> Duration {
-    let shift = attempt.min(4);
-    Duration::from_millis((25u64 << shift).min(250))
+    let shift = attempt.min(5);
+    Duration::from_millis((25u64 << shift).min(500))
 }
 
 /// Runs `op`, retrying transient Windows sharing violations (antivirus scan / image teardown)
@@ -1633,18 +1634,36 @@ pub async fn commit_staged_core_binary(staged: &StagedSpecificCore) -> Result<bo
     }
 
     if let Err(err) = rename_with_retry(&staged.tmp_path, &staged.target_path).await {
-        let _ = remove_file_with_retry(&staged.tmp_path).await;
         if had_backup {
-            if fs::symlink_metadata(&staged.backup_path).is_ok() {
-                let _ = rename_with_retry(&staged.backup_path, &staged.target_path).await;
-            }
-            return Err(err).with_context(|| {
-                format!(
-                    "替换内核文件 {} 失败（已回滚旧版本）",
-                    staged.target_path.display()
-                )
-            });
+            // Restore the previous core first so the target path stays missing for as short a
+            // window as possible; only then clean up the (possibly still locked) staging file.
+            let rollback_err = if fs::symlink_metadata(&staged.backup_path).is_ok() {
+                rename_with_retry(&staged.backup_path, &staged.target_path)
+                    .await
+                    .err()
+            } else {
+                Some(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "备份文件不存在",
+                ))
+            };
+            let _ = remove_file_with_retry(&staged.tmp_path).await;
+            return match rollback_err {
+                None => Err(err).with_context(|| {
+                    format!(
+                        "替换内核文件 {} 失败（已回滚旧版本）",
+                        staged.target_path.display()
+                    )
+                }),
+                Some(rb_err) => Err(err).with_context(|| {
+                    format!(
+                        "替换内核文件 {} 失败且回滚旧版本失败: {rb_err}",
+                        staged.target_path.display()
+                    )
+                }),
+            };
         }
+        let _ = remove_file_with_retry(&staged.tmp_path).await;
         return Err(err).with_context(|| {
             format!(
                 "写入新内核 {} 失败（现有内核未改动）",
@@ -2599,8 +2618,9 @@ files:
         assert_eq!(transient_fs_retry_delay(1), Duration::from_millis(50));
         assert_eq!(transient_fs_retry_delay(2), Duration::from_millis(100));
         assert_eq!(transient_fs_retry_delay(3), Duration::from_millis(200));
-        assert_eq!(transient_fs_retry_delay(4), Duration::from_millis(250));
-        assert_eq!(transient_fs_retry_delay(64), Duration::from_millis(250));
+        assert_eq!(transient_fs_retry_delay(4), Duration::from_millis(400));
+        assert_eq!(transient_fs_retry_delay(5), Duration::from_millis(500));
+        assert_eq!(transient_fs_retry_delay(64), Duration::from_millis(500));
     }
 
     #[cfg(windows)]

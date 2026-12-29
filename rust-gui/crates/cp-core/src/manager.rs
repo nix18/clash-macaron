@@ -282,13 +282,45 @@ pub(crate) struct PendingSidecarReconcile {
     pub sidecar_version: String,
 }
 
-/// Best-effort cleanup of orphaned `<stem>.stale.<pid>` files left behind in `<data_dir>/cores`
-/// when retiring a previously running Windows executable, plus orphaned `*.tmp` / `*.tmp.exe`
-/// staging files left by an interrupted or failed core update (e.g. `clash-rs.<pid>.<nonce>.tmp.exe`
-/// or `mihomo-specific.tmp.exe`). Called once at startup before any new staging begins. Never
-/// follows symlinks.
+/// Returns `true` when `name` is a staging temp file created by this very process
+/// (`clash-rs.<pid>.<nonce>.tmp[.exe]`), which may belong to an in-flight update.
+fn is_own_process_staging_tmp(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("clash-rs.") else {
+        return false;
+    };
+    let Some((pid, _)) = rest.split_once('.') else {
+        return false;
+    };
+    pid.parse::<u32>().ok() == Some(std::process::id())
+}
+
+/// Best-effort startup cleanup for `<data_dir>/cores`:
+/// - restores `<target>.bak` back to `<target>` when an interrupted commit left the target
+///   missing (crash between backing up the old core and moving the new one into place);
+/// - removes orphaned `<stem>.stale.<pid>` files left behind when retiring a previously running
+///   Windows executable;
+/// - removes orphaned `*.tmp` / `*.tmp.exe` staging files left by an interrupted or failed core
+///   update (e.g. `clash-rs.<pid>.<nonce>.tmp.exe` or `mihomo-specific.tmp.exe`), never the
+///   staging files of the current process.
+///
+/// Called once during real app startup (before any new staging begins). Never follows symlinks.
 pub fn cleanup_stale_user_cores(data_dir: &Path) {
     let cores_dir = dirs::cores_dir(data_dir);
+
+    // Recover an interrupted commit: `<target>` was renamed to `<target>.bak` but the new binary
+    // never landed in `<target>`.
+    for stem in ["clash-rs", "mihomo-specific"] {
+        let target = cores_dir.join(binary_filename(stem));
+        let mut bak_os = target.as_os_str().to_os_string();
+        bak_os.push(".bak");
+        let bak = PathBuf::from(bak_os);
+        if !target.exists()
+            && fs::symlink_metadata(&bak).is_ok_and(|meta| meta.file_type().is_file())
+        {
+            let _ = fs::rename(&bak, &target);
+        }
+    }
+
     let Ok(entries) = fs::read_dir(&cores_dir) else {
         return;
     };
@@ -298,7 +330,8 @@ pub fn cleanup_stale_user_cores(data_dir: &Path) {
             continue;
         };
         let is_stale = name_str.contains(".stale.");
-        let is_orphan_tmp = name_str.ends_with(".tmp") || name_str.ends_with(".tmp.exe");
+        let is_orphan_tmp = (name_str.ends_with(".tmp") || name_str.ends_with(".tmp.exe"))
+            && !is_own_process_staging_tmp(name_str);
         if !is_stale && !is_orphan_tmp {
             continue;
         }
@@ -2282,7 +2315,9 @@ mod tests {
         assert!(sidecar_crs.exists());
 
         // 6. cleanup_stale_user_cores removes `.stale.` and orphaned `*.tmp(.exe)` staging files
-        // while keeping real cores intact
+        // while keeping real cores, rollback `.bak` next to a live target, and this process's own
+        // in-flight staging temp file intact; an interrupted commit (`.bak` without a target) is
+        // restored.
         let stale_file = cores_dir.join("clash-rs.exe.stale.99999");
         fs::write(&stale_file, b"stale").unwrap();
         let orphan_clash_rs_tmp = cores_dir.join("clash-rs.17652.1798549951532004300.tmp.exe");
@@ -2291,10 +2326,23 @@ mod tests {
         fs::write(&orphan_specific_tmp, b"orphan-specific-tmp").unwrap();
         let orphan_unix_tmp = cores_dir.join("clash-rs.17652.1798549951532004301.tmp");
         fs::write(&orphan_unix_tmp, b"orphan-unix-tmp").unwrap();
+        let own_pid = std::process::id();
+        let own_inflight_tmp =
+            cores_dir.join(format!("clash-rs.{own_pid}.1798549951532004302.tmp.exe"));
+        fs::write(&own_inflight_tmp, b"in-flight-tmp").unwrap();
         let active_file = cores_dir.join("mihomo.exe");
         fs::write(&active_file, b"active").unwrap();
-        let backup_file = cores_dir.join("mihomo-specific.exe.bak");
+        let specific_target = cores_dir.join(binary_filename("mihomo-specific"));
+        fs::write(&specific_target, b"specific-core").unwrap();
+        let mut backup_os = specific_target.as_os_str().to_os_string();
+        backup_os.push(".bak");
+        let backup_file = PathBuf::from(backup_os);
         fs::write(&backup_file, b"rollback-backup").unwrap();
+        let interrupted_target = cores_dir.join(binary_filename("clash-rs"));
+        let mut interrupted_bak_os = interrupted_target.as_os_str().to_os_string();
+        interrupted_bak_os.push(".bak");
+        let interrupted_bak = PathBuf::from(interrupted_bak_os);
+        fs::write(&interrupted_bak, b"previous-clash-rs").unwrap();
         cleanup_stale_user_cores(&root);
         assert!(!stale_file.exists(), "stale core file must be cleaned up");
         assert!(
@@ -2309,10 +2357,23 @@ mod tests {
             !orphan_unix_tmp.exists(),
             "orphaned unix staging temp file must be cleaned up"
         );
+        assert!(
+            own_inflight_tmp.exists(),
+            "this process's own in-flight staging temp file must be kept"
+        );
         assert!(active_file.exists(), "normal core file must remain intact");
         assert!(
             backup_file.exists(),
-            "rollback .bak file must remain intact"
+            "rollback .bak next to a live target must remain intact"
+        );
+        assert_eq!(
+            fs::read(&interrupted_target).unwrap(),
+            b"previous-clash-rs",
+            "interrupted-commit .bak must be restored to the target path"
+        );
+        assert!(
+            !interrupted_bak.exists(),
+            "restored interrupted-commit .bak must be gone"
         );
 
         let _ = fs::remove_dir_all(&root);
