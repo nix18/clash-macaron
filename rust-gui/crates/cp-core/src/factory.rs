@@ -1094,9 +1094,10 @@ fn apply_clash_rs_config_adaptations_for_os(doc: &mut Value, is_macos: bool) {
     mcp_map.insert(ykey("enable"), Value::Bool(false));
     root.insert(ykey("mcp"), Value::Mapping(mcp_map));
 
-    // Apply compact desktop relay & AnyTLS buffer defaults (32 KiB TCP relay / 64 KiB AnyTLS duplex
-    // / 16 KiB AnyTLS relay vs 64/256/32 KiB upstream defaults) when unset, curbing per-stream memory
-    // while keeping `tcp-buffer-size` a pooled power-of-two and preserving any explicit user override.
+    // Apply compact desktop relay, TUN & AnyTLS buffer defaults (32 KiB TCP relay / 64 KiB TUN
+    // TCP / 64 KiB AnyTLS duplex / 16 KiB AnyTLS relay vs 64/256/256/32 KiB upstream defaults)
+    // when unset, curbing per-stream memory while keeping `tcp-buffer-size` a pooled power-of-two
+    // and preserving any explicit user override.
     let exp_entry = root
         .entry(ykey("experimental"))
         .or_insert_with(|| Value::Mapping(serde_yaml_ng::Mapping::new()));
@@ -1110,6 +1111,14 @@ fn apply_clash_rs_config_adaptations_for_os(doc: &mut Value, is_macos: bool) {
             exp.insert(
                 ykey("tcp-buffer-size"),
                 Value::Number(serde_yaml_ng::Number::from(32_768u64)),
+            );
+        }
+        if !exp.contains_key("tun-tcp-buffer-size")
+            || matches!(exp.get("tun-tcp-buffer-size"), Some(Value::Null))
+        {
+            exp.insert(
+                ykey("tun-tcp-buffer-size"),
+                Value::Number(serde_yaml_ng::Number::from(65_536u64)),
             );
         }
         if !exp.contains_key("anytls-duplex-buffer-size")
@@ -1350,6 +1359,12 @@ tun:
         );
         assert_eq!(
             root.get("experimental")
+                .and_then(|v| v.get("tun-tcp-buffer-size"))
+                .and_then(Value::as_u64),
+            Some(65_536)
+        );
+        assert_eq!(
+            root.get("experimental")
                 .and_then(|v| v.get("anytls-duplex-buffer-size"))
                 .and_then(Value::as_u64),
             Some(65_536)
@@ -1361,9 +1376,11 @@ tun:
             Some(16_384)
         );
 
-        // Null `tcp-buffer-size` is filled with 32 KiB default
-        let mut null_tcp_exp: Value =
-            serde_yaml_ng::from_str("experimental:\n  tcp-buffer-size: null\n").unwrap();
+        // Null `tcp-buffer-size` and `tun-tcp-buffer-size` are filled with compact desktop defaults
+        let mut null_tcp_exp: Value = serde_yaml_ng::from_str(
+            "experimental:\n  tcp-buffer-size: null\n  tun-tcp-buffer-size: null\n",
+        )
+        .unwrap();
         apply_clash_rs_config_adaptations_for_os(&mut null_tcp_exp, false);
         assert_eq!(
             null_tcp_exp
@@ -1372,10 +1389,17 @@ tun:
                 .and_then(Value::as_u64),
             Some(32_768)
         );
+        assert_eq!(
+            null_tcp_exp
+                .get("experimental")
+                .and_then(|v| v.get("tun-tcp-buffer-size"))
+                .and_then(Value::as_u64),
+            Some(65_536)
+        );
 
-        // Explicit user experimental TCP & AnyTLS buffer sizes are preserved
+        // Explicit user experimental TCP, TUN & AnyTLS buffer sizes are preserved
         let mut custom_exp: Value = serde_yaml_ng::from_str(
-            "experimental:\n  tcp-buffer-size: 65536\n  anytls-duplex-buffer-size: 131072\n  anytls-relay-buffer-size: 8192\n",
+            "experimental:\n  tcp-buffer-size: 65536\n  tun-tcp-buffer-size: 131072\n  anytls-duplex-buffer-size: 131072\n  anytls-relay-buffer-size: 8192\n",
         )
         .unwrap();
         apply_clash_rs_config_adaptations_for_os(&mut custom_exp, true);
@@ -1385,6 +1409,13 @@ tun:
                 .and_then(|v| v.get("tcp-buffer-size"))
                 .and_then(Value::as_u64),
             Some(65_536)
+        );
+        assert_eq!(
+            custom_exp
+                .get("experimental")
+                .and_then(|v| v.get("tun-tcp-buffer-size"))
+                .and_then(Value::as_u64),
+            Some(131_072)
         );
         assert_eq!(
             custom_exp

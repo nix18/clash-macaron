@@ -1190,7 +1190,10 @@ rules:
     assert_eq!(doc_skel["tun"]["dns-hijack"], Value::Sequence(Vec::new()));
 
     // 3. When `controlDns == true`, `useNameserverPolicy == false`, `controlSniff == false`
-    let mut app_ctrl = AppConfig::default();
+    let mut app_ctrl = AppConfig {
+        core: CoreVariant::Mihomo,
+        ..AppConfig::default()
+    };
     app_ctrl
         .extra
         .insert("controlDns".to_string(), Value::Bool(true));
@@ -3266,6 +3269,14 @@ async fn custom_rules_overrides_dns_sniffer_providers_and_connection_tracker_e2e
     // 3. End-to-end controller commands: Overrides CRUD, Custom Rules, DNS/Sniffer, Runtime Config, Latency Target
     let tmp = TempTestDir::new("e2e_new_cmds");
     dirs::ensure_data_subdirs(tmp.path()).unwrap();
+    dirs::save_app_config(
+        tmp.path(),
+        &AppConfig {
+            core: CoreVariant::Mihomo,
+            ..AppConfig::default()
+        },
+    )
+    .unwrap();
     dirs::save_mihomo_config(
         tmp.path(),
         &ControledMihomoConfig {
@@ -4914,7 +4925,7 @@ async fn update_app_preferences_persists_silent_start_and_guards_uninstalled_spe
     {
         let snap = snapshot.read();
         assert!(snap.app_config.silent_start);
-        assert_eq!(snap.app_config.core, CoreVariant::Mihomo);
+        assert_eq!(snap.app_config.core, CoreVariant::ClashRs);
         assert!(snap.core_update.last_error.is_none());
         assert_eq!(
             snap.core_update.status_message.as_deref(),
@@ -4928,7 +4939,7 @@ async fn update_app_preferences_persists_silent_start_and_guards_uninstalled_spe
 
     let persisted = dirs::load_or_init_app_config(tmp.path()).expect("reload persisted config");
     assert!(persisted.silent_start);
-    assert_eq!(persisted.core, CoreVariant::Mihomo);
+    assert_eq!(persisted.core, CoreVariant::ClashRs);
 }
 
 #[test]
@@ -5805,7 +5816,10 @@ async fn controller_update_tun_and_dns_policy_validates_persists_and_compiles() 
     dirs::ensure_data_subdirs(data_dir).expect("ensure subdirs");
 
     // Seed legacy `extra` keys to verify UpdateTunSettings & UpdateDnsSnifferSettings clear them cleanly
-    let mut seed_app = AppConfig::default();
+    let mut seed_app = AppConfig {
+        core: CoreVariant::Mihomo,
+        ..AppConfig::default()
+    };
     seed_app
         .extra
         .insert("useNameserverPolicy".to_string(), Value::Bool(true));
@@ -6897,7 +6911,10 @@ async fn controller_set_tcp_concurrent_and_additive_dns_disabled_profile_warning
     let data_dir = tmp.path();
     dirs::ensure_data_subdirs(data_dir).expect("ensure subdirs");
 
-    let mut seed_app = AppConfig::default();
+    let mut seed_app = AppConfig {
+        core: CoreVariant::Mihomo,
+        ..AppConfig::default()
+    };
     seed_app.extra.insert(
         "dnsFakeIpBypass".to_string(),
         Value::Sequence(vec![Value::String("+.stale.example".to_string())]),

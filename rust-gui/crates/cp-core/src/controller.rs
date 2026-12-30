@@ -3469,8 +3469,8 @@ impl ControllerState {
             // Alpha/Smart cores are also up to date if the user switches to them later.
             if app_upgraded && !self.is_shutdown_requested() {
                 for other_variant in [
-                    CoreVariant::Mihomo,
                     CoreVariant::ClashRs,
+                    CoreVariant::Mihomo,
                     CoreVariant::MihomoAlpha,
                     CoreVariant::MihomoSmart,
                 ] {

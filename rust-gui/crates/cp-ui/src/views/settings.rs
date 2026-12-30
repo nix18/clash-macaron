@@ -168,7 +168,7 @@ impl Default for SettingsViewState {
             delay_test_concurrency: 32,
             last_ext_github_proxy: String::new(),
             github_proxy_draft: String::new(),
-            last_ext_core: CoreVariant::Mihomo,
+            last_ext_core: CoreVariant::ClashRs,
             selected_core_panel: None,
             selected_mihomo_tag: String::new(),
             mihomo_tag_filter: String::new(),
@@ -1428,6 +1428,7 @@ impl SettingsViewState {
                         );
 
                         let wide_opts = [
+                            (CoreVariant::ClashRs, "Clash RS"),
                             (
                                 CoreVariant::Mihomo,
                                 if i18n.is_zh() {
@@ -1438,16 +1439,15 @@ impl SettingsViewState {
                             ),
                             (CoreVariant::MihomoAlpha, "Mihomo Alpha"),
                             (CoreVariant::MihomoSmart, "Mihomo Smart"),
-                            (CoreVariant::ClashRs, "Clash RS"),
                         ];
                         let narrow_opts = [
+                            (CoreVariant::ClashRs, "Clash RS"),
                             (
                                 CoreVariant::Mihomo,
                                 if i18n.is_zh() { "稳定版" } else { "Stable" },
                             ),
                             (CoreVariant::MihomoAlpha, "Alpha"),
                             (CoreVariant::MihomoSmart, "Smart"),
-                            (CoreVariant::ClashRs, "Clash RS"),
                         ];
                         let wide_seg = measure_segmented_width(ui, displayed_tab, &wide_opts)
                             <= ui.available_width() - 2.0;

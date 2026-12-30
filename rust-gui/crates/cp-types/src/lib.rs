@@ -337,8 +337,8 @@ impl<'de> Deserialize<'de> for OutboundMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CoreVariant {
     #[default]
-    Mihomo,
     ClashRs,
+    Mihomo,
     MihomoAlpha,
     MihomoSmart,
     MihomoSpecific,
@@ -411,10 +411,11 @@ impl<'de> Deserialize<'de> for CoreVariant {
         };
         match raw.trim() {
             "clash-rs" => Ok(Self::ClashRs),
+            "mihomo" => Ok(Self::Mihomo),
             "mihomo-alpha" => Ok(Self::MihomoAlpha),
             "mihomo-smart" => Ok(Self::MihomoSmart),
             "mihomo-specific" => Ok(Self::MihomoSpecific),
-            _ => Ok(Self::Mihomo),
+            _ => Ok(Self::default()),
         }
     }
 }
@@ -884,6 +885,18 @@ where
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_non_null_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<Option<T>>>::deserialize(deserializer)?
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect())
 }
 
 fn deserialize_null_true<'de, D: serde::Deserializer<'de>>(
@@ -1571,7 +1584,7 @@ fn deserialize_desktop_widget_size<'de, D: serde::Deserializer<'de>>(
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            core: CoreVariant::Mihomo,
+            core: CoreVariant::ClashRs,
             clash_rs_source: ClashRsRepoSource::Fork,
             enable_smart_core: false,
             enable_smart_override: true,
@@ -2220,7 +2233,7 @@ impl ProfileItem {
 pub struct ProfileConfig {
     #[serde(default, deserialize_with = "deserialize_opt_flexible_id")]
     pub current: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_non_null_vec")]
     pub items: Vec<ProfileItem>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
@@ -3853,5 +3866,36 @@ items:
             pinned_rt.last_launched_app_version.as_deref(),
             Some("2.0.6.4")
         );
+    }
+
+    #[test]
+    fn profile_config_skips_null_entries_in_items() {
+        let yaml =
+            "current: p1\nitems:\n  - null\n  - id: p1\n    name: Main\n    type: remote\n  - ~\n";
+        let cfg: ProfileConfig = serde_yaml_ng::from_str(yaml).expect("parse profile.yaml");
+        assert_eq!(cfg.current.as_deref(), Some("p1"));
+        assert_eq!(cfg.items.len(), 1);
+        assert_eq!(cfg.items[0].id, "p1");
+
+        let null_items: ProfileConfig =
+            serde_yaml_ng::from_str("current: null\nitems: null\n").expect("parse null items");
+        assert!(null_items.items.is_empty());
+    }
+
+    #[test]
+    fn default_core_is_clash_rs_while_preserving_explicit_mihomo() {
+        assert_eq!(CoreVariant::default(), CoreVariant::ClashRs);
+        assert_eq!(AppConfig::default().core, CoreVariant::ClashRs);
+
+        let missing: AppConfig = serde_yaml_ng::from_str("{}\n").expect("parse empty");
+        assert_eq!(missing.core, CoreVariant::ClashRs);
+
+        let explicit_mihomo: AppConfig =
+            serde_yaml_ng::from_str("core: mihomo\n").expect("parse mihomo");
+        assert_eq!(explicit_mihomo.core, CoreVariant::Mihomo);
+
+        let explicit_clash_rs: AppConfig =
+            serde_yaml_ng::from_str("core: clash-rs\n").expect("parse clash-rs");
+        assert_eq!(explicit_clash_rs.core, CoreVariant::ClashRs);
     }
 }
