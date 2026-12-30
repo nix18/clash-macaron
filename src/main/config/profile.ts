@@ -114,6 +114,13 @@ async function removeProfileWorkDir(id: string): Promise<void> {
 // 每次经写队列提交的写入 +1：一次迟到的冷加载 / 强制读取不得用旧内容覆盖比它新的缓存（R2-ISS-045 同型）
 let profileConfigVersion = 0
 
+// 1.8.9 及更早版本删除或排序订阅时会在列表里留下 null，之后每次启动都在读取 id 时崩溃
+function normalizeProfileItems(config: IProfileConfig): void {
+  config.items = Array.isArray(config.items)
+    ? config.items.filter((item) => item !== null && typeof item === 'object')
+    : []
+}
+
 export async function getProfileConfig(force = false): Promise<IProfileConfig> {
   if (force || !profileConfig) {
     const seen = profileConfigVersion
@@ -123,7 +130,7 @@ export async function getProfileConfig(force = false): Promise<IProfileConfig> {
     if (profileConfigVersion === seen || !profileConfig) profileConfig = loaded
   }
   if (typeof profileConfig !== 'object') profileConfig = { items: [] }
-  if (!Array.isArray(profileConfig.items)) profileConfig.items = []
+  normalizeProfileItems(profileConfig)
   return JSON.parse(JSON.stringify(profileConfig))
 }
 
@@ -148,7 +155,7 @@ export async function updateProfileConfig(
     if (typeof currentConfig !== 'object') {
       throw new Error('Profile config is invalid')
     }
-    if (!Array.isArray(currentConfig.items)) currentConfig.items = []
+    normalizeProfileItems(currentConfig)
     const nextConfig = await updater(JSON.parse(JSON.stringify(currentConfig)))
     await atomicWriteFile(profileConfigPath(), stringify(nextConfig), { encoding: 'utf8' })
     profileConfig = nextConfig
@@ -803,7 +810,7 @@ export async function getProfileImportInfo(
     | 'substore'
     | 'allowFixedInterval'
     | 'updateTimeout'
-  >
+  > & { requestHeaders?: Record<string, string[]> }
 ): Promise<Partial<IProfileItem>> {
   if (!item.url) return {}
   const fallbackName = profileNameFromUrl(item.url)
@@ -822,10 +829,19 @@ export async function getProfileImportInfo(
   } catch {
     // Fall back to a direct request when the controlled config is unavailable.
   }
-  const headers: Record<string, string> = {
-    'User-Agent': item.userAgent || userAgent || `mihomo.party/v${app.getVersion()} (clash.meta)`,
-    'Accept-Encoding': 'identity'
+  const headers: Record<string, string | string[]> = {}
+  if (!item.substore && item.requestHeaders) {
+    try {
+      const customHeaders = normalizeLocalProviderOptions({ header: item.requestHeaders })
+        .header as Record<string, string[]> | undefined
+      if (customHeaders) Object.assign(headers, customHeaders)
+    } catch {
+      // Invalid custom headers must not block the metadata probe.
+    }
   }
+  headers['User-Agent'] =
+    item.userAgent || userAgent || `mihomo.party/v${app.getVersion()} (clash.meta)`
+  headers['Accept-Encoding'] = 'identity'
   if (item.authToken) headers.Authorization = item.authToken
   let requestUrl = item.url
   let proxy:

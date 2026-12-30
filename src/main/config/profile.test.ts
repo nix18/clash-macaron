@@ -582,6 +582,32 @@ describe('subscription refresh and settings saved meanwhile (#2365)', () => {
   })
 })
 
+describe('empty entries left in profile.yaml (#1484)', () => {
+  const withEmptyEntries =
+    'current: remote\nitems:\n  - null\n  - id: remote\n    type: remote\n    name: Remote\n  -\n'
+
+  it('are skipped when the config is read', async () => {
+    writeFileSync(join(testDir, 'profile.yaml'), withEmptyEntries)
+
+    expect((await getProfileConfig(true)).items.map((item) => item.id)).toEqual(['remote'])
+    expect((await getProfileItem('remote'))?.name).toBe('Remote')
+  })
+
+  it('are dropped from the file by the next update', async () => {
+    writeFileSync(join(testDir, 'profile.yaml'), withEmptyEntries)
+
+    await updateProfileConfig((config) => {
+      const item = config.items.find((i) => i.id === 'remote')
+      if (item) item.name = 'Renamed'
+      return config
+    })
+
+    const saved = readFileSync(join(testDir, 'profile.yaml'), 'utf-8')
+    expect(saved).toContain('Renamed')
+    expect(saved).not.toContain('null')
+  })
+})
+
 describe('subscription TLS', () => {
   it.each([false, true])(
     'offers hybrid and classic groups for metadata and downloads (proxy: %s)',
@@ -727,6 +753,89 @@ describe('remote profile import metadata', () => {
     })
     expect(info.interval).toBeUndefined()
     expect(destroy).toHaveBeenCalledOnce()
+  })
+
+  it('sends custom request headers on HEAD and GET fallback probes', async () => {
+    mocks.axiosHead.mockResolvedValueOnce({ status: 200, headers: {} })
+    mocks.axiosGet.mockResolvedValueOnce({
+      status: 200,
+      data: '',
+      headers: { 'content-disposition': 'attachment; filename="custom.yaml"' }
+    })
+
+    await expect(
+      getProfileImportInfo({
+        url: 'https://example.test/sub',
+        useProxy: false,
+        substore: false,
+        allowFixedInterval: false,
+        userAgent: 'Explicit-UA',
+        authToken: 'Bearer explicit-token',
+        requestHeaders: { 'X-Custom': ['one', 'two'], 'X-Trace': ['trace-id'] }
+      })
+    ).resolves.toMatchObject({ name: 'custom.yaml' })
+
+    const expectedHeaders = {
+      'X-Custom': ['one', 'two'],
+      'X-Trace': ['trace-id'],
+      'User-Agent': 'Explicit-UA',
+      'Accept-Encoding': 'identity',
+      Authorization: 'Bearer explicit-token'
+    }
+    expect(mocks.axiosHead).toHaveBeenCalledWith(
+      'https://example.test/sub',
+      expect.objectContaining({ headers: expectedHeaders })
+    )
+    expect(mocks.axiosGet).toHaveBeenCalledWith(
+      'https://example.test/sub',
+      expect.objectContaining({ headers: expectedHeaders })
+    )
+  })
+
+  it('keeps explicit credentials when custom headers use reserved names', async () => {
+    mocks.axiosHead.mockResolvedValueOnce({ status: 200, headers: {} })
+    mocks.axiosGet.mockResolvedValueOnce({ status: 200, data: '', headers: {} })
+
+    await getProfileImportInfo({
+      url: 'https://example.test/sub',
+      useProxy: false,
+      substore: false,
+      allowFixedInterval: false,
+      userAgent: 'Explicit-UA',
+      authToken: 'Bearer explicit-token',
+      requestHeaders: { 'User-Agent': ['Custom-UA'], Authorization: ['Bearer custom'] }
+    })
+
+    for (const [, options] of [mocks.axiosHead.mock.calls[0], mocks.axiosGet.mock.calls[0]]) {
+      expect(options.headers).toEqual({
+        'User-Agent': 'Explicit-UA',
+        'Accept-Encoding': 'identity',
+        Authorization: 'Bearer explicit-token'
+      })
+    }
+  })
+
+  it('ignores custom request headers for Sub-Store probes', async () => {
+    mocks.axiosHead.mockResolvedValueOnce({
+      status: 200,
+      headers: { 'content-disposition': 'attachment; filename="substore.yaml"' }
+    })
+
+    await getProfileImportInfo({
+      url: 'http://127.0.0.1:38324/download/collection/all2?target=ClashMeta',
+      useProxy: false,
+      substore: true,
+      allowFixedInterval: false,
+      userAgent: 'Explicit-UA',
+      requestHeaders: { 'X-Custom': ['one'] }
+    })
+
+    expect(mocks.axiosHead).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        headers: { 'User-Agent': 'Explicit-UA', 'Accept-Encoding': 'identity' }
+      })
+    )
   })
 
   it('uses the content-disposition filename when creating a profile without a name', async () => {
