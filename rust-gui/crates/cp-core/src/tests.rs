@@ -2281,10 +2281,11 @@ async fn shutdown_preempts_inflight_preflight_and_tracks_exit_cleanup_state() {
     #[cfg(unix)]
     let uses_fake_core = {
         use std::os::unix::fs::PermissionsExt;
-        let fake_core = dirs::cores_dir(tmp.path()).join("mihomo");
+        let default_core = CoreVariant::default();
+        let fake_core = dirs::cores_dir(tmp.path()).join(default_core.executable_stem());
         fs::write(&fake_core, "#!/bin/sh\nsleep 10\n").unwrap();
         fs::set_permissions(&fake_core, fs::Permissions::from_mode(0o755)).unwrap();
-        crate::manager::locate_core_binary(tmp.path(), CoreVariant::Mihomo).as_deref()
+        crate::manager::locate_core_binary(tmp.path(), default_core).as_deref()
             == Some(fake_core.as_path())
     };
 
