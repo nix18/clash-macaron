@@ -2495,7 +2495,7 @@ fn should_keep_update_file(file_name: &str, keep_file_names: &[&str]) -> bool {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        keep_file_names.iter().any(|keep| file_name == *keep)
+        keep_file_names.contains(&file_name)
     }
 }
 
