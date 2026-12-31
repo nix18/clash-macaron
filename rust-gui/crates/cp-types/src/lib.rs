@@ -465,6 +465,74 @@ impl<'de> Deserialize<'de> for ClashRsRepoSource {
     }
 }
 
+/// QUIC congestion control preset injected via `experimental.quic-congestion-controller`
+/// when running Clash RS (`nix18/clash-rs >= v0.14.1.9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClashRsQuicCcPreset {
+    /// Standard IETF BBRv3 (`bbr3`); leaves `experimental.quic-congestion-controller` unset
+    /// for 100% compatibility with official `oxi-proxy/clash-rs`.
+    #[default]
+    Standard,
+    /// RTT-gated adaptive BBRv3 (`bbr3-adaptive`, AutoRTT12 + adaptive reordering threshold).
+    Adaptive,
+    /// Low-jitter interactive BBRv3 (`bbr3-low-latency`).
+    LowLatency,
+    /// High-hop / ECMP multi-path reordering BBRv3 (`bbr3-high-hop`).
+    HighHop,
+}
+
+impl ClashRsQuicCcPreset {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "bbr3",
+            Self::Adaptive => "bbr3-adaptive",
+            Self::LowLatency => "bbr3-low-latency",
+            Self::HighHop => "bbr3-high-hop",
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Standard => "标准均衡",
+            Self::Adaptive => "弱网自适应",
+            Self::LowLatency => "低延迟交互",
+            Self::HighHop => "高跃点抗乱序",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Standard => "Balanced",
+            Self::Adaptive => "Adaptive",
+            Self::LowLatency => "Low Latency",
+            Self::HighHop => "High-Hop",
+        }
+    }
+}
+
+impl Serialize for ClashRsQuicCcPreset {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ClashRsQuicCcPreset {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let opt = Option::<serde_yaml_ng::Value>::deserialize(deserializer)?;
+        let Some(serde_yaml_ng::Value::String(raw)) = opt else {
+            return Ok(Self::default());
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bbr3-adaptive" | "bbr-adaptive" | "adaptive" => Ok(Self::Adaptive),
+            "bbr3-low-latency" | "bbr-low-latency" | "low-latency" | "lowlat" => {
+                Ok(Self::LowLatency)
+            }
+            "bbr3-high-hop" | "bbr-high-hop" | "high-hop" | "highhop" => Ok(Self::HighHop),
+            _ => Ok(Self::Standard),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeMode {
     #[default]
@@ -1242,6 +1310,8 @@ pub struct AppConfig {
     pub core: CoreVariant,
     #[serde(default)]
     pub clash_rs_source: ClashRsRepoSource,
+    #[serde(default)]
+    pub clash_rs_quic_cc: ClashRsQuicCcPreset,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub enable_smart_core: bool,
     #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
@@ -1586,6 +1656,7 @@ impl Default for AppConfig {
         Self {
             core: CoreVariant::ClashRs,
             clash_rs_source: ClashRsRepoSource::Fork,
+            clash_rs_quic_cc: ClashRsQuicCcPreset::Standard,
             enable_smart_core: false,
             enable_smart_override: true,
             smart_core_use_light_gbm: true,
@@ -2883,6 +2954,7 @@ pub enum CoreCommand {
         tag: String,
     },
     SetClashRsSource(ClashRsRepoSource),
+    SetClashRsQuicCc(ClashRsQuicCcPreset),
     InstallClashRsCore,
     FetchClashRsTags {
         source: ClashRsRepoSource,
@@ -3897,5 +3969,34 @@ items:
         let explicit_clash_rs: AppConfig =
             serde_yaml_ng::from_str("core: clash-rs\n").expect("parse clash-rs");
         assert_eq!(explicit_clash_rs.core, CoreVariant::ClashRs);
+    }
+
+    #[test]
+    fn clash_rs_quic_cc_preset_serde_edge_cases() {
+        let missing: AppConfig = serde_yaml_ng::from_str("{}\n").expect("missing key");
+        assert_eq!(missing.clash_rs_quic_cc, ClashRsQuicCcPreset::Standard);
+
+        let null_val: AppConfig =
+            serde_yaml_ng::from_str("clashRsQuicCc: null\n").expect("null value");
+        assert_eq!(null_val.clash_rs_quic_cc, ClashRsQuicCcPreset::Standard);
+
+        let unknown: AppConfig =
+            serde_yaml_ng::from_str("clashRsQuicCc: future-algo\n").expect("unknown value");
+        assert_eq!(unknown.clash_rs_quic_cc, ClashRsQuicCcPreset::Standard);
+
+        for preset in [
+            ClashRsQuicCcPreset::Standard,
+            ClashRsQuicCcPreset::Adaptive,
+            ClashRsQuicCcPreset::LowLatency,
+            ClashRsQuicCcPreset::HighHop,
+        ] {
+            let cfg = AppConfig {
+                clash_rs_quic_cc: preset,
+                ..Default::default()
+            };
+            let yaml = serde_yaml_ng::to_string(&cfg).expect("serialize preset");
+            let parsed: AppConfig = serde_yaml_ng::from_str(&yaml).expect("deserialize preset");
+            assert_eq!(parsed.clash_rs_quic_cc, preset);
+        }
     }
 }

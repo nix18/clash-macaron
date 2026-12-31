@@ -970,7 +970,7 @@ fn merge_controlled_mihomo_config(
     }
 
     if app_cfg.core.is_clash_rs() {
-        apply_clash_rs_config_adaptations(doc);
+        apply_clash_rs_config_adaptations(doc, app_cfg.clash_rs_quic_cc);
     }
 
     Ok(())
@@ -991,11 +991,24 @@ fn merge_controlled_mihomo_config(
 /// - injects compact desktop defaults for `experimental.tcp-buffer-size` (32 KiB, power-of-two so
 ///   upstream relay buffer pooling stays active), `experimental.anytls-duplex-buffer-size` (64 KiB),
 ///   and `experimental.anytls-relay-buffer-size` (16 KiB) when unset to curb per-stream memory usage
-fn apply_clash_rs_config_adaptations(doc: &mut Value) {
-    apply_clash_rs_config_adaptations_for_os(doc, cfg!(target_os = "macos"));
+fn apply_clash_rs_config_adaptations(doc: &mut Value, quic_cc: cp_types::ClashRsQuicCcPreset) {
+    apply_clash_rs_config_adaptations_with_preset(doc, cfg!(target_os = "macos"), quic_cc);
 }
 
+#[cfg(test)]
 fn apply_clash_rs_config_adaptations_for_os(doc: &mut Value, is_macos: bool) {
+    apply_clash_rs_config_adaptations_with_preset(
+        doc,
+        is_macos,
+        cp_types::ClashRsQuicCcPreset::Standard,
+    );
+}
+
+fn apply_clash_rs_config_adaptations_with_preset(
+    doc: &mut Value,
+    is_macos: bool,
+    quic_cc: cp_types::ClashRsQuicCcPreset,
+) {
     let Value::Mapping(root) = doc else {
         return;
     };
@@ -1135,6 +1148,18 @@ fn apply_clash_rs_config_adaptations_for_os(doc: &mut Value, is_macos: bool) {
             exp.insert(
                 ykey("anytls-relay-buffer-size"),
                 Value::Number(serde_yaml_ng::Number::from(16_384u64)),
+            );
+        }
+        // Only inject `experimental.quic-congestion-controller` when the user selected a
+        // non-default BBRv3 preset (and did not hardcode one in profile YAML), so official
+        // `oxi-proxy/clash-rs` builds never see an unknown `experimental` field on Standard.
+        if quic_cc != cp_types::ClashRsQuicCcPreset::Standard
+            && (!exp.contains_key("quic-congestion-controller")
+                || matches!(exp.get("quic-congestion-controller"), Some(Value::Null)))
+        {
+            exp.insert(
+                ykey("quic-congestion-controller"),
+                Value::String(quic_cc.as_str().to_string()),
             );
         }
     }
@@ -1521,6 +1546,50 @@ tun:
                 .and_then(|v| v.get("enhanced-mode"))
                 .and_then(Value::as_str),
             Some("normal")
+        );
+
+        // Standard preset leaves `experimental.quic-congestion-controller` unset;
+        // non-default presets inject it unless explicitly overridden in profile YAML.
+        let mut std_doc: Value = serde_yaml_ng::from_str("mixed-port: 7890\n").unwrap();
+        apply_clash_rs_config_adaptations_with_preset(
+            &mut std_doc,
+            false,
+            cp_types::ClashRsQuicCcPreset::Standard,
+        );
+        assert!(std_doc
+            .get("experimental")
+            .and_then(|v| v.get("quic-congestion-controller"))
+            .is_none());
+
+        let mut adaptive_doc: Value = serde_yaml_ng::from_str("mixed-port: 7890\n").unwrap();
+        apply_clash_rs_config_adaptations_with_preset(
+            &mut adaptive_doc,
+            false,
+            cp_types::ClashRsQuicCcPreset::Adaptive,
+        );
+        assert_eq!(
+            adaptive_doc
+                .get("experimental")
+                .and_then(|v| v.get("quic-congestion-controller"))
+                .and_then(Value::as_str),
+            Some("bbr3-adaptive")
+        );
+
+        let mut custom_doc: Value = serde_yaml_ng::from_str(
+            "mixed-port: 7890\nexperimental:\n  quic-congestion-controller: cubic\n",
+        )
+        .unwrap();
+        apply_clash_rs_config_adaptations_with_preset(
+            &mut custom_doc,
+            false,
+            cp_types::ClashRsQuicCcPreset::HighHop,
+        );
+        assert_eq!(
+            custom_doc
+                .get("experimental")
+                .and_then(|v| v.get("quic-congestion-controller"))
+                .and_then(Value::as_str),
+            Some("cubic")
         );
     }
 }

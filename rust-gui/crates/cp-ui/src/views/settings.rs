@@ -1705,16 +1705,107 @@ impl SettingsViewState {
                             ui.label(
                                 RichText::new(match (source, i18n.is_zh()) {
                                     (ClashRsRepoSource::Fork, true) => {
-                                        "默认使用 nix18/clash-rs 构建，含自定义 DoH 路径、零端口兼容与 Windows 纯 IPv4 网卡 TUN 修复，可随时切回官方源。"
+                                        "默认使用 nix18/clash-rs 构建，含 BBRv3 弱网/抗乱序预设、自定义 DoH 路径与 Windows 纯 IPv4 网卡 TUN 修复，可随时切回官方源。"
                                     }
                                     (ClashRsRepoSource::Fork, false) => {
-                                        "Uses nix18/clash-rs builds with custom DoH paths, zero-port fixes, and Windows IPv4-only TUN UDP fixes. Switch back to official anytime."
+                                        "Uses nix18/clash-rs builds with BBRv3 adaptive/high-hop presets, custom DoH paths, and Windows IPv4-only TUN UDP fixes. Switch back to official anytime."
                                     }
                                     (ClashRsRepoSource::Official, true) => {
-                                        "使用 oxi-proxy/clash-rs 官方构建；需要自定义路径 DoH 等补丁时可切回 Fork 源。"
+                                        "使用 oxi-proxy/clash-rs 官方构建；需要 BBRv3 弱网预设或自定义路径 DoH 等补丁时可切回 Fork 源。"
                                     }
                                     (ClashRsRepoSource::Official, false) => {
-                                        "Uses official oxi-proxy/clash-rs builds. Switch to Fork for custom DoH path patches."
+                                        "Uses official oxi-proxy/clash-rs builds. Switch to Fork for BBRv3 presets and custom DoH path patches."
+                                    }
+                                })
+                                .size(FONT_CAPTION)
+                                .color(palette.text_secondary),
+                            );
+
+                            let quic_cc = snap.app_config.clash_rs_quic_cc;
+                            let quic_cc_opts = if i18n.is_zh() {
+                                [
+                                    (
+                                        cp_types::ClashRsQuicCcPreset::Standard,
+                                        cp_types::ClashRsQuicCcPreset::Standard.label_zh(),
+                                    ),
+                                    (
+                                        cp_types::ClashRsQuicCcPreset::Adaptive,
+                                        cp_types::ClashRsQuicCcPreset::Adaptive.label_zh(),
+                                    ),
+                                    (
+                                        cp_types::ClashRsQuicCcPreset::LowLatency,
+                                        cp_types::ClashRsQuicCcPreset::LowLatency.label_zh(),
+                                    ),
+                                    (
+                                        cp_types::ClashRsQuicCcPreset::HighHop,
+                                        cp_types::ClashRsQuicCcPreset::HighHop.label_zh(),
+                                    ),
+                                ]
+                            } else {
+                                [
+                                    (
+                                        cp_types::ClashRsQuicCcPreset::Standard,
+                                        cp_types::ClashRsQuicCcPreset::Standard.label_en(),
+                                    ),
+                                    (
+                                        cp_types::ClashRsQuicCcPreset::Adaptive,
+                                        cp_types::ClashRsQuicCcPreset::Adaptive.label_en(),
+                                    ),
+                                    (
+                                        cp_types::ClashRsQuicCcPreset::LowLatency,
+                                        cp_types::ClashRsQuicCcPreset::LowLatency.label_en(),
+                                    ),
+                                    (
+                                        cp_types::ClashRsQuicCcPreset::HighHop,
+                                        cp_types::ClashRsQuicCcPreset::HighHop.label_en(),
+                                    ),
+                                ]
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                ui.label(
+                                    RichText::new(if i18n.is_zh() {
+                                        "QUIC 拥塞预设 (BBRv3)"
+                                    } else {
+                                        "QUIC BBRv3 Preset"
+                                    })
+                                    .size(FONT_CAPTION)
+                                    .color(palette.text_secondary),
+                                );
+                                if let Some(next_cc) =
+                                    segmented_control(ui, quic_cc, &quic_cc_opts, palette)
+                                {
+                                    if next_cc != quic_cc {
+                                        let _ = cmd_tx.send(CoreCommand::SetClashRsQuicCc(next_cc));
+                                    }
+                                }
+                            });
+
+                            ui.label(
+                                RichText::new(match (quic_cc, i18n.is_zh()) {
+                                    (cp_types::ClashRsQuicCcPreset::Standard, true) => {
+                                        "标准 IETF BBRv3（bbr3）：通畅与拥堵链路均衡公平，兼容所有 TUIC / Hysteria2（非 Brutal）节点。"
+                                    }
+                                    (cp_types::ClashRsQuicCcPreset::Standard, false) => {
+                                        "Standard IETF BBRv3 (bbr3): balanced throughput and CUBIC fairness for TUIC and non-Brutal Hysteria2."
+                                    }
+                                    (cp_types::ClashRsQuicCcPreset::Adaptive, true) => {
+                                        "弱网自适应（bbr3-adaptive）：无排队膨胀时自动放宽丢包容忍并按乱序动态抬升阈值，适合晚高峰丢包、Wi-Fi/移动网络（需 Fork v0.14.1.9+）。"
+                                    }
+                                    (cp_types::ClashRsQuicCcPreset::Adaptive, false) => {
+                                        "Adaptive (bbr3-adaptive): RTT-gated loss tolerance + adaptive reordering threshold for lossy/wireless links (Fork v0.14.1.9+)."
+                                    }
+                                    (cp_types::ClashRsQuicCcPreset::LowLatency, true) => {
+                                        "低延迟交互（bbr3-low-latency）：收紧窗口与排队上限，P99 排队延迟可降 35%-48%，适合游戏、语音与 SSH（需 Fork v0.14.1.9+）。"
+                                    }
+                                    (cp_types::ClashRsQuicCcPreset::LowLatency, false) => {
+                                        "Low Latency (bbr3-low-latency): tighter cwnd/headroom cutting P99 queue delay for gaming, voice, and SSH (Fork v0.14.1.9+)."
+                                    }
+                                    (cp_types::ClashRsQuicCcPreset::HighHop, true) => {
+                                        "高跃点抗乱序（bbr3-high-hop）：自适应丢包容忍叠加高乱序阈值，消除多跳 ECMP 路径虚假重传（需 Fork v0.14.1.9+）。"
+                                    }
+                                    (cp_types::ClashRsQuicCcPreset::HighHop, false) => {
+                                        "High-Hop (bbr3-high-hop): adaptive loss tolerance with high reordering threshold for multi-hop ECMP paths (Fork v0.14.1.9+)."
                                     }
                                 })
                                 .size(FONT_CAPTION)
@@ -6445,6 +6536,35 @@ mod tests {
         assert!(matches!(
             cmd_rx.try_recv().ok(),
             Some(CoreCommand::SetClashRsSource(ClashRsRepoSource::Official))
+        ));
+
+        // Click "弱网自适应" -> dispatches SetClashRsQuicCc(Adaptive)
+        let adaptive_rect =
+            find_text_rect(&out2, "弱网自适应").expect("QUIC BBRv3 adaptive segment must render");
+        let adaptive_pos = adaptive_rect.center();
+        for pressed in [true, false] {
+            let _ = run_settings_frame(
+                &ctx,
+                &mut view,
+                &snap,
+                &snap_lock,
+                &cmd_tx,
+                vec![
+                    egui::Event::PointerMoved(adaptive_pos),
+                    egui::Event::PointerButton {
+                        pos: adaptive_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(CoreCommand::SetClashRsQuicCc(
+                cp_types::ClashRsQuicCcPreset::Adaptive
+            ))
         ));
 
         // When Clash RS is active, control_dns=false hides advanced primary DNS override controls

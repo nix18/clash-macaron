@@ -8341,6 +8341,68 @@ impl ControllerState {
                 });
             }
 
+            CoreCommand::SetClashRsQuicCc(preset) => {
+                if self.app_cfg.clash_rs_quic_cc == preset {
+                    return true;
+                }
+                let prev = self.app_cfg.clash_rs_quic_cc;
+                self.app_cfg.clash_rs_quic_cc = preset;
+                if let Err(err) = dirs::save_app_config(&self.data_dir, &self.app_cfg) {
+                    self.app_cfg.clash_rs_quic_cc = prev;
+                    let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                    self.toast(
+                        ToastLevel::Error,
+                        if is_en {
+                            format!("Failed to save QUIC congestion preset: {err:#}")
+                        } else {
+                            format!("保存 QUIC 拥塞控制预设失败: {err:#}")
+                        },
+                    );
+                    return true;
+                }
+                self.sync_configs_to_snapshot();
+                let is_en = self.app_cfg.language == AppLanguage::EnUs;
+                let preset_label = if is_en {
+                    preset.label_en()
+                } else {
+                    preset.label_zh()
+                };
+                if !self.is_shutdown_requested()
+                    && self.app_cfg.core.is_clash_rs()
+                    && self.process_mgr.client().is_some()
+                {
+                    if let Err(err) = self.apply_compiled_config(false).await {
+                        self.toast(
+                            ToastLevel::Warning,
+                            if is_en {
+                                format!(
+                                    "QUIC preset saved ({preset_label}), but reload failed: {err:#}"
+                                )
+                            } else {
+                                format!(
+                                    "QUIC 预设已保存（{preset_label}），但热重载配置失败: {err:#}"
+                                )
+                            },
+                        );
+                        return true;
+                    }
+                }
+                self.toast(
+                    ToastLevel::Success,
+                    if is_en {
+                        format!(
+                            "Clash RS QUIC BBRv3 preset set to {preset_label} ({})",
+                            preset.as_str()
+                        )
+                    } else {
+                        format!(
+                            "Clash RS QUIC 拥塞预设已切换为 {preset_label}（{}）",
+                            preset.as_str()
+                        )
+                    },
+                );
+            }
+
             CoreCommand::SetClashRsSource(source) => {
                 {
                     let snap = self.snapshot.read();
@@ -11864,6 +11926,17 @@ pub async fn start_core_runtime(
             // refresh / admin-restart paths, where deleting staging temp files could race with an
             // in-flight core update.
             crate::manager::cleanup_stale_user_cores(&state.data_dir);
+            {
+                let cleanup_data_dir = state.data_dir.clone();
+                let cleanup_app_version = state.display_version.clone();
+                tokio::spawn(async move {
+                    let _ = updater::cleanup_historical_update_packages_with_retry(
+                        &cleanup_data_dir,
+                        Some(&cleanup_app_version),
+                    )
+                    .await;
+                });
+            }
             state.initial_connect_or_start().await;
             state.reconcile_profile_auto_updaters(true);
             state.reconcile_app_update_scheduler(true);

@@ -2108,8 +2108,11 @@ where
     let updates_dir = data_dir.join("updates");
     fs::create_dir_all(&updates_dir)
         .with_context(|| format!("创建更新缓存目录失败: {}", updates_dir.display()))?;
-    let part_path = updates_dir.join(format!("{safe_file_name}.part"));
-    let final_path = updates_dir.join(&safe_file_name);
+    let safe_updates_dir = validate_updates_dir_canonical(&updates_dir)?;
+    let part_file_name = format!("{safe_file_name}.part");
+    let _active_part_guard = ActiveUpdatePartGuard::acquire(&safe_updates_dir, &part_file_name);
+    let part_path = safe_updates_dir.join(&part_file_name);
+    let final_path = safe_updates_dir.join(&safe_file_name);
 
     download_file_streaming_with_fallback(&download_url, &part_path, net, on_progress).await?;
 
@@ -2163,8 +2166,59 @@ where
     let _ = fs::remove_file(&final_path);
     fs::rename(&part_path, &final_path)
         .with_context(|| format!("保存已校验的更新安装包失败: {}", final_path.display()))?;
+    drop(_active_part_guard);
 
-    Ok(final_path)
+    let prune_data_dir = data_dir.to_path_buf();
+    let prune_version = checked.manifest.version.clone();
+    let prune_keep = safe_file_name.clone();
+    match tokio::task::spawn_blocking(move || {
+        prune_update_packages_after_download(&prune_data_dir, &prune_version, &prune_keep)
+    })
+    .await
+    {
+        Ok(Ok(report)) => {
+            if report.removed_files > 0 {
+                tracing::info!(
+                    removed_files = report.removed_files,
+                    freed_bytes = report.freed_bytes,
+                    failed_files = report.failed_files,
+                    kept = %safe_file_name,
+                    "pruned historical update packages after verified download"
+                );
+            }
+            if report.failed_files > 0 {
+                tracing::warn!(
+                    removed_files = report.removed_files,
+                    failed_files = report.failed_files,
+                    kept = %safe_file_name,
+                    "some historical update packages could not be pruned after download"
+                );
+            }
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                error = %err,
+                kept = %safe_file_name,
+                "failed to prune historical update packages after download"
+            );
+        }
+        Err(join_err) => {
+            tracing::warn!(
+                error = %join_err,
+                kept = %safe_file_name,
+                "post-download update cleanup task interrupted"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        Ok(crate::platform::strip_windows_extended_prefix(&final_path))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(final_path)
+    }
 }
 
 /// Returns `true` when `path` is a macOS installer package (`.dmg` or `.pkg`) suitable for
@@ -2253,9 +2307,9 @@ pub fn validate_verified_update_installer_path(
     }
 }
 
-/// Validates that `updates_dir` is a real non-symlink/non-reparse-point directory and returns a
-/// normalized path safe to pass to OS shell openers.
-pub fn validate_updates_dir_path(updates_dir: &Path) -> Result<PathBuf> {
+/// Validates that `updates_dir` is a real non-symlink/non-reparse-point directory and returns its
+/// canonical path (retaining Windows `\\?\` extended prefix for internal FS operations >260 chars).
+fn validate_updates_dir_canonical(updates_dir: &Path) -> Result<PathBuf> {
     let dir_meta = fs::symlink_metadata(updates_dir)
         .with_context(|| format!("读取更新目录状态失败: {}", updates_dir.display()))?;
     if is_symlink_or_reparse_point(&dir_meta) || !dir_meta.file_type().is_dir() {
@@ -2264,8 +2318,14 @@ pub fn validate_updates_dir_path(updates_dir: &Path) -> Result<PathBuf> {
             updates_dir.display()
         );
     }
-    let canon_dir = fs::canonicalize(updates_dir)
-        .with_context(|| format!("规范化更新目录失败: {}", updates_dir.display()))?;
+    fs::canonicalize(updates_dir)
+        .with_context(|| format!("规范化更新目录失败: {}", updates_dir.display()))
+}
+
+/// Validates that `updates_dir` is a real non-symlink/non-reparse-point directory and returns a
+/// normalized path safe to pass to OS shell openers.
+pub fn validate_updates_dir_path(updates_dir: &Path) -> Result<PathBuf> {
+    let canon_dir = validate_updates_dir_canonical(updates_dir)?;
     #[cfg(windows)]
     {
         Ok(crate::platform::strip_windows_extended_prefix(&canon_dir))
@@ -2274,6 +2334,563 @@ pub fn validate_updates_dir_path(updates_dir: &Path) -> Result<PathBuf> {
     {
         Ok(canon_dir)
     }
+}
+
+const MANAGED_UPDATE_PREFIXES: &[&str] = &["clash-macaron-", "clash-party-rust-"];
+
+// Ordered longest-first so compound archive suffixes match before shorter ones.
+const MANAGED_UPDATE_PACKAGE_SUFFIXES: &[&str] = &[
+    ".pkg.tar.zst",
+    ".app.tar.gz",
+    ".tar.gz",
+    ".appimage",
+    ".exe",
+    ".7z",
+    ".zip",
+    ".dmg",
+    ".pkg",
+    ".deb",
+    ".rpm",
+];
+
+// Bounded retry backoff (~9.5s total) for transient Windows file locks when a just-finished
+// NSIS setup `.exe` is still releasing its image handle right after launching the updated app.
+const UPDATE_CLEANUP_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(2),
+    Duration::from_secs(2),
+    Duration::from_secs(2),
+];
+
+/// Tracks in-flight `.part` files currently written by `download_and_verify_app_update`, keyed by
+/// `(canonical_updates_dir, file_name)`. Cleanup holds this mutex across the active-check and
+/// `fs::remove_file` for `.part` targets so concurrent cleanup and downloads are strictly
+/// linearizable on Windows, macOS (case-insensitive APFS/HFS+), and Linux.
+static ACTIVE_UPDATE_PART_FILES: OnceLock<Mutex<HashMap<(String, String), usize>>> =
+    OnceLock::new();
+
+fn active_update_part_key(canonical_updates_dir: &Path, file_name: &str) -> (String, String) {
+    let dir_str = canonical_updates_dir.to_string_lossy();
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        (dir_str.to_ascii_lowercase(), file_name.to_ascii_lowercase())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        (dir_str.into_owned(), file_name.to_string())
+    }
+}
+
+struct ActiveUpdatePartGuard {
+    key: (String, String),
+}
+
+impl ActiveUpdatePartGuard {
+    fn acquire(canonical_updates_dir: &Path, file_name: &str) -> Self {
+        let key = active_update_part_key(canonical_updates_dir, file_name);
+        let map = ACTIVE_UPDATE_PART_FILES.get_or_init(|| Mutex::new(HashMap::new()));
+        *map.lock().entry(key.clone()).or_insert(0) += 1;
+        Self { key }
+    }
+}
+
+impl Drop for ActiveUpdatePartGuard {
+    fn drop(&mut self) {
+        if let Some(map) = ACTIVE_UPDATE_PART_FILES.get() {
+            let mut guard = map.lock();
+            if let Some(count) = guard.get_mut(&self.key) {
+                if *count <= 1 {
+                    guard.remove(&self.key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+enum PartAwareRemoveResult {
+    Removed,
+    Skipped,
+    Error(std::io::Error),
+}
+
+/// Removes `path`, holding `ACTIVE_UPDATE_PART_FILES` across the active-download check and
+/// `fs::remove_file` whenever `is_part` is true so an in-flight download can never be unlinked
+/// between check and removal.
+fn remove_update_file_respecting_active_parts(
+    canonical_updates_dir: &Path,
+    file_name: &str,
+    path: &Path,
+    is_part: bool,
+) -> PartAwareRemoveResult {
+    let do_remove = || match fs::remove_file(path) {
+        Ok(()) => PartAwareRemoveResult::Removed,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => PartAwareRemoveResult::Skipped,
+        Err(err) => PartAwareRemoveResult::Error(err),
+    };
+
+    if is_part {
+        let map = ACTIVE_UPDATE_PART_FILES.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = active_update_part_key(canonical_updates_dir, file_name);
+        let guard = map.lock();
+        if guard.contains_key(&key) {
+            return PartAwareRemoveResult::Skipped;
+        }
+        do_remove()
+    } else {
+        do_remove()
+    }
+}
+
+/// Summary returned by historical update package cleanup operations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateCleanupReport {
+    pub removed_files: usize,
+    pub freed_bytes: u64,
+    pub failed_files: usize,
+}
+
+#[derive(Debug, Default)]
+struct CleanupPassOutcome {
+    report: UpdateCleanupReport,
+    hard_failed_files: usize,
+    retryable_files: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct RetryRemoveStep {
+    removed_files: usize,
+    freed_bytes: u64,
+    hard_failed_files: usize,
+    still_retryable: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ManagedUpdateFileKind {
+    StagingPart,
+    VersionedPackage(FourPartVersion),
+}
+
+fn is_transient_update_cleanup_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        is_transient_sharing_violation(err)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn should_keep_update_file(file_name: &str, keep_file_names: &[&str]) -> bool {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        keep_file_names
+            .iter()
+            .any(|keep| file_name.eq_ignore_ascii_case(keep))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        keep_file_names.iter().any(|keep| file_name == *keep)
+    }
+}
+
+fn parse_cutoff_version(raw: &str) -> Option<FourPartVersion> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
+    FourPartVersion::from_str(normalized).ok()
+}
+
+fn parse_managed_update_version(lower_stem: &str) -> Option<FourPartVersion> {
+    let mut parsed: Option<FourPartVersion> = None;
+    for seg in lower_stem.split('-') {
+        let candidate = seg.strip_prefix('v').unwrap_or(seg);
+        if candidate.is_empty()
+            || !candidate.as_bytes()[0].is_ascii_digit()
+            || candidate.chars().any(char::is_whitespace)
+        {
+            continue;
+        }
+        if let Ok(ver) = FourPartVersion::from_str(candidate) {
+            if parsed.is_some() {
+                return None;
+            }
+            parsed = Some(ver);
+        }
+    }
+    parsed
+}
+
+fn classify_managed_update_file(file_name: &str) -> Option<ManagedUpdateFileKind> {
+    let lower = file_name.to_ascii_lowercase();
+    let after_prefix = MANAGED_UPDATE_PREFIXES
+        .iter()
+        .find_map(|prefix| lower.strip_prefix(prefix))?;
+    if after_prefix.is_empty() {
+        return None;
+    }
+
+    if let Some(part_stem) = after_prefix.strip_suffix(".part") {
+        return if part_stem.is_empty() {
+            None
+        } else {
+            Some(ManagedUpdateFileKind::StagingPart)
+        };
+    }
+
+    let without_sidecar = after_prefix.strip_suffix(".sha256").unwrap_or(after_prefix);
+    let package_stem = MANAGED_UPDATE_PACKAGE_SUFFIXES
+        .iter()
+        .find_map(|suffix| without_sidecar.strip_suffix(suffix))?;
+    if package_stem.is_empty() {
+        return None;
+    }
+
+    parse_managed_update_version(package_stem).map(ManagedUpdateFileKind::VersionedPackage)
+}
+
+fn cleanup_historical_update_packages_inner(
+    data_dir: &Path,
+    current_app_version: Option<&str>,
+    keep_file_names: &[&str],
+) -> Result<CleanupPassOutcome> {
+    let updates_dir = data_dir.join("updates");
+    match fs::symlink_metadata(&updates_dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CleanupPassOutcome::default());
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("读取更新目录状态失败: {}", updates_dir.display()));
+        }
+    }
+
+    let safe_updates_dir = validate_updates_dir_canonical(&updates_dir)?;
+    let cutoff_version = current_app_version.and_then(parse_cutoff_version);
+
+    let mut outcome = CleanupPassOutcome::default();
+    let entries = fs::read_dir(&safe_updates_dir)
+        .with_context(|| format!("读取更新目录列表失败: {}", safe_updates_dir.display()))?;
+
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::warn!(
+                    dir = %safe_updates_dir.display(),
+                    error = %err,
+                    "failed to read directory entry while cleaning historical update packages"
+                );
+                continue;
+            }
+        };
+        let entry_name = entry.file_name();
+        let Some(file_name) = entry_name.to_str() else {
+            continue;
+        };
+        if should_keep_update_file(file_name, keep_file_names) {
+            continue;
+        }
+        let is_part = match classify_managed_update_file(file_name) {
+            Some(ManagedUpdateFileKind::StagingPart) => true,
+            Some(ManagedUpdateFileKind::VersionedPackage(pkg_ver)) => {
+                if !cutoff_version
+                    .as_ref()
+                    .is_some_and(|cutoff| pkg_ver <= *cutoff)
+                {
+                    continue;
+                }
+                false
+            }
+            None => continue,
+        };
+
+        let path = safe_updates_dir.join(&entry_name);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if is_transient_update_cleanup_error(&err) => {
+                outcome.retryable_files.push(file_name.to_string());
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to inspect historical update package"
+                );
+                outcome.hard_failed_files += 1;
+                continue;
+            }
+        };
+
+        if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
+
+        let file_len = meta.len();
+        match remove_update_file_respecting_active_parts(
+            &safe_updates_dir,
+            file_name,
+            &path,
+            is_part,
+        ) {
+            PartAwareRemoveResult::Removed => {
+                outcome.report.removed_files += 1;
+                outcome.report.freed_bytes = outcome.report.freed_bytes.saturating_add(file_len);
+            }
+            PartAwareRemoveResult::Skipped => {}
+            PartAwareRemoveResult::Error(err) if is_transient_update_cleanup_error(&err) => {
+                outcome.retryable_files.push(file_name.to_string());
+            }
+            PartAwareRemoveResult::Error(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to remove historical update package"
+                );
+                outcome.hard_failed_files += 1;
+            }
+        }
+    }
+
+    outcome.report.failed_files = outcome.hard_failed_files + outcome.retryable_files.len();
+    Ok(outcome)
+}
+
+fn retry_remove_update_files(
+    updates_dir: &Path,
+    target_names: Vec<String>,
+) -> Result<RetryRemoveStep> {
+    match fs::symlink_metadata(updates_dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RetryRemoveStep::default());
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("读取更新目录状态失败: {}", updates_dir.display()));
+        }
+    }
+
+    let safe_updates_dir = validate_updates_dir_canonical(updates_dir)?;
+    let mut step = RetryRemoveStep::default();
+
+    for file_name in target_names {
+        let Ok(safe_name) = dirs::validate_safe_id(&file_name) else {
+            continue;
+        };
+        let is_part = matches!(
+            classify_managed_update_file(safe_name),
+            Some(ManagedUpdateFileKind::StagingPart)
+        );
+        let path = safe_updates_dir.join(safe_name);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if is_transient_update_cleanup_error(&err) => {
+                step.still_retryable.push(file_name);
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to inspect historical update package during cleanup retry"
+                );
+                step.hard_failed_files += 1;
+                continue;
+            }
+        };
+
+        if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
+
+        let file_len = meta.len();
+        match remove_update_file_respecting_active_parts(
+            &safe_updates_dir,
+            safe_name,
+            &path,
+            is_part,
+        ) {
+            PartAwareRemoveResult::Removed => {
+                step.removed_files += 1;
+                step.freed_bytes = step.freed_bytes.saturating_add(file_len);
+            }
+            PartAwareRemoveResult::Skipped => {}
+            PartAwareRemoveResult::Error(err) if is_transient_update_cleanup_error(&err) => {
+                step.still_retryable.push(file_name);
+            }
+            PartAwareRemoveResult::Error(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to remove historical update package during cleanup retry"
+                );
+                step.hard_failed_files += 1;
+            }
+        }
+    }
+
+    Ok(step)
+}
+
+/// Removes historical Clash Macaron / legacy Clash Party Rust update packages and leftover
+/// managed `.part` files directly inside `<data_dir>/updates/`.
+///
+/// Strictly validates `<data_dir>/updates/` (refusing symlinks, Windows reparse points, and
+/// non-directories), never recurses into subdirectories, preserves files listed in
+/// `keep_file_names`, preserves packages newer than `current_app_version`, and never touches
+/// unrelated user files or managed files whose version cannot be parsed.
+pub fn cleanup_historical_update_packages(
+    data_dir: &Path,
+    current_app_version: Option<&str>,
+    keep_file_names: &[&str],
+) -> Result<UpdateCleanupReport> {
+    cleanup_historical_update_packages_inner(data_dir, current_app_version, keep_file_names)
+        .map(|outcome| outcome.report)
+}
+
+fn prune_update_packages_after_download(
+    data_dir: &Path,
+    downloaded_version: &str,
+    kept_file_name: &str,
+) -> Result<UpdateCleanupReport> {
+    let fallback_version = match classify_managed_update_file(kept_file_name) {
+        Some(ManagedUpdateFileKind::VersionedPackage(ver)) => Some(ver.to_string()),
+        _ => None,
+    };
+    let effective_version = if parse_cutoff_version(downloaded_version).is_some() {
+        Some(downloaded_version)
+    } else {
+        fallback_version.as_deref()
+    };
+    cleanup_historical_update_packages(data_dir, effective_version, &[kept_file_name])
+}
+
+async fn cleanup_historical_update_packages_with_retry_delays(
+    data_dir: &Path,
+    current_app_version: Option<&str>,
+    retry_delays: &[Duration],
+) -> UpdateCleanupReport {
+    let initial_data_dir = data_dir.to_path_buf();
+    let initial_version = current_app_version.map(str::to_string);
+    let outcome = match tokio::task::spawn_blocking(move || {
+        cleanup_historical_update_packages_inner(&initial_data_dir, initial_version.as_deref(), &[])
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                error = %err,
+                data_dir = %data_dir.display(),
+                "skipped historical update package cleanup"
+            );
+            return UpdateCleanupReport::default();
+        }
+        Err(join_err) => {
+            tracing::warn!(
+                error = %join_err,
+                "historical update package cleanup task interrupted"
+            );
+            return UpdateCleanupReport::default();
+        }
+    };
+
+    let mut removed_files = outcome.report.removed_files;
+    let mut freed_bytes = outcome.report.freed_bytes;
+    let mut hard_failed_files = outcome.hard_failed_files;
+    let mut pending = outcome.retryable_files;
+
+    if !pending.is_empty() {
+        let updates_dir = data_dir.join("updates");
+        for delay in retry_delays {
+            if pending.is_empty() {
+                break;
+            }
+            tokio::time::sleep(*delay).await;
+            let retry_updates_dir = updates_dir.clone();
+            let retry_targets = std::mem::take(&mut pending);
+            let target_count = retry_targets.len();
+            match tokio::task::spawn_blocking(move || {
+                retry_remove_update_files(&retry_updates_dir, retry_targets)
+            })
+            .await
+            {
+                Ok(Ok(step)) => {
+                    removed_files += step.removed_files;
+                    freed_bytes = freed_bytes.saturating_add(step.freed_bytes);
+                    hard_failed_files += step.hard_failed_files;
+                    pending = step.still_retryable;
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "aborted historical update package cleanup retry"
+                    );
+                    hard_failed_files += target_count;
+                    break;
+                }
+                Err(join_err) => {
+                    tracing::warn!(
+                        error = %join_err,
+                        "historical update package cleanup retry task interrupted"
+                    );
+                    hard_failed_files += target_count;
+                    break;
+                }
+            }
+        }
+    }
+
+    let report = UpdateCleanupReport {
+        removed_files,
+        freed_bytes,
+        failed_files: hard_failed_files + pending.len(),
+    };
+    if report.removed_files > 0 {
+        tracing::info!(
+            removed_files = report.removed_files,
+            freed_bytes = report.freed_bytes,
+            failed_files = report.failed_files,
+            "cleaned up historical update packages"
+        );
+    }
+    if report.failed_files > 0 {
+        tracing::warn!(
+            removed_files = report.removed_files,
+            failed_files = report.failed_files,
+            remaining_locked = pending.len(),
+            remaining_files = ?pending,
+            "some historical update packages could not be removed"
+        );
+    }
+    report
+}
+
+/// Async startup wrapper for [`cleanup_historical_update_packages`] that retries transient Windows
+/// sharing/access errors (e.g. an NSIS installer `.exe` still shutting down right after launch)
+/// with bounded backoff (~9.5s total) before logging and giving up gracefully.
+pub async fn cleanup_historical_update_packages_with_retry(
+    data_dir: &Path,
+    current_app_version: Option<&str>,
+) -> UpdateCleanupReport {
+    cleanup_historical_update_packages_with_retry_delays(
+        data_dir,
+        current_app_version,
+        UPDATE_CLEANUP_RETRY_DELAYS,
+    )
+    .await
 }
 
 /// Opens a triple-SHA256-verified macOS update installer (`.dmg`/`.pkg`) via `/usr/bin/open --`
@@ -3238,5 +3855,482 @@ files:
             parse_clash_rs_release_asset_sha256_json(&single_release_json, "missing-asset")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cleanup_historical_update_packages_handles_versions_prefixes_suffixes_and_user_files() {
+        let data_dir = make_temp_dir("cleanup_updates_matrix");
+
+        // Missing `updates/` directory returns cleanly with 0 removed
+        let missing_report =
+            cleanup_historical_update_packages(&data_dir, Some("2.0.6.17"), &[]).unwrap();
+        assert_eq!(missing_report, UpdateCleanupReport::default());
+
+        let updates_dir = data_dir.join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+
+        // Older (< current) & current (== current) managed packages across all OS/archive formats + sidecars
+        let expected_deleted = [
+            "clash-macaron-windows-2.0.6.16-x64-setup.exe",
+            "clash-macaron-windows-2.0.6.16-x64-setup.exe.sha256",
+            "clash-macaron-windows-2.0.6.16-x64-portable.7z",
+            "clash-macaron-windows-2.0.6.15-arm64-portable.zip",
+            "clash-party-rust-windows-2.0.5.5-x64-setup.exe",
+            "clash-party-rust-windows-2.0.5.5-x64-setup.exe.sha256",
+            "clash-macaron-macos-2.0.6.14-arm64.dmg",
+            "clash-macaron-macos-2.0.6.14-x64.pkg",
+            "clash-macaron-macos-2.0.6.14-arm64.app.tar.gz",
+            "clash-macaron-macos-2.0.6.14-arm64.app.tar.gz.sha256",
+            "clash-macaron-linux-2.0.6.13-amd64.deb",
+            "clash-macaron-linux-2.0.6.13-x86_64.rpm",
+            "clash-macaron-linux-2.0.6.13-x86_64.pkg.tar.zst",
+            "clash-macaron-linux-2.0.6.13-x86_64.pkg.tar.zst.sha256",
+            "clash-macaron-linux-2.0.6.13-amd64.tar.gz",
+            "clash-macaron-linux-2.0.6.13-arm64.AppImage",
+            "Clash-Party-Rust-Linux-2.0.5.4-amd64.deb",
+            // Just-installed current version (== current) must also be removed
+            "clash-macaron-windows-2.0.6.17-x64-setup.exe",
+            "clash-macaron-windows-2.0.6.17-x64-setup.exe.sha256",
+            // Leftover managed `.part` files (with or without parseable version)
+            "clash-macaron-windows-2.0.6.18-x64-setup.exe.part",
+            "clash-party-rust-macos-2.0.5.5-arm64.dmg.part",
+            "clash-macaron-incomplete.part",
+        ];
+
+        // Files that MUST be preserved
+        let expected_kept = [
+            // Newer (> current) not-yet-installed packages & sidecar
+            "clash-macaron-windows-2.0.6.18-x64-setup.exe",
+            "clash-macaron-windows-2.0.6.18-x64-setup.exe.sha256",
+            "clash-macaron-macos-2.0.7.1-arm64.dmg",
+            "clash-macaron-linux-2.0.6.18-amd64.deb",
+            // Managed prefix/suffix without uniquely parseable 4-part version -> do NOT delete blindly
+            "clash-macaron-macos-arm64.dmg",
+            "clash-macaron-windows-custom-setup.exe",
+            "clash-macaron-windows-2.0.5-x64-setup.exe",
+            "clash-macaron-windows-2.0.5.1-to-2.0.6.1.exe",
+            // Managed prefix with unrecognized suffix
+            "clash-macaron-windows-2.0.5.5-notes.txt",
+            "clash-macaron-windows-2.0.5.5-x64-setup.sha256",
+            // Unrelated user files (even with `.part` or `.exe`)
+            "my-backup.exe",
+            "notes.txt",
+            "other-download.part",
+            "mihomo-2.0.5.1.zip",
+        ];
+
+        let mut expected_freed_bytes = 0u64;
+        for (i, name) in expected_deleted.iter().enumerate() {
+            let payload = vec![b'x'; 16 + i];
+            expected_freed_bytes += payload.len() as u64;
+            fs::write(updates_dir.join(name), payload).unwrap();
+        }
+        for name in &expected_kept {
+            fs::write(updates_dir.join(name), b"keep-me").unwrap();
+        }
+
+        // Subdirectories (even with managed names) must never be deleted or recursed into
+        let sub_dir = updates_dir.join("clash-macaron-windows-2.0.5.1-x64-setup.exe");
+        fs::create_dir(&sub_dir).unwrap();
+        let nested_old = sub_dir.join("clash-macaron-windows-2.0.5.1-x64-setup.exe");
+        fs::write(&nested_old, b"nested-must-stay").unwrap();
+
+        let report = cleanup_historical_update_packages(&data_dir, Some("2.0.6.17"), &[]).unwrap();
+        assert_eq!(report.removed_files, expected_deleted.len());
+        assert_eq!(report.freed_bytes, expected_freed_bytes);
+        assert_eq!(report.failed_files, 0);
+
+        for name in &expected_deleted {
+            assert!(
+                !updates_dir.join(name).exists(),
+                "expected historical update file to be deleted: {name}"
+            );
+        }
+        for name in &expected_kept {
+            assert!(
+                updates_dir.join(name).is_file(),
+                "expected file to be preserved: {name}"
+            );
+        }
+        assert!(sub_dir.is_dir(), "subdirectory must not be removed");
+        assert!(
+            nested_old.is_file(),
+            "nested file inside subdirectory must not be touched"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn cleanup_historical_update_packages_without_valid_version_cleans_only_managed_parts() {
+        let data_dir = make_temp_dir("cleanup_updates_no_version");
+        let updates_dir = data_dir.join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+
+        let old_pkg = updates_dir.join("clash-macaron-windows-2.0.5.4-x64-setup.exe");
+        let part_file = updates_dir.join("clash-macaron-windows-2.0.6.17-x64-setup.exe.part");
+        let kept_part = updates_dir.join("clash-macaron-windows-2.0.6.18-x64-setup.exe.part");
+        fs::write(&old_pkg, b"old-pkg").unwrap();
+        fs::write(&part_file, b"partial").unwrap();
+        fs::write(&kept_part, b"active-partial").unwrap();
+
+        let report = cleanup_historical_update_packages(
+            &data_dir,
+            None,
+            &["clash-macaron-windows-2.0.6.18-x64-setup.exe.part"],
+        )
+        .unwrap();
+        assert_eq!(report.removed_files, 1);
+        assert!(
+            old_pkg.is_file(),
+            "versioned package must remain when cutoff version is None"
+        );
+        assert!(
+            !part_file.exists(),
+            "unlisted managed .part should be removed"
+        );
+        assert!(kept_part.is_file(), "explicitly kept .part must remain");
+
+        // Unparseable version string behaves identically (does not delete packages blindly)
+        let part_file2 = updates_dir.join("clash-party-rust-linux-2.0.5.4-amd64.deb.part");
+        fs::write(&part_file2, b"partial2").unwrap();
+        let active_part_name = "clash-macaron-windows-2.0.6.19-x64-setup.exe.part";
+        let active_part = updates_dir.join(active_part_name);
+        fs::write(&active_part, b"in-flight-download").unwrap();
+        let canon_updates = validate_updates_dir_canonical(&updates_dir).unwrap();
+        let guard = ActiveUpdatePartGuard::acquire(&canon_updates, active_part_name);
+
+        let report2 =
+            cleanup_historical_update_packages(&data_dir, Some("not-a-version"), &[]).unwrap();
+        assert_eq!(report2.removed_files, 2);
+        assert!(old_pkg.is_file());
+        assert!(!part_file2.exists());
+        assert!(!kept_part.exists());
+        assert!(
+            active_part.is_file(),
+            "in-flight active .part download must never be deleted"
+        );
+
+        // Retry loop must also skip an active `.part` file while the guard is held
+        let retry_step =
+            retry_remove_update_files(&updates_dir, vec![active_part_name.to_string()]).unwrap();
+        assert_eq!(retry_step.removed_files, 0);
+        assert_eq!(retry_step.hard_failed_files, 0);
+        assert!(retry_step.still_retryable.is_empty());
+        assert!(active_part.is_file());
+
+        drop(guard);
+        let report3 =
+            cleanup_historical_update_packages(&data_dir, Some("not-a-version"), &[]).unwrap();
+        assert_eq!(report3.removed_files, 1);
+        assert!(
+            !active_part.exists(),
+            "abandoned .part must be removed once active download guard is dropped"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn cleanup_historical_update_packages_respects_keep_file_names_and_post_download_prune() {
+        let data_dir = make_temp_dir("cleanup_post_download");
+        let updates_dir = data_dir.join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+
+        let new_installer = "clash-macaron-windows-2.0.6.17-x64-setup.exe";
+        let same_ver_other = "clash-macaron-windows-2.0.6.17-x64-portable.7z";
+        let prev_installer = "clash-macaron-windows-2.0.6.16-x64-setup.exe";
+        let legacy_installer = "clash-party-rust-windows-2.0.5.5-x64-setup.exe";
+        let prev_sidecar = "clash-macaron-windows-2.0.6.16-x64-setup.exe.sha256";
+        let stale_part = "clash-macaron-windows-2.0.6.15-x64-setup.exe.part";
+        let future_installer = "clash-macaron-windows-2.0.6.18-x64-setup.exe";
+        let user_file = "custom-readme.txt";
+
+        for name in [
+            new_installer,
+            same_ver_other,
+            prev_installer,
+            legacy_installer,
+            prev_sidecar,
+            stale_part,
+            future_installer,
+            user_file,
+        ] {
+            fs::write(updates_dir.join(name), b"payload").unwrap();
+        }
+
+        let report =
+            prune_update_packages_after_download(&data_dir, "2.0.6.17", new_installer).unwrap();
+        assert_eq!(report.removed_files, 5);
+        assert_eq!(report.failed_files, 0);
+
+        assert!(updates_dir.join(new_installer).is_file());
+        assert!(updates_dir.join(future_installer).is_file());
+        assert!(updates_dir.join(user_file).is_file());
+
+        for removed in [
+            same_ver_other,
+            prev_installer,
+            legacy_installer,
+            prev_sidecar,
+            stale_part,
+        ] {
+            assert!(
+                !updates_dir.join(removed).exists(),
+                "expected older/superseded artifact to be pruned: {removed}"
+            );
+        }
+
+        // Case-insensitive keep match on Windows and macOS (APFS/HFS+), exact match on Linux/other Unix
+        let case_test_file = "clash-macaron-windows-2.0.6.16-x64-setup.exe";
+        fs::write(updates_dir.join(case_test_file), b"case-test").unwrap();
+        let report_case = cleanup_historical_update_packages(
+            &data_dir,
+            Some("2.0.6.17"),
+            &[
+                new_installer,
+                "CLASH-MACARON-WINDOWS-2.0.6.16-X64-SETUP.EXE",
+            ],
+        )
+        .unwrap();
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            assert_eq!(report_case.removed_files, 0);
+            assert!(updates_dir.join(case_test_file).is_file());
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            assert_eq!(report_case.removed_files, 1);
+            assert!(!updates_dir.join(case_test_file).exists());
+        }
+
+        // Fallback version extraction when `downloaded_version` is unparseable, plus v/V-prefix & dev-suffix coverage
+        let v_prefixed = "clash-macaron-windows-v2.0.6.15-x64-setup.exe";
+        let dev_suffixed = "clash-macaron-windows-2.0.6.16-d1216.abcdef0-x64-setup.exe";
+        fs::write(updates_dir.join(v_prefixed), b"v-prefixed").unwrap();
+        fs::write(updates_dir.join(dev_suffixed), b"dev-suffixed").unwrap();
+        let fallback_report =
+            prune_update_packages_after_download(&data_dir, "invalid-manifest-ver", new_installer)
+                .unwrap();
+        assert!(fallback_report.removed_files >= 2);
+        assert!(!updates_dir.join(v_prefixed).exists());
+        assert!(!updates_dir.join(dev_suffixed).exists());
+        assert!(updates_dir.join(new_installer).is_file());
+        assert!(updates_dir.join(future_installer).is_file());
+
+        // Uppercase `V` prefix on `current_app_version` parses identically to lowercase `v`
+        let upper_v_old = "clash-macaron-windows-2.0.6.16-x64-setup.exe";
+        fs::write(updates_dir.join(upper_v_old), b"upper-v").unwrap();
+        let report_upper_v =
+            cleanup_historical_update_packages(&data_dir, Some("V2.0.6.17"), &[new_installer])
+                .unwrap();
+        assert_eq!(report_upper_v.removed_files, 1);
+        assert!(!updates_dir.join(upper_v_old).exists());
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn cleanup_historical_update_packages_refuses_symlinks_reparse_points_and_non_dirs() {
+        let root = make_temp_dir("cleanup_symlink_guard");
+
+        // 1. Non-directory `updates` regular file must be refused
+        let file_data_dir = root.join("file_data");
+        fs::create_dir_all(&file_data_dir).unwrap();
+        fs::write(file_data_dir.join("updates"), b"not-a-dir").unwrap();
+        assert!(cleanup_historical_update_packages(&file_data_dir, Some("2.0.6.17"), &[]).is_err());
+
+        // 2. Real outside target directory containing an old installer that MUST NOT be deleted
+        let real_target_dir = root.join("outside_real");
+        fs::create_dir_all(&real_target_dir).unwrap();
+        let outside_installer = real_target_dir.join("clash-macaron-windows-2.0.5.4-x64-setup.exe");
+        fs::write(&outside_installer, b"outside-must-stay").unwrap();
+
+        #[cfg(unix)]
+        {
+            // Symlinked `updates/` directory must be refused
+            let link_data_dir = root.join("link_data");
+            fs::create_dir_all(&link_data_dir).unwrap();
+            std::os::unix::fs::symlink(&real_target_dir, link_data_dir.join("updates")).unwrap();
+            assert!(
+                cleanup_historical_update_packages(&link_data_dir, Some("2.0.6.17"), &[]).is_err()
+            );
+            assert!(outside_installer.is_file());
+
+            // Dangling symlink `updates/` must also be refused (not treated as missing)
+            let dangling_data_dir = root.join("dangling_data");
+            fs::create_dir_all(&dangling_data_dir).unwrap();
+            std::os::unix::fs::symlink(
+                root.join("nonexistent_target"),
+                dangling_data_dir.join("updates"),
+            )
+            .unwrap();
+            assert!(
+                cleanup_historical_update_packages(&dangling_data_dir, Some("2.0.6.17"), &[])
+                    .is_err()
+            );
+
+            // Symlink entry inside a real `updates/` directory must be skipped without deleting
+            let real_data_dir = root.join("real_data");
+            let real_updates = real_data_dir.join("updates");
+            fs::create_dir_all(&real_updates).unwrap();
+            let link_entry = real_updates.join("clash-macaron-windows-2.0.5.4-x64-setup.exe");
+            std::os::unix::fs::symlink(&outside_installer, &link_entry).unwrap();
+
+            let report =
+                cleanup_historical_update_packages(&real_data_dir, Some("2.0.6.17"), &[]).unwrap();
+            assert_eq!(report.removed_files, 0);
+            assert!(fs::symlink_metadata(&link_entry).is_ok());
+            assert!(outside_installer.is_file());
+        }
+
+        #[cfg(windows)]
+        {
+            // NTFS directory junction (reparse point, requires no admin rights) must be refused
+            let junction_data_dir = root.join("junction_data");
+            fs::create_dir_all(&junction_data_dir).unwrap();
+            let junction_updates = junction_data_dir.join("updates");
+            let output = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_updates.to_string_lossy(),
+                    &real_target_dir.to_string_lossy(),
+                ])
+                .output()
+                .expect("spawn cmd mklink /J");
+            assert!(
+                output.status.success(),
+                "mklink /J should succeed on Windows NTFS"
+            );
+
+            assert!(
+                cleanup_historical_update_packages(&junction_data_dir, Some("2.0.6.17"), &[])
+                    .is_err()
+            );
+            assert!(
+                outside_installer.is_file(),
+                "file behind NTFS junction must never be touched"
+            );
+
+            // Remove the junction cleanly before `remove_dir_all`
+            let _ = fs::remove_dir(&junction_updates);
+
+            // Also test file symlink entry inside real `updates/` when privilege allows
+            let real_data_dir = root.join("real_data");
+            let real_updates = real_data_dir.join("updates");
+            fs::create_dir_all(&real_updates).unwrap();
+            let link_entry = real_updates.join("clash-macaron-windows-2.0.5.4-x64-setup.exe");
+            if std::os::windows::fs::symlink_file(&outside_installer, &link_entry).is_ok() {
+                let report =
+                    cleanup_historical_update_packages(&real_data_dir, Some("2.0.6.17"), &[])
+                        .unwrap();
+                assert_eq!(report.removed_files, 0);
+                assert!(fs::symlink_metadata(&link_entry).is_ok());
+                assert!(outside_installer.is_file());
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cleanup_historical_update_packages_with_retry_works_across_platforms() {
+        let data_dir = make_temp_dir("cleanup_retry_cross_platform");
+
+        // Missing `updates/` directory returns default cleanly
+        let empty =
+            cleanup_historical_update_packages_with_retry(&data_dir, Some("2.0.6.17")).await;
+        assert_eq!(empty, UpdateCleanupReport::default());
+
+        let updates_dir = data_dir.join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+        let old_pkg = updates_dir.join("clash-macaron-macos-2.0.6.16-arm64.dmg");
+        let newer_pkg = updates_dir.join("clash-macaron-macos-2.0.6.18-arm64.dmg");
+        fs::write(&old_pkg, b"old-dmg").unwrap();
+        fs::write(&newer_pkg, b"new-dmg").unwrap();
+
+        let report = cleanup_historical_update_packages_with_retry(
+            &data_dir,
+            Some("2.0.6.17-d1216.abcdef0"),
+        )
+        .await;
+        assert_eq!(report.removed_files, 1);
+        assert_eq!(report.freed_bytes, b"old-dmg".len() as u64);
+        assert_eq!(report.failed_files, 0);
+        assert!(!old_pkg.exists());
+        assert!(newer_pkg.is_file());
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cleanup_historical_update_packages_with_retry_handles_windows_transient_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let data_dir = make_temp_dir("cleanup_retry_windows");
+        let updates_dir = data_dir.join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+
+        let locked_exe = updates_dir.join("clash-macaron-windows-2.0.6.17-x64-setup.exe");
+        fs::write(&locked_exe, b"fake-nsis-installer-bytes").unwrap();
+
+        // Hold exclusive handle (share_mode = 0 => ERROR_SHARING_VIOLATION / 32 on remove_file),
+        // then release it after ~80ms to simulate the NSIS installer exiting right after relaunch.
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked_exe)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(handle);
+        });
+
+        let retry_delays = [
+            Duration::from_millis(30),
+            Duration::from_millis(40),
+            Duration::from_millis(60),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        ];
+        let report = cleanup_historical_update_packages_with_retry_delays(
+            &data_dir,
+            Some("2.0.6.17"),
+            &retry_delays,
+        )
+        .await;
+        releaser.join().unwrap();
+
+        assert_eq!(report.removed_files, 1);
+        assert_eq!(
+            report.freed_bytes,
+            b"fake-nsis-installer-bytes".len() as u64
+        );
+        assert_eq!(report.failed_files, 0);
+        assert!(!locked_exe.exists());
+
+        // Permanently locked file gives up gracefully once retries are exhausted
+        let stuck_exe = updates_dir.join("clash-macaron-windows-2.0.6.16-x64-setup.exe");
+        fs::write(&stuck_exe, b"still-locked").unwrap();
+        let _keep_locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&stuck_exe)
+            .unwrap();
+        let stuck_report = cleanup_historical_update_packages_with_retry_delays(
+            &data_dir,
+            Some("2.0.6.17"),
+            &[Duration::from_millis(20), Duration::from_millis(20)],
+        )
+        .await;
+        assert_eq!(stuck_report.removed_files, 0);
+        assert_eq!(stuck_report.failed_files, 1);
+        assert!(stuck_exe.is_file());
+        drop(_keep_locked);
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }
