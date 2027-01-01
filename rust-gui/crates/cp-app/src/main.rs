@@ -3202,6 +3202,10 @@ struct ClashPartyAppShell {
     inner: cp_ui::ClashPartyNativeApp,
     core: cp_core::CoreHandle,
     tray: ShellTraySlot,
+    tray_available: Arc<AtomicBool>,
+    last_disable_tray: bool,
+    tray_lazy_init_attempted: bool,
+    win_ctrl: Arc<dyn WindowController>,
     floating_capsule: cp_ui::floating_pill::FloatingCapsuleController,
     desktop_widget: cp_ui::desktop_widget::DesktopWidgetController,
     win_waker: Arc<NativeWindowWaker>,
@@ -3344,6 +3348,73 @@ impl eframe::App for ClashPartyAppShell {
         #[cfg(windows)]
         self.win_waker.clear_hidden_paint_queued();
         self.win_waker.cache_system_theme(ctx.system_theme());
+
+        // If the app started with `disable_tray: true` and the user later turns tray support back
+        // on, initialize the tray ONCE on the `true -> false` edge *before* `self.inner.update()`
+        // so the close tooltip and close-to-tray guard reflect the live tray immediately (and
+        // never poll/spawn GTK threads repeatedly on headless Linux).
+        let (pre_disable_tray, pre_quit_requested) = {
+            let s = self.core.snapshot.read();
+            (s.app_config.disable_tray, s.quit_requested)
+        };
+        let reenabled_tray = self.last_disable_tray && !pre_disable_tray;
+        self.last_disable_tray = pre_disable_tray;
+        if reenabled_tray && !pre_quit_requested && !self.tray_lazy_init_attempted {
+            let tray_slot_empty = {
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                {
+                    self.tray.lock().map(|g| g.is_none()).unwrap_or(false)
+                }
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                {
+                    self.tray.is_none()
+                }
+            };
+            if tray_slot_empty {
+                self.tray_lazy_init_attempted = true;
+                match cp_ui::tray::init_system_tray(
+                    self.core.snapshot.clone(),
+                    self.core.cmd_tx.clone(),
+                    Arc::clone(&self.win_ctrl),
+                ) {
+                    Ok(mut controller) => {
+                        let snap = self.core.snapshot.read();
+                        controller.sync_from_snapshot(&snap);
+                        let avail = controller.availability_flag().load(Ordering::Acquire);
+                        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                        if let Ok(mut guard) = self.tray.lock() {
+                            *guard = Some(controller);
+                        }
+                        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                        {
+                            self.tray = Some(controller);
+                        }
+                        self.tray_available.store(avail, Ordering::Release);
+                        ctx.request_repaint();
+                        tracing::info!("system tray initialized after disable_tray re-enable");
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "system tray initialization failed after disable_tray re-enable"
+                        );
+                    }
+                }
+            }
+        } else if !pre_disable_tray {
+            // Keep `self.tray_available` mirrored from the active tray controller's live flag
+            // (e.g. Windows deferred boot retries or TaskbarCreated recovery).
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            if let Ok(guard) = self.tray.lock() {
+                if let Some(tray) = guard.as_ref() {
+                    let live = tray.availability_flag().load(Ordering::Acquire);
+                    if self.tray_available.swap(live, Ordering::AcqRel) != live {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+
         eframe::App::update(&mut self.inner, ctx, frame);
 
         let is_hibernating = self.ui_hibernating.load(Ordering::Acquire);
@@ -3954,7 +4025,11 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 None
             };
 
-            let tray_available = tray_opt.is_some();
+            let tray_available_flag = tray_opt
+                .as_ref()
+                .map(cp_ui::tray::SystemTrayController::availability_flag)
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            let tray_available = tray_available_flag.load(Ordering::Acquire);
             if !tray_available && initial_hidden {
                 initial_hidden = false;
                 hibernating_for_creator.store(false, Ordering::Release);
@@ -3990,7 +4065,7 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 core.snapshot.clone(),
                 core.cmd_tx.clone(),
                 data_dir.clone(),
-                tray_available,
+                Arc::clone(&tray_available_flag),
                 initial_hidden,
                 Arc::clone(&hibernating_for_creator),
                 Arc::clone(&win_ctrl_for_creator),
@@ -4017,6 +4092,10 @@ fn run_app(startup_instant: Instant, cli: CliOptions) -> Result<()> {
                 inner,
                 core,
                 tray: shell_tray,
+                tray_available: tray_available_flag,
+                last_disable_tray: disable_tray,
+                tray_lazy_init_attempted: !disable_tray,
+                win_ctrl: win_ctrl_for_creator,
                 floating_capsule: capsule_for_creator,
                 desktop_widget: widget_for_creator,
                 win_waker: waker_for_creator,

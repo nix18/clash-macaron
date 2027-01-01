@@ -56,7 +56,7 @@ mod tests {
             SharedSnap,
             CmdSender,
             std::path::PathBuf,
-            bool,
+            Arc<std::sync::atomic::AtomicBool>,
             bool,
             Arc<std::sync::atomic::AtomicBool>,
             WinCtrl,

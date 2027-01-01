@@ -6247,6 +6247,100 @@ fn selected_nodes_store_roundtrip_and_work_cache_readability() {
     let planned = crate::controller::plan_selected_node_replays(&groups, &prof_map);
     assert_eq!(planned, vec![("PROXY".to_string(), "HK 01".to_string())]);
 
+    // `seed_missing_selector_entries` must NEVER overwrite an existing saved selection (e.g.
+    // a stale core cache before replay or a not-yet-hydrated provider group) and only inserts
+    // groups absent from `selected-nodes.json`.
+    let mut saved_entries = BTreeMap::from([
+        ("PROXY".to_string(), "HK 01".to_string()),
+        ("ProviderGroup".to_string(), "JP 01".to_string()),
+    ]);
+    let seed_groups = vec![
+        ProxyGroupView {
+            name: "PROXY".to_string(),
+            group_type: "Selector".to_string(),
+            now: "US 01".to_string(), // stale core cache value
+            all: vec![mk_node("US 01"), mk_node("HK 01")],
+            hidden: false,
+            testing: false,
+            tested_count: 0,
+            total_test_count: 0,
+        },
+        ProxyGroupView {
+            name: "ProviderGroup".to_string(),
+            group_type: "Selector".to_string(),
+            now: "DIRECT".to_string(), // provider not hydrated yet
+            all: vec![mk_node("DIRECT")],
+            hidden: false,
+            testing: false,
+            tested_count: 0,
+            total_test_count: 0,
+        },
+        ProxyGroupView {
+            name: "NewGroup".to_string(),
+            group_type: "select".to_string(),
+            now: "SG 01".to_string(),
+            all: vec![mk_node("SG 01")],
+            hidden: false,
+            testing: false,
+            tested_count: 0,
+            total_test_count: 0,
+        },
+    ];
+    assert!(crate::controller::seed_missing_selector_entries(
+        &mut saved_entries,
+        &seed_groups
+    ));
+    assert_eq!(
+        saved_entries.get("PROXY").map(String::as_str),
+        Some("HK 01")
+    );
+    assert_eq!(
+        saved_entries.get("ProviderGroup").map(String::as_str),
+        Some("JP 01")
+    );
+    assert_eq!(
+        saved_entries.get("NewGroup").map(String::as_str),
+        Some("SG 01")
+    );
+
+    // Post-reconcile external dashboard changes update converged groups, while an unreconciled
+    // provider group hydrating from placeholder `DIRECT` -> default `US 01` must NOT clobber its
+    // saved `JP 01` target before `DelayedInitialRefresh` replays it.
+    let mut observed = BTreeMap::new();
+    let mut live_after_replay = seed_groups.clone();
+    live_after_replay[0].now = "HK 01".to_string();
+    crate::controller::record_observed_selector_nows(&mut observed, &live_after_replay);
+    assert!(!crate::controller::sync_observed_selector_changes(
+        &mut saved_entries,
+        &mut observed,
+        &live_after_replay
+    ));
+    live_after_replay[1].all = vec![mk_node("US 01"), mk_node("JP 01")];
+    live_after_replay[1].now = "US 01".to_string(); // provider hydrated before delayed replay
+    assert!(!crate::controller::sync_observed_selector_changes(
+        &mut saved_entries,
+        &mut observed,
+        &live_after_replay
+    ));
+    assert_eq!(
+        saved_entries.get("ProviderGroup").map(String::as_str),
+        Some("JP 01")
+    );
+    live_after_replay[0].now = "US 01".to_string(); // switched via external dashboard
+    assert!(crate::controller::sync_observed_selector_changes(
+        &mut saved_entries,
+        &mut observed,
+        &live_after_replay
+    ));
+    assert_eq!(
+        saved_entries.get("PROXY").map(String::as_str),
+        Some("US 01")
+    );
+    assert_eq!(
+        saved_entries.get("ProviderGroup").map(String::as_str),
+        Some("JP 01")
+    );
+
     // Stopped manager reports no active managed PID
     assert_eq!(
         manager::CoreProcessManager::new().active_managed_pid(),

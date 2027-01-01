@@ -919,6 +919,7 @@ pub fn build_native_menu_plan(data: &TrayMenuData) -> (Vec<MenuEntry>, Vec<TrayA
 }
 
 #[cfg(not(target_os = "macos"))]
+#[derive(Clone)]
 struct PreloadedTrayIcons {
     default_icon: Icon,
     blue_icon: Icon,
@@ -2542,18 +2543,43 @@ mod win32_tray_runner {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, EndMenu, GetCursorPos, GetMessageW, PeekMessageW, PostMessageW,
-        PostQuitMessage, RegisterClassExW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
+        AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, GetCursorPos, GetMessageW,
+        KillTimer, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+        RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage,
         GWLP_USERDATA, HMENU, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-        MF_STRING, MSG, PM_REMOVE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, WM_APP, WM_NULL, WM_QUIT, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+        MF_STRING, MSG, MSGFLT_ALLOW, PM_REMOVE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL, WM_QUIT, WM_TIMER, WNDCLASSEXW,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     pub(super) const WM_APP_TRAY_SYNC: u32 = WM_APP + 0x41;
     pub(super) const WM_APP_TRAY_QUIT: u32 = WM_APP + 0x42;
+    const WM_APP_TRAY_RETRY: u32 = WM_APP + 0x43;
+    const WM_APP_TASKBAR_CREATED: u32 = WM_APP + 0x44;
+    const TRAY_RETRY_TIMER_ID: usize = 1;
+    const MAX_DEFERRED_TRAY_RETRIES: u32 = 15;
 
     static BRIDGE_CLASS_ATOM: OnceLock<u16> = OnceLock::new();
+    static TASKBAR_CREATED_MSG: OnceLock<u32> = OnceLock::new();
+
+    fn retry_backoff_ms(attempt: u32) -> u32 {
+        match attempt {
+            0..=1 => 1_000,
+            2..=3 => 2_000,
+            4..=5 => 4_000,
+            _ => 5_000,
+        }
+    }
+
+    fn taskbar_created_msg() -> u32 {
+        *TASKBAR_CREATED_MSG.get_or_init(|| {
+            let name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+            // SAFETY: Valid NUL-terminated UTF-16 message name broadcast by Explorer when the
+            // taskbar notification area finishes starting or restarts.
+            unsafe { RegisterWindowMessageW(name.as_ptr()) }
+        })
+    }
 
     /// Windows tray core state: owns `TrayIcon` without any persistent `muda::Menu` or Win32 `HMENU`.
     /// Native popup menus are built on-demand on right-click and immediately destroyed on dismiss.
@@ -2568,10 +2594,10 @@ mod win32_tray_runner {
 
     impl Win32TrayCoreState {
         fn new(
+            icons: PreloadedTrayIcons,
             initial_snap: &UiSnapshot,
             win_visible: bool,
         ) -> anyhow::Result<(Self, tray_icon::TrayIconId)> {
-            let icons = PreloadedTrayIcons::load_all()?;
             let visual_state = resolve_tray_visual_state(
                 initial_snap.app_config.sys_proxy.enable,
                 initial_snap.mihomo_config.tun.enable && !initial_snap.tun_pending_auth(),
@@ -2684,6 +2710,15 @@ mod win32_tray_runner {
             if !ptr.is_null() {
                 (*ptr).store(true, Ordering::Release);
             }
+            return 0;
+        }
+        if msg == WM_TIMER && wparam == TRAY_RETRY_TIMER_ID {
+            let _ = PostMessageW(hwnd, WM_APP_TRAY_RETRY, 0, 0);
+            return 0;
+        }
+        let tb_msg = taskbar_created_msg();
+        if tb_msg != 0 && msg == tb_msg {
+            let _ = PostMessageW(hwnd, WM_APP_TASKBAR_CREATED, 0, 0);
             return 0;
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2818,17 +2853,30 @@ mod win32_tray_runner {
         cmd_tx: UnboundedSender<CoreCommand>,
         win_ctrl: Arc<dyn WindowController>,
         alive: Arc<AtomicBool>,
+        tray_available: Arc<AtomicBool>,
         sync_queued: Arc<AtomicBool>,
         pending_snap: Arc<RwLock<Option<UiSnapshot>>>,
     ) -> anyhow::Result<(isize, std::thread::JoinHandle<()>)> {
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<isize>>(1);
         let alive_thread = Arc::clone(&alive);
+        let tray_avail_thread = Arc::clone(&tray_available);
         let sync_thread = Arc::clone(&sync_queued);
         let pending_thread = Arc::clone(&pending_snap);
 
         let join_handle = std::thread::Builder::new()
             .name("cp-win32-tray".to_string())
             .spawn(move || {
+                // Pre-decode embedded icons once before entering retry loops so deterministic
+                // asset errors fail fast and deferred retries never re-decode PNGs.
+                let preloaded_icons = match PreloadedTrayIcons::load_all() {
+                    Ok(icons) => icons,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                let tb_msg = taskbar_created_msg();
                 let _ = ensure_bridge_class();
                 let class_name: Vec<u16> = "ClashPartyTraySyncBridge\0".encode_utf16().collect();
 
@@ -2861,6 +2909,19 @@ mod win32_tray_runner {
                     return;
                 }
 
+                // Allow Explorer's medium-integrity `TaskbarCreated` broadcast through UIPI when
+                // Clash Macaron runs elevated (TUN mode).
+                if tb_msg != 0 {
+                    unsafe {
+                        let _ = ChangeWindowMessageFilterEx(
+                            bridge_hwnd,
+                            tb_msg,
+                            MSGFLT_ALLOW,
+                            null_mut(),
+                        );
+                    }
+                }
+
                 // Point `GWLP_USERDATA` to `sync_thread` (`Arc<AtomicBool>` kept alive across the loop)
                 // so `WM_APP_TRAY_SYNC` dispatched inside `TrackPopupMenu` modal loops defers cleanly.
                 let sync_flag_ptr = Arc::as_ptr(&sync_thread) as isize;
@@ -2869,19 +2930,66 @@ mod win32_tray_runner {
                 }
 
                 let initial_snap = snapshot.read().clone();
-                let (mut core, tray_id) =
-                    match Win32TrayCoreState::new(&initial_snap, win_ctrl.is_visible()) {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            unsafe {
-                                set_bridge_userdata(bridge_hwnd, 0);
-                                let _ = DestroyWindow(bridge_hwnd);
+                // At Windows boot (or right after UAC elevation / Explorer restart),
+                // `Shell_NotifyIconW(NIM_ADD)` can transiently fail before `Shell_TrayWnd` is
+                // ready. Perform brief fast retries first, and if still unavailable, keep the tray
+                // thread alive waiting on `TaskbarCreated` + an exponential-backoff timer (bounded
+                // to ~60s before degrading `tray_available` on genuinely taskbar-less shells).
+                let mut core_pair: Option<(Win32TrayCoreState, tray_icon::TrayIconId)> = None;
+                let mut last_init_err: Option<anyhow::Error> = None;
+                if !initial_snap.app_config.disable_tray {
+                    for (attempt, backoff_ms) in [0_u64, 120].into_iter().enumerate() {
+                        if backoff_ms > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                            if !alive_thread.load(Ordering::Acquire) {
+                                break;
                             }
-                            let _ = init_tx.send(Err(err));
-                            return;
                         }
-                    };
+                        match Win32TrayCoreState::new(
+                            preloaded_icons.clone(),
+                            &initial_snap,
+                            win_ctrl.is_visible(),
+                        ) {
+                            Ok(pair) => {
+                                if attempt > 0 {
+                                    tracing::info!(
+                                        attempt = attempt + 1,
+                                        "Win32 system tray icon attached on startup retry"
+                                    );
+                                }
+                                core_pair = Some(pair);
+                                break;
+                            }
+                            Err(err) => {
+                                last_init_err = Some(err);
+                            }
+                        }
+                    }
+                }
 
+                let mut retry_timer_active = false;
+                let mut deferred_retries: u32 = 0;
+                if core_pair.is_none() && !initial_snap.app_config.disable_tray {
+                    tracing::warn!(
+                        error = %last_init_err
+                            .as_ref()
+                            .map(|e| format!("{e:#}"))
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        "Win32 system tray registration deferred; waiting for Explorer TaskbarCreated / backoff timer"
+                    );
+                    // SAFETY: `bridge_hwnd` is a live window owned by this thread.
+                    unsafe {
+                        let _ = SetTimer(
+                            bridge_hwnd,
+                            TRAY_RETRY_TIMER_ID,
+                            retry_backoff_ms(0),
+                            None,
+                        );
+                    }
+                    retry_timer_active = true;
+                }
+
+                tray_avail_thread.store(true, Ordering::Release);
                 let bridge_raw = bridge_hwnd as isize;
                 let _ = init_tx.send(Ok(bridge_raw));
 
@@ -2892,11 +3000,17 @@ mod win32_tray_runner {
                     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                         let mut should_quit = false;
                         let mut need_sync = false;
+                        let mut need_retry = false;
+                        let mut taskbar_recreated = false;
 
                         if msg.hwnd == bridge_hwnd && msg.message == WM_APP_TRAY_QUIT {
                             should_quit = true;
                         } else if msg.hwnd == bridge_hwnd && msg.message == WM_APP_TRAY_SYNC {
                             need_sync = true;
+                        } else if msg.hwnd == bridge_hwnd && msg.message == WM_APP_TRAY_RETRY {
+                            need_retry = true;
+                        } else if msg.hwnd == bridge_hwnd && msg.message == WM_APP_TASKBAR_CREATED {
+                            taskbar_recreated = true;
                         } else {
                             let _ = TranslateMessage(&msg);
                             let _ = DispatchMessageW(&msg);
@@ -2912,21 +3026,111 @@ mod win32_tray_runner {
                                 break;
                             } else if msg.hwnd == bridge_hwnd && msg.message == WM_APP_TRAY_SYNC {
                                 need_sync = true;
+                            } else if msg.hwnd == bridge_hwnd && msg.message == WM_APP_TRAY_RETRY {
+                                need_retry = true;
+                            } else if msg.hwnd == bridge_hwnd
+                                && msg.message == WM_APP_TASKBAR_CREATED
+                            {
+                                taskbar_recreated = true;
                             } else {
                                 let _ = TranslateMessage(&msg);
                                 let _ = DispatchMessageW(&msg);
                             }
                         }
 
-                        let mut open_context_menu = false;
-                        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-                            match process_tray_icon_event(&event, &tray_id, &snapshot, &win_ctrl) {
-                                TrayIconEventOutcome::Ignored => {}
-                                TrayIconEventOutcome::Handled => {
-                                    need_sync = true;
+                        if should_quit || !alive_thread.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        if core_pair.is_none() {
+                            let disabled_now = snapshot.read().app_config.disable_tray;
+                            if disabled_now {
+                                if retry_timer_active {
+                                    let _ = KillTimer(bridge_hwnd, TRAY_RETRY_TIMER_ID);
+                                    retry_timer_active = false;
                                 }
-                                TrayIconEventOutcome::OpenContextMenu => {
-                                    open_context_menu = true;
+                            } else if need_retry || taskbar_recreated {
+                                if taskbar_recreated {
+                                    deferred_retries = 0;
+                                }
+                                let latest = snapshot.read().clone();
+                                match Win32TrayCoreState::new(
+                                    preloaded_icons.clone(),
+                                    &latest,
+                                    win_ctrl.is_visible(),
+                                ) {
+                                    Ok(pair) => {
+                                        core_pair = Some(pair);
+                                        if retry_timer_active {
+                                            let _ = KillTimer(bridge_hwnd, TRAY_RETRY_TIMER_ID);
+                                            retry_timer_active = false;
+                                        }
+                                        tray_avail_thread.store(true, Ordering::Release);
+                                        tracing::info!(
+                                            retries = deferred_retries + 1,
+                                            taskbar_recreated,
+                                            "Win32 system tray icon attached after deferred retry"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        deferred_retries = deferred_retries.saturating_add(1);
+                                        if deferred_retries >= MAX_DEFERRED_TRAY_RETRIES {
+                                            if retry_timer_active {
+                                                let _ = KillTimer(bridge_hwnd, TRAY_RETRY_TIMER_ID);
+                                                retry_timer_active = false;
+                                            }
+                                            tray_avail_thread.store(false, Ordering::Release);
+                                            tracing::warn!(
+                                                retries = deferred_retries,
+                                                error = %err,
+                                                "Win32 system tray unavailable after bounded retries; waiting for TaskbarCreated"
+                                            );
+                                        } else {
+                                            let next_ms = retry_backoff_ms(deferred_retries);
+                                            let _ = SetTimer(
+                                                bridge_hwnd,
+                                                TRAY_RETRY_TIMER_ID,
+                                                next_ms,
+                                                None,
+                                            );
+                                            retry_timer_active = true;
+                                            tracing::debug!(
+                                                retries = deferred_retries,
+                                                next_ms,
+                                                error = %err,
+                                                "Win32 system tray deferred attach still pending"
+                                            );
+                                        }
+                                    }
+                                }
+                            } else if need_sync
+                                && !retry_timer_active
+                                && deferred_retries < MAX_DEFERRED_TRAY_RETRIES
+                            {
+                                // Tray was re-enabled after previously being disabled while unattached.
+                                let _ = SetTimer(
+                                    bridge_hwnd,
+                                    TRAY_RETRY_TIMER_ID,
+                                    retry_backoff_ms(deferred_retries),
+                                    None,
+                                );
+                                retry_timer_active = true;
+                                tray_avail_thread.store(true, Ordering::Release);
+                            }
+                        }
+
+                        let mut open_context_menu = false;
+                        if let Some((_, ref tray_id)) = core_pair {
+                            while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+                                match process_tray_icon_event(&event, tray_id, &snapshot, &win_ctrl)
+                                {
+                                    TrayIconEventOutcome::Ignored => {}
+                                    TrayIconEventOutcome::Handled => {
+                                        need_sync = true;
+                                    }
+                                    TrayIconEventOutcome::OpenContextMenu => {
+                                        open_context_menu = true;
+                                    }
                                 }
                             }
                         }
@@ -2936,17 +3140,22 @@ mod win32_tray_runner {
                         }
 
                         if open_context_menu {
-                            let fresh_snap = snapshot.read().clone();
-                            core.cached_menu_data =
-                                TrayMenuData::from_snapshot(&fresh_snap, win_ctrl.is_visible());
-                            let (entries, actions) = build_native_menu_plan(&core.cached_menu_data);
-                            if let Some(action) =
-                                show_native_win32_popup_menu(bridge_hwnd, &entries).and_then(|id| {
-                                    actions.get((id as usize).saturating_sub(1)).cloned()
-                                })
-                            {
-                                dispatch_tray_action(action, &snapshot, &cmd_tx, &win_ctrl);
-                                need_sync = true;
+                            if let Some((ref mut core, _)) = core_pair {
+                                let fresh_snap = snapshot.read().clone();
+                                core.cached_menu_data = TrayMenuData::from_snapshot(
+                                    &fresh_snap,
+                                    win_ctrl.is_visible(),
+                                );
+                                let (entries, actions) =
+                                    build_native_menu_plan(&core.cached_menu_data);
+                                if let Some(action) =
+                                    show_native_win32_popup_menu(bridge_hwnd, &entries).and_then(
+                                        |id| actions.get((id as usize).saturating_sub(1)).cloned(),
+                                    )
+                                {
+                                    dispatch_tray_action(action, &snapshot, &cmd_tx, &win_ctrl);
+                                    need_sync = true;
+                                }
                             }
                             if !alive_thread.load(Ordering::Acquire) {
                                 break;
@@ -2955,16 +3164,21 @@ mod win32_tray_runner {
 
                         if need_sync || sync_thread.swap(false, Ordering::AcqRel) {
                             let explicit = pending_thread.write().take();
-                            if let Some(ref s) = explicit {
-                                core.sync(s);
-                            } else {
-                                let latest = snapshot.read().clone();
-                                core.sync(&latest);
+                            if let Some((ref mut core, _)) = core_pair {
+                                if let Some(ref s) = explicit {
+                                    core.sync(s);
+                                } else {
+                                    let latest = snapshot.read().clone();
+                                    core.sync(&latest);
+                                }
                             }
                         }
                     }
 
-                    drop(core);
+                    if retry_timer_active {
+                        let _ = KillTimer(bridge_hwnd, TRAY_RETRY_TIMER_ID);
+                    }
+                    drop(core_pair);
                     set_bridge_userdata(bridge_hwnd, 0);
                     let _ = DestroyWindow(bridge_hwnd);
                 }
@@ -3119,6 +3333,7 @@ pub struct SystemTrayController {
     sync_queued: Arc<AtomicBool>,
     pending_snap: Arc<RwLock<Option<UiSnapshot>>>,
     alive: Arc<AtomicBool>,
+    tray_available: Arc<AtomicBool>,
     join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -3127,18 +3342,21 @@ pub struct SystemTrayController {
     sync_queued: Arc<AtomicBool>,
     pending_snap: Arc<RwLock<Option<UiSnapshot>>>,
     alive: Arc<AtomicBool>,
+    tray_available: Arc<AtomicBool>,
     join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "macos")]
 pub struct SystemTrayController {
     alive: Arc<AtomicBool>,
+    tray_available: Arc<AtomicBool>,
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub struct SystemTrayController {
     core: TrayCoreState,
     alive: Arc<AtomicBool>,
+    tray_available: Arc<AtomicBool>,
 }
 
 impl Drop for SystemTrayController {
@@ -3176,6 +3394,7 @@ pub fn init_system_tray(
     #[cfg(windows)]
     {
         let alive = Arc::new(AtomicBool::new(true));
+        let tray_available = Arc::new(AtomicBool::new(true));
         let sync_queued = Arc::new(AtomicBool::new(false));
         let pending_snap = Arc::new(RwLock::new(None));
         let (wake_hwnd, join_handle) = win32_tray_runner::spawn_win32_tray_thread(
@@ -3183,6 +3402,7 @@ pub fn init_system_tray(
             cmd_tx,
             win_ctrl,
             Arc::clone(&alive),
+            Arc::clone(&tray_available),
             Arc::clone(&sync_queued),
             Arc::clone(&pending_snap),
         )?;
@@ -3191,6 +3411,7 @@ pub fn init_system_tray(
             sync_queued,
             pending_snap,
             alive,
+            tray_available,
             join_handle: Some(join_handle),
         })
     }
@@ -3198,6 +3419,7 @@ pub fn init_system_tray(
     #[cfg(target_os = "linux")]
     {
         let alive = Arc::new(AtomicBool::new(true));
+        let tray_available = Arc::new(AtomicBool::new(true));
         let sync_queued = Arc::new(AtomicBool::new(false));
         let pending_snap = Arc::new(RwLock::new(None));
         let join_handle = linux_gtk_tray_runner::spawn_linux_tray_thread(
@@ -3212,6 +3434,7 @@ pub fn init_system_tray(
             sync_queued,
             pending_snap,
             alive,
+            tray_available,
             join_handle: Some(join_handle),
         })
     }
@@ -3219,8 +3442,12 @@ pub fn init_system_tray(
     #[cfg(target_os = "macos")]
     {
         let alive = Arc::new(AtomicBool::new(true));
+        let tray_available = Arc::new(AtomicBool::new(true));
         macos_tray_runner::install(snapshot, cmd_tx, win_ctrl)?;
-        Ok(SystemTrayController { alive })
+        Ok(SystemTrayController {
+            alive,
+            tray_available,
+        })
     }
 
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -3228,6 +3455,7 @@ pub fn init_system_tray(
         let actions = Arc::new(RwLock::new(HashMap::new()));
         let menu_dirty = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
+        let tray_available = Arc::new(AtomicBool::new(true));
         let initial_snap = snapshot.read().clone();
 
         let (core, tray_id) = TrayCoreState::new(
@@ -3262,11 +3490,22 @@ pub fn init_system_tray(
             Some(sync_wake),
         );
 
-        Ok(SystemTrayController { core, alive })
+        Ok(SystemTrayController {
+            core,
+            alive,
+            tray_available,
+        })
     }
 }
 
 impl SystemTrayController {
+    /// Returns a live availability handle shared with the tray backend (on Windows, flips to
+    /// `false` if deferred boot retries exhaust without an Explorer taskbar, and back to `true`
+    /// once `TaskbarCreated` attaches the icon).
+    pub fn availability_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.tray_available)
+    }
+
     /// Differentially synchronizes tray icon color, visibility, and throughput tooltip summary
     /// without redundant per-frame OS calls (and on non-Windows, updates `muda` dynamic menus).
     pub fn sync_from_snapshot(&mut self, snap: &UiSnapshot) {

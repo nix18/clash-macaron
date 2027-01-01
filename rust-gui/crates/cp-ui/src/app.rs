@@ -119,7 +119,7 @@ pub struct ClashPartyNativeApp {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     macos_pre_hibernate_size: Option<egui::Vec2>,
     macos_pending_show_after_resize: bool,
-    tray_available: bool,
+    tray_available: Arc<AtomicBool>,
     hidden_to_tray: bool,
     last_wake_at: Option<Instant>,
     ui_hibernating: Arc<AtomicBool>,
@@ -166,7 +166,7 @@ impl ClashPartyNativeApp {
         snapshot: Arc<RwLock<UiSnapshot>>,
         cmd_tx: UnboundedSender<CoreCommand>,
         data_dir: PathBuf,
-        tray_available: bool,
+        tray_available: Arc<AtomicBool>,
         initial_hidden: bool,
         ui_hibernating: Arc<AtomicBool>,
         win_ctrl: Arc<dyn WindowController>,
@@ -189,7 +189,7 @@ impl ClashPartyNativeApp {
         }
         let palette = apply_theme(&cc.egui_ctx, initial_theme_mode);
 
-        let effective_hidden = initial_hidden && tray_available;
+        let effective_hidden = initial_hidden && tray_available.load(Ordering::Acquire);
         let initial_hibernating = effective_hidden
             && !has_active_secondary_viewport(initial_show_desktop_widget, initial_show_floating);
         let initial_release_on_close = snapshot.read().app_config.release_window_on_close;
@@ -536,13 +536,50 @@ impl ClashPartyNativeApp {
         true
     }
 
+    fn is_tray_available(&self) -> bool {
+        self.tray_available.load(Ordering::Acquire)
+    }
+
+    /// Reads OS `close_requested()` at the very start of `update()` and unconditionally emits
+    /// `ViewportCommand::CancelClose` whenever tray-hide is active, before any hibernation/wake
+    /// early-return guard can short-circuit the frame.
+    fn pre_check_os_close(&self, ctx: &egui::Context, quit_req: bool, disable_tray: bool) -> bool {
+        let os_close_requested = ctx.input(|i| i.viewport().close_requested());
+        if os_close_requested && !quit_req && self.is_tray_available() && !disable_tray {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        os_close_requested
+    }
+
+    fn should_early_return_full_hibernation(
+        woke_this_frame: bool,
+        hidden_to_tray: bool,
+        effective_minimized: bool,
+        needs_secondary_viewport: bool,
+        quit_req: bool,
+        os_close_requested: bool,
+    ) -> bool {
+        !woke_this_frame
+            && (hidden_to_tray || effective_minimized)
+            && !needs_secondary_viewport
+            && !quit_req
+            && !os_close_requested
+    }
+
     fn handle_close_action(
         &mut self,
         ctx: &egui::Context,
         snap: &mut UiSnapshot,
         from_os_close_event: bool,
     ) {
-        if self.tray_available && !snap.app_config.disable_tray {
+        let tray_available = self.is_tray_available();
+        let disable_tray = snap.app_config.disable_tray;
+        if tray_available && !disable_tray {
+            tracing::info!(
+                from_os_close_event,
+                release_window_on_close = snap.app_config.release_window_on_close,
+                "main window close intercepted: hiding to system tray"
+            );
             if from_os_close_event {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             } else {
@@ -568,6 +605,12 @@ impl ClashPartyNativeApp {
             self.ui_hibernating
                 .store(should_hibernate, Ordering::Release);
         } else {
+            tracing::info!(
+                tray_available,
+                disable_tray,
+                from_os_close_event,
+                "main window close exiting application (tray unavailable or disabled)"
+            );
             if !self.shutdown_dispatched {
                 self.shutdown_dispatched = true;
                 let _ = self.cmd_tx.send(CoreCommand::Shutdown);
@@ -759,7 +802,9 @@ impl ClashPartyNativeApp {
             if open_palette {
                 self.command_palette.open_fresh();
             }
-        } else if snap.hide_window_requested && self.tray_available && !snap.app_config.disable_tray
+        } else if snap.hide_window_requested
+            && self.is_tray_available()
+            && !snap.app_config.disable_tray
         {
             snap.hide_window_requested = false;
             self.apply_external_hide_to_tray(ctx);
@@ -1500,7 +1545,7 @@ impl ClashPartyNativeApp {
 
                     right_ui.add_space(3.0);
 
-                    let close_tip = if self.tray_available && !snap.app_config.disable_tray {
+                    let close_tip = if self.is_tray_available() && !snap.app_config.disable_tray {
                         if i18n.is_zh() {
                             "隐藏到系统托盘"
                         } else {
@@ -2081,10 +2126,15 @@ impl eframe::App for ClashPartyNativeApp {
             )
         };
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let os_close_requested = self.pre_check_os_close(ctx, quit_req, disable_tray);
         let mut woke_this_frame = show_window_req || open_palette_req;
 
-        if self.macos_pending_show_after_resize && !self.hidden_to_tray && !quit_req {
-            if hide_window_req && self.tray_available && !disable_tray {
+        if self.macos_pending_show_after_resize
+            && !self.hidden_to_tray
+            && !quit_req
+            && !os_close_requested
+        {
+            if hide_window_req && self.is_tray_available() && !disable_tray {
                 self.macos_pending_show_after_resize = false;
                 woke_this_frame = false;
             } else {
@@ -2120,7 +2170,7 @@ impl eframe::App for ClashPartyNativeApp {
             if open_palette_req {
                 self.command_palette.open_fresh();
             }
-        } else if hide_window_req && self.tray_available && !disable_tray {
+        } else if hide_window_req && self.is_tray_available() && !disable_tray {
             self.apply_external_hide_to_tray(ctx);
         }
 
@@ -2140,11 +2190,14 @@ impl eframe::App for ClashPartyNativeApp {
             // grace expiry to enter full hibernation even on pages without periodic heartbeats.
             ctx.request_repaint_after(remaining);
         }
-        if !woke_this_frame
-            && (self.hidden_to_tray || effective_minimized)
-            && !needs_secondary_viewport
-            && !quit_req
-        {
+        if Self::should_early_return_full_hibernation(
+            woke_this_frame,
+            self.hidden_to_tray,
+            effective_minimized,
+            needs_secondary_viewport,
+            quit_req,
+            os_close_requested,
+        ) {
             self.advance_full_hibernation(ctx, release_window_on_close, effective_minimized, true);
             return;
         }
@@ -4945,7 +4998,7 @@ items:
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
-            tray_available: true,
+            tray_available: Arc::new(AtomicBool::new(true)),
             hidden_to_tray,
             last_wake_at: None,
             ui_hibernating,
@@ -4995,7 +5048,7 @@ items:
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
-            tray_available: true,
+            tray_available: Arc::new(AtomicBool::new(true)),
             hidden_to_tray: false,
             last_wake_at: None,
             ui_hibernating: Arc::clone(&ui_hibernating),
@@ -5109,7 +5162,7 @@ items:
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
-            tray_available: true,
+            tray_available: Arc::new(AtomicBool::new(true)),
             hidden_to_tray: false,
             last_wake_at: None,
             ui_hibernating: Arc::clone(&ui_hibernating),
@@ -5284,7 +5337,7 @@ items:
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
-            tray_available: true,
+            tray_available: Arc::new(AtomicBool::new(true)),
             hidden_to_tray: true,
             last_wake_at: None,
             ui_hibernating: Arc::clone(&ui_hibernating),
@@ -5366,7 +5419,7 @@ items:
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
-            tray_available: true,
+            tray_available: Arc::new(AtomicBool::new(true)),
             hidden_to_tray: false,
             last_wake_at: None,
             ui_hibernating: Arc::clone(&ui_hibernating),
@@ -5857,7 +5910,7 @@ items:
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
-            tray_available: true,
+            tray_available: Arc::new(AtomicBool::new(true)),
             hidden_to_tray: false,
             last_wake_at: None,
             ui_hibernating,
@@ -6086,7 +6139,7 @@ items:
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
-            tray_available: true,
+            tray_available: Arc::new(AtomicBool::new(true)),
             hidden_to_tray: false,
             last_wake_at: None,
             ui_hibernating: Arc::clone(&ui_hibernating),
@@ -6212,7 +6265,7 @@ items:
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
-            tray_available: true,
+            tray_available: Arc::new(AtomicBool::new(true)),
             hidden_to_tray: false,
             last_wake_at: None,
             ui_hibernating: Arc::clone(&ui_hibernating),
@@ -6313,7 +6366,7 @@ items:
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
-            tray_available: true,
+            tray_available: Arc::new(AtomicBool::new(true)),
             hidden_to_tray: false,
             last_wake_at: None,
             ui_hibernating: Arc::clone(&ui_hibernating),
@@ -6525,7 +6578,7 @@ items:
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
-            tray_available: true,
+            tray_available: Arc::new(AtomicBool::new(true)),
             hidden_to_tray: false,
             last_wake_at: None,
             ui_hibernating: Arc::new(AtomicBool::new(false)),
@@ -7065,7 +7118,7 @@ items:
             hibernation_purge_flush_frames: 0,
             macos_pre_hibernate_size: None,
             macos_pending_show_after_resize: false,
-            tray_available: true,
+            tray_available: Arc::new(AtomicBool::new(true)),
             hidden_to_tray: false,
             last_wake_at: None,
             ui_hibernating: Arc::new(AtomicBool::new(false)),
@@ -7136,6 +7189,168 @@ items:
                 || (0xFE00..=0xFE0F).contains(&cp);
             assert!(!forbidden, "forbidden symbol U+{cp:04X} ('{ch}') in app.rs");
         }
+    }
+
+    #[test]
+    fn os_close_while_hidden_or_minimized_still_cancels_close() {
+        let ctx = egui::Context::default();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut snap = UiSnapshot::default();
+        snap.app_config.disable_tray = false;
+        snap.app_config.show_desktop_widget = false;
+        snap.app_config.show_floating_window = false;
+        snap.app_config.release_window_on_close = true;
+
+        let shared_snap = Arc::new(RwLock::new(snap));
+        let ctrl = Arc::new(HeadlessWinCtrl::new(false));
+        let mut app = ClashPartyNativeApp {
+            snapshot: Arc::clone(&shared_snap),
+            cmd_tx,
+            data_dir: PathBuf::from("/tmp/cp-test-os-close-hidden"),
+            current_page: NavPage::Proxies,
+            palette: ThemePalette::for_dark_flag(false),
+            applied_theme_key: None,
+            last_use_window_frame: None,
+            floating_pill_was_visible: false,
+            floating_pill_layer_sync_frames: 0,
+            fonts_purged_for_hibernation: false,
+            hibernation_purge_level: HibernationPurgeLevel::None,
+            hibernation_purge_flush_frames: 0,
+            macos_pre_hibernate_size: None,
+            macos_pending_show_after_resize: false,
+            tray_available: Arc::new(AtomicBool::new(true)),
+            hidden_to_tray: true,
+            last_wake_at: None,
+            ui_hibernating: Arc::new(AtomicBool::new(true)),
+            win_ctrl: ctrl,
+            shutdown_dispatched: false,
+            desktop_widget: DesktopWidgetState::default(),
+            command_palette: CommandPaletteState::default(),
+            proxies_view: ProxiesViewState::default(),
+            profiles_view: ProfilesViewState::default(),
+            overrides_view: OverridesViewState::default(),
+            connections_view: ConnectionsViewState::default(),
+            rules_view: RulesViewState::default(),
+            network_view: NetworkViewState::default(),
+            traffic_logs_view: TrafficLogsViewState::default(),
+            settings_view: SettingsViewState::default(),
+            dismissed_toast_ids: HashSet::new(),
+            local_toast: None,
+            update_modal_open: false,
+            update_modal_detached: false,
+            seen_update_popup_seq: 0,
+            detached_update: DetachedUpdateState::default(),
+        };
+
+        // Simulate OS WM_CLOSE (`close_requested = true`) while hidden/minimized hibernating.
+        for (hidden, minimized) in [(true, false), (false, true)] {
+            app.hidden_to_tray = hidden;
+            app.last_wake_at = None;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 700.0))),
+                ..Default::default()
+            };
+            let vp = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            vp.minimized = Some(minimized);
+            vp.events.push(egui::ViewportEvent::Close);
+
+            let out = ctx.run(raw, |ctx| {
+                // Exercise the actual production top-of-update guard + early-return gate + close path.
+                let mut s = shared_snap.read().clone();
+                let os_close = app.pre_check_os_close(ctx, s.quit_requested, s.app_config.disable_tray);
+                assert!(os_close);
+                assert!(
+                    !ClashPartyNativeApp::should_early_return_full_hibernation(
+                        false,
+                        hidden,
+                        minimized,
+                        false,
+                        s.quit_requested,
+                        os_close,
+                    ),
+                    "full hibernation early return must yield to handle_window_lifecycle on OS close"
+                );
+                assert!(ClashPartyNativeApp::should_early_return_full_hibernation(
+                    false,
+                    hidden,
+                    minimized,
+                    false,
+                    s.quit_requested,
+                    false,
+                ));
+                assert!(app.handle_window_lifecycle(ctx, &mut s));
+            });
+
+            let root_cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert!(
+                root_cmds.contains(&ViewportCommand::CancelClose),
+                "CancelClose must be emitted for hidden={hidden}, minimized={minimized}"
+            );
+            assert!(
+                cmd_rx.try_recv().is_err(),
+                "must not emit CoreCommand::Shutdown when tray is available"
+            );
+            assert!(app.hidden_to_tray);
+        }
+    }
+
+    #[test]
+    fn dynamic_tray_available_flag_prevents_exit_once_recovered() {
+        let ctx = egui::Context::default();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut snap = UiSnapshot::default();
+        snap.app_config.disable_tray = false;
+        let tray_flag = Arc::new(AtomicBool::new(false));
+        let ctrl = Arc::new(HeadlessWinCtrl::new(true));
+        let mut app = ClashPartyNativeApp {
+            snapshot: Arc::new(RwLock::new(snap.clone())),
+            cmd_tx,
+            data_dir: PathBuf::from("/tmp/cp-test-dynamic-tray"),
+            current_page: NavPage::Proxies,
+            palette: ThemePalette::for_dark_flag(false),
+            applied_theme_key: None,
+            last_use_window_frame: None,
+            floating_pill_was_visible: false,
+            floating_pill_layer_sync_frames: 0,
+            fonts_purged_for_hibernation: false,
+            hibernation_purge_level: HibernationPurgeLevel::None,
+            hibernation_purge_flush_frames: 0,
+            macos_pre_hibernate_size: None,
+            macos_pending_show_after_resize: false,
+            tray_available: Arc::clone(&tray_flag),
+            hidden_to_tray: false,
+            last_wake_at: None,
+            ui_hibernating: Arc::new(AtomicBool::new(false)),
+            win_ctrl: ctrl,
+            shutdown_dispatched: false,
+            desktop_widget: DesktopWidgetState::default(),
+            command_palette: CommandPaletteState::default(),
+            proxies_view: ProxiesViewState::default(),
+            profiles_view: ProfilesViewState::default(),
+            overrides_view: OverridesViewState::default(),
+            connections_view: ConnectionsViewState::default(),
+            rules_view: RulesViewState::default(),
+            network_view: NetworkViewState::default(),
+            traffic_logs_view: TrafficLogsViewState::default(),
+            settings_view: SettingsViewState::default(),
+            dismissed_toast_ids: HashSet::new(),
+            local_toast: None,
+            update_modal_open: false,
+            update_modal_detached: false,
+            seen_update_popup_seq: 0,
+            detached_update: DetachedUpdateState::default(),
+        };
+
+        // Simulate tray recovering dynamically after startup.
+        tray_flag.store(true, Ordering::Release);
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            app.handle_close_action(ctx, &mut snap, false);
+        });
+        let root_cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(root_cmds.contains(&ViewportCommand::Visible(false)));
+        assert!(!root_cmds.contains(&ViewportCommand::Close));
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(app.hidden_to_tray);
     }
 
     #[test]

@@ -371,6 +371,8 @@ enum InternalEvent {
     PersistSelectedNode {
         group: String,
         proxy: String,
+        profile_key: String,
+        generation: u64,
     },
     DelayedInitialRefresh,
     MacosBootNetworkReady(u64),
@@ -2034,6 +2036,90 @@ pub(crate) fn plan_selected_node_replays(
         .collect()
 }
 
+/// Inserts live `Selector`/`select` group selections into `saved` ONLY for groups that are not yet
+/// present in `saved`. Existing saved entries are preserved untouched so stale core caches or
+/// not-yet-hydrated provider groups can never clobber a user's previously saved selection.
+pub(crate) fn seed_missing_selector_entries(
+    saved: &mut BTreeMap<String, String>,
+    groups: &[ProxyGroupView],
+) -> bool {
+    let mut dirty = false;
+    for group in groups {
+        if !is_selector_group_type(&group.group_type) {
+            continue;
+        }
+        let now = group.now.trim();
+        if now.is_empty() || saved.contains_key(&group.name) {
+            continue;
+        }
+        saved.insert(group.name.clone(), now.to_string());
+        dirty = true;
+    }
+    dirty
+}
+
+/// Snapshots current live `Selector`/`select` `now` values for runtime external-change tracking.
+pub(crate) fn record_observed_selector_nows(
+    observed: &mut BTreeMap<String, String>,
+    groups: &[ProxyGroupView],
+) {
+    observed.clear();
+    for group in groups {
+        if !is_selector_group_type(&group.group_type) {
+            continue;
+        }
+        let now = group.now.trim();
+        if !now.is_empty() {
+            observed.insert(group.name.clone(), now.to_string());
+        }
+    }
+}
+
+/// Detects runtime `Selector`/`select` changes made outside the GUI (e.g. an external dashboard)
+/// by comparing each live `now` against `observed`. Updates `saved` only when a group's live `now`
+/// genuinely transitioned from its previously observed value, or when a brand-new group is absent
+/// from `saved`.
+pub(crate) fn sync_observed_selector_changes(
+    saved: &mut BTreeMap<String, String>,
+    observed: &mut BTreeMap<String, String>,
+    groups: &[ProxyGroupView],
+) -> bool {
+    let mut dirty = false;
+    for group in groups {
+        if !is_selector_group_type(&group.group_type) {
+            continue;
+        }
+        let now = group.now.trim();
+        if now.is_empty() {
+            continue;
+        }
+        match observed.get(&group.name).map(String::as_str) {
+            Some(prev) if prev == now => {}
+            Some(prev) => {
+                // Only treat a live change as an external dashboard switch if this group had
+                // already converged to its saved selection (or has no saved entry yet). An
+                // unreconciled group (e.g. a proxy-provider hydrating from placeholder `DIRECT`
+                // to its default first node before DelayedInitialRefresh replays) must never
+                // overwrite the user's saved selection.
+                let prev_matched_saved = saved.get(&group.name).is_none_or(|target| target == prev);
+                observed.insert(group.name.clone(), now.to_string());
+                if prev_matched_saved && saved.get(&group.name).map(String::as_str) != Some(now) {
+                    saved.insert(group.name.clone(), now.to_string());
+                    dirty = true;
+                }
+            }
+            None => {
+                observed.insert(group.name.clone(), now.to_string());
+                if !saved.contains_key(&group.name) {
+                    saved.insert(group.name.clone(), now.to_string());
+                    dirty = true;
+                }
+            }
+        }
+    }
+    dirty
+}
+
 fn work_config_disables_store_selected(data_dir: &Path) -> bool {
     let path = dirs::work_config_path(data_dir);
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -2206,7 +2292,17 @@ pub(crate) struct ControllerState {
     override_cfg: OverrideConfig,
     config_permission_fallback: bool,
     selected_nodes: dirs::SelectedNodesStore,
-    last_managed_core_variant: Option<CoreVariant>,
+    /// Set once `reconcile_managed_selected_nodes` has replayed saved selections onto the active
+    /// managed core; cleared across restarts/reloads so stale core state is never seeded back over
+    /// `selected-nodes.json` before replay runs.
+    managed_selections_reconciled: bool,
+    /// Last live `Selector`/`select` `now` observed per group after reconciliation, used to detect
+    /// runtime node switches performed via external dashboards without clobbering saved entries.
+    last_observed_selector_nows: BTreeMap<String, String>,
+    /// Monotonic counter bumped on every manual selection, profile switch, or core reload so
+    /// delayed async `PersistSelectedNode` events from `AutoSelectFastest` cannot overwrite newer
+    /// user choices or a different profile.
+    selection_generation: u64,
     process_mgr: CoreProcessManager,
     active_core_pid: Arc<AtomicU32>,
     core_os_mem_active: Arc<AtomicBool>,
@@ -3611,6 +3707,9 @@ impl ControllerState {
                 self.clash_rs_tun_suppressed =
                     !was_attached && reclaimed_suppressed.unwrap_or(initial_suppressed);
                 self.live_outbound_mode = None;
+                self.managed_selections_reconciled = false;
+                self.last_observed_selector_nows.clear();
+                self.selection_generation = self.selection_generation.wrapping_add(1);
                 self.sync_active_core_pid_and_sample_mem();
                 self.restart_realtime_streams(&client);
                 self.refresh_core_views(&client).await;
@@ -3642,8 +3741,7 @@ impl ControllerState {
                 }
 
                 if !was_attached && !self.is_shutdown_requested() {
-                    self.reconcile_managed_selected_nodes(&client, false).await;
-                    self.last_managed_core_variant = Some(self.app_cfg.core);
+                    self.reconcile_managed_selected_nodes(&client).await;
                 }
 
                 // Schedule one non-blocking delayed refresh when proxy-providers exist or groups
@@ -3838,16 +3936,14 @@ impl ControllerState {
         self.live_tun_enabled = None;
         self.clash_rs_tun_suppressed = compiled_suppressed && !attached_external;
         self.live_outbound_mode = None;
+        self.managed_selections_reconciled = false;
+        self.last_observed_selector_nows.clear();
+        self.selection_generation = self.selection_generation.wrapping_add(1);
         self.sync_active_core_pid_and_sample_mem();
         self.restart_realtime_streams(&client);
         self.refresh_core_views(&client).await;
         if !attached_external && !self.is_shutdown_requested() {
-            let switched_engine = self
-                .last_managed_core_variant
-                .is_some_and(|prev| prev.is_clash_rs() != self.app_cfg.core.is_clash_rs());
-            self.reconcile_managed_selected_nodes(&client, switched_engine)
-                .await;
-            self.last_managed_core_variant = Some(self.app_cfg.core);
+            self.reconcile_managed_selected_nodes(&client).await;
         }
         self.sync_exit_cleanup_state();
         let auto_disabled = self
@@ -3990,6 +4086,7 @@ impl ControllerState {
             return;
         };
 
+        let mut refreshed_groups_for_sync: Option<Vec<ProxyGroupView>> = None;
         {
             let mut snap = self.snapshot.write();
             if let Ok(ver) = ver_res {
@@ -3998,6 +4095,9 @@ impl ControllerState {
                 snap.metrics.ipc_endpoint = client.endpoint().display_name();
             }
             if let Ok(groups) = proxies_res {
+                if !self.process_mgr.is_attached_external() && self.managed_selections_reconciled {
+                    refreshed_groups_for_sync = Some(groups.clone());
+                }
                 apply_refreshed_groups(&mut snap, groups, false);
             }
             if let Ok(proxy_provs) = proxy_provs_res {
@@ -4057,6 +4157,11 @@ impl ControllerState {
                 }
             }
         }
+        if let Some(groups) = refreshed_groups_for_sync {
+            if !work_config_disables_store_selected(&self.data_dir) {
+                self.sync_external_selected_node_changes(&groups);
+            }
+        }
         (self.repaint_notify)();
         self.widget_publisher.notify_immediate();
     }
@@ -4077,6 +4182,8 @@ impl ControllerState {
         if g.is_empty() || p.is_empty() {
             return;
         }
+        self.last_observed_selector_nows
+            .insert(g.to_string(), p.to_string());
         let key = self.active_profile_selection_key();
         let entry = self.selected_nodes.entry(key).or_default();
         if entry.get(g).map(String::as_str) == Some(p) {
@@ -4088,88 +4195,87 @@ impl ControllerState {
         }
     }
 
-    fn seed_selected_nodes_from_groups(&mut self, groups: &[ProxyGroupView]) {
+    /// Seeds ONLY selector groups absent from `selected-nodes.json` so existing saved user
+    /// selections (including proxy-provider groups still hydrating at startup) are never
+    /// overwritten by stale core cache or default first-node state.
+    fn seed_missing_selected_nodes_from_groups(&mut self, groups: &[ProxyGroupView]) {
         if groups.is_empty() {
             return;
         }
         let key = self.active_profile_selection_key();
         let entry = self.selected_nodes.entry(key).or_default();
-        let mut dirty = false;
-        for group in groups {
-            if !is_selector_group_type(&group.group_type) {
-                continue;
-            }
-            let now = group.now.trim();
-            if now.is_empty() {
-                continue;
-            }
-            if entry.get(&group.name).map(String::as_str) != Some(now) {
-                entry.insert(group.name.clone(), now.to_string());
-                dirty = true;
-            }
-        }
-        if dirty {
+        if seed_missing_selector_entries(entry, groups) {
             if let Err(err) = dirs::save_selected_nodes(&self.data_dir, &self.selected_nodes) {
                 tracing::warn!(error = %err, "failed to seed selected-nodes.json from live core");
             }
         }
     }
 
-    async fn reconcile_managed_selected_nodes(
-        &mut self,
-        client: &MihomoClient,
-        force_replay: bool,
-    ) {
-        let groups = Arc::clone(&self.snapshot.read().groups);
+    /// Captures runtime node switches performed outside the GUI (e.g. external web dashboard) once
+    /// initial managed reconciliation has completed, updating `selected-nodes.json` only when a
+    /// selector group's live `now` actually changes from its previously observed value.
+    fn sync_external_selected_node_changes(&mut self, groups: &[ProxyGroupView]) {
+        if groups.is_empty() {
+            return;
+        }
+        let key = self.active_profile_selection_key();
+        let entry = self.selected_nodes.entry(key).or_default();
+        if sync_observed_selector_changes(entry, &mut self.last_observed_selector_nows, groups) {
+            if let Err(err) = dirs::save_selected_nodes(&self.data_dir, &self.selected_nodes) {
+                tracing::warn!(
+                    error = %err,
+                    "failed to persist external proxy selection update to selected-nodes.json"
+                );
+            }
+        }
+    }
+
+    async fn reconcile_managed_selected_nodes(&mut self, client: &MihomoClient) {
+        let mut groups = Arc::clone(&self.snapshot.read().groups);
         if groups.is_empty() || work_config_disables_store_selected(&self.data_dir) {
             return;
         }
 
-        let core_is_privileged =
-            platform::is_core_tun_authorized(&self.data_dir, self.app_cfg.core);
-        let cache_path = crate::manager::profile_cache_path(&self.data_dir, self.app_cfg.core);
-        let cache_exists_nonempty =
-            fs::symlink_metadata(&cache_path).is_ok_and(|m| m.file_type().is_file() && m.len() > 0);
-        let core_can_read_cache = !crate::manager::is_profile_cache_unreadable_or_missing(
-            &self.data_dir,
-            self.app_cfg.core,
-        ) || (core_is_privileged && cache_exists_nonempty);
-        let need_replay = force_replay || !core_can_read_cache;
+        // Always treat GUI-owned `selected-nodes.json` (written atomically on every switch) as
+        // authoritative over the core's cache file (`clash-rs-cache.db` flushes every 10s and
+        // Windows `TerminateProcess` can kill the core before flush). When core cache already
+        // matches, `plan_selected_node_replays` returns empty (0 HTTP calls, 0ms overhead).
+        let key = self.active_profile_selection_key();
+        let replay_pairs: Vec<(String, String)> = self
+            .selected_nodes
+            .get(&key)
+            .map(|saved| plan_selected_node_replays(&groups, saved))
+            .unwrap_or_default();
 
-        if need_replay {
-            let key = self.active_profile_selection_key();
-            let replay_pairs: Vec<(String, String)> = self
-                .selected_nodes
-                .get(&key)
-                .map(|saved| plan_selected_node_replays(&groups, saved))
-                .unwrap_or_default();
-
-            let mut replayed = 0usize;
-            for (group_name, target_proxy) in replay_pairs {
-                if self.is_shutdown_requested() {
-                    return;
-                }
-                if abort_on_shutdown!(
-                    self.shutdown_req_rx,
-                    client.select_proxy(&group_name, &target_proxy)
-                )
-                .is_ok()
-                {
-                    replayed += 1;
-                }
-            }
-            if replayed > 0 && !self.is_shutdown_requested() {
-                tracing::info!(
-                    count = replayed,
-                    "replayed GUI-saved proxy selections onto managed core"
-                );
-                self.refresh_core_views(client).await;
+        let mut replayed = 0usize;
+        for (group_name, target_proxy) in replay_pairs {
+            if self.is_shutdown_requested() {
                 return;
             }
+            if abort_on_shutdown!(
+                self.shutdown_req_rx,
+                client.select_proxy(&group_name, &target_proxy)
+            )
+            .is_ok()
+            {
+                replayed += 1;
+            }
+        }
+        if replayed > 0 && !self.is_shutdown_requested() {
+            tracing::info!(
+                count = replayed,
+                "replayed GUI-saved proxy selections onto managed core"
+            );
+            // Keep external-change syncing paused while reading back the post-replay snapshot.
+            self.managed_selections_reconciled = false;
+            self.refresh_core_views(client).await;
+            groups = Arc::clone(&self.snapshot.read().groups);
         }
 
-        if core_can_read_cache && !need_replay {
-            self.seed_selected_nodes_from_groups(&groups);
+        if !self.is_shutdown_requested() {
+            self.seed_missing_selected_nodes_from_groups(&groups);
+            record_observed_selector_nows(&mut self.last_observed_selector_nows, &groups);
+            self.managed_selections_reconciled = true;
         }
     }
 
@@ -4781,7 +4887,18 @@ impl ControllerState {
                     if let Some(client) = self.process_mgr.client().cloned() {
                         tokio::time::sleep(Duration::from_millis(600)).await;
                         if client.get_version().await.is_ok() {
+                            if !self.process_mgr.is_attached_external() {
+                                self.managed_selections_reconciled = false;
+                                self.last_observed_selector_nows.clear();
+                                self.selection_generation =
+                                    self.selection_generation.wrapping_add(1);
+                            }
                             self.refresh_core_views(&client).await;
+                            if !self.process_mgr.is_attached_external()
+                                && !self.is_shutdown_requested()
+                            {
+                                self.reconcile_managed_selected_nodes(&client).await;
+                            }
                         } else if !self.process_mgr.is_attached_external() {
                             let _ = self.apply_compiled_config(true).await;
                         }
@@ -5972,17 +6089,33 @@ impl ControllerState {
                 self.toast(ToastLevel::Error, format!("下载或校验更新包失败: {msg}"));
             }
 
-            InternalEvent::PersistSelectedNode { group, proxy } => {
-                self.record_selected_node(&group, &proxy);
+            InternalEvent::PersistSelectedNode {
+                group,
+                proxy,
+                profile_key,
+                generation,
+            } => {
+                if !self.process_mgr.is_attached_external()
+                    && self.active_profile_selection_key() == profile_key
+                    && self.selection_generation == generation
+                {
+                    self.record_selected_node(&group, &proxy);
+                }
             }
 
             InternalEvent::DelayedInitialRefresh => {
                 if !self.is_shutdown_requested() {
                     if let Some(client) = self.process_mgr.client().cloned() {
+                        if !self.process_mgr.is_attached_external() {
+                            // Pause external-change syncing while refreshing hydrated providers so
+                            // newly populated provider defaults never overwrite saved selections
+                            // before replay runs.
+                            self.managed_selections_reconciled = false;
+                        }
                         self.refresh_core_views(&client).await;
                         if !self.process_mgr.is_attached_external() && !self.is_shutdown_requested()
                         {
-                            self.reconcile_managed_selected_nodes(&client, false).await;
+                            self.reconcile_managed_selected_nodes(&client).await;
                         }
                     }
                 }
@@ -6107,6 +6240,7 @@ impl ControllerState {
                         abort_on_shutdown!(self.shutdown_req_rx, client.close_all_connections());
                 }
                 if !self.process_mgr.is_attached_external() {
+                    self.selection_generation = self.selection_generation.wrapping_add(1);
                     self.record_selected_node(&group, &proxy);
                 }
                 self.refresh_core_views(&client).await;
@@ -6469,7 +6603,14 @@ impl ControllerState {
                         self.clash_rs_tun_suppressed =
                             compiled_suppressed && !self.process_mgr.is_attached_external();
                         self.live_outbound_mode = None;
+                        self.managed_selections_reconciled = false;
+                        self.last_observed_selector_nows.clear();
+                        self.selection_generation = self.selection_generation.wrapping_add(1);
                         self.refresh_core_views(&client).await;
+                        if !self.process_mgr.is_attached_external() && !self.is_shutdown_requested()
+                        {
+                            self.reconcile_managed_selected_nodes(&client).await;
+                        }
                         let _ = self
                             .reconcile_enabled_system_proxy(prev_sys_port, false)
                             .await;
@@ -6898,6 +7039,8 @@ impl ControllerState {
                 let widget_pub = self.widget_publisher.clone();
                 let internal_tx_best = self.internal_tx.clone();
                 let should_persist_best = !self.process_mgr.is_attached_external();
+                let expected_profile_key = self.active_profile_selection_key();
+                let expected_selection_gen = self.selection_generation;
 
                 tokio::spawn(async move {
                     let chosen = if let Some(pair) = existing_best {
@@ -6926,6 +7069,8 @@ impl ControllerState {
                                             InternalEvent::PersistSelectedNode {
                                                 group: group.clone(),
                                                 proxy: best_node.clone(),
+                                                profile_key: expected_profile_key.clone(),
+                                                generation: expected_selection_gen,
                                             },
                                         );
                                     }
@@ -11892,7 +12037,9 @@ pub async fn start_core_runtime(
             override_cfg,
             config_permission_fallback,
             selected_nodes,
-            last_managed_core_variant: None,
+            managed_selections_reconciled: false,
+            last_observed_selector_nows: BTreeMap::new(),
+            selection_generation: 0,
             process_mgr: CoreProcessManager::with_allow_attach(opts.allow_external_attach),
             active_core_pid,
             core_os_mem_active,
